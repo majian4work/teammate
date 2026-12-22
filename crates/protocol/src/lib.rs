@@ -1,0 +1,466 @@
+//! Versioned wire protocols for Teammate:
+//! 1. Client (`apps/desktop`, `apps/tmate`) <-> Local `teammated`
+//! 2. Peer-to-peer `teammated` <-> `teammated` Mesh
+//! 3. `teammated` <-> `teammate-runner` (zero-loss online upgrade re-attach)
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use teammate_domain::{
+    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
+    ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
+    ForwardingMode, LocalVenv, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities,
+    ServerId, ServerRecord, SessionId, SessionRecord, VersionVector, WorkspaceId, WorkspaceRecord,
+};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = 1;
+/// Hard cap on a single wire frame (16 MiB) to bound memory usage.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
+    FrameTooLarge(usize),
+    #[error("protocol version mismatch: peer={peer}, supported={MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}")]
+    VersionMismatch { peer: u32 },
+    #[error("unexpected EOF while reading frame")]
+    Eof,
+}
+
+pub fn is_compatible_version(peer: u32) -> bool {
+    (MIN_COMPAT_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&peer)
+}
+
+/// Write a 4-byte big-endian length-prefixed JSON frame.
+pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(value)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(payload.len()));
+    }
+    let len = payload.len() as u32;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Read a 4-byte big-endian length-prefixed JSON frame.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(ProtocolError::Eof),
+        Err(e) => return Err(ProtocolError::Io(e)),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+// ============================================================================
+// 1. Client <-> Local `teammated` IPC Protocol
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientEnvelope {
+    pub protocol_version: u32,
+    pub request_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub request: ClientRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientRequest {
+    Ping,
+    GetStatus,
+    ListServers,
+    AddCustomServer {
+        id: String,
+        display_name: String,
+        hostname: String,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+        default_workspace_root: Option<String>,
+    },
+    SetServerAliases {
+        server_id: ServerId,
+        path_aliases: Vec<PathAlias>,
+        local_venvs: Vec<LocalVenv>,
+    },
+    ProbeLocalServer,
+    BuildBootstrapPlan {
+        server_id: ServerId,
+        target_os: String,
+        target_arch: String,
+        release_tag: Option<String>,
+    },
+    ListWorkspaces,
+    ScanWorkspace {
+        server_id: ServerId,
+        root_path: String,
+        name: Option<String>,
+    },
+    SetWorkspaceAutoCheckpoint {
+        workspace_id: WorkspaceId,
+        enabled: bool,
+    },
+    ListSessions,
+    CreateSession {
+        server_id: ServerId,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
+    },
+    StopSession {
+        session_id: SessionId,
+    },
+    ReadTerminal {
+        session_id: SessionId,
+        since_offset: u64,
+    },
+    WriteTerminal {
+        session_id: SessionId,
+        data: Vec<u8>,
+    },
+    ResizeTerminal {
+        session_id: SessionId,
+        cols: u16,
+        rows: u16,
+    },
+    ListPrs,
+    LinkPr {
+        repo: String,
+        number: u64,
+        title: String,
+        branch: String,
+        workspace_id: Option<WorkspaceId>,
+        session_id: Option<SessionId>,
+    },
+    ListCredentials,
+    ToggleDynamicCredential {
+        kind: DynamicCredentialKind,
+        enabled: bool,
+        policy: Option<ConfirmationPolicy>,
+    },
+    UpsertCustomCredential {
+        name: String,
+        enabled: bool,
+        mode: ForwardingMode,
+        domain_allowlist: Vec<String>,
+        header_name: String,
+        header_prefix: String,
+    },
+    DeleteCustomCredential {
+        name: String,
+    },
+    ListBots,
+    UpsertBotRule {
+        rule: BotRule,
+    },
+    TriggerBotNow {
+        rule_id: BotRuleId,
+    },
+    ListApprovals,
+    ResolveApproval {
+        approval_id: ApprovalId,
+        approved: bool,
+        expected_version: u64,
+    },
+    HandoffWorkspace {
+        workspace_id: WorkspaceId,
+        target_server_id: ServerId,
+        target_root_path: Option<String>,
+    },
+    RemoteVerify {
+        workspace_id: WorkspaceId,
+        target_server_id: ServerId,
+        command: String,
+    },
+    PlanSelfEvolve {
+        idea: String,
+        agent: RuntimeKind,
+        target_server_id: ServerId,
+    },
+    ListAuditLog {
+        limit: usize,
+    },
+    CreateJoinToken,
+    JoinPeer {
+        peer_addr: String,
+        token: String,
+    },
+    SubscribeEvents {
+        since_seq: u64,
+    },
+    ShutdownDaemon,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub node_id: NodeId,
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub pid: u32,
+    pub sandbox_mode: bool,
+    pub ipc_endpoint: String,
+    pub mesh_listen_addr: Option<String>,
+    pub online_servers: usize,
+    pub total_servers: usize,
+    pub active_sessions: usize,
+    pub pending_approvals: usize,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapPlanSummary {
+    pub server_id: ServerId,
+    pub target_os: String,
+    pub target_arch: String,
+    pub release_tag: String,
+    pub archive_url: String,
+    pub checksums_url: String,
+    pub auto_ssh_command: String,
+    pub manual_desktop_scp_commands: Vec<String>,
+    pub manual_direct_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalChunk {
+    pub session_id: SessionId,
+    pub next_offset: u64,
+    pub data: Vec<u8>,
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialCatalogView {
+    pub dynamic: Vec<DynamicCredentialState>,
+    pub custom: Vec<CustomCredentialMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffReport {
+    pub workspace_id: WorkspaceId,
+    pub from_server_id: ServerId,
+    pub to_server_id: ServerId,
+    pub target_path: String,
+    pub repos_packaged: usize,
+    pub patches_packaged: usize,
+    pub delta_bytes: usize,
+    pub source_marked_read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfEvolvePlanView {
+    pub slug: String,
+    pub branch: String,
+    pub worktree_path: String,
+    pub trial_mode: String,
+    pub bootstrap_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonEvent {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub event_type: String,
+    pub entity_id: String,
+    pub summary: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ClientResponse {
+    Pong {
+        protocol_version: u32,
+        daemon_version: String,
+    },
+    Status(DaemonStatus),
+    Servers(Vec<ServerRecord>),
+    Server(Box<ServerRecord>),
+    BootstrapPlan(BootstrapPlanSummary),
+    Workspaces(Vec<WorkspaceRecord>),
+    Workspace(WorkspaceRecord),
+    Sessions(Vec<SessionRecord>),
+    Session(SessionRecord),
+    Terminal(TerminalChunk),
+    Prs(Vec<PrRecord>),
+    Pr(PrRecord),
+    Credentials(CredentialCatalogView),
+    Bots {
+        rules: Vec<BotRule>,
+        runs: Vec<BotRun>,
+    },
+    BotRun(BotRun),
+    Approvals(Vec<ApprovalItem>),
+    Approval(ApprovalItem),
+    Handoff(HandoffReport),
+    SelfEvolvePlan(SelfEvolvePlanView),
+    AuditLog(Vec<AuditEntry>),
+    JoinToken {
+        token: String,
+        mesh_addr: String,
+    },
+    Event(DaemonEvent),
+    Ok {
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+// ============================================================================
+// 2. Peer-to-Peer Mesh Protocol
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MeshFrame {
+    Hello {
+        protocol_version: u32,
+        node_id: NodeId,
+        display_name: String,
+        daemon_version: String,
+        mesh_addr: String,
+        capabilities: Box<ServerCapabilities>,
+        join_token: Option<String>,
+    },
+    Welcome {
+        protocol_version: u32,
+        node_id: NodeId,
+        peers: Vec<ServerRecord>,
+        version_vector: VersionVector,
+    },
+    GossipPeers {
+        peers: Vec<ServerRecord>,
+    },
+    SyncRequest {
+        version_vector: VersionVector,
+    },
+    SyncBatch {
+        events: Vec<CausalEvent>,
+    },
+    Heartbeat {
+        node_id: NodeId,
+        timestamp: DateTime<Utc>,
+    },
+    Reject {
+        reason: String,
+    },
+}
+
+// ============================================================================
+// 3. `teammated` <-> `teammate-runner` Protocol (Zero-Loss Re-Attach)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunnerRequest {
+    Hello {
+        protocol_version: u32,
+    },
+    GetInfo,
+    ReadOutput {
+        since_offset: u64,
+    },
+    WriteInput {
+        data: Vec<u8>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Terminate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerInfo {
+    pub runner_id: String,
+    pub session_id: SessionId,
+    pub pid: u32,
+    pub command: String,
+    pub working_dir: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub total_bytes_written: u64,
+    pub ring_start_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum RunnerResponse {
+    HelloAck {
+        protocol_version: u32,
+        runner_id: String,
+    },
+    Info(RunnerInfo),
+    Output {
+        next_offset: u64,
+        data: Vec<u8>,
+        exited: bool,
+        exit_code: Option<i32>,
+    },
+    Ok,
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn length_prefixed_frame_roundtrip() {
+        let env = ClientEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "req-1".into(),
+            idempotency_key: Some("idem-1".into()),
+            request: ClientRequest::Ping,
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &env).await.unwrap();
+        let mut cursor = &buf[..];
+        let decoded: ClientEnvelope = read_frame(&mut cursor).await.unwrap();
+        assert_eq!(decoded.request_id, "req-1");
+        assert!(matches!(decoded.request, ClientRequest::Ping));
+    }
+
+    #[test]
+    fn protocol_version_compatibility_check() {
+        assert!(is_compatible_version(PROTOCOL_VERSION));
+        assert!(!is_compatible_version(0));
+        assert!(!is_compatible_version(999));
+    }
+}

@@ -1,0 +1,223 @@
+//! End-to-end integration tests exercising `TeammatedEngine` + `TeammateClient` over real Local IPC.
+
+use std::process::Command;
+use std::time::Duration;
+use teammate_client::{ClientOptions, TeammateClient};
+use teammate_domain::{
+    BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, PathAlias,
+    RuntimeKind, ServerStatus, WorkspaceOwnership,
+};
+use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
+use tempfile::tempdir;
+
+#[tokio::test]
+async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        runner_binary: None, // exercise inline PTY host in crate integration test
+        repo_root_hint: Some(std::env::current_dir().unwrap()),
+    };
+
+    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TeammateClient::new(ClientOptions {
+        ipc_endpoint: ipc,
+        data_dir: Some(data_dir),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // 1. Daemon status & server listing
+    let st = client.status().await.unwrap();
+    assert!(st.sandbox_mode);
+    assert!(st.online_servers >= 1);
+
+    // 2. Add custom server (saved strictly to Teammate servers.toml) & build GitHub Releases plan
+    let added = client
+        .add_custom_server(
+            "gpu-lab".into(),
+            "GPU Lab".into(),
+            "10.0.0.88".into(),
+            Some("ml".into()),
+            Some(22),
+            None,
+            Some("/srv/ws".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.status, ServerStatus::NotInitialized);
+    assert!(config_dir.join("servers.toml").is_file());
+
+    let plan = client
+        .build_bootstrap_plan("gpu-lab".into(), "linux".into(), "x86_64".into(), Some("v0.1.0".into()))
+        .await
+        .unwrap();
+    assert!(plan.archive_url.contains("github.com/majian4work/teammate/releases"));
+    assert!(!plan.manual_desktop_scp_commands.is_empty());
+    assert!(!plan.manual_direct_commands.is_empty());
+
+    // 3. Configure Server-Local Path Alias (never synced) on `local`
+    let weights_dir = tmp.path().join("local-weights");
+    std::fs::create_dir_all(&weights_dir).unwrap();
+    std::fs::write(weights_dir.join("model.bin"), b"weights").unwrap();
+    let updated_local = client
+        .set_server_aliases(
+            "local".into(),
+            vec![PathAlias {
+                name: "models".into(),
+                local_path: weights_dir.to_string_lossy().to_string(),
+                read_only: true,
+                description: "Local NVMe weights".into(),
+            }],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_local.path_aliases.len(), 1);
+
+    // 4. Multi-Repo Workspace scan (auto-checkpoint defaults OFF) + Handoff + Remote Verify
+    let ws_root = tmp.path().join("rag-platform");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::write(ws_root.join("AGENTS.md"), "# Multi-repo rules\n").unwrap();
+    let repo_dir = ws_root.join("inference");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    Command::new("git").current_dir(&repo_dir).args(["init", "-q"]).status().unwrap();
+    Command::new("git").current_dir(&repo_dir).args(["config", "user.email", "t@t"]).status().unwrap();
+    Command::new("git").current_dir(&repo_dir).args(["config", "user.name", "T"]).status().unwrap();
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    Command::new("git").current_dir(&repo_dir).args(["add", "."]).status().unwrap();
+    Command::new("git").current_dir(&repo_dir).args(["commit", "-qm", "init"]).status().unwrap();
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    let ws = client
+        .scan_workspace("local".into(), ws_root.to_string_lossy().to_string(), None)
+        .await
+        .unwrap();
+    assert!(!ws.auto_checkpoint_enabled);
+    assert_eq!(ws.repos.len(), 1);
+
+    let rv = client
+        .remote_verify(ws.id.clone(), "gpu-lab".into(), "cargo test".into())
+        .await
+        .unwrap();
+    assert!(!rv.source_marked_read_only);
+    assert_eq!(rv.patches_packaged, 1);
+
+    let handoff = client
+        .handoff_workspace(ws.id.clone(), "gpu-lab".into(), None)
+        .await
+        .unwrap();
+    assert!(handoff.source_marked_read_only);
+    assert_eq!(handoff.patches_packaged, 1);
+    let refreshed_ws = client
+        .list_workspaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == ws.id)
+        .unwrap();
+    assert_eq!(refreshed_ws.ownership, WorkspaceOwnership::HandedOffReadOnly);
+
+    // 5. Two-Zone Credentials: Dynamic toggle-only + Custom CRUD
+    let creds = client
+        .toggle_dynamic_credential(
+            DynamicCredentialKind::SshAgent,
+            true,
+            Some(ConfirmationPolicy::AllowForSession),
+        )
+        .await
+        .unwrap();
+    assert!(creds.dynamic.iter().any(|c| c.kind == DynamicCredentialKind::SshAgent && c.enabled));
+
+    let creds = client
+        .upsert_custom_credential(
+            "HF_TOKEN".into(),
+            true,
+            ForwardingMode::HttpProxyHeader,
+            vec!["huggingface.co".into()],
+            "Authorization".into(),
+            "Bearer ".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(creds.custom.len(), 1);
+
+    // 6. Link PR & Bots
+    let pr = client
+        .link_pr(
+            "majian4work/teammate".into(),
+            7,
+            "Wire workspace handoff".into(),
+            "feat/handoff".into(),
+            Some(ws.id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr.repo, "majian4work/teammate");
+
+    let rule = BotRule {
+        id: "bot-test".into(),
+        name: "Nightly check".into(),
+        enabled: false,
+        trigger: BotTrigger::Manual,
+        target_server_id: "local".into(),
+        precheck_command: Some("exit 1".into()),
+        instructions_md: "Check regressions".into(),
+        ..Default::default()
+    };
+    client.upsert_bot_rule(rule).await.unwrap();
+    let bot_run = client.trigger_bot_now("bot-test".into()).await.unwrap();
+    assert_eq!(bot_run.rule_id, "bot-test");
+
+    // 7. Self-Evolve plan (UI-only vs protocol/daemon classification)
+    let ui_plan = client
+        .plan_self_evolve("Add hide-draft filter to PR panel".into(), RuntimeKind::CopilotCli, "local".into())
+        .await
+        .unwrap();
+    assert_eq!(ui_plan.trial_mode, "preview_build");
+
+    let daemon_plan = client
+        .plan_self_evolve("Add new sqlite index to teammated protocol".into(), RuntimeKind::CopilotCli, "local".into())
+        .await
+        .unwrap();
+    assert_eq!(daemon_plan.trial_mode, "isolated_sandbox_daemon");
+
+    // 8. Launch a real Login Shell session with local alias projected into `.tm/models`
+    let sess = client
+        .create_session(
+            "local".into(),
+            ws_root.to_string_lossy().to_string(),
+            Some("rag-platform".into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec!["models".into()],
+            None,
+            vec!["-c".into(), "echo SHELL_ALIAS_OK && ls .tm/models".into()],
+        )
+        .await
+        .unwrap();
+    assert!(ws_root.join(".tm/models/model.bin").exists());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let chunk = client.read_terminal(sess.id.clone(), 0).await.unwrap();
+    let output = String::from_utf8_lossy(&chunk.data);
+    assert!(output.contains("SHELL_ALIAS_OK"), "unexpected terminal output: {output:?}");
+    assert!(output.contains("model.bin"), "alias symlink missing in shell output: {output:?}");
+
+    client.stop_session(sess.id).await.unwrap();
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}

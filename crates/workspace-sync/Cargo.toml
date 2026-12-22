@@ -1,0 +1,15 @@
+[package]
+name = "teammate-workspace-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+teammate-domain.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

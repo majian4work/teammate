@@ -1,0 +1,18 @@
+[package]
+name = "teammate-ssh-bootstrap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+glob.workspace = true
+serde.workspace = true
+teammate-domain.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

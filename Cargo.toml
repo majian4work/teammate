@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/protocol",
+    "crates/i18n",
+    "crates/storage",
+    "crates/ssh-bootstrap",
+    "crates/workspace-sync",
+    "crates/credentials",
+    "crates/devcontainer",
+    "crates/mesh-transport",
+    "crates/mesh-sync",
+    "crates/forge",
+    "crates/automation",
+    "crates/self-evolve",
+    "crates/runner-core",
+    "crates/agent-adapters",
+    "crates/server-core",
+    "crates/teammate-client",
+    "crates/ui",
+    "apps/teammated",
+    "apps/runner",
+    "apps/supervisor",
+    "apps/tmate",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+teammate-domain = { path = "crates/domain" }
+teammate-protocol = { path = "crates/protocol" }
+teammate-i18n = { path = "crates/i18n" }
+teammate-storage = { path = "crates/storage" }
+teammate-ssh-bootstrap = { path = "crates/ssh-bootstrap" }
+teammate-workspace-sync = { path = "crates/workspace-sync" }
+teammate-credentials = { path = "crates/credentials" }
+teammate-devcontainer = { path = "crates/devcontainer" }
+teammate-mesh-transport = { path = "crates/mesh-transport" }
+teammate-mesh-sync = { path = "crates/mesh-sync" }
+teammate-forge = { path = "crates/forge" }
+teammate-automation = { path = "crates/automation" }
+teammate-self-evolve = { path = "crates/self-evolve" }
+teammate-runner-core = { path = "crates/runner-core" }
+teammate-agent-adapters = { path = "crates/agent-adapters" }
+teammate-server-core = { path = "crates/server-core" }
+teammate-client = { path = "crates/teammate-client" }
+teammate-ui = { path = "crates/ui" }
+
+# Core async & serialization
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+clap = { version = "4", features = ["derive"] }
+glob = "0.3"
+regex = "1"
+
+# Storage, crypto & networking
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+sha2 = "0.10"
+hex = "0.4"
+rcgen = "0.13"
+portable-pty = "0.9"
+tempfile = "3"
+
+# Desktop UI (GPUI + GPUI Kit 1.1)
+gpui-kit = "1.1.0"

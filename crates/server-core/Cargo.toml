@@ -1,0 +1,32 @@
+[package]
+name = "teammate-server-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teammate-agent-adapters.workspace = true
+teammate-automation.workspace = true
+teammate-credentials.workspace = true
+teammate-domain.workspace = true
+teammate-forge.workspace = true
+teammate-mesh-sync.workspace = true
+teammate-mesh-transport.workspace = true
+teammate-protocol.workspace = true
+teammate-runner-core.workspace = true
+teammate-self-evolve.workspace = true
+teammate-ssh-bootstrap.workspace = true
+teammate-storage.workspace = true
+teammate-workspace-sync.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+teammate-client.workspace = true
+tempfile.workspace = true

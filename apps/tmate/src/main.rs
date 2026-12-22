@@ -1,0 +1,767 @@
+//! Standalone `tmate` CLI — shares `crates/teammate-client` with the GPUI desktop app
+//! and talks strictly to the local auto-spawned `teammated`.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use teammate_client::{ClientOptions, TeammateClient, default_client_ipc_endpoint};
+use teammate_domain::{
+    BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, LocalVenv,
+    PathAlias, RuntimeKind, new_id,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tmate",
+    version,
+    about = "Teammate CLI — lightweight multi-machine coding-agent workbench"
+)]
+struct Cli {
+    /// Custom data directory (implies matching local IPC endpoint unless --ipc is given).
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Override Local IPC endpoint.
+    #[arg(long, global = true)]
+    ipc: Option<String>,
+
+    /// Connect to isolated Self-Evolve sandbox daemon.
+    #[arg(long, global = true, default_value_t = false)]
+    sandbox: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RuntimeArg {
+    Shell,
+    Copilot,
+    Opencode,
+    Devcontainer,
+}
+
+impl From<RuntimeArg> for RuntimeKind {
+    fn from(v: RuntimeArg) -> Self {
+        match v {
+            RuntimeArg::Shell => RuntimeKind::LoginShell,
+            RuntimeArg::Copilot => RuntimeKind::CopilotCli,
+            RuntimeArg::Opencode => RuntimeKind::OpenCode,
+            RuntimeArg::Devcontainer => RuntimeKind::DevContainer,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Show local `teammated` and Mesh status (auto-spawns local `teammated` if stopped).
+    Status,
+    /// Manage servers (auto-discovered read-only from ~/.ssh/config + Teammate custom servers.toml).
+    Servers {
+        #[command(subcommand)]
+        action: ServerCmd,
+    },
+    /// Manage Multi-Repo Workspaces.
+    Workspaces {
+        #[command(subcommand)]
+        action: WorkspaceCmd,
+    },
+    /// Launch a persistent Login Shell on a server.
+    Shell {
+        #[arg(default_value = "local")]
+        server: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        alias: Vec<String>,
+        #[arg(long)]
+        venv: Option<String>,
+        #[arg(long)]
+        devcontainer: bool,
+    },
+    /// Start an Agent or Shell session with live capability verification.
+    Run {
+        server: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long, value_enum, default_value_t = RuntimeArg::Shell)]
+        runtime: RuntimeArg,
+        #[arg(long)]
+        devcontainer: bool,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        alias: Vec<String>,
+        #[arg(long)]
+        venv: Option<String>,
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
+    /// List, inspect, send input to, or stop sessions.
+    Sessions {
+        #[command(subcommand)]
+        action: SessionCmd,
+    },
+    /// Fast server switch: hand off a Workspace (with uncommitted patches) to another server.
+    Handoff {
+        workspace_id: String,
+        #[arg(long = "to")]
+        target_server: String,
+        #[arg(long)]
+        target_path: Option<String>,
+    },
+    /// Push a read-only Workspace delta to verify/benchmark on another server without transferring ownership.
+    Verify {
+        workspace_id: String,
+        #[arg(long = "on")]
+        target_server: String,
+        #[arg(long, default_value = "pytest")]
+        cmd: String,
+    },
+    /// Track Repo-grouped GitHub PRs.
+    Prs {
+        #[command(subcommand)]
+        action: Option<PrCmd>,
+    },
+    /// Manage Two-Zone Credentials (Dynamic toggle-only + Custom CRUD).
+    Creds {
+        #[command(subcommand)]
+        action: CredCmd,
+    },
+    /// Manage declarative Bots & Automations.
+    Bot {
+        #[command(subcommand)]
+        action: BotCmd,
+    },
+    /// Stream live Mesh events (`tmate events --json`) for external connectors & scripts.
+    Events {
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        #[arg(long)]
+        count: Option<usize>,
+    },
+    /// Plan / bootstrap an isolated Self-Evolve improvement session.
+    Evolve {
+        idea: String,
+        #[arg(long, default_value = "local")]
+        server: String,
+        #[arg(long, value_enum, default_value_t = RuntimeArg::Copilot)]
+        agent: RuntimeArg,
+    },
+    /// Generate a short-lived pairing token so another server can join this Mesh.
+    Token,
+    /// Join an existing peer `teammated` Mesh node.
+    Join {
+        peer_addr: String,
+        #[arg(long)]
+        token: String,
+    },
+    /// Control local `teammated` lifecycle.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCmd {
+    /// List all servers (Local, `~/.ssh/config` discovered, custom `servers.toml`, Mesh peers).
+    Ls,
+    /// Re-probe live capabilities on the local server.
+    Probe,
+    /// Add a custom server saved strictly to Teammate's `servers.toml` (never modifies `~/.ssh/config`).
+    Add {
+        id: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity_file: Option<String>,
+        #[arg(long)]
+        workspace_root: Option<String>,
+    },
+    /// Configure server-local Path Aliases (`name=path`) and Local Venvs (`name=path`) — never synced.
+    Aliases {
+        server_id: String,
+        #[arg(long = "alias")]
+        aliases: Vec<String>,
+        #[arg(long = "venv")]
+        venvs: Vec<String>,
+    },
+    /// Build GitHub Releases auto-install plan + copyable manual fallback commands for a server.
+    Setup {
+        server_id: String,
+        #[arg(long, default_value = "linux")]
+        os: String,
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCmd {
+    Ls,
+    Scan {
+        path: String,
+        #[arg(long, default_value = "local")]
+        server: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Toggle opt-in background auto-checkpointing (strictly OFF by default).
+    AutoCheckpoint {
+        workspace_id: String,
+        #[arg(long)]
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCmd {
+    Ls,
+    Read {
+        session_id: String,
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+    },
+    Send {
+        session_id: String,
+        text: String,
+    },
+    Stop {
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrCmd {
+    Ls,
+    Link {
+        repo: String,
+        number: u64,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        branch: String,
+        #[arg(long)]
+        workspace_id: Option<String>,
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CredCmd {
+    Ls,
+    /// Toggle a Dynamic credential (`ssh` or `gh`) On/Off ONLY (content is never read or stored).
+    Toggle {
+        #[arg(value_parser = ["ssh", "gh"])]
+        kind: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long, value_parser = ["confirm", "session"])]
+        policy: Option<String>,
+    },
+    /// Create or update a Custom forwarded credential's metadata.
+    Set {
+        name: String,
+        #[arg(long = "domain")]
+        domains: Vec<String>,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long, default_value_t = false)]
+        ephemeral_env: bool,
+    },
+    /// Delete a Custom forwarded credential.
+    Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum BotCmd {
+    Ls,
+    /// Create a declarative Bot rule (starts PAUSED by default for safety).
+    Add {
+        name: String,
+        #[arg(long, default_value = "local")]
+        server: String,
+        #[arg(long)]
+        precheck: Option<String>,
+        #[arg(long, default_value = "Review failing tests and propose minimal fix.")]
+        instructions: String,
+    },
+    /// Manually run a Bot rule now (bypasses precheck for testing).
+    Run { rule_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCmd {
+    Stop,
+}
+
+fn build_client(cli: &Cli) -> TeammateClient {
+    let mut opts = ClientOptions {
+        sandbox_mode: cli.sandbox,
+        ..Default::default()
+    };
+    if let Some(dir) = &cli.data_dir {
+        opts.data_dir = Some(dir.clone());
+        opts.ipc_endpoint = default_client_ipc_endpoint(dir, cli.sandbox);
+    } else if cli.sandbox {
+        let dir = opts
+            .data_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(|p| p.join("teammate-sandbox")))
+            .unwrap_or_else(|| PathBuf::from("teammate-sandbox"));
+        opts.ipc_endpoint = default_client_ipc_endpoint(&dir, true);
+        opts.data_dir = Some(dir);
+    }
+    if let Some(ipc) = &cli.ipc {
+        opts.ipc_endpoint = ipc.clone();
+    }
+    TeammateClient::new(opts)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let client = build_client(&cli);
+
+    match cli.cmd {
+        Commands::Status => {
+            let st = client.status().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("teammated v{} (protocol v{})", st.daemon_version, st.protocol_version);
+                println!("  node_id:           {}", st.node_id);
+                println!("  pid:               {}{}", st.pid, if st.sandbox_mode { " [SANDBOX]" } else { "" });
+                println!("  ipc:               {}", st.ipc_endpoint);
+                println!("  mesh:              {}", st.mesh_listen_addr.as_deref().unwrap_or("disabled"));
+                println!("  servers:           {}/{} online", st.online_servers, st.total_servers);
+                println!("  active_sessions:   {}", st.active_sessions);
+                println!("  pending_approvals: {}", st.pending_approvals);
+            }
+        }
+        Commands::Servers { action } => match action {
+            ServerCmd::Ls => {
+                let servers = client.list_servers().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&servers)?);
+                } else {
+                    for s in servers {
+                        let tools = format!(
+                            "copilot={} opencode={} docker={} gh={}",
+                            if s.capabilities.copilot_cli.installed { "yes" } else { "no" },
+                            if s.capabilities.opencode.installed { "yes" } else { "no" },
+                            if s.capabilities.docker_daemon_running { "live" } else if s.capabilities.docker.installed { "stopped" } else { "no" },
+                            if s.capabilities.gh.installed { "yes" } else { "no" },
+                        );
+                        println!(
+                            "{:<20} {:<16} {:<12} {} (aliases={}, venvs={})",
+                            s.id,
+                            format!("{:?}", s.status),
+                            format!("{:?}", s.source),
+                            tools,
+                            s.path_aliases.len(),
+                            s.local_venvs.len()
+                        );
+                    }
+                }
+            }
+            ServerCmd::Probe => {
+                let s = client.probe_local_server().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&s)?);
+                } else {
+                    println!("Probed {} ({}/{}):", s.display_name, s.capabilities.os, s.capabilities.arch);
+                    println!("  shell:       {}", s.capabilities.default_shell);
+                    println!("  copilot-cli: {:?}", s.capabilities.copilot_cli.version.as_deref().unwrap_or("not installed"));
+                    println!("  opencode:    {:?}", s.capabilities.opencode.version.as_deref().unwrap_or("not installed"));
+                    println!("  docker:      installed={} daemon_live={}", s.capabilities.docker.installed, s.capabilities.docker_daemon_running);
+                    println!("  gpus:        {}", s.capabilities.gpus.len());
+                }
+            }
+            ServerCmd::Add {
+                id,
+                host,
+                name,
+                user,
+                port,
+                identity_file,
+                workspace_root,
+            } => {
+                let srv = client
+                    .add_custom_server(
+                        id.clone(),
+                        name.unwrap_or(id),
+                        host,
+                        user,
+                        port,
+                        identity_file,
+                        workspace_root,
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&srv)?);
+            }
+            ServerCmd::Aliases {
+                server_id,
+                aliases,
+                venvs,
+            } => {
+                let path_aliases = aliases
+                    .into_iter()
+                    .filter_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        Some(PathAlias {
+                            name: k.trim().to_string(),
+                            local_path: v.trim().to_string(),
+                            read_only: true,
+                            description: "Server-local alias".to_string(),
+                        })
+                    })
+                    .collect();
+                let local_venvs = venvs
+                    .into_iter()
+                    .filter_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        Some(LocalVenv {
+                            name: k.trim().to_string(),
+                            local_path: v.trim().to_string(),
+                            python_version: None,
+                        })
+                    })
+                    .collect();
+                let srv = client
+                    .set_server_aliases(server_id, path_aliases, local_venvs)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&srv)?);
+            }
+            ServerCmd::Setup {
+                server_id,
+                os,
+                arch,
+                tag,
+            } => {
+                let plan = client.build_bootstrap_plan(server_id, os, arch, tag).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    println!("GitHub Releases Bootstrap Plan for {} ({}/{}):", plan.server_id, plan.target_os, plan.target_arch);
+                    println!("Archive:   {}", plan.archive_url);
+                    println!("Checksums: {}", plan.checksums_url);
+                    println!("\nAuto SSH Command:\n  {}\n", plan.auto_ssh_command);
+                    println!("Manual Fallback — Desktop Download + SCP:");
+                    for line in &plan.manual_desktop_scp_commands {
+                        println!("  {line}");
+                    }
+                    println!("\nManual Fallback — Direct on Server:");
+                    for line in &plan.manual_direct_commands {
+                        println!("  {line}");
+                    }
+                }
+            }
+        },
+        Commands::Workspaces { action } => match action {
+            WorkspaceCmd::Ls => {
+                let list = client.list_workspaces().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for w in list {
+                        println!(
+                            "{}  {:<22} server={:<10} repos={} ownership={:?} auto_checkpoint={} path={}",
+                            w.id,
+                            w.name,
+                            w.primary_server_id,
+                            w.repos.len(),
+                            w.ownership,
+                            w.auto_checkpoint_enabled,
+                            w.root_path
+                        );
+                    }
+                }
+            }
+            WorkspaceCmd::Scan { path, server, name } => {
+                let ws = client.scan_workspace(server, path, name).await?;
+                println!("{}", serde_json::to_string_pretty(&ws)?);
+            }
+            WorkspaceCmd::AutoCheckpoint {
+                workspace_id,
+                enabled,
+            } => {
+                let ws = client
+                    .set_workspace_auto_checkpoint(workspace_id, enabled)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&ws)?);
+            }
+        },
+        Commands::Shell {
+            server,
+            cwd,
+            alias,
+            venv,
+            devcontainer,
+        } => {
+            let working_dir = cwd.unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+            let sess = client
+                .create_session(
+                    server,
+                    working_dir,
+                    None,
+                    None,
+                    RuntimeKind::LoginShell,
+                    devcontainer,
+                    alias,
+                    venv,
+                    Vec::new(),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&sess)?);
+        }
+        Commands::Run {
+            server,
+            cwd,
+            runtime,
+            devcontainer,
+            title,
+            alias,
+            venv,
+            extra_args,
+        } => {
+            let sess = client
+                .create_session(
+                    server,
+                    cwd,
+                    None,
+                    title,
+                    runtime.into(),
+                    devcontainer,
+                    alias,
+                    venv,
+                    extra_args,
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&sess)?);
+        }
+        Commands::Sessions { action } => match action {
+            SessionCmd::Ls => {
+                let list = client.list_sessions().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    for s in list {
+                        println!(
+                            "{}  {:<12} {:<10} {:<16} {}",
+                            s.id,
+                            format!("{:?}", s.status),
+                            s.server_id,
+                            s.agent_label,
+                            s.title
+                        );
+                    }
+                }
+            }
+            SessionCmd::Read { session_id, since } => {
+                let chunk = client.read_terminal(session_id, since).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&chunk)?);
+                } else {
+                    print!("{}", String::from_utf8_lossy(&chunk.data));
+                }
+            }
+            SessionCmd::Send { session_id, text } => {
+                let mut bytes = text.into_bytes();
+                bytes.push(b'\n');
+                client.write_terminal(session_id, bytes).await?;
+                println!("sent");
+            }
+            SessionCmd::Stop { session_id } => {
+                let s = client.stop_session(session_id).await?;
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+        },
+        Commands::Handoff {
+            workspace_id,
+            target_server,
+            target_path,
+        } => {
+            let report = client
+                .handoff_workspace(workspace_id, target_server, target_path)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Verify {
+            workspace_id,
+            target_server,
+            cmd,
+        } => {
+            let report = client
+                .remote_verify(workspace_id, target_server, cmd)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Prs { action } => match action.unwrap_or(PrCmd::Ls) {
+            PrCmd::Ls => {
+                let prs = client.list_prs().await?;
+                println!("{}", serde_json::to_string_pretty(&prs)?);
+            }
+            PrCmd::Link {
+                repo,
+                number,
+                title,
+                branch,
+                workspace_id,
+                session_id,
+            } => {
+                let pr = client
+                    .link_pr(repo, number, title, branch, workspace_id, session_id)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&pr)?);
+            }
+        },
+        Commands::Creds { action } => match action {
+            CredCmd::Ls => {
+                let catalog = client.list_credentials().await?;
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            }
+            CredCmd::Toggle {
+                kind,
+                state,
+                policy,
+            } => {
+                let dyn_kind = if kind == "ssh" {
+                    DynamicCredentialKind::SshAgent
+                } else {
+                    DynamicCredentialKind::GithubCli
+                };
+                let pol = policy.map(|p| {
+                    if p == "session" {
+                        ConfirmationPolicy::AllowForSession
+                    } else {
+                        ConfirmationPolicy::ConfirmEveryUse
+                    }
+                });
+                let catalog = client
+                    .toggle_dynamic_credential(dyn_kind, state == "on", pol)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            }
+            CredCmd::Set {
+                name,
+                domains,
+                enabled,
+                ephemeral_env,
+            } => {
+                let mode = if ephemeral_env {
+                    ForwardingMode::EphemeralEnvMemory
+                } else {
+                    ForwardingMode::HttpProxyHeader
+                };
+                let catalog = client
+                    .upsert_custom_credential(
+                        name,
+                        enabled,
+                        mode,
+                        domains,
+                        "Authorization".to_string(),
+                        "Bearer ".to_string(),
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&catalog)?);
+            }
+            CredCmd::Rm { name } => {
+                let msg = client.delete_custom_credential(name).await?;
+                println!("{msg}");
+            }
+        },
+        Commands::Bot { action } => match action {
+            BotCmd::Ls => {
+                let (rules, runs) = client.list_bots().await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "rules": rules, "runs": runs }))?
+                );
+            }
+            BotCmd::Add {
+                name,
+                server,
+                precheck,
+                instructions,
+            } => {
+                let rule = BotRule {
+                    id: new_id("bot"),
+                    name,
+                    enabled: false, // New rules start paused for safety.
+                    trigger: BotTrigger::Manual,
+                    target_server_id: server,
+                    precheck_command: precheck,
+                    instructions_md: instructions,
+                    ..Default::default()
+                };
+                let msg = client.upsert_bot_rule(rule).await?;
+                println!("{msg}");
+            }
+            BotCmd::Run { rule_id } => {
+                let run = client.trigger_bot_now(rule_id).await?;
+                println!("{}", serde_json::to_string_pretty(&run)?);
+            }
+        },
+        Commands::Events { since, count } => {
+            let mut seen = 0usize;
+            client
+                .stream_events(since, |ev| {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        println!("{line}");
+                    }
+                    seen += 1;
+                    count.map(|max| seen < max).unwrap_or(true)
+                })
+                .await?;
+        }
+        Commands::Evolve {
+            idea,
+            server,
+            agent,
+        } => {
+            let plan = client
+                .plan_self_evolve(idea, agent.into(), server)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Commands::Token => {
+            let (token, mesh_addr) = client.create_join_token().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "token": token, "mesh_addr": mesh_addr }))?);
+            } else {
+                println!("Join command for another server:");
+                println!("  tmate join {mesh_addr} --token {token}");
+            }
+        }
+        Commands::Join { peer_addr, token } => {
+            let msg = client.join_peer(peer_addr, token).await?;
+            println!("{msg}");
+        }
+        Commands::Daemon { action } => match action {
+            DaemonCmd::Stop => {
+                let msg = client.shutdown_daemon().await?;
+                println!("{msg}");
+            }
+        },
+    }
+
+    Ok(())
+}

@@ -1,0 +1,15 @@
+[package]
+name = "teammate-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "teammate-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+teammate-client.workspace = true
+teammate-ui.workspace = true
