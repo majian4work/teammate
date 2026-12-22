@@ -278,6 +278,12 @@ enum WorkspaceCmd {
         #[arg(long)]
         enabled: bool,
     },
+    /// Inspect `.devcontainer/devcontainer.json` and any running Teammate-managed container.
+    Devcontainer {
+        path: String,
+        #[arg(long)]
+        server: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -639,6 +645,10 @@ async fn main() -> anyhow::Result<()> {
                     .set_workspace_auto_checkpoint(workspace_id, enabled)
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&ws)?);
+            }
+            WorkspaceCmd::Devcontainer { path, server } => {
+                let info = client.inspect_devcontainer(path, server).await?;
+                println!("{}", serde_json::to_string_pretty(&info)?);
             }
         },
         Commands::Shell {

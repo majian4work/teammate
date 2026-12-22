@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use teammate_devcontainer::{build_container_run_plan, load_devcontainer_config};
+use teammate_devcontainer::{
+    build_container_exec_args, build_container_run_plan, find_running_workspace_container,
+    load_devcontainer_config,
+};
 use teammate_domain::{PathAlias, RuntimeKind, ServerCapabilities};
 use thiserror::Error;
 
@@ -204,6 +207,26 @@ pub fn resolve_launch_command(
                 }
             }
         };
+        if let Some(running) = find_running_workspace_container(engine, workspace_root) {
+            let ws_folder = devcfg
+                .as_ref()
+                .and_then(|c| c.workspace_folder.as_deref())
+                .unwrap_or("/workspace");
+            let remote_user = devcfg.as_ref().and_then(|c| c.remote_user.as_deref());
+            let exec_args = build_container_exec_args(
+                &running,
+                ws_folder,
+                remote_user,
+                &BTreeMap::new(),
+                &inner,
+            );
+            return Ok(LaunchCommand {
+                program: engine.to_string(),
+                args: exec_args,
+                env: BTreeMap::new(),
+                agent_label: format!("{} (DevContainer exec)", adapter.label()),
+            });
+        }
         let plan = build_container_run_plan(
             engine,
             session_id,

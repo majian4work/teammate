@@ -15,10 +15,10 @@ use teammate_domain::{
 };
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, PROTOCOL_VERSION, PrSyncReport,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView,
-    SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, read_frame,
-    write_frame,
+    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView,
+    PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
+    SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
+    WorkspaceFileEntry, read_frame, write_frame,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -417,6 +417,24 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::WorkspaceDiff(diffs) => Ok(diffs),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn inspect_devcontainer(
+        &self,
+        working_dir: String,
+        server_id: Option<ServerId>,
+    ) -> Result<DevContainerInfoView, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::InspectDevContainer {
+                working_dir,
+                server_id,
+            })
+            .await?
+        {
+            ClientResponse::DevContainerInfo(info) => Ok(info),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

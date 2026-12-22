@@ -155,6 +155,11 @@ pub enum ClientRequest {
         #[serde(default)]
         server_id: Option<ServerId>,
     },
+    InspectDevContainer {
+        working_dir: String,
+        #[serde(default)]
+        server_id: Option<ServerId>,
+    },
     ListSessions,
     CreateSession {
         server_id: ServerId,
@@ -423,6 +428,19 @@ pub struct RepoDiffFile {
     pub diff_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevContainerInfoView {
+    pub detected: bool,
+    pub config_path: Option<String>,
+    pub name: Option<String>,
+    pub image: String,
+    pub workspace_folder: String,
+    pub remote_user: Option<String>,
+    pub forward_ports: Vec<u16>,
+    pub container_engine: Option<String>,
+    pub running_container: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonEvent {
     pub seq: u64,
@@ -451,6 +469,7 @@ pub enum ClientResponse {
     WorkspaceFiles(Vec<WorkspaceFileEntry>),
     WorkspaceFileContent(WorkspaceFileContent),
     WorkspaceDiff(Vec<RepoDiffFile>),
+    DevContainerInfo(DevContainerInfoView),
     Sessions(Vec<SessionRecord>),
     Session(SessionRecord),
     Terminal(TerminalChunk),

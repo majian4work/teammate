@@ -969,6 +969,47 @@ impl TeammateApp {
                 }
 
                 let ws_name = self.active_workspace_name();
+                if let Some(dc) = &self.workspace_devcontainer {
+                    let ports_str = if dc.forward_ports.is_empty() {
+                        "none".to_string()
+                    } else {
+                        dc.forward_ports
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    col = col
+                        .child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .font_semibold()
+                                .child(format!(
+                                    "Dev Container · {}",
+                                    if dc.detected {
+                                        "devcontainer.json detected"
+                                    } else {
+                                        "Default image"
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Image: {} · Ports: {} · Running: {}",
+                                    dc.image,
+                                    ports_str,
+                                    dc.running_container.as_deref().unwrap_or("none")
+                                )),
+                        );
+                }
+
                 let hs_enabled = self
                     .snapshot
                     .memory_config

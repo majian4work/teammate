@@ -33,9 +33,9 @@ use teammate_domain::{
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport, MemoryConfigView,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView,
-    WorkspaceFileEntry,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView,
+    HandoffReport, MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
+    SelfEvolvePlanView, WorkspaceFileEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,7 @@ pub struct TeammateApp {
     pub(crate) current_files_dir: String,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
+    pub(crate) workspace_devcontainer: Option<DevContainerInfoView>,
     pub(crate) preview: Option<PreviewContent>,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) banner_message: Option<String>,
@@ -406,6 +407,7 @@ impl TeammateApp {
             current_files_dir: String::new(),
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
+            workspace_devcontainer: None,
             preview: None,
             snapshot: WorkbenchSnapshot::default(),
             banner_message: None,
@@ -526,19 +528,21 @@ impl TeammateApp {
         let srv = self.active_server_id();
         let sub = self.current_files_dir.clone();
         let client = Arc::clone(&self.client);
-        let (files, diffs) = self.runtime.block_on(async move {
+        let (files, diffs, dc) = self.runtime.block_on(async move {
             let files = client
                 .list_workspace_files(dir.clone(), srv.clone(), Some(sub), Some(400))
                 .await
                 .unwrap_or_default();
             let diffs = client
-                .get_workspace_diff(dir, srv)
+                .get_workspace_diff(dir.clone(), srv.clone())
                 .await
                 .unwrap_or_default();
-            (files, diffs)
+            let dc = client.inspect_devcontainer(dir, srv).await.ok();
+            (files, diffs, dc)
         });
         self.workspace_files = files;
         self.workspace_diffs = diffs;
+        self.workspace_devcontainer = dc;
     }
 
     pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {

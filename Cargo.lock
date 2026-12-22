@@ -7073,6 +7073,7 @@ dependencies = [
  "teammate-automation",
  "teammate-client",
  "teammate-credentials",
+ "teammate-devcontainer",
  "teammate-domain",
  "teammate-forge",
  "teammate-memory",

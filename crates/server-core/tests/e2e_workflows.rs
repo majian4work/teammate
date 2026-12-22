@@ -169,6 +169,26 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .unwrap();
     assert!(diffs.iter().any(|d| d.repo == "inference" && d.relative_path == "lib.rs" && d.diff_text.contains("+pub fn v() -> u32 { 2 }")));
 
+    // 4c. Dev Container detection & inspection (JSONC with comments & loopback ports)
+    std::fs::create_dir_all(ws_root.join(".devcontainer")).unwrap();
+    std::fs::write(
+        ws_root.join(".devcontainer/devcontainer.json"),
+        r#"{
+            // GPU devcontainer
+            "name": "RAG GPU",
+            "image": "rust:1.85-bookworm",
+            "forwardPorts": [8080, 8888]
+        }"#,
+    )
+    .unwrap();
+    let dc_info = client
+        .inspect_devcontainer(ws_root.to_string_lossy().to_string(), None)
+        .await
+        .unwrap();
+    assert!(dc_info.detected);
+    assert_eq!(dc_info.image, "rust:1.85-bookworm");
+    assert_eq!(dc_info.forward_ports, vec![8080, 8888]);
+
     let rv = client
         .remote_verify(ws.id.clone(), "gpu-lab".into(), "cargo test".into())
         .await

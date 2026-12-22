@@ -18,6 +18,7 @@ use teammate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, LocalSecretVault,
     detect_default_dynamic_credentials,
 };
+use teammate_devcontainer::inspect_workspace_devcontainer;
 use teammate_domain::{
     ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger,
     CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind, PathAlias, ServerRecord,
@@ -33,10 +34,10 @@ use teammate_mesh_sync::MeshSyncEngine;
 use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, MeshFrame, PROTOCOL_VERSION,
-    PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerRequest,
-    RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
-    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
+    PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
+    RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
+    WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
 };
 use teammate_runner_core::{
     PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
@@ -769,6 +770,54 @@ impl TeammatedEngine {
                             .collect(),
                     ),
                     Err(e) => err_resp("workspace_diff", e),
+                }
+            }
+            ClientRequest::InspectDevContainer {
+                working_dir,
+                server_id,
+            } => {
+                if !is_forwarded
+                    && let Some(sid) = server_id.as_deref()
+                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                {
+                    return self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::InspectDevContainer {
+                                working_dir,
+                                server_id: Some("local".into()),
+                            },
+                        )
+                        .await;
+                }
+                let engine = self
+                    .store
+                    .get_server("local")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| {
+                        s.capabilities
+                            .preferred_container_engine()
+                            .map(str::to_string)
+                    });
+                let dir_clone = working_dir.clone();
+                let info = tokio::task::spawn_blocking(move || {
+                    inspect_workspace_devcontainer(Path::new(&dir_clone), engine.as_deref())
+                })
+                .await;
+                match info {
+                    Ok(i) => ClientResponse::DevContainerInfo(DevContainerInfoView {
+                        detected: i.detected,
+                        config_path: i.config_path,
+                        name: i.name,
+                        image: i.image,
+                        workspace_folder: i.workspace_folder,
+                        remote_user: i.remote_user,
+                        forward_ports: i.forward_ports,
+                        container_engine: i.container_engine,
+                        running_container: i.running_container,
+                    }),
+                    Err(e) => err_resp("devcontainer_inspect", e),
                 }
             }
             ClientRequest::ListSessions => match self.store.list_sessions() {
