@@ -139,6 +139,7 @@ pub struct TeammateApp {
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) selected_session_id: Option<String>,
     pub(crate) terminal_buffers: BTreeMap<String, SessionTerminalBuffer>,
+    pub(crate) current_files_dir: String,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
     pub(crate) preview: Option<PreviewContent>,
@@ -366,6 +367,7 @@ impl TeammateApp {
             active_modal: None,
             selected_session_id: None,
             terminal_buffers: BTreeMap::new(),
+            current_files_dir: String::new(),
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
             preview: None,
@@ -466,10 +468,11 @@ impl TeammateApp {
 
     pub(crate) fn refresh_workspace_inspector(&mut self) {
         let dir = self.active_working_dir();
+        let sub = self.current_files_dir.clone();
         let client = Arc::clone(&self.client);
         let (files, diffs) = self.runtime.block_on(async move {
             let files = client
-                .list_workspace_files(dir.clone(), Some(300))
+                .list_workspace_files(dir.clone(), Some(sub), Some(400))
                 .await
                 .unwrap_or_default();
             let diffs = client.get_workspace_diff(dir).await.unwrap_or_default();
@@ -479,8 +482,27 @@ impl TeammateApp {
         self.workspace_diffs = diffs;
     }
 
+    pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {
+        self.current_files_dir = rel_dir.trim_matches('/').to_string();
+        self.refresh_workspace_inspector();
+        cx.notify();
+    }
+
+    pub(crate) fn navigate_workspace_dir_up(&mut self, cx: &mut Context<Self>) {
+        if self.current_files_dir.is_empty() {
+            return;
+        }
+        match self.current_files_dir.rsplit_once('/') {
+            Some((parent, _)) => self.current_files_dir = parent.to_string(),
+            None => self.current_files_dir.clear(),
+        }
+        self.refresh_workspace_inspector();
+        cx.notify();
+    }
+
     pub(crate) fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
         self.selected_session_id = Some(sid);
+        self.current_files_dir.clear();
         self.refresh_workspace_inspector();
         cx.notify();
     }
@@ -1094,16 +1116,6 @@ impl TeammateApp {
                                 })),
                         )
                         .child(
-                            Button::new("toggle-locale")
-                                .ghost()
-                                .xsmall()
-                                .label(loc.display_name())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.locale = this.locale.toggle();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
                             Button::new("refresh-all")
                                 .ghost()
                                 .xsmall()
@@ -1132,6 +1144,8 @@ impl TeammateApp {
 
         let mut bar = v_flex()
             .w_12()
+            .min_w_12()
+            .flex_shrink_0()
             .h_full()
             .py_2()
             .gap_2()
@@ -1144,8 +1158,10 @@ impl TeammateApp {
             let active = self.active_view == view;
             let btn = Button::new(("nav", idx))
                 .ghost()
-                .small()
-                .icon(Icon::new(icon))
+                .w_8()
+                .h_8()
+                .flex_shrink_0()
+                .icon(Icon::new(icon).small())
                 .tooltip(label)
                 .selected(active)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1166,7 +1182,9 @@ impl TeammateApp {
             .unwrap_or("Detached teammated · Local IPC active");
         h_flex()
             .h_6()
-            .px_3()
+            .flex_shrink_0()
+            .pl_3()
+            .pr_1()
             .items_center()
             .justify_between()
             .bg(cx.theme().sidebar)
@@ -1175,6 +1193,7 @@ impl TeammateApp {
             .child(
                 div()
                     .text_xs()
+                    .truncate()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "Sessions: {} · Servers: {}/{} · PRs: {} · Bots: {}",
@@ -1190,10 +1209,32 @@ impl TeammateApp {
                     )),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(right.to_string()),
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(right.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("window-resize-grip")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_5()
+                            .h_5()
+                            .cursor(CursorStyle::ResizeUpLeftDownRight)
+                            .text_color(cx.theme().muted_foreground)
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                cx.stop_propagation();
+                                window.start_window_resize(ResizeEdge::BottomRight);
+                            })
+                            .child(Icon::new(IconName::ResizeCorner).xsmall()),
+                    ),
             )
     }
 }
@@ -1224,6 +1265,7 @@ impl Render for TeammateApp {
             .child(
                 v_flex()
                     .size_full()
+                    .overflow_hidden()
                     .bg(cx.theme().background)
                     .text_color(cx.theme().foreground)
                     .child(self.render_title_bar(cx))
@@ -1231,9 +1273,20 @@ impl Render for TeammateApp {
                         h_flex()
                             .flex_1()
                             .size_full()
+                            .min_w_0()
                             .min_h_0()
+                            .overflow_hidden()
                             .child(self.render_activity_bar(cx))
-                            .child(main_body),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(main_body),
+                            ),
                     )
                     .child(self.render_status_bar(cx)),
             )

@@ -13,7 +13,7 @@ use gpui_kit::component::{
     input::Input,
     scroll::ScrollableElement as _,
     switch::Switch,
-    text::{html, markdown},
+    text::TextView,
     v_flex,
 };
 use gpui_kit::*;
@@ -106,7 +106,10 @@ impl TeammateApp {
 
         let sidebar = v_flex()
             .w_64()
+            .min_w_64()
+            .flex_shrink_0()
             .h_full()
+            .overflow_hidden()
             .p_2()
             .gap_2()
             .bg(cx.theme().sidebar)
@@ -192,29 +195,38 @@ impl TeammateApp {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .child(
                 div()
-                    .id("session-stream-scroll")
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
-                    .p_3()
-                    .overflow_y_scrollbar()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().foreground)
-                            .child(stream_display),
+                            .id("session-stream-scroll")
+                            .size_full()
+                            .p_3()
+                            .overflow_scrollbar()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().foreground)
+                                    .child(stream_display),
+                            ),
                     ),
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .p_2()
                     .gap_2()
                     .items_center()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().child(Input::new(&self.composer_input).small()))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.composer_input).small()))
                     .child(
                         Button::new("composer-send")
                             .primary()
@@ -229,6 +241,7 @@ impl TeammateApp {
         let preview_split = self.render_preview_split(cx);
 
         let mut center_header_actions = h_flex()
+            .flex_shrink_0()
             .gap_1()
             .child(
                 Button::new("toggle-term")
@@ -275,18 +288,24 @@ impl TeammateApp {
         let mut center = v_flex()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .overflow_hidden()
             .bg(cx.theme().background)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_3()
                     .py_2()
+                    .gap_2()
                     .justify_between()
                     .items_center()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .font_semibold()
                             .truncate()
@@ -297,7 +316,10 @@ impl TeammateApp {
             .child(
                 h_flex()
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .child(primary_pane)
                     .children(preview_split),
             );
@@ -316,6 +338,8 @@ impl TeammateApp {
             center = center.child(
                 v_flex()
                     .h_48()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .p_2()
                     .gap_1()
                     .bg(cx.theme().secondary)
@@ -323,6 +347,7 @@ impl TeammateApp {
                     .border_color(cx.theme().border)
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .justify_between()
                             .items_center()
                             .child(
@@ -348,26 +373,34 @@ impl TeammateApp {
                     )
                     .child(
                         div()
-                            .id("term-drawer-scroll")
                             .flex_1()
+                            .w_full()
+                            .min_w_0()
                             .min_h_0()
-                            .overflow_y_scrollbar()
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().foreground)
-                                    .child(if tail.is_empty() {
-                                        "$ ready".to_string()
-                                    } else {
-                                        tail
-                                    }),
+                                    .id("term-drawer-scroll")
+                                    .size_full()
+                                    .overflow_scrollbar()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().foreground)
+                                            .child(if tail.is_empty() {
+                                                "$ ready".to_string()
+                                            } else {
+                                                tail
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_1()
-                            .child(div().flex_1().child(Input::new(&self.drawer_term_input).xsmall()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.drawer_term_input).xsmall()))
                             .child(
                                 Button::new("term-drawer-send")
                                     .ghost()
@@ -387,7 +420,9 @@ impl TeammateApp {
         h_flex()
             .flex_1()
             .size_full()
+            .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .child(sidebar)
             .child(center)
             .child(right_panel)
@@ -398,28 +433,58 @@ impl TeammateApp {
         let preview = self.preview.as_ref()?;
 
         let (title, body_el): (String, AnyElement) = match preview {
-            PreviewContent::Markdown { path, content, .. } => (
-                format!("Markdown · {path}"),
-                div()
-                    .id("preview-md-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .overflow_y_scrollbar()
-                    .child(markdown(content.clone()))
-                    .into_any_element(),
-            ),
-            PreviewContent::Html { path, content, .. } => (
-                format!("HTML · {path}"),
-                div()
-                    .id("preview-html-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .overflow_y_scrollbar()
-                    .child(html(content.clone()))
-                    .into_any_element(),
-            ),
+            PreviewContent::Markdown { path, content, .. } => {
+                let view_id = SharedString::from(format!("preview-md-{path}"));
+                (
+                    format!("Markdown · {path}"),
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-md-scroll")
+                                .size_full()
+                                .p_3()
+                                .overflow_scrollbar()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(TextView::markdown(view_id, content.clone())),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            PreviewContent::Html { path, content, .. } => {
+                let view_id = SharedString::from(format!("preview-html-{path}"));
+                (
+                    format!("HTML · {path}"),
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-html-scroll")
+                                .size_full()
+                                .p_3()
+                                .overflow_scrollbar()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(TextView::html(view_id, content.clone())),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             PreviewContent::Code {
                 path,
                 content,
@@ -433,6 +498,7 @@ impl TeammateApp {
                             .child(
                                 div()
                                     .w_8()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
@@ -441,6 +507,7 @@ impl TeammateApp {
                             .child(
                                 div()
                                     .text_xs()
+                                    .whitespace_nowrap()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().foreground)
                                     .child(line.to_string()),
@@ -459,12 +526,19 @@ impl TeammateApp {
                 (
                     format!("File · {path}"),
                     div()
-                        .id("preview-code-scroll")
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
                         .min_h_0()
-                        .p_3()
-                        .overflow_y_scrollbar()
-                        .child(lines_col)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-code-scroll")
+                                .size_full()
+                                .p_3()
+                                .overflow_scrollbar()
+                                .child(lines_col),
+                        )
                         .into_any_element(),
                 )
             }
@@ -487,6 +561,7 @@ impl TeammateApp {
                     diff_col = diff_col.child(
                         div()
                             .text_xs()
+                            .whitespace_nowrap()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_color(color)
                             .child(line.to_string()),
@@ -500,18 +575,29 @@ impl TeammateApp {
                     format!("Diff · {repo}/{path}"),
                     v_flex()
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
                         .min_h_0()
+                        .overflow_hidden()
                         .child(
                             div()
-                                .id("preview-diff-scroll")
                                 .flex_1()
+                                .w_full()
+                                .min_w_0()
                                 .min_h_0()
-                                .p_3()
-                                .overflow_y_scrollbar()
-                                .child(diff_col),
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("preview-diff-scroll")
+                                        .size_full()
+                                        .p_3()
+                                        .overflow_scrollbar()
+                                        .child(diff_col),
+                                ),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .p_2()
                                 .gap_1()
                                 .border_t_1()
@@ -519,6 +605,7 @@ impl TeammateApp {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .child(Input::new(&self.diff_comment_input).xsmall()),
                                 )
                                 .child(
@@ -546,18 +633,29 @@ impl TeammateApp {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .overflow_hidden()
                 .border_l_1()
                 .border_color(cx.theme().border)
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_3()
                         .py_1p5()
+                        .gap_2()
                         .justify_between()
                         .items_center()
                         .bg(cx.theme().secondary)
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(div().text_xs().font_semibold().truncate().child(title))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_semibold()
+                                .truncate()
+                                .child(title),
+                        )
                         .child(
                             Button::new("preview-close")
                                 .ghost()
@@ -584,11 +682,95 @@ impl TeammateApp {
             t(loc, TextKey::TabChanges).to_string()
         };
 
+        let active_preview_path = match &self.preview {
+            Some(
+                PreviewContent::Markdown { path, .. }
+                | PreviewContent::Html { path, .. }
+                | PreviewContent::Code { path, .. },
+            ) => Some(path.as_str()),
+            _ => None,
+        };
+
         let body = match self.right_tab {
             RightInspectorTab::Files => {
-                let mut col = v_flex().flex_1().min_h_0().gap_0p5().overflow_y_scrollbar();
+                // Breadcrumb bar: click `/` or any ancestor segment to navigate back up.
+                let mut crumbs = h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_0p5()
+                    .px_1()
+                    .py_1()
+                    .bg(cx.theme().secondary)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        Button::new("ws-crumb-root")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.current_files_dir.is_empty())
+                            .label("/")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.enter_workspace_dir(String::new(), cx);
+                            })),
+                    );
+
+                if !self.current_files_dir.is_empty() {
+                    let mut accum = String::new();
+                    for (seg_idx, seg) in self.current_files_dir.split('/').enumerate() {
+                        if !accum.is_empty() {
+                            accum.push('/');
+                        }
+                        accum.push_str(seg);
+                        let target_dir = accum.clone();
+                        let is_last = target_dir == self.current_files_dir;
+                        crumbs = crumbs
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("/"),
+                            )
+                            .child(
+                                Button::new(("ws-crumb", seg_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(is_last)
+                                    .label(seg.to_string())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.enter_workspace_dir(target_dir.clone(), cx);
+                                    })),
+                            );
+                    }
+                }
+
+                let mut list = v_flex().flex_1().min_w_0().min_h_0().gap_0p5().overflow_y_scrollbar();
+
+                if !self.current_files_dir.is_empty() {
+                    list = list.child(
+                        Button::new("ws-dir-up")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(Icon::new(IconName::ArrowLeft).xsmall())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(".."),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_workspace_dir_up(cx);
+                            })),
+                    );
+                }
+
                 if self.workspace_files.is_empty() {
-                    col = col.child(
+                    list = list.child(
                         div()
                             .p_2()
                             .text_xs()
@@ -596,31 +778,70 @@ impl TeammateApp {
                             .child(t(loc, TextKey::EmptyNoFiles)),
                     );
                 } else {
-                    for (idx, entry) in self.workspace_files.iter().take(250).enumerate() {
+                    for (idx, entry) in self.workspace_files.iter().take(400).enumerate() {
+                        let display_name = entry
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.relative_path)
+                            .to_string();
+
                         if entry.is_dir {
-                            col = col.child(
-                                h_flex()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(Icon::new(IconName::Folder).xsmall())
+                            let target_dir = entry.relative_path.clone();
+                            list = list.child(
+                                Button::new(("ws-dir", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .w_full()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(entry.relative_path.clone()),
-                                    ),
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(Icon::new(IconName::Folder).xsmall())
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(display_name),
+                                                    ),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::ChevronRight)
+                                                    .xsmall()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.enter_workspace_dir(target_dir.clone(), cx);
+                                    })),
                             );
                         } else {
                             let rel = entry.relative_path.clone();
-                            col = col.child(
+                            let is_open = active_preview_path == Some(entry.relative_path.as_str());
+                            list = list.child(
                                 Button::new(("ws-file", idx))
                                     .ghost()
                                     .xsmall()
-                                    .icon(IconName::FileText)
-                                    .label(entry.relative_path.clone())
+                                    .w_full()
+                                    .selected(is_open)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(Icon::new(IconName::FileText).xsmall())
+                                            .child(div().text_xs().truncate().child(display_name)),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_workspace_file_preview(rel.clone(), cx);
                                     })),
@@ -628,10 +849,24 @@ impl TeammateApp {
                         }
                     }
                 }
-                col.into_any_element()
+
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(crumbs)
+                    .child(list)
+                    .into_any_element()
             }
             RightInspectorTab::Changes => {
-                let mut col = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
+                let mut col = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap_1()
+                    .overflow_y_scrollbar();
                 if self.workspace_diffs.is_empty() {
                     col = col.child(
                         div()
@@ -647,7 +882,15 @@ impl TeammateApp {
                             Button::new(("ws-diff", idx))
                                 .ghost()
                                 .xsmall()
-                                .label(format!("[{}] {}/{}", diff.status, diff.repo, diff.relative_path))
+                                .w_full()
+                                .child(
+                                    h_flex().w_full().min_w_0().child(
+                                        div().text_xs().truncate().child(format!(
+                                            "[{}] {}/{}",
+                                            diff.status, diff.repo, diff.relative_path
+                                        )),
+                                    ),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.preview = Some(PreviewContent::Diff {
                                         repo: d.repo.clone(),
@@ -729,7 +972,10 @@ impl TeammateApp {
 
         v_flex()
             .w_72()
+            .min_w_72()
+            .flex_shrink_0()
             .h_full()
+            .overflow_hidden()
             .p_2()
             .gap_2()
             .bg(cx.theme().sidebar)
@@ -795,6 +1041,8 @@ impl TeammateApp {
         let loc = self.locale;
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
@@ -881,6 +1129,8 @@ impl TeammateApp {
 
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
@@ -972,6 +1222,8 @@ impl TeammateApp {
         let loc = self.locale;
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
@@ -1137,6 +1389,8 @@ impl TeammateApp {
 
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
@@ -1330,6 +1584,8 @@ impl TeammateApp {
         let loc = self.locale;
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
@@ -1503,6 +1759,8 @@ impl TeammateApp {
         let loc = self.locale;
         let mut col = v_flex()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()

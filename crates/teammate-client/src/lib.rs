@@ -325,12 +325,14 @@ impl TeammateClient {
     pub async fn list_workspace_files(
         &self,
         working_dir: String,
+        subpath: Option<String>,
         max_entries: Option<usize>,
     ) -> Result<Vec<WorkspaceFileEntry>, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ListWorkspaceFiles {
                 working_dir,
+                subpath,
                 max_entries,
             })
             .await?

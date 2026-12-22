@@ -128,6 +128,8 @@ pub enum ClientRequest {
     ListWorkspaceFiles {
         working_dir: String,
         #[serde(default)]
+        subpath: Option<String>,
+        #[serde(default)]
         max_entries: Option<usize>,
     },
     ReadWorkspaceFile {

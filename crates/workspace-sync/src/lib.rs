@@ -427,6 +427,77 @@ pub struct DiffEntry {
     pub diff_text: String,
 }
 
+/// List ONLY the direct children (single level, folders first then files) inside `root/subpath`.
+/// Safely rejects any path traversal outside `root`.
+pub fn list_workspace_dir(
+    root: &Path,
+    subpath: &str,
+    max_entries: usize,
+) -> Result<Vec<ListedFile>, WorkspaceSyncError> {
+    if !root.exists() || !root.is_dir() {
+        return Err(WorkspaceSyncError::MissingRoot(
+            root.to_string_lossy().to_string(),
+        ));
+    }
+    let canonical_root = root.canonicalize()?;
+    let trimmed = subpath.trim().trim_matches('/').trim_matches('\\');
+    let target_dir = if trimmed.is_empty() || trimmed == "." {
+        canonical_root.clone()
+    } else {
+        let joined = root.join(trimmed).canonicalize()?;
+        if !joined.starts_with(&canonical_root) {
+            return Err(WorkspaceSyncError::PathTraversal(subpath.to_string()));
+        }
+        joined
+    };
+
+    if !target_dir.is_dir() {
+        return Err(WorkspaceSyncError::MissingRoot(
+            target_dir.to_string_lossy().to_string(),
+        ));
+    }
+
+    let cap = max_entries.clamp(1, 2000);
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&target_dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if EXCLUDED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let rel = entry
+            .path()
+            .strip_prefix(&canonical_root)
+            .unwrap_or(&entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if meta.is_dir() {
+            out.push(ListedFile {
+                relative_path: rel,
+                is_dir: true,
+                size_bytes: 0,
+            });
+        } else if meta.is_file() {
+            out.push(ListedFile {
+                relative_path: rel,
+                is_dir: false,
+                size_bytes: meta.len(),
+            });
+        }
+    }
+
+    // Folders first, then files; alphabetical within each group.
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.relative_path.to_ascii_lowercase().cmp(&b.relative_path.to_ascii_lowercase()))
+    });
+    out.truncate(cap);
+    Ok(out)
+}
+
 /// Recursively list workspace files (up to `max_entries`, skipping heavy/ignored directories like
 /// `.git`, `target`, `node_modules`, and `.venv`) for the unified right-hand `Files` inspector.
 pub fn list_workspace_files(
@@ -697,6 +768,16 @@ mod tests {
         let files = list_workspace_files(root.path(), 100).unwrap();
         assert!(files.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
         assert!(!files.iter().any(|f| f.relative_path.contains(".git")));
+
+        // Verify single-level directory listing (folders first, no deep flattening)
+        let top_level = list_workspace_dir(root.path(), "", 100).unwrap();
+        assert!(top_level.iter().any(|f| f.relative_path == "api-service" && f.is_dir));
+        assert!(top_level.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
+        assert!(!top_level.iter().any(|f| f.relative_path.contains('/')));
+        assert!(top_level[0].is_dir);
+
+        let sub = list_workspace_dir(root.path(), "inference-engine", 100).unwrap();
+        assert!(sub.iter().any(|f| f.relative_path == "inference-engine/README.md" && !f.is_dir));
 
         let preview = read_workspace_file_safe(root.path(), "AGENTS.md").unwrap();
         assert_eq!(preview.content, "# Workspace rules");

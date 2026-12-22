@@ -39,8 +39,9 @@ use teammate_ssh_bootstrap::{
 };
 use teammate_storage::Store;
 use teammate_workspace_sync::{
-    apply_workspace_delta, collect_workspace_diffs, list_workspace_files, package_workspace_delta,
-    project_server_local_environment, read_workspace_file_safe, scan_workspace,
+    apply_workspace_delta, collect_workspace_diffs, list_workspace_dir, list_workspace_files,
+    package_workspace_delta, project_server_local_environment, read_workspace_file_safe,
+    scan_workspace,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -432,20 +433,28 @@ impl TeammatedEngine {
             } => self.handle_set_auto_checkpoint(workspace_id, enabled),
             ClientRequest::ListWorkspaceFiles {
                 working_dir,
+                subpath,
                 max_entries,
-            } => match list_workspace_files(Path::new(&working_dir), max_entries.unwrap_or(400)) {
-                Ok(entries) => ClientResponse::WorkspaceFiles(
-                    entries
-                        .into_iter()
-                        .map(|e| WorkspaceFileEntry {
-                            relative_path: e.relative_path,
-                            is_dir: e.is_dir,
-                            size_bytes: e.size_bytes,
-                        })
-                        .collect(),
-                ),
-                Err(e) => err_resp("workspace_files", e),
-            },
+            } => {
+                let cap = max_entries.unwrap_or(400);
+                let result = match subpath.as_deref() {
+                    Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
+                    None => list_workspace_files(Path::new(&working_dir), cap),
+                };
+                match result {
+                    Ok(entries) => ClientResponse::WorkspaceFiles(
+                        entries
+                            .into_iter()
+                            .map(|e| WorkspaceFileEntry {
+                                relative_path: e.relative_path,
+                                is_dir: e.is_dir,
+                                size_bytes: e.size_bytes,
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => err_resp("workspace_files", e),
+                }
+            }
             ClientRequest::ReadWorkspaceFile {
                 working_dir,
                 relative_path,
