@@ -246,6 +246,8 @@ pub struct TeammatedEngine {
     event_seq: AtomicU64,
     /// Fallback in-process PTY hosts used only when external `teammate-runner` binary is absent.
     inline_hosts: Arc<Mutex<BTreeMap<String, Arc<PtySessionHost>>>>,
+    /// Active interactive approval waiters (e.g. Dynamic Credential `ConfirmEveryUse` gates).
+    pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -323,6 +325,7 @@ impl TeammatedEngine {
             event_history: Arc::new(Mutex::new(Vec::new())),
             event_seq: AtomicU64::new(0),
             inline_hosts: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             shutdown_tx,
         });
 
@@ -1115,6 +1118,20 @@ impl TeammatedEngine {
                     enabled,
                     policy,
                 } => self.handle_toggle_dynamic_cred(kind, enabled, policy),
+                ClientRequest::RequestDynamicCredentialUse {
+                    kind,
+                    reason,
+                    target_host,
+                    timeout_secs,
+                } => {
+                    self.handle_request_dynamic_cred_use(
+                        kind,
+                        reason,
+                        target_host,
+                        timeout_secs.unwrap_or(60),
+                    )
+                    .await
+                }
                 ClientRequest::UpsertCustomCredential {
                     name,
                     enabled,
@@ -1251,6 +1268,14 @@ impl TeammatedEngine {
                             &item.id,
                             &serde_json::to_string(&item).unwrap_or_default(),
                         );
+                        if let Some(tx) = self
+                            .pending_approval_waiters
+                            .lock()
+                            .expect("pending_approval_waiters lock")
+                            .remove(&approval_id)
+                        {
+                            let _ = tx.send(approved);
+                        }
                         self.record_audit(
                             "client",
                             "approval.resolve",
@@ -2538,6 +2563,167 @@ impl TeammatedEngine {
         match self.credential_catalog_view() {
             Ok(view) => ClientResponse::Credentials(view),
             Err(e) => err_resp("storage", e),
+        }
+    }
+
+    /// Create a live **Needs You** approval card and suspend until any user client resolves it
+    /// via optimistic CAS `ResolveApproval` (or until `timeout` expires).
+    pub async fn request_interactive_approval(
+        &self,
+        server_id: &str,
+        kind: &str,
+        summary: String,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
+        let item = teammate_domain::ApprovalItem {
+            id: new_id("apr"),
+            session_id: None,
+            bot_run_id: None,
+            server_id: server_id.to_string(),
+            kind: kind.to_string(),
+            summary: summary.clone(),
+            status: ApprovalStatus::Pending,
+            version: 1,
+            created_at: Utc::now(),
+        };
+        let approval_id = item.id.clone();
+        self.store
+            .upsert_approval(&item)
+            .map_err(|e| e.to_string())?;
+        let _ = self.store.append_local_causal_event(
+            &self.node_id,
+            "approval",
+            &item.id,
+            &serde_json::to_string(&item).unwrap_or_default(),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending_approval_waiters
+            .lock()
+            .expect("pending_approval_waiters lock")
+            .insert(approval_id.clone(), tx);
+        self.emit_event(
+            "approval.created",
+            &approval_id,
+            summary,
+            serde_json::json!({ "kind": kind, "server_id": server_id }),
+        );
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(approved)) => Ok(approved),
+            Ok(Err(_)) => Err("approval waiter canceled".to_string()),
+            Err(_) => {
+                self.pending_approval_waiters
+                    .lock()
+                    .expect("pending_approval_waiters lock")
+                    .remove(&approval_id);
+                let _ = self.store.resolve_approval_cas(&approval_id, false, 1);
+                Err("approval request timed out".to_string())
+            }
+        }
+    }
+
+    async fn handle_request_dynamic_cred_use(
+        &self,
+        kind: teammate_domain::DynamicCredentialKind,
+        reason: String,
+        target_host: Option<String>,
+        timeout_secs: u64,
+    ) -> ClientResponse {
+        let Ok(list) = self.store.list_dynamic_credentials() else {
+            return ClientResponse::Error {
+                code: "storage".into(),
+                message: "failed to read dynamic credential policy".into(),
+            };
+        };
+        let Some(cred) = list.into_iter().find(|c| c.kind == kind) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: "dynamic credential not found".into(),
+            };
+        };
+        let host_label = target_host.as_deref().unwrap_or("(default)");
+        if !cred.enabled {
+            self.record_audit(
+                "client",
+                "credential.dynamic_denied",
+                &cred.id,
+                &format!("Disabled: {reason} (host={host_label})"),
+            );
+            return ClientResponse::Error {
+                code: "credential_disabled".into(),
+                message: format!(
+                    "{} is currently toggled OFF in Credentials",
+                    cred.display_name
+                ),
+            };
+        }
+
+        match cred.policy {
+            teammate_domain::ConfirmationPolicy::AllowForSession => {
+                self.record_audit(
+                    "client",
+                    "credential.dynamic_use",
+                    &cred.id,
+                    &format!("AllowForSession granted: {reason} (host={host_label})"),
+                );
+                ClientResponse::Ok {
+                    message: format!("Allowed {} (AllowForSession)", cred.display_name),
+                }
+            }
+            teammate_domain::ConfirmationPolicy::ConfirmEveryUse => {
+                let summary = format!(
+                    "Allow {} for '{}' (target: {})?",
+                    cred.display_name, reason, host_label
+                );
+                match self
+                    .request_interactive_approval(
+                        "local",
+                        "dynamic_credential_use",
+                        summary,
+                        std::time::Duration::from_secs(timeout_secs.clamp(1, 300)),
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        self.record_audit(
+                            "client",
+                            "credential.dynamic_use",
+                            &cred.id,
+                            &format!("ConfirmEveryUse APPROVED: {reason} (host={host_label})"),
+                        );
+                        ClientResponse::Ok {
+                            message: format!(
+                                "Approved {} use via Needs You confirmation",
+                                cred.display_name
+                            ),
+                        }
+                    }
+                    Ok(false) => {
+                        self.record_audit(
+                            "client",
+                            "credential.dynamic_denied",
+                            &cred.id,
+                            &format!("ConfirmEveryUse REJECTED: {reason} (host={host_label})"),
+                        );
+                        ClientResponse::Error {
+                            code: "approval_denied".into(),
+                            message: format!("User rejected {} use request", cred.display_name),
+                        }
+                    }
+                    Err(e) => {
+                        self.record_audit(
+                            "client",
+                            "credential.dynamic_denied",
+                            &cred.id,
+                            &format!("ConfirmEveryUse failed ({e}): {reason}"),
+                        );
+                        ClientResponse::Error {
+                            code: "approval_timeout".into(),
+                            message: e,
+                        }
+                    }
+                }
+            }
         }
     }
 

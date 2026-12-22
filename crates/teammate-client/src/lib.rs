@@ -599,6 +599,28 @@ impl TeammateClient {
         }
     }
 
+    pub async fn request_dynamic_credential_use(
+        &self,
+        kind: DynamicCredentialKind,
+        reason: String,
+        target_host: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RequestDynamicCredentialUse {
+                kind,
+                reason,
+                target_host,
+                timeout_secs,
+            })
+            .await?
+        {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_custom_credential(
         &self,

@@ -2100,6 +2100,112 @@ impl TeammateApp {
             }
         }
 
+        // Filterable Security Audit Log (zero plaintext secrets ever logged)
+        let filter_q = self
+            .audit_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let filtered_audit: Vec<_> = self
+            .snapshot
+            .audit_log
+            .iter()
+            .filter(|e| {
+                filter_q.is_empty()
+                    || e.action.to_ascii_lowercase().contains(&filter_q)
+                    || e.actor.to_ascii_lowercase().contains(&filter_q)
+                    || e.target.to_ascii_lowercase().contains(&filter_q)
+                    || e.detail.to_ascii_lowercase().contains(&filter_q)
+            })
+            .take(30)
+            .collect();
+
+        col = col
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::AuditLogTitle)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::AuditLogNote)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .child(Input::new(&self.audit_filter_input).xsmall()),
+            );
+
+        if filtered_audit.is_empty() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoAuditLog)),
+            );
+        } else {
+            for entry in filtered_audit {
+                let badge_color = if entry.action.contains("denied")
+                    || entry.detail.contains("rejected")
+                    || entry.action.contains("delete")
+                {
+                    cx.theme().red
+                } else if entry.action.contains("relay") || entry.action.contains("use") {
+                    cx.theme().yellow
+                } else {
+                    cx.theme().green
+                };
+                col = col.child(
+                    h_flex()
+                        .p_2()
+                        .gap_2()
+                        .justify_between()
+                        .items_center()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(badge_color)
+                                        .child(format!(
+                                            "{} · {} -> {}",
+                                            entry.action, entry.actor, entry.target
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(entry.detail.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(entry.timestamp.format("%H:%M:%S").to_string()),
+                        ),
+                );
+            }
+        }
+
         col
     }
 

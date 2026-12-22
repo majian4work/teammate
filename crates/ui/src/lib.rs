@@ -27,9 +27,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use teammate_client::TeammateClient;
 use teammate_domain::{
-    ApprovalItem, BotRule, BotRun, BotTrigger, ConfirmationPolicy, DynamicCredentialKind,
-    ForwardingMode, MemoryEntry, MemoryKind, PathAlias, PrRecord, RuntimeKind, ServerRecord,
-    ServerStatus, SessionRecord, WorkspaceRecord, new_id,
+    ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, ConfirmationPolicy,
+    DynamicCredentialKind, ForwardingMode, MemoryEntry, MemoryKind, PathAlias, PrRecord,
+    RuntimeKind, ServerRecord, ServerStatus, SessionRecord, WorkspaceRecord, new_id,
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
@@ -126,6 +126,7 @@ pub struct WorkbenchSnapshot {
     pub bot_rules: Vec<BotRule>,
     pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
+    pub audit_log: Vec<AuditEntry>,
     pub memory_config: Option<MemoryConfigView>,
     pub recent_memories: Vec<MemoryEntry>,
     pub last_error: Option<String>,
@@ -191,10 +192,11 @@ pub struct TeammateApp {
     pub(crate) alias_name_input: Entity<InputState>,
     pub(crate) alias_path_input: Entity<InputState>,
 
-    // Credentials -> Custom secret form state
+    // Credentials -> Custom secret & Audit filter state
     pub(crate) cred_name_input: Entity<InputState>,
     pub(crate) cred_domains_input: Entity<InputState>,
     pub(crate) cred_secret_input: Entity<InputState>,
+    pub(crate) audit_filter_input: Entity<InputState>,
     pub(crate) cred_new_mode: ForwardingMode,
 
     // PRs -> Quick link & filter state
@@ -293,6 +295,10 @@ impl TeammateApp {
             InputState::new(window, cx)
                 .placeholder("Secret value (stored only in local 0600 vault)")
                 .masked(true)
+        });
+        let audit_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter audit log (action, actor, target, detail)…")
         });
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
@@ -552,6 +558,7 @@ impl TeammateApp {
             cred_name_input,
             cred_domains_input,
             cred_secret_input,
+            audit_filter_input,
             cred_new_mode: ForwardingMode::HttpProxyHeader,
             pr_repo_input,
             pr_number_input,
@@ -1816,6 +1823,7 @@ async fn fetch_snapshot(
     let credentials = client.list_credentials().await.ok();
     let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
     let approvals = client.list_approvals().await.unwrap_or_default();
+    let audit_log = client.list_audit_log(60).await.unwrap_or_default();
     let memory_config = client.get_memory_config().await.ok();
     let recent_memories = client
         .recall_memory(None, String::new(), Some(12))
@@ -1831,6 +1839,7 @@ async fn fetch_snapshot(
         bot_rules,
         bot_runs,
         approvals,
+        audit_log,
         memory_config,
         recent_memories,
         last_error: None,
@@ -1917,6 +1926,7 @@ mod tests {
             bot_rules: Vec::new(),
             bot_runs: Vec::new(),
             approvals: Vec::new(),
+            audit_log: Vec::new(),
             memory_config: None,
             recent_memories: Vec::new(),
             last_error: None,

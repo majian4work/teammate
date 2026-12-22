@@ -96,6 +96,9 @@ pub enum TextKey {
     ActionPairMesh,
     ActionGenerateJoinToken,
     ActionJoinPeer,
+    AuditLogTitle,
+    AuditLogNote,
+    EmptyNoAuditLog,
     TabServerNodes,
     EmptyNoSessions,
     EmptyNoFiles,
@@ -309,6 +312,19 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionJoinPeer) => "Join Peer",
         (Locale::ZhCn, TextKey::ActionJoinPeer) => "加入节点",
+
+        (Locale::En, TextKey::AuditLogTitle) => "Security Audit Log",
+        (Locale::ZhCn, TextKey::AuditLogTitle) => "安全审计日志",
+
+        (Locale::En, TextKey::AuditLogNote) => {
+            "Immutable record of credential toggles, Mesh zero-plaintext relays, and Needs You approval decisions (zero secret material logged)."
+        }
+        (Locale::ZhCn, TextKey::AuditLogNote) => {
+            "记录凭据开关、跨机器零明文代理转发及待你审批决策（绝不记录任何明文密钥）。"
+        }
+
+        (Locale::En, TextKey::EmptyNoAuditLog) => "No matching audit entries recorded yet.",
+        (Locale::ZhCn, TextKey::EmptyNoAuditLog) => "暂无匹配的审计日志记录。",
 
         (Locale::En, TextKey::TabServerNodes) => "Nodes",
         (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",

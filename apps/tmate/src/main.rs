@@ -174,6 +174,13 @@ enum Commands {
     },
     /// Run an immediate Mesh heartbeat & causal anti-entropy sync with all peers.
     Sync,
+    /// Inspect recent security & credential audit log entries.
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        filter: Option<String>,
+    },
     /// Control local `teammated` lifecycle.
     Daemon {
         #[command(subcommand)]
@@ -358,6 +365,18 @@ enum CredCmd {
     /// Delete a Custom forwarded credential.
     Rm {
         name: String,
+    },
+    /// Request permission to use a Dynamic credential (`ssh` or `gh`), blocking on Needs You
+    /// when configured with `ConfirmEveryUse`.
+    RequestUse {
+        #[arg(value_parser = ["ssh", "gh"])]
+        kind: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
     },
 }
 
@@ -918,6 +937,22 @@ async fn main() -> anyhow::Result<()> {
                 let msg = client.delete_custom_credential(name).await?;
                 println!("{msg}");
             }
+            CredCmd::RequestUse {
+                kind,
+                reason,
+                host,
+                timeout_secs,
+            } => {
+                let dyn_kind = if kind == "ssh" {
+                    DynamicCredentialKind::SshAgent
+                } else {
+                    DynamicCredentialKind::GithubCli
+                };
+                let msg = client
+                    .request_dynamic_credential_use(dyn_kind, reason, host, Some(timeout_secs))
+                    .await?;
+                println!("{msg}");
+            }
         },
         Commands::Bot { action } => match action {
             BotCmd::Ls => {
@@ -1083,6 +1118,33 @@ async fn main() -> anyhow::Result<()> {
         Commands::Sync => {
             let report = client.sync_mesh_now().await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Audit { limit, filter } => {
+            let mut entries = client.list_audit_log(limit).await?;
+            if let Some(q) = filter.as_deref().map(|s| s.trim().to_ascii_lowercase())
+                && !q.is_empty()
+            {
+                entries.retain(|e| {
+                    e.action.to_ascii_lowercase().contains(&q)
+                        || e.actor.to_ascii_lowercase().contains(&q)
+                        || e.target.to_ascii_lowercase().contains(&q)
+                        || e.detail.to_ascii_lowercase().contains(&q)
+                });
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for e in entries {
+                    println!(
+                        "{}  {:<28} actor={:<12} target={:<20} {}",
+                        e.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        e.action,
+                        e.actor,
+                        e.target,
+                        e.detail
+                    );
+                }
+            }
         }
         Commands::Daemon { action } => match action {
             DaemonCmd::Stop => {

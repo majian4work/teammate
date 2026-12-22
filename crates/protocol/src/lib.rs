@@ -210,6 +210,17 @@ pub enum ClientRequest {
         enabled: bool,
         policy: Option<ConfirmationPolicy>,
     },
+    /// Request permission to use a Dynamic credential (`Local SSH Agent` or `GitHub CLI (gh)`).
+    /// When the credential's policy is `ConfirmEveryUse`, suspends until the user approves or
+    /// rejects the generated **Needs You** card (never exposes secret contents).
+    RequestDynamicCredentialUse {
+        kind: DynamicCredentialKind,
+        reason: String,
+        #[serde(default)]
+        target_host: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     UpsertCustomCredential {
         name: String,
         enabled: bool,

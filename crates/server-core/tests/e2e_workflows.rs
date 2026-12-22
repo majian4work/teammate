@@ -55,7 +55,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let client = TeammateClient::new(ClientOptions {
-        ipc_endpoint: ipc,
+        ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
         auto_spawn: false,
@@ -256,12 +256,12 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         WorkspaceOwnership::HandedOffReadOnly
     );
 
-    // 5. Two-Zone Credentials: Dynamic toggle-only + Custom CRUD
+    // 5. Two-Zone Credentials: Dynamic toggle-only + ConfirmEveryUse live approval gate + Custom CRUD
     let creds = client
         .toggle_dynamic_credential(
             DynamicCredentialKind::SshAgent,
             true,
-            Some(ConfirmationPolicy::AllowForSession),
+            Some(ConfirmationPolicy::ConfirmEveryUse),
         )
         .await
         .unwrap();
@@ -270,6 +270,88 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             .dynamic
             .iter()
             .any(|c| c.kind == DynamicCredentialKind::SshAgent && c.enabled)
+    );
+
+    // 5a-1. ConfirmEveryUse suspends until user Approves in Needs You
+    let requester_ok = TeammateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let wait_ok = tokio::spawn(async move {
+        requester_ok
+            .request_dynamic_credential_use(
+                DynamicCredentialKind::SshAgent,
+                "git push origin feat/mtls".into(),
+                Some("github.com".into()),
+                Some(10),
+            )
+            .await
+    });
+    let mut found_id = None;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let pending = client.list_approvals().await.unwrap();
+        if let Some(a) = pending.into_iter().find(|a| {
+            a.kind == "dynamic_credential_use"
+                && a.status == teammate_domain::ApprovalStatus::Pending
+        }) {
+            found_id = Some(a.id);
+            break;
+        }
+    }
+    let apr_id = found_id.expect("expected live dynamic_credential_use pending approval");
+    client.resolve_approval(apr_id, true, 1).await.unwrap();
+    let ok_msg = wait_ok.await.unwrap().unwrap();
+    assert!(ok_msg.contains("Approved"));
+
+    // 5a-2. ConfirmEveryUse rejects cleanly when user clicks Reject
+    let requester_no = TeammateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let wait_no = tokio::spawn(async move {
+        requester_no
+            .request_dynamic_credential_use(
+                DynamicCredentialKind::SshAgent,
+                "ssh untrusted-host".into(),
+                Some("untrusted.example".into()),
+                Some(10),
+            )
+            .await
+    });
+    let mut found_no_id = None;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let pending = client.list_approvals().await.unwrap();
+        if let Some(a) = pending.into_iter().find(|a| {
+            a.kind == "dynamic_credential_use"
+                && a.status == teammate_domain::ApprovalStatus::Pending
+        }) {
+            found_no_id = Some(a.id);
+            break;
+        }
+    }
+    let apr_no_id = found_no_id.expect("expected second dynamic_credential_use pending approval");
+    client.resolve_approval(apr_no_id, false, 1).await.unwrap();
+    let denied_res = wait_no.await.unwrap();
+    assert!(denied_res.is_err());
+
+    let audit_entries = client.list_audit_log(30).await.unwrap();
+    assert!(
+        audit_entries
+            .iter()
+            .any(|e| e.action == "credential.dynamic_use")
+    );
+    assert!(
+        audit_entries
+            .iter()
+            .any(|e| e.action == "credential.dynamic_denied")
     );
 
     let creds = client
