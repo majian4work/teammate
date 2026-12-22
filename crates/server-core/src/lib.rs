@@ -11,10 +11,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use teammate_agent_adapters::resolve_launch_command;
 use teammate_automation::evaluate_bot_rule;
-use teammate_credentials::detect_default_dynamic_credentials;
+use teammate_credentials::{
+    CredentialForwardingProxy, CredentialProxyStore, LocalSecretVault,
+    detect_default_dynamic_credentials,
+};
 use teammate_domain::{
     ApprovalStatus, AuditEntry, CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind,
     PathAlias, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint,
@@ -154,6 +157,9 @@ pub struct TeammatedEngine {
     pub store: Store,
     pub memory: LocalMemoryStore,
     pub mesh: MeshSyncEngine,
+    pub cred_proxy_state: Arc<RwLock<CredentialProxyStore>>,
+    pub cred_proxy: Option<CredentialForwardingProxy>,
+    vault_path: PathBuf,
     pub started_at: DateTime<Utc>,
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
@@ -173,6 +179,26 @@ impl TeammatedEngine {
         let store = Store::open(config.data_dir.join("teammated.db"))?;
         let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
+
+        // Client-local 0600 secret vault (NEVER synced over Mesh) + loopback HTTP proxy
+        let vault_path = config.data_dir.join("secrets.vault.json");
+        let vault = LocalSecretVault::load_file(&vault_path).unwrap_or_default();
+        let initial_custom_creds = store.list_custom_credentials().unwrap_or_default();
+        let cred_proxy_state = Arc::new(RwLock::new(CredentialProxyStore {
+            vault,
+            metadata: initial_custom_creds,
+        }));
+        let cred_proxy = match CredentialForwardingProxy::start(Arc::clone(&cred_proxy_state)).await
+        {
+            Ok(proxy) => {
+                tracing::info!("credential forwarding proxy listening at {}", proxy.proxy_url());
+                Some(proxy)
+            }
+            Err(e) => {
+                tracing::warn!("credential forwarding proxy unavailable: {e}");
+                None
+            }
+        };
 
         let caps = probe_local_capabilities();
         let display_name = config
@@ -196,6 +222,9 @@ impl TeammatedEngine {
             store,
             memory,
             mesh,
+            cred_proxy_state,
+            cred_proxy,
+            vault_path,
             started_at: Utc::now(),
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
@@ -801,14 +830,9 @@ impl TeammatedEngine {
                 workspace_id,
                 session_id,
             } => self.handle_link_pr(repo, number, title, branch, workspace_id, session_id),
-            ClientRequest::ListCredentials => match (
-                self.store.list_dynamic_credentials(),
-                self.store.list_custom_credentials(),
-            ) {
-                (Ok(dynamic), Ok(custom)) => {
-                    ClientResponse::Credentials(CredentialCatalogView { dynamic, custom })
-                }
-                (Err(e), _) | (_, Err(e)) => err_resp("storage", e),
+            ClientRequest::ListCredentials => match self.credential_catalog_view() {
+                Ok(view) => ClientResponse::Credentials(view),
+                Err(e) => err_resp("storage", e),
             },
             ClientRequest::ToggleDynamicCredential {
                 kind,
@@ -822,6 +846,7 @@ impl TeammatedEngine {
                 domain_allowlist,
                 header_name,
                 header_prefix,
+                secret_value,
             } => self.handle_upsert_custom_cred(
                 name,
                 enabled,
@@ -829,11 +854,24 @@ impl TeammatedEngine {
                 domain_allowlist,
                 header_name,
                 header_prefix,
+                secret_value,
             ),
             ClientRequest::DeleteCustomCredential { name } => {
                 match self.store.delete_custom_credential(&name) {
                     Ok(removed) => {
-                        self.record_audit("client", "credential.delete", &name, "Deleted custom credential metadata");
+                        {
+                            let mut guard = self
+                                .cred_proxy_state
+                                .write()
+                                .expect("cred proxy state lock");
+                            guard.vault.remove(&name);
+                            guard.metadata = self
+                                .store
+                                .list_custom_credentials()
+                                .unwrap_or_default();
+                            let _ = guard.vault.save_file(&self.vault_path);
+                        }
+                        self.record_audit("client", "credential.delete", &name, "Deleted custom credential metadata & local secret");
                         self.emit_event("credential.deleted", &name, format!("Removed custom credential {name}"), serde_json::json!({ "removed": removed }));
                         ClientResponse::Ok {
                             message: if removed {
@@ -961,6 +999,9 @@ impl TeammatedEngine {
                 message: "SubscribeEvents must be handled at the stream loop".into(),
             },
             ClientRequest::ShutdownDaemon => {
+                if let Some(proxy) = &self.cred_proxy {
+                    proxy.shutdown();
+                }
                 let _ = self.shutdown_tx.send(true);
                 ClientResponse::Ok {
                     message: "teammated shutting down cleanly (detached runners remain alive)".into(),
@@ -1002,6 +1043,7 @@ impl TeammatedEngine {
             sandbox_mode: self.config.sandbox_mode,
             ipc_endpoint: self.config.ipc_endpoint.clone(),
             mesh_listen_addr: self.mesh.mesh_addr(),
+            cred_proxy_url: self.cred_proxy.as_ref().map(|p| p.proxy_url()),
             online_servers,
             total_servers: servers.len(),
             active_sessions,
@@ -1439,6 +1481,16 @@ impl TeammatedEngine {
 
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
+        if let Some(proxy) = &self.cred_proxy {
+            env_vars.insert("TEAMMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
+        }
+        {
+            let guard = self
+                .cred_proxy_state
+                .read()
+                .expect("cred proxy state lock");
+            env_vars.extend(guard.vault.ephemeral_env_vars(&guard.metadata));
+        }
         let hs_cfg = self.load_hindsight_config();
         if hs_cfg.enabled {
             let ws_key = workspace_name
@@ -1633,13 +1685,21 @@ impl TeammatedEngine {
                     data,
                     exited,
                     exit_code,
-                }) => ClientResponse::Terminal(TerminalChunk {
-                    session_id,
-                    next_offset,
-                    data,
-                    exited,
-                    exit_code,
-                }),
+                }) => {
+                    let scrubbed = self
+                        .cred_proxy_state
+                        .read()
+                        .expect("cred proxy state lock")
+                        .vault
+                        .redact_bytes(&data);
+                    ClientResponse::Terminal(TerminalChunk {
+                        session_id,
+                        next_offset,
+                        data: scrubbed,
+                        exited,
+                        exit_code,
+                    })
+                }
                 Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
                     code: "runner_error".into(),
                     message,
@@ -1670,13 +1730,21 @@ impl TeammatedEngine {
                 data,
                 exited,
                 exit_code,
-            } => ClientResponse::Terminal(TerminalChunk {
-                session_id,
-                next_offset,
-                data,
-                exited,
-                exit_code,
-            }),
+            } => {
+                let scrubbed = self
+                    .cred_proxy_state
+                    .read()
+                    .expect("cred proxy state lock")
+                    .vault
+                    .redact_bytes(&data);
+                ClientResponse::Terminal(TerminalChunk {
+                    session_id,
+                    next_offset,
+                    data: scrubbed,
+                    exited,
+                    exit_code,
+                })
+            }
             _ => ClientResponse::Error {
                 code: "runner_protocol".into(),
                 message: "unexpected inline response".into(),
@@ -1833,6 +1901,30 @@ impl TeammatedEngine {
         ClientResponse::Pr(pr)
     }
 
+    fn credential_catalog_view(
+        &self,
+    ) -> Result<CredentialCatalogView, teammate_storage::StorageError> {
+        let dynamic = self.store.list_dynamic_credentials()?;
+        let custom = self.store.list_custom_credentials()?;
+        let secret_stored_locally = {
+            let guard = self
+                .cred_proxy_state
+                .read()
+                .expect("cred proxy state lock");
+            custom
+                .iter()
+                .filter(|c| guard.vault.has_secret(&c.name))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        Ok(CredentialCatalogView {
+            dynamic,
+            custom,
+            secret_stored_locally,
+            proxy_url: self.cred_proxy.as_ref().map(|p| p.proxy_url()),
+        })
+    }
+
     fn handle_toggle_dynamic_cred(
         &self,
         kind: teammate_domain::DynamicCredentialKind,
@@ -1860,13 +1952,13 @@ impl TeammatedEngine {
         }
         self.record_audit("client", "credential.toggle_dynamic", &cred.id, &format!("enabled={enabled}"));
         self.emit_event("credential.toggled", &cred.id, format!("Toggled {} -> {}", cred.display_name, enabled), serde_json::json!({ "enabled": enabled }));
-        let custom = self.store.list_custom_credentials().unwrap_or_default();
-        ClientResponse::Credentials(CredentialCatalogView {
-            dynamic: list,
-            custom,
-        })
+        match self.credential_catalog_view() {
+            Ok(view) => ClientResponse::Credentials(view),
+            Err(e) => err_resp("storage", e),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_upsert_custom_cred(
         &self,
         name: String,
@@ -1875,6 +1967,7 @@ impl TeammatedEngine {
         domain_allowlist: Vec<String>,
         header_name: String,
         header_prefix: String,
+        secret_value: Option<String>,
     ) -> ClientResponse {
         let cred = CustomCredentialMetadata {
             id: format!("custom-{}", name.to_ascii_lowercase()),
@@ -1890,17 +1983,32 @@ impl TeammatedEngine {
         if let Err(e) = self.store.upsert_custom_credential(&cred) {
             return err_resp("storage", e);
         }
+        // Persist plaintext secret ONLY in the client-local `0600` vault file (NEVER SQLite/Mesh!).
+        {
+            let mut guard = self
+                .cred_proxy_state
+                .write()
+                .expect("cred proxy state lock");
+            if let Some(sec) = secret_value
+                && !sec.trim().is_empty()
+            {
+                guard.vault.set(&name, sec.trim());
+                let _ = guard.vault.save_file(&self.vault_path);
+            }
+            guard.metadata = self.store.list_custom_credentials().unwrap_or_default();
+        }
         let _ = self.store.append_local_causal_event(
             &self.node_id,
             "custom_credential",
             &cred.name,
             &serde_json::to_string(&cred).unwrap_or_default(),
         );
-        self.record_audit("client", "credential.upsert_custom", &cred.name, "Synced custom credential metadata (no plaintext stored on server)");
+        self.record_audit("client", "credential.upsert_custom", &cred.name, "Synced custom credential metadata (secret isolated to client 0600 vault)");
         self.emit_event("credential.updated", &cred.name, format!("Updated custom credential {}", cred.name), serde_json::json!({ "enabled": cred.enabled }));
-        let dynamic = self.store.list_dynamic_credentials().unwrap_or_default();
-        let custom = self.store.list_custom_credentials().unwrap_or_default();
-        ClientResponse::Credentials(CredentialCatalogView { dynamic, custom })
+        match self.credential_catalog_view() {
+            Ok(view) => ClientResponse::Credentials(view),
+            Err(e) => err_resp("storage", e),
+        }
     }
 
     fn handle_trigger_bot_now(&self, rule_id: String) -> ClientResponse {

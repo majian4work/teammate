@@ -192,6 +192,7 @@ pub struct TeammateApp {
     // Credentials -> Custom secret form state
     pub(crate) cred_name_input: Entity<InputState>,
     pub(crate) cred_domains_input: Entity<InputState>,
+    pub(crate) cred_secret_input: Entity<InputState>,
     pub(crate) cred_new_mode: ForwardingMode,
 
     // PRs -> Quick link form state
@@ -277,6 +278,11 @@ impl TeammateApp {
         let cred_domains_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Allowlist domains (comma-separated, e.g. huggingface.co)")
+        });
+        let cred_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Secret value (stored only in local 0600 vault)")
+                .masked(true)
         });
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
@@ -429,6 +435,7 @@ impl TeammateApp {
             alias_path_input,
             cred_name_input,
             cred_domains_input,
+            cred_secret_input,
             cred_new_mode: ForwardingMode::HttpProxyHeader,
             pr_repo_input,
             pr_number_input,
@@ -1024,9 +1031,15 @@ impl TeammateApp {
     ) {
         let name = self.cred_name_input.read(cx).value().trim().to_string();
         let domains_raw = self.cred_domains_input.read(cx).value().trim().to_string();
+        let secret_raw = self.cred_secret_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
         }
+        let secret_value = if secret_raw.is_empty() {
+            None
+        } else {
+            Some(secret_raw)
+        };
         let domains: Vec<String> = domains_raw
             .split(',')
             .map(|s| s.trim().to_string())
@@ -1043,6 +1056,7 @@ impl TeammateApp {
                     domains,
                     "Authorization".into(),
                     "Bearer ".into(),
+                    secret_value,
                 )
                 .await
         });
@@ -1051,8 +1065,10 @@ impl TeammateApp {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.cred_domains_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.cred_secret_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
             self.banner_message =
-                Some("Saved custom credential metadata (zero plaintext on server).".into());
+                Some("Saved custom credential (secret isolated to client 0600 vault).".into());
             self.refresh_sync();
         }
         cx.notify();
@@ -1555,6 +1571,8 @@ mod tests {
                     domain_allowlist: vec!["huggingface.co".into()],
                     ..Default::default()
                 }],
+                secret_stored_locally: vec!["HF_TOKEN".into()],
+                proxy_url: Some("http://127.0.0.1:45555".into()),
             }),
             bot_rules: Vec::new(),
             bot_runs: Vec::new(),

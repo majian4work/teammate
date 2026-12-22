@@ -34,7 +34,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     let client = TeammateClient::new(ClientOptions {
         ipc_endpoint: ipc,
-        data_dir: Some(data_dir),
+        data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
         auto_spawn: false,
         daemon_binary: None,
@@ -188,10 +188,67 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             vec!["huggingface.co".into()],
             "Authorization".into(),
             "Bearer ".into(),
+            Some("hf_e2e_top_secret_987654".into()),
         )
         .await
         .unwrap();
     assert_eq!(creds.custom.len(), 1);
+    assert!(creds.secret_stored_locally.contains(&"HF_TOKEN".to_string()));
+    assert!(
+        creds
+            .proxy_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("http://127.0.0.1:")
+    );
+    assert!(data_dir.join("secrets.vault.json").is_file());
+
+    // 5b. Live PTY terminal redaction & `TEAMMATE_CRED_PROXY_URL` injection!
+    let sess = client
+        .create_session(
+            "local".into(),
+            ws_root.to_string_lossy().to_string(),
+            Some(ws.name.clone()),
+            Some("Redaction Check".into()),
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    client
+        .write_terminal(
+            sess.id.clone(),
+            b"echo PROXY=$TEAMMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    let mut captured = String::new();
+    let mut offset = 0u64;
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let chunk = client.read_terminal(sess.id.clone(), offset).await.unwrap();
+        offset = chunk.next_offset;
+        captured.push_str(&String::from_utf8_lossy(&chunk.data));
+        if captured.contains("[REDACTED:HF_TOKEN]") && captured.contains("PROXY=http://127.0.0.1:") {
+            break;
+        }
+    }
+    assert!(
+        captured.contains("PROXY=http://127.0.0.1:"),
+        "expected TEAMMATE_CRED_PROXY_URL in session env, got: {captured}"
+    );
+    assert!(
+        captured.contains("[REDACTED:HF_TOKEN]"),
+        "expected live secret redaction in terminal stream, got: {captured}"
+    );
+    assert!(
+        !captured.contains("hf_e2e_top_secret_987654"),
+        "plaintext secret leaked to terminal stream: {captured}"
+    );
+    let _ = client.stop_session(sess.id).await;
 
     // 6. Link PR & Bots
     let pr = client

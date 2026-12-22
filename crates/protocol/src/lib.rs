@@ -206,6 +206,8 @@ pub enum ClientRequest {
         domain_allowlist: Vec<String>,
         header_name: String,
         header_prefix: String,
+        #[serde(default)]
+        secret_value: Option<String>,
     },
     DeleteCustomCredential {
         name: String,
@@ -279,6 +281,8 @@ pub struct DaemonStatus {
     pub sandbox_mode: bool,
     pub ipc_endpoint: String,
     pub mesh_listen_addr: Option<String>,
+    #[serde(default)]
+    pub cred_proxy_url: Option<String>,
     pub online_servers: usize,
     pub total_servers: usize,
     pub active_sessions: usize,
@@ -334,6 +338,10 @@ pub struct TerminalChunk {
 pub struct CredentialCatalogView {
     pub dynamic: Vec<DynamicCredentialState>,
     pub custom: Vec<CustomCredentialMetadata>,
+    #[serde(default)]
+    pub secret_stored_locally: Vec<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

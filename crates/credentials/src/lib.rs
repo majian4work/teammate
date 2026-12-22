@@ -6,12 +6,18 @@
 //!    Full Add/Edit/Delete on trusted clients, with domain-allowlist header injection & live redaction.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, RwLock};
 use teammate_domain::{
     ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
+    ForwardingMode,
 };
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
@@ -100,6 +106,69 @@ impl LocalSecretVault {
         self.secrets.get(name).map(String::as_str)
     }
 
+    pub fn has_secret(&self, name: &str) -> bool {
+        self.secrets
+            .get(name)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Build memory-only process environment variables for enabled credentials explicitly
+    /// configured with `ForwardingMode::EphemeralEnvMemory` (never written to disk).
+    pub fn ephemeral_env_vars(
+        &self,
+        metas: &[CustomCredentialMetadata],
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for meta in metas {
+            if meta.enabled
+                && meta.mode == ForwardingMode::EphemeralEnvMemory
+                && let Some(val) = self.secrets.get(&meta.name)
+            {
+                out.insert(meta.name.clone(), val.clone());
+            }
+        }
+        out
+    }
+
+    /// Resolve all HTTP proxy headers applicable to `target_host` (domain-allowlisted & enabled).
+    pub fn resolve_all_proxy_headers(
+        &self,
+        metas: &[CustomCredentialMetadata],
+        target_host: &str,
+    ) -> Vec<(String, String, String)> {
+        let mut injected = Vec::new();
+        for meta in metas {
+            if !meta.enabled || meta.mode != ForwardingMode::HttpProxyHeader {
+                continue;
+            }
+            if domain_matches_allowlist(target_host, &meta.domain_allowlist)
+                && let Some(secret) = self.secrets.get(&meta.name)
+            {
+                injected.push((
+                    meta.name.clone(),
+                    meta.header_name.clone(),
+                    format!("{}{}", meta.header_prefix, secret),
+                ));
+            }
+        }
+        injected
+    }
+
+    /// Scrub any known secret values from raw UTF-8/terminal byte streams before returning to clients.
+    pub fn redact_bytes(&self, raw: &[u8]) -> Vec<u8> {
+        if self.secrets.is_empty() || raw.is_empty() {
+            return raw.to_vec();
+        }
+        let lossy = String::from_utf8_lossy(raw);
+        let scrubbed = self.redact_text(&lossy);
+        if scrubbed == lossy {
+            raw.to_vec()
+        } else {
+            scrubbed.into_bytes()
+        }
+    }
+
     /// Resolve an HTTP header injection ONLY when the target host matches the credential's
     /// explicit domain allowlist (zero plaintext ever written to remote server disk).
     pub fn resolve_proxy_header(
@@ -176,10 +245,252 @@ pub fn domain_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
     })
 }
 
+// ============================================================================
+// Live Loopback HTTP Credential Forwarding Proxy (Zero-Plaintext on Remote Disk)
+// ============================================================================
+
+/// Shared runtime state backing the loopback `CredentialForwardingProxy`.
+#[derive(Debug, Default)]
+pub struct CredentialProxyStore {
+    pub vault: LocalSecretVault,
+    pub metadata: Vec<CustomCredentialMetadata>,
+}
+
+/// Localhost-only HTTP forwarding proxy injected into agent sessions via `TEAMMATE_CRED_PROXY_URL`.
+///
+/// Agents send requests either as:
+/// - Standard HTTP proxy requests (`GET http://host/path HTTP/1.1`), OR
+/// - Gateway requests with an explicit `X-Teammate-Target: https://api.example.com/v1/...` header.
+///
+/// The proxy checks every enabled `HttpProxyHeader` credential's `domain_allowlist`; only matching
+/// target domains receive the configured header (`Authorization: Bearer <secret>`), so plaintext
+/// tokens never touch remote disks or untrusted domains.
+pub struct CredentialForwardingProxy {
+    pub addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl CredentialForwardingProxy {
+    pub async fn start(
+        state: Arc<RwLock<CredentialProxyStore>>,
+    ) -> Result<Self, CredentialError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        let st = Arc::clone(&state);
+                        let client = http.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_proxy_connection(stream, st, client).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self { addr, shutdown_tx })
+    }
+
+    pub fn proxy_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+async fn handle_proxy_connection(
+    mut stream: TcpStream,
+    state: Arc<RwLock<CredentialProxyStore>>,
+    http: reqwest::Client,
+) -> std::io::Result<()> {
+    // Read HTTP request headers + optional Content-Length body (capped at 4 MiB).
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            write_simple_http_error(&mut stream, 431, "Headers Too Large").await?;
+            return Ok(());
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return Ok(());
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method_str), Some(raw_target)) = (
+        parts.next().map(str::to_string),
+        parts.next().map(str::to_string),
+    ) else {
+        write_simple_http_error(&mut stream, 400, "Bad Request").await?;
+        return Ok(());
+    };
+
+    let mut req_headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: usize = 0;
+    let mut explicit_target: Option<String> = None;
+    let mut host_header: Option<String> = None;
+
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            let key_lc = key.to_ascii_lowercase();
+            if key_lc == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0).min(4 * 1024 * 1024);
+            } else if key_lc == "x-teammate-target" {
+                explicit_target = Some(val);
+                continue;
+            } else if key_lc == "host" {
+                host_header = Some(val.clone());
+            } else if key_lc == "proxy-connection" || key_lc == "connection" {
+                continue;
+            }
+            req_headers.push((key, val));
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[body_start..(body_start + content_length).min(buf.len())].to_vec();
+
+    // Resolve final target URL.
+    let target_url = if let Some(t) = explicit_target {
+        t
+    } else if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+        raw_target.to_string()
+    } else if let Some(h) = host_header.as_deref() {
+        format!("http://{h}{raw_target}")
+    } else {
+        write_simple_http_error(&mut stream, 400, "Missing target URL or X-Teammate-Target")
+            .await?;
+        return Ok(());
+    };
+
+    let Ok(parsed_url) = reqwest::Url::parse(&target_url) else {
+        write_simple_http_error(&mut stream, 400, "Invalid target URL").await?;
+        return Ok(());
+    };
+    let Some(target_host) = parsed_url.host_str() else {
+        write_simple_http_error(&mut stream, 400, "Target URL has no host").await?;
+        return Ok(());
+    };
+    let Ok(method) = reqwest::Method::from_bytes(method_str.as_bytes()) else {
+        write_simple_http_error(&mut stream, 405, "Unsupported Method").await?;
+        return Ok(());
+    };
+
+    // Resolve allowlisted credential headers strictly in memory.
+    let injected = {
+        let guard = state.read().expect("credential proxy state poisoned");
+        guard
+            .vault
+            .resolve_all_proxy_headers(&guard.metadata, target_host)
+    };
+
+    let mut out_req = http.request(method, parsed_url.clone());
+    for (k, v) in req_headers {
+        if !k.eq_ignore_ascii_case("host") {
+            out_req = out_req.header(&k, &v);
+        }
+    }
+    for (_cred_name, header_name, header_val) in injected {
+        out_req = out_req.header(&header_name, &header_val);
+    }
+    if !body.is_empty() {
+        out_req = out_req.body(body);
+    }
+
+    let resp = match out_req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            write_simple_http_error(&mut stream, 502, &format!("Upstream error: {e}")).await?;
+            return Ok(());
+        }
+    };
+
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp.bytes().await.unwrap_or_default();
+
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    for (k, v) in resp_headers.iter() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            head.push_str(&format!("{name}: {val}\r\n"));
+        }
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        resp_body.len()
+    ));
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&resp_body).await?;
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn write_simple_http_error(
+    stream: &mut TcpStream,
+    code: u16,
+    msg: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {code} {msg}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+        msg.len()
+    );
+    stream.write_all(resp.as_bytes()).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teammate_domain::ForwardingMode;
 
     #[test]
     fn proxy_header_enforces_domain_allowlist_and_redacts_output() {
@@ -212,5 +523,89 @@ mod tests {
 
         let scrubbed = vault.redact_text("Exported hf_super_secret_token_999 in stdout");
         assert_eq!(scrubbed, "Exported [REDACTED:HF_TOKEN] in stdout");
+    }
+
+    #[tokio::test]
+    async fn live_http_proxy_injects_header_only_for_allowlisted_domains() {
+        // Mock upstream server that echoes back whether Authorization header was present.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = upstream.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("NO_AUTH")
+                    .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    auth_line.len(),
+                    auth_line
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut store = CredentialProxyStore::default();
+        store.vault.set("HF_TOKEN", "hf_live_proxy_secret_12345");
+        store.metadata.push(CustomCredentialMetadata {
+            id: "c1".into(),
+            name: "HF_TOKEN".into(),
+            enabled: true,
+            mode: ForwardingMode::HttpProxyHeader,
+            domain_allowlist: vec!["127.0.0.1".into()],
+            header_name: "Authorization".into(),
+            header_prefix: "Bearer ".into(),
+            ..Default::default()
+        });
+        let shared = Arc::new(RwLock::new(store));
+        let proxy = CredentialForwardingProxy::start(Arc::clone(&shared))
+            .await
+            .unwrap();
+
+        // 1. Request targeting allowlisted host `127.0.0.1` -> proxy injects Authorization header!
+        let http = reqwest::Client::new();
+        let ok_body = http
+            .get(format!("{}/v1/models", proxy.proxy_url()))
+            .header(
+                "X-Teammate-Target",
+                format!("http://{upstream_addr}/v1/models"),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            ok_body.contains("Bearer hf_live_proxy_secret_12345"),
+            "expected injected header, got: {ok_body}"
+        );
+
+        // 2. Now change allowlist to `huggingface.co` only -> `127.0.0.1` MUST NOT receive secret!
+        {
+            let mut guard = shared.write().unwrap();
+            guard.metadata[0].domain_allowlist = vec!["huggingface.co".into()];
+        }
+        let blocked_body = http
+            .get(format!("{}/v1/models", proxy.proxy_url()))
+            .header(
+                "X-Teammate-Target",
+                format!("http://{upstream_addr}/v1/models"),
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(blocked_body, "NO_AUTH");
+
+        proxy.shutdown();
+        upstream_task.await.unwrap();
     }
 }

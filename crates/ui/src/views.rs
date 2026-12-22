@@ -1744,7 +1744,11 @@ impl TeammateApp {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::CustomCredentialsNote)),
+                        .child(format!(
+                            "{} · Loopback HTTP Proxy: {}",
+                            t(loc, TextKey::CustomCredentialsNote),
+                            catalog.proxy_url.as_deref().unwrap_or("disabled")
+                        )),
                 )
                 .child(
                     h_flex()
@@ -1757,6 +1761,7 @@ impl TeammateApp {
                         .rounded(cx.theme().radius)
                         .child(div().w_32().child(Input::new(&self.cred_name_input).xsmall()))
                         .child(div().flex_1().child(Input::new(&self.cred_domains_input).xsmall()))
+                        .child(div().w_48().child(Input::new(&self.cred_secret_input).xsmall()))
                         .child(
                             Button::new("cred-mode-toggle")
                                 .ghost()
@@ -1791,6 +1796,7 @@ impl TeammateApp {
 
             for (idx, custom) in catalog.custom.iter().enumerate() {
                 let cname = custom.name.clone();
+                let has_local_secret = catalog.secret_stored_locally.contains(&custom.name);
                 col = col.child(
                     h_flex()
                         .p_3()
@@ -1802,7 +1808,15 @@ impl TeammateApp {
                         .child(
                             v_flex()
                                 .gap_0p5()
-                                .child(div().text_sm().font_semibold().child(custom.name.clone()))
+                                .child(div().text_sm().font_semibold().child(format!(
+                                    "{}  [{}]",
+                                    custom.name,
+                                    if has_local_secret {
+                                        "Secret in local 0600 vault"
+                                    } else {
+                                        "Metadata only"
+                                    }
+                                )))
                                 .child(
                                     div()
                                         .text_xs()

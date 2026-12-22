@@ -564,6 +564,7 @@ impl TeammateClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_custom_credential(
         &self,
         name: String,
@@ -572,6 +573,7 @@ impl TeammateClient {
         domain_allowlist: Vec<String>,
         header_name: String,
         header_prefix: String,
+        secret_value: Option<String>,
     ) -> Result<CredentialCatalogView, ClientError> {
         self.ensure_connected().await?;
         match self
@@ -582,6 +584,7 @@ impl TeammateClient {
                 domain_allowlist,
                 header_name,
                 header_prefix,
+                secret_value,
             })
             .await?
         {

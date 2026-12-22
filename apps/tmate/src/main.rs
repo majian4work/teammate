@@ -318,7 +318,7 @@ enum CredCmd {
         #[arg(long, value_parser = ["confirm", "session"])]
         policy: Option<String>,
     },
-    /// Create or update a Custom forwarded credential's metadata.
+    /// Create or update a Custom forwarded credential's metadata (and optionally store its secret in the client-local 0600 vault).
     Set {
         name: String,
         #[arg(long = "domain")]
@@ -327,6 +327,12 @@ enum CredCmd {
         enabled: bool,
         #[arg(long, default_value_t = false)]
         ephemeral_env: bool,
+        /// Optional plaintext secret stored strictly in local 0600 vault (never replicated over Mesh).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Read the secret from a local environment variable name instead of passing it on the CLI.
+        #[arg(long)]
+        secret_env: Option<String>,
     },
     /// Delete a Custom forwarded credential.
     Rm { name: String },
@@ -757,12 +763,19 @@ async fn main() -> anyhow::Result<()> {
                 domains,
                 enabled,
                 ephemeral_env,
+                secret,
+                secret_env,
             } => {
                 let mode = if ephemeral_env {
                     ForwardingMode::EphemeralEnvMemory
                 } else {
                     ForwardingMode::HttpProxyHeader
                 };
+                let resolved_secret = secret.or_else(|| {
+                    secret_env
+                        .as_deref()
+                        .and_then(|var| std::env::var(var).ok())
+                });
                 let catalog = client
                     .upsert_custom_credential(
                         name,
@@ -771,6 +784,7 @@ async fn main() -> anyhow::Result<()> {
                         domains,
                         "Authorization".to_string(),
                         "Bearer ".to_string(),
+                        resolved_secret,
                     )
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
