@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux-headless:
+    name: Linux Headless Server & CLI (No GUI Headers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy headless crates
+        run: cargo clippy --workspace --exclude teammate-ui --exclude teammate-desktop --all-targets -- -D warnings
+      - name: Test headless crates & E2E Mesh workflows
+        run: cargo test --workspace --exclude teammate-ui --exclude teammate-desktop
+      - name: Build server & CLI binaries
+        run: cargo build -p teammated -p teammate-runner -p teammate-supervisor -p tmate
+
+  linux-full:
+    name: Linux Full Workspace (incl. GPUI Desktop)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI Linux system headers (zero WebView/WebKitGTK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig-dev libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
+            libzstd-dev libvulkan1 libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy entire workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test entire workspace
+        run: cargo test --workspace
+      - name: Build all binaries
+        run: cargo build --workspace --bins
+      - name: Verify zero Electron / Chromium / WebView dynamic dependencies
+        run: |
+          if ldd target/debug/teammate-desktop | grep -iE 'webkit|chromium|electron|cef'; then
+            echo "ERROR: unexpected WebView/Chromium dependency detected!"
+            exit 1
+          fi
+
+  windows-full:
+    name: Windows MSVC Full Workspace (incl. Native Desktop)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy entire workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test entire workspace
+        run: cargo test --workspace
+      - name: Build all binaries
+        run: cargo build --workspace --bins
