@@ -28,12 +28,12 @@ use std::time::Duration;
 use teammate_client::TeammateClient;
 use teammate_domain::{
     ApprovalItem, BotRule, BotRun, BotTrigger, ConfirmationPolicy, DynamicCredentialKind,
-    ForwardingMode, PathAlias, PrRecord, RuntimeKind, ServerRecord, ServerStatus, SessionRecord,
-    WorkspaceRecord, new_id,
+    ForwardingMode, MemoryEntry, MemoryKind, PathAlias, PrRecord, RuntimeKind, ServerRecord,
+    ServerStatus, SessionRecord, WorkspaceRecord, new_id,
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport, MemoryConfigView,
     RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView,
     WorkspaceFileEntry,
 };
@@ -125,6 +125,8 @@ pub struct WorkbenchSnapshot {
     pub bot_rules: Vec<BotRule>,
     pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
+    pub memory_config: Option<MemoryConfigView>,
+    pub recent_memories: Vec<MemoryEntry>,
     pub last_error: Option<String>,
 }
 
@@ -199,6 +201,11 @@ pub struct TeammateApp {
 
     // Bots -> Quick add rule form state
     pub(crate) bot_name_input: Entity<InputState>,
+    // Agent Memory & Hindsight inputs
+    pub(crate) memory_note_input: Entity<InputState>,
+    pub(crate) hindsight_url_input: Entity<InputState>,
+    pub(crate) hindsight_prefix_input: Entity<InputState>,
+
     pub(crate) bot_precheck_input: Entity<InputState>,
 
     _subscriptions: Vec<Subscription>,
@@ -279,6 +286,21 @@ impl TeammateApp {
         let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot rule name"));
         let bot_precheck_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional Precheck command (exit 0 to run)")
+        });
+
+        let memory_note_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Save workspace decision/fact (secrets auto-redacted)…")
+        });
+        let hindsight_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://localhost:8888")
+                .default_value("http://localhost:8888")
+        });
+        let hindsight_prefix_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("tm-ws-")
+                .default_value("tm-ws-")
         });
 
         // Subscribe to Enter key inside primary composer & bottom terminal drawer.
@@ -396,6 +418,9 @@ impl TeammateApp {
             bootstrap_outcome: None,
             switch_target_server: "local".to_string(),
             verify_cmd_input,
+            memory_note_input,
+            hindsight_url_input,
+            hindsight_prefix_input,
             last_handoff_report: None,
             evolve_idea_input,
             last_evolve_plan: None,
@@ -444,6 +469,11 @@ impl TeammateApp {
             let credentials = client.list_credentials().await.ok();
             let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
             let approvals = client.list_approvals().await.unwrap_or_default();
+            let memory_config = client.get_memory_config().await.ok();
+            let recent_memories = client
+                .recall_memory(None, String::new(), Some(12))
+                .await
+                .unwrap_or_default();
             Ok::<WorkbenchSnapshot, teammate_client::ClientError>(WorkbenchSnapshot {
                 status: Some(status),
                 servers,
@@ -454,6 +484,8 @@ impl TeammateApp {
                 bot_rules,
                 bot_runs,
                 approvals,
+                memory_config,
+                recent_memories,
                 last_error: None,
             })
         });
@@ -1137,6 +1169,92 @@ impl TeammateApp {
         cx.notify();
     }
 
+    pub(crate) fn active_workspace_name(&self) -> String {
+        if let Some(sess) = self.active_session()
+            && let Some(wid) = sess.workspace_id.as_deref()
+            && let Some(ws) = self.snapshot.workspaces.iter().find(|w| w.id == wid)
+        {
+            return ws.name.clone();
+        }
+        std::path::Path::new(&self.active_working_dir())
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    pub(crate) fn submit_remember_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = self.memory_note_input.read(cx).value().trim().to_string();
+        if note.is_empty() {
+            return;
+        }
+        let ws_name = self.active_workspace_name();
+        let client = Arc::clone(&self.client);
+        let res = self.runtime.block_on(async move {
+            client
+                .remember_note(ws_name, MemoryKind::Decision, note, vec!["ui".to_string()])
+                .await
+        });
+        match res {
+            Ok(_) => {
+                self.memory_note_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.banner_message =
+                    Some("Saved scrubbed memory note (Layer 1 SQLite FTS5)".to_string());
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Memory save failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_hindsight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut cfg = self
+            .snapshot
+            .memory_config
+            .as_ref()
+            .map(|v| v.hindsight.clone())
+            .unwrap_or_default();
+        cfg.enabled = enabled;
+        let url = self.hindsight_url_input.read(cx).value().trim().to_string();
+        if !url.is_empty() {
+            cfg.base_url = url;
+        }
+        let prefix = self
+            .hindsight_prefix_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !prefix.is_empty() {
+            cfg.bank_prefix = prefix;
+        }
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.set_memory_config(cfg).await });
+        match res {
+            Ok(_) => {
+                self.banner_message = Some(format!(
+                    "Hindsight MCP integration {}",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Hindsight config failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_hindsight_settings(&mut self, cx: &mut Context<Self>) {
+        let enabled = self
+            .snapshot
+            .memory_config
+            .as_ref()
+            .map(|v| v.hindsight.enabled)
+            .unwrap_or(false);
+        self.toggle_hindsight_enabled(enabled, cx);
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let mesh_label = self
@@ -1441,6 +1559,8 @@ mod tests {
             bot_rules: Vec::new(),
             bot_runs: Vec::new(),
             approvals: Vec::new(),
+            memory_config: None,
+            recent_memories: Vec::new(),
             last_error: None,
         };
 

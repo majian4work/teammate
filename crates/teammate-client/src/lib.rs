@@ -9,14 +9,15 @@ use std::process::Stdio;
 use std::time::Duration;
 use teammate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, ConfirmationPolicy,
-    DynamicCredentialKind, ForwardingMode, LocalVenv, PathAlias, PrRecord, RuntimeKind, ServerId,
-    ServerRecord, SessionId, SessionRecord, WorkspaceId, WorkspaceRecord,
+    DynamicCredentialKind, ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind,
+    PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, SessionId, SessionRecord,
+    WorkspaceId, WorkspaceRecord,
 };
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, PROTOCOL_VERSION, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
-    WorkspaceFileEntry, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, PROTOCOL_VERSION,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, TerminalChunk,
+    WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -708,6 +709,70 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::SelfEvolvePlan(p) => Ok(p),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn remember_note(
+        &self,
+        workspace_name: String,
+        kind: MemoryKind,
+        content: String,
+        tags: Vec<String>,
+    ) -> Result<MemoryEntry, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RememberNote {
+                workspace_name,
+                kind,
+                content,
+                tags,
+            })
+            .await?
+        {
+            ClientResponse::MemoryEntry(entry) => Ok(entry),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn recall_memory(
+        &self,
+        workspace_name: Option<String>,
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<Vec<MemoryEntry>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RecallMemory {
+                workspace_name,
+                query,
+                limit,
+            })
+            .await?
+        {
+            ClientResponse::MemoryEntries(entries) => Ok(entries),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn get_memory_config(&self) -> Result<MemoryConfigView, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::GetMemoryConfig).await? {
+            ClientResponse::MemoryConfig(cfg) => Ok(cfg),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn set_memory_config(
+        &self,
+        config: HindsightConfig,
+    ) -> Result<MemoryConfigView, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SetMemoryConfig { config })
+            .await?
+        {
+            ClientResponse::MemoryConfig(cfg) => Ok(cfg),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

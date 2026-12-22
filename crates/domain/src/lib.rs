@@ -665,6 +665,72 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
+/// Classification of a workspace-scoped agent memory item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    #[default]
+    Fact,
+    Experience,
+    Decision,
+    Handoff,
+}
+
+/// Scrubbed Layer 1 / Layer 2 agent memory record (secrets strictly stripped before storage).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub workspace_name: String,
+    pub kind: MemoryKind,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source_server_id: ServerId,
+    pub provider: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Default for MemoryEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            workspace_name: String::new(),
+            kind: MemoryKind::Fact,
+            content: String::new(),
+            tags: Vec::new(),
+            source_server_id: "local".to_string(),
+            provider: "local-sqlite-fts5".to_string(),
+            created_at: Utc::now(),
+        }
+    }
+}
+
+/// Optional Layer 2 external Hindsight integration config (OFF by default; never embeds Python/Postgres).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HindsightConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub bank_prefix: String,
+    /// Optional Custom Credential name (e.g. `HINDSIGHT_API_TOKEN`) for Hindsight Cloud auth.
+    pub api_key_credential_name: Option<String>,
+    pub auto_retain_on_handoff: bool,
+    pub memory_defense_enabled: bool,
+}
+
+impl Default for HindsightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://localhost:8888".to_string(),
+            bank_prefix: "tm-ws-".to_string(),
+            api_key_credential_name: None,
+            auto_retain_on_handoff: true,
+            memory_defense_enabled: true,
+        }
+    }
+}
+
 /// Version vector mapping each origin `NodeId` to the highest `origin_seq` applied locally.
 pub type VersionVector = BTreeMap<NodeId, u64>;
 

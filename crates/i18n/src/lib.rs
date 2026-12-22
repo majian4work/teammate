@@ -62,6 +62,11 @@ pub enum TextKey {
     CustomCredentialsNote,
     AutoCheckpointSetting,
     AutoCheckpointOffNote,
+    MemorySettingTitle,
+    MemorySettingNote,
+    HindsightSettingTitle,
+    ActionRemember,
+    ActionSave,
     LanguageSetting,
     ManualFallbackTitle,
     StatusOnline,
@@ -187,6 +192,25 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::AutoCheckpointOffNote) => {
             "默认关闭。点击「切换服务器」或「远程验证」时按需打包并同步进行中的补丁。"
         }
+
+        (Locale::En, TextKey::MemorySettingTitle) => "Agent Memory & Hindsight (Optional)",
+        (Locale::ZhCn, TextKey::MemorySettingTitle) => "Agent 记忆与 Hindsight（可选）",
+
+        (Locale::En, TextKey::MemorySettingNote) => {
+            "Layer 1 built-in SQLite FTS5 + HANDOFF.md works offline with zero dependencies. Enable Layer 2 Hindsight MCP only if you run a Hindsight server."
+        }
+        (Locale::ZhCn, TextKey::MemorySettingNote) => {
+            "第一层内置 SQLite FTS5 与 HANDOFF.md 零依赖离线可用。仅在你自建或使用 Hindsight 服务时再启用第二层 Hindsight MCP。"
+        }
+
+        (Locale::En, TextKey::HindsightSettingTitle) => "Enable Hindsight MCP Server Integration",
+        (Locale::ZhCn, TextKey::HindsightSettingTitle) => "启用 Hindsight MCP 长期记忆集成",
+
+        (Locale::En, TextKey::ActionRemember) => "Remember",
+        (Locale::ZhCn, TextKey::ActionRemember) => "记录",
+
+        (Locale::En, TextKey::ActionSave) => "Save",
+        (Locale::ZhCn, TextKey::ActionSave) => "保存",
 
         (Locale::En, TextKey::LanguageSetting) => "Interface Language",
         (Locale::ZhCn, TextKey::LanguageSetting) => "界面语言",

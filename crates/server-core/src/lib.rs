@@ -16,19 +16,20 @@ use teammate_agent_adapters::resolve_launch_command;
 use teammate_automation::evaluate_bot_rule;
 use teammate_credentials::detect_default_dynamic_credentials;
 use teammate_domain::{
-    ApprovalStatus, AuditEntry, CustomCredentialMetadata, LocalVenv, PathAlias, ServerRecord,
-    ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint, WorkspaceOwnership,
-    new_id,
+    ApprovalStatus, AuditEntry, CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind,
+    PathAlias, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint,
+    WorkspaceOwnership, new_id,
 };
 use teammate_forge::make_linked_pr;
+use teammate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider};
 use teammate_mesh_sync::MeshSyncEngine;
 use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MeshFrame, PROTOCOL_VERSION, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolvePlanView,
-    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
-    write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, MeshFrame, PROTOCOL_VERSION,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse,
+    SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry,
+    is_compatible_version, read_frame, write_frame,
 };
 use teammate_runner_core::{
     PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
@@ -41,7 +42,7 @@ use teammate_ssh_bootstrap::{
 };
 use teammate_storage::Store;
 use teammate_workspace_sync::{
-    WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
+    InlineFile, WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
     list_workspace_files, package_workspace_delta, project_server_local_environment,
     read_workspace_file_safe, scan_workspace,
 };
@@ -57,6 +58,8 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("storage error: {0}")]
     Storage(#[from] teammate_storage::StorageError),
+    #[error("memory store error: {0}")]
+    Memory(#[from] teammate_memory::MemoryError),
     #[error("mesh transport error: {0}")]
     MeshTransport(#[from] teammate_mesh_transport::MeshTransportError),
     #[error("protocol error: {0}")]
@@ -149,6 +152,7 @@ pub struct TeammatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
     pub store: Store,
+    pub memory: LocalMemoryStore,
     pub mesh: MeshSyncEngine,
     pub started_at: DateTime<Utc>,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -167,6 +171,7 @@ impl TeammatedEngine {
 
         let identity = NodeIdentity::load_or_generate(&config.data_dir.join("identity"))?;
         let store = Store::open(config.data_dir.join("teammated.db"))?;
+        let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
 
         let caps = probe_local_capabilities();
@@ -189,6 +194,7 @@ impl TeammatedEngine {
             config,
             node_id: identity.node_id.clone(),
             store,
+            memory,
             mesh,
             started_at: Utc::now(),
             events_tx,
@@ -900,6 +906,25 @@ impl TeammatedEngine {
                 agent: _,
                 target_server_id: _,
             } => self.handle_plan_self_evolve(idea),
+            ClientRequest::RememberNote {
+                workspace_name,
+                kind,
+                content,
+                tags,
+            } => {
+                self.handle_remember_note(workspace_name, kind, content, tags)
+                    .await
+            }
+            ClientRequest::RecallMemory {
+                workspace_name,
+                query,
+                limit,
+            } => {
+                self.handle_recall_memory(workspace_name, query, limit.unwrap_or(10))
+                    .await
+            }
+            ClientRequest::GetMemoryConfig => self.handle_get_memory_config(),
+            ClientRequest::SetMemoryConfig { config } => self.handle_set_memory_config(config),
             ClientRequest::ListAuditLog { limit } => match self.store.list_audit(limit) {
                 Ok(entries) => ClientResponse::AuditLog(entries),
                 Err(e) => err_resp("storage", e),
@@ -1414,6 +1439,19 @@ impl TeammatedEngine {
 
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
+        let hs_cfg = self.load_hindsight_config();
+        if hs_cfg.enabled {
+            let ws_key = workspace_name
+                .clone()
+                .or_else(|| {
+                    work_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let provider = HindsightProvider::new(hs_cfg, None);
+            env_vars.extend(provider.build_agent_env_vars(&ws_key));
+        }
 
         let runner_endpoint = runner_ipc_endpoint(&self.config.data_dir, &runner_id);
         let descriptor_path = self
@@ -1907,10 +1945,86 @@ impl TeammatedEngine {
                 message: format!("workspace {workspace_id} not found"),
             };
         };
-        let delta = match package_workspace_delta(&ws) {
+        let mut delta = match package_workspace_delta(&ws) {
             Ok(d) => d,
             Err(e) => return err_resp("delta_package", e),
         };
+
+        // Layer 1 Agent Memory: bundle a deterministic, secret-scrubbed `HANDOFF.md` inside
+        // every Workspace Delta so the agent on the destination server resumes seamlessly even
+        // offline without external memory services.
+        let hs_cfg = self.load_hindsight_config();
+        let hs_mcp_url = if hs_cfg.enabled {
+            Some(HindsightProvider::new(hs_cfg.clone(), None).mcp_endpoint(&ws.name))
+        } else {
+            None
+        };
+        let recent_notes: Vec<String> = self
+            .memory
+            .recall(Some(&ws.name), "", 8)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| format!("[{:?}] {}", e.kind, e.content))
+            .collect();
+        let touched_repos: Vec<String> = delta
+            .repos
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    r.relative_path,
+                    r.branch.as_deref().unwrap_or("HEAD")
+                )
+            })
+            .collect();
+        let dossier = HandoffDossier {
+            workspace_name: ws.name.clone(),
+            from_server_id: ws.primary_server_id.clone(),
+            to_server_id: target_server_id.clone(),
+            goal: format!(
+                "Continue workspace '{}' on '{}' with {} packaged repositories.",
+                ws.name,
+                target_server_id,
+                delta.repos.len()
+            ),
+            touched_repos,
+            recent_notes,
+            next_steps: vec![],
+            hindsight_mcp_url: hs_mcp_url,
+            generated_at: Utc::now(),
+        };
+        let handoff_md = dossier.render_markdown();
+        delta.root_files.retain(|f| f.relative_path != "HANDOFF.md");
+        delta.root_files.push(InlineFile {
+            relative_path: "HANDOFF.md".to_string(),
+            content: handoff_md.as_bytes().to_vec(),
+        });
+
+        let _ = self.memory.remember(
+            &ws.name,
+            MemoryKind::Handoff,
+            &format!(
+                "Handed off '{}' from {} to {} ({} repos)",
+                ws.name,
+                ws.primary_server_id,
+                target_server_id,
+                delta.repos.len()
+            ),
+            vec!["handoff".to_string(), target_server_id.clone()],
+            &ws.primary_server_id,
+        );
+        if hs_cfg.enabled && hs_cfg.auto_retain_on_handoff {
+            let provider = HindsightProvider::new(hs_cfg, None);
+            let bank = provider.workspace_bank_id(&ws.name);
+            let tags = vec!["handoff".to_string(), target_server_id.clone()];
+            if let Err(e) = provider
+                .retain(&bank, &handoff_md, "workspace-handoff", &tags, true)
+                .await
+            {
+                tracing::warn!("Hindsight retain on handoff failed (non-fatal): {e}");
+            }
+        }
+
         let delta_json = match serde_json::to_string(&delta) {
             Ok(j) => j,
             Err(e) => return err_resp("delta_serialize", e),
@@ -2107,6 +2221,107 @@ impl TeammatedEngine {
             trial_mode: plan.trial_mode.as_label().to_string(),
             bootstrap_prompt: plan.bootstrap_prompt,
         })
+    }
+
+    fn load_hindsight_config(&self) -> HindsightConfig {
+        self.store
+            .get_meta("hindsight_config")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<HindsightConfig>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn handle_get_memory_config(&self) -> ClientResponse {
+        let hindsight = self.load_hindsight_config();
+        let local_entries_count = self.memory.count().unwrap_or(0);
+        ClientResponse::MemoryConfig(MemoryConfigView {
+            hindsight,
+            local_entries_count,
+        })
+    }
+
+    fn handle_set_memory_config(&self, config: HindsightConfig) -> ClientResponse {
+        let json = match serde_json::to_string(&config) {
+            Ok(j) => j,
+            Err(e) => return err_resp("serialize", e),
+        };
+        if let Err(e) = self.store.set_meta("hindsight_config", &json) {
+            return err_resp("storage", e);
+        }
+        self.emit_event(
+            "memory.config_updated",
+            "hindsight",
+            format!(
+                "Hindsight integration {}",
+                if config.enabled { "enabled" } else { "disabled" }
+            ),
+            serde_json::json!({ "enabled": config.enabled, "base_url": config.base_url }),
+        );
+        self.handle_get_memory_config()
+    }
+
+    async fn handle_remember_note(
+        &self,
+        workspace_name: String,
+        kind: MemoryKind,
+        content: String,
+        tags: Vec<String>,
+    ) -> ClientResponse {
+        let entry = match self
+            .memory
+            .remember(&workspace_name, kind, &content, tags.clone(), "local")
+        {
+            Ok(e) => e,
+            Err(e) => return err_resp("memory_store", e),
+        };
+        let hs_cfg = self.load_hindsight_config();
+        if hs_cfg.enabled {
+            let provider = HindsightProvider::new(hs_cfg, None);
+            let bank = provider.workspace_bank_id(&workspace_name);
+            if let Err(e) = provider
+                .retain(&bank, &entry.content, "remember-note", &tags, false)
+                .await
+            {
+                tracing::warn!("Hindsight retain failed (non-fatal): {e}");
+            }
+        }
+        self.emit_event(
+            "memory.remembered",
+            &entry.id,
+            format!("Saved memory note for workspace '{workspace_name}'"),
+            serde_json::json!({ "workspace": workspace_name }),
+        );
+        ClientResponse::MemoryEntry(entry)
+    }
+
+    async fn handle_recall_memory(
+        &self,
+        workspace_name: Option<String>,
+        query: String,
+        limit: usize,
+    ) -> ClientResponse {
+        let mut results = match self
+            .memory
+            .recall(workspace_name.as_deref(), &query, limit)
+        {
+            Ok(entries) => entries,
+            Err(e) => return err_resp("memory_recall", e),
+        };
+
+        let hs_cfg = self.load_hindsight_config();
+        if hs_cfg.enabled
+            && !query.trim().is_empty()
+            && let Some(ws) = workspace_name.as_deref().filter(|w| !w.is_empty())
+        {
+            let provider = HindsightProvider::new(hs_cfg, None);
+            let bank = provider.workspace_bank_id(ws);
+            match provider.recall(&bank, ws, &query, limit).await {
+                Ok(mut remote) => results.append(&mut remote),
+                Err(e) => tracing::warn!("Hindsight recall failed (using local FTS5 only): {e}"),
+            }
+        }
+        ClientResponse::MemoryEntries(results)
     }
 }
 

@@ -966,6 +966,81 @@ impl TeammateApp {
                         }
                     }
                 }
+
+                let ws_name = self.active_workspace_name();
+                let hs_enabled = self
+                    .snapshot
+                    .memory_config
+                    .as_ref()
+                    .map(|c| c.hindsight.enabled)
+                    .unwrap_or(false);
+                col = col
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .font_semibold()
+                            .child(format!(
+                                "Workspace Memory ({}) · {}",
+                                ws_name,
+                                if hs_enabled {
+                                    "FTS5 + Hindsight"
+                                } else {
+                                    "Local FTS5"
+                                }
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.memory_note_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("env-remember-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionRemember))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_remember_note(window, cx);
+                                    })),
+                            ),
+                    );
+
+                let ws_notes: Vec<_> = self
+                    .snapshot
+                    .recent_memories
+                    .iter()
+                    .filter(|m| m.workspace_name == ws_name)
+                    .take(5)
+                    .collect();
+                if ws_notes.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("No saved notes yet (auto-bundled into HANDOFF.md on server switch)."),
+                    );
+                } else {
+                    for note in ws_notes {
+                        col = col.child(
+                            div()
+                                .p_1p5()
+                                .text_xs()
+                                .bg(cx.theme().secondary)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded(cx.theme().radius)
+                                .child(format!("[{:?}] {}", note.kind, note.content)),
+                        );
+                    }
+                }
                 col.into_any_element()
             }
         };
@@ -1828,7 +1903,86 @@ impl TeammateApp {
             );
         }
 
+        let (hs_enabled, local_mem_count) = self
+            .snapshot
+            .memory_config
+            .as_ref()
+            .map(|c| (c.hindsight.enabled, c.local_entries_count))
+            .unwrap_or((false, 0));
+
         col = col
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_semibold()
+                    .child(t(loc, TextKey::MemorySettingTitle)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::MemorySettingNote)),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Layer 1 Built-in SQLite FTS5 + HANDOFF.md: Active ({local_mem_count} local entries, secret-scrubbed)"
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::HindsightSettingTitle)),
+                            )
+                            .child(
+                                Switch::new("settings-hindsight-sw")
+                                    .checked(hs_enabled)
+                                    .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                        this.toggle_hindsight_enabled(*next, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.hindsight_url_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .w_32()
+                                    .child(Input::new(&self.hindsight_prefix_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("settings-hindsight-save")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionSave))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_hindsight_settings(cx);
+                                    })),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .pt_2()

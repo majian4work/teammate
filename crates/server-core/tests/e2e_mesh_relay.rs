@@ -10,7 +10,7 @@
 use std::process::Command;
 use std::time::Duration;
 use teammate_client::{ClientOptions, TeammateClient};
-use teammate_domain::{RuntimeKind, ServerStatus, WorkspaceOwnership};
+use teammate_domain::{MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership};
 use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
 use tempfile::tempdir;
 
@@ -175,6 +175,29 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         .await
         .unwrap();
 
+    // 4a. Layer 1 Agent Memory: Hindsight is strictly OFF by default, secrets are auto-redacted,
+    // and saved workspace notes are automatically packaged into `HANDOFF.md` on server switch!
+    let mem_cfg = client_a.get_memory_config().await.unwrap();
+    assert!(!mem_cfg.hindsight.enabled);
+
+    let saved = client_a
+        .remember_note(
+            ws_a.name.clone(),
+            MemoryKind::Decision,
+            "Use AWQ 4-bit quantization; never leak ghp_1234567890abcdef1234567890abcdef1234".into(),
+            vec!["gpu".into()],
+        )
+        .await
+        .unwrap();
+    assert!(!saved.content.contains("ghp_123456"));
+    assert!(saved.content.contains("[REDACTED:github_token]"));
+
+    let recalled = client_a
+        .recall_memory(Some(ws_a.name.clone()), "AWQ quantization".into(), Some(5))
+        .await
+        .unwrap();
+    assert_eq!(recalled.len(), 1);
+
     let handoff = client_a
         .handoff_workspace(ws_a.id.clone(), "server-b".into(), None)
         .await
@@ -182,7 +205,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     assert!(handoff.source_marked_read_only);
     assert_eq!(handoff.patches_packaged, 1);
 
-    // Verify files materialized on `server-b`'s actual data directory!
+    // Verify files AND scrubbed `HANDOFF.md` materialized on `server-b`'s actual data directory!
     let target_on_b = std::path::PathBuf::from(&handoff.target_path);
     assert!(
         target_on_b.starts_with(&data_b),
@@ -192,6 +215,10 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     );
     assert!(target_on_b.join("AGENTS.md").is_file());
     assert!(target_on_b.join("trainer/wip_notes.txt").is_file());
+    let handoff_md = std::fs::read_to_string(target_on_b.join("HANDOFF.md")).unwrap();
+    assert!(handoff_md.contains("# Teammate Handoff"));
+    assert!(handoff_md.contains("AWQ 4-bit quantization"));
+    assert!(!handoff_md.contains("ghp_123456"));
 
     // Source workspace on `server-a` must be Read-Only Archive
     let ws_after = client_a

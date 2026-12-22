@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use teammate_client::{ClientOptions, TeammateClient, default_client_ipc_endpoint};
 use teammate_domain::{
     BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, LocalVenv,
-    PathAlias, RuntimeKind, new_id,
+    MemoryKind, PathAlias, RuntimeKind, new_id,
 };
 
 #[derive(Debug, Parser)]
@@ -151,6 +151,11 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = RuntimeArg::Copilot)]
         agent: RuntimeArg,
     },
+    /// Two-Tier Agent Memory (Layer 1 SQLite FTS5 + HANDOFF.md, optional Layer 2 Hindsight MCP).
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
     /// Generate a short-lived pairing token so another server can join this Mesh.
     Token,
     /// Join an existing peer `teammated` Mesh node.
@@ -163,6 +168,35 @@ enum Commands {
     Daemon {
         #[command(subcommand)]
         action: DaemonCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCmd {
+    /// Save a secret-scrubbed note into Layer 1 SQLite FTS5 (and optional Hindsight if enabled).
+    Add {
+        workspace: String,
+        content: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Recall notes by full-text query (Layer 1 SQLite FTS5 + optional Layer 2 Hindsight).
+    Recall {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Inspect or configure optional Hindsight MCP integration (strictly OFF by default).
+    Config {
+        #[arg(long)]
+        enable_hindsight: Option<bool>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        bank_prefix: Option<String>,
     },
 }
 
@@ -800,6 +834,49 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
+        Commands::Memory { action } => match action {
+            MemoryCmd::Add {
+                workspace,
+                content,
+                tags,
+            } => {
+                let entry = client
+                    .remember_note(workspace, MemoryKind::Decision, content, tags)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            MemoryCmd::Recall {
+                query,
+                workspace,
+                limit,
+            } => {
+                let entries = client.recall_memory(workspace, query, Some(limit)).await?;
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            }
+            MemoryCmd::Config {
+                enable_hindsight,
+                base_url,
+                bank_prefix,
+            } => {
+                let mut view = client.get_memory_config().await?;
+                let changed = enable_hindsight.is_some()
+                    || base_url.is_some()
+                    || bank_prefix.is_some();
+                if changed {
+                    if let Some(en) = enable_hindsight {
+                        view.hindsight.enabled = en;
+                    }
+                    if let Some(url) = base_url {
+                        view.hindsight.base_url = url;
+                    }
+                    if let Some(prefix) = bank_prefix {
+                        view.hindsight.bank_prefix = prefix;
+                    }
+                    view = client.set_memory_config(view.hindsight).await?;
+                }
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
+        },
         Commands::Token => {
             let (token, mesh_addr) = client.create_join_token().await?;
             if cli.json {

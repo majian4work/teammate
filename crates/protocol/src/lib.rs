@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use teammate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
     ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
-    ForwardingMode, LocalVenv, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities,
-    ServerId, ServerRecord, SessionId, SessionRecord, VersionVector, WorkspaceId, WorkspaceRecord,
+    ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, NodeId, PathAlias,
+    PrRecord, RuntimeKind, ServerCapabilities, ServerId, ServerRecord, SessionId, SessionRecord,
+    VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -237,6 +238,24 @@ pub enum ClientRequest {
         agent: RuntimeKind,
         target_server_id: ServerId,
     },
+    RememberNote {
+        workspace_name: String,
+        kind: MemoryKind,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    RecallMemory {
+        #[serde(default)]
+        workspace_name: Option<String>,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    GetMemoryConfig,
+    SetMemoryConfig {
+        config: HindsightConfig,
+    },
     ListAuditLog {
         limit: usize,
     },
@@ -338,6 +357,12 @@ pub struct SelfEvolvePlanView {
     pub bootstrap_prompt: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryConfigView {
+    pub hindsight: HindsightConfig,
+    pub local_entries_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
     pub relative_path: String,
@@ -404,6 +429,9 @@ pub enum ClientResponse {
     Approval(ApprovalItem),
     Handoff(HandoffReport),
     SelfEvolvePlan(SelfEvolvePlanView),
+    MemoryEntry(MemoryEntry),
+    MemoryEntries(Vec<MemoryEntry>),
+    MemoryConfig(MemoryConfigView),
     AuditLog(Vec<AuditEntry>),
     JoinToken {
         token: String,

@@ -11,6 +11,7 @@ members = [
     "crates/devcontainer",
     "crates/mesh-transport",
     "crates/mesh-sync",
+    "crates/memory",
     "crates/forge",
     "crates/automation",
     "crates/self-evolve",
@@ -44,6 +45,7 @@ teammate-credentials = { path = "crates/credentials" }
 teammate-devcontainer = { path = "crates/devcontainer" }
 teammate-mesh-transport = { path = "crates/mesh-transport" }
 teammate-mesh-sync = { path = "crates/mesh-sync" }
+teammate-memory = { path = "crates/memory" }
 teammate-forge = { path = "crates/forge" }
 teammate-automation = { path = "crates/automation" }
 teammate-self-evolve = { path = "crates/self-evolve" }

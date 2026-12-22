@@ -15,6 +15,7 @@ teammate-automation.workspace = true
 teammate-credentials.workspace = true
 teammate-domain.workspace = true
 teammate-forge.workspace = true
+teammate-memory.workspace = true
 teammate-mesh-sync.workspace = true
 teammate-mesh-transport.workspace = true
 teammate-protocol.workspace = true
