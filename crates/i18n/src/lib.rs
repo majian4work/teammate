@@ -92,6 +92,10 @@ pub enum TextKey {
     ActionAddBot,
     ActionGeneratePlan,
     ActionLaunchSelfEvolve,
+    ActionSyncMesh,
+    ActionPairMesh,
+    ActionGenerateJoinToken,
+    ActionJoinPeer,
     TabServerNodes,
     EmptyNoSessions,
     EmptyNoFiles,
@@ -293,6 +297,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionLaunchSelfEvolve) => "Create Worktree & Launch",
         (Locale::ZhCn, TextKey::ActionLaunchSelfEvolve) => "创建隔离 Worktree 并启动",
+
+        (Locale::En, TextKey::ActionSyncMesh) => "Sync Mesh",
+        (Locale::ZhCn, TextKey::ActionSyncMesh) => "同步 Mesh",
+
+        (Locale::En, TextKey::ActionPairMesh) => "Pair / Join Mesh…",
+        (Locale::ZhCn, TextKey::ActionPairMesh) => "配对 / 加入 Mesh…",
+
+        (Locale::En, TextKey::ActionGenerateJoinToken) => "Generate Join Token",
+        (Locale::ZhCn, TextKey::ActionGenerateJoinToken) => "生成配对令牌",
+
+        (Locale::En, TextKey::ActionJoinPeer) => "Join Peer",
+        (Locale::ZhCn, TextKey::ActionJoinPeer) => "加入节点",
 
         (Locale::En, TextKey::TabServerNodes) => "Nodes",
         (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",

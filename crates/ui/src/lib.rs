@@ -79,6 +79,7 @@ pub enum ActiveModal {
     NewSession,
     AddServer,
     SetupServer { server_id: String },
+    PairMesh,
     SwitchServer { mode: SwitchMode },
     SelfEvolve,
 }
@@ -212,8 +213,14 @@ pub struct TeammateApp {
 
     pub(crate) bot_precheck_input: Entity<InputState>,
 
+    // Pair / Join Mesh modal state
+    pub(crate) mesh_generated_token: Option<(String, String)>,
+    pub(crate) mesh_peer_addr_input: Entity<InputState>,
+    pub(crate) mesh_peer_token_input: Entity<InputState>,
+
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
+    _event_task: Task<()>,
 }
 
 impl TeammateApp {
@@ -314,6 +321,12 @@ impl TeammateApp {
                 .default_value("tm-ws-")
         });
 
+        let mesh_peer_addr_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. 10.0.0.15:47890 or gpu.lan:47890")
+        });
+        let mesh_peer_token_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("tmjoin-…"));
+
         // Subscribe to Enter key inside primary composer & bottom terminal drawer.
         let sub_composer = cx.subscribe_in(
             &composer_input,
@@ -333,6 +346,8 @@ impl TeammateApp {
                 }
             },
         );
+
+        let client = Arc::new(client);
 
         let poll_task = cx.spawn(async move |weak, cx| {
             loop {
@@ -391,8 +406,103 @@ impl TeammateApp {
             }
         });
 
+        // Live Mesh & daemon event stream (auto-reconnects cleanly across online `teammated`
+        // upgrades and refreshes the workbench snapshot off the UI thread).
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<teammate_protocol::DaemonEvent>();
+        let ev_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let ev_client = Arc::clone(&client);
+            let stop_bg = Arc::clone(&ev_stop);
+            runtime.spawn(async move {
+                let mut last_seq = 0u64;
+                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tx = ev_tx.clone();
+                    let stop_cb = Arc::clone(&stop_bg);
+                    let res = ev_client
+                        .stream_events(last_seq, |ev| {
+                            if ev.seq > last_seq {
+                                last_seq = ev.seq;
+                            }
+                            if tx.send(ev).is_err() {
+                                stop_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return false;
+                            }
+                            !stop_cb.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .await;
+                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            });
+        }
+
+        let event_task = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+
+                if weak.upgrade().is_none() {
+                    ev_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+
+                let mut latest_banner: Option<String> = None;
+                let mut got_events = false;
+                while let Ok(ev) = ev_rx.try_recv() {
+                    got_events = true;
+                    if matches!(
+                        ev.event_type.as_str(),
+                        "approval.created"
+                            | "pr.auto_linked"
+                            | "mesh.peer_joined"
+                            | "workspace.handed_off"
+                    ) {
+                        latest_banner = Some(ev.summary);
+                    }
+                }
+
+                if !got_events {
+                    continue;
+                }
+
+                let maybe_ctx = weak
+                    .read_with(cx, |this, _| {
+                        (Arc::clone(&this.client), Arc::clone(&this.runtime))
+                    })
+                    .ok();
+                let Some((c, rt)) = maybe_ctx else {
+                    break;
+                };
+
+                let snap_res = cx
+                    .background_executor()
+                    .spawn(async move { rt.block_on(fetch_snapshot(c)) })
+                    .await;
+
+                if let Ok(snap) = snap_res {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.selected_session_id.is_none() {
+                            this.selected_session_id = snap.sessions.first().map(|s| s.id.clone());
+                        }
+                        this.snapshot = snap;
+                        if let Some(msg) = latest_banner {
+                            this.banner_message = Some(msg);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        });
+
         let mut app = Self {
-            client: Arc::new(client),
+            client,
             runtime,
             locale: Locale::En,
             active_view: ActiveView::Sessions,
@@ -450,8 +560,12 @@ impl TeammateApp {
             bot_name_input,
             bot_cron_input,
             bot_precheck_input,
+            mesh_generated_token: None,
+            mesh_peer_addr_input,
+            mesh_peer_token_input,
             _subscriptions: vec![sub_composer, sub_drawer],
             _poll_task: poll_task,
+            _event_task: event_task,
         };
 
         app.refresh_sync();
@@ -475,35 +589,7 @@ impl TeammateApp {
 
     pub(crate) fn refresh_sync(&mut self) {
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            let status = client.status().await?;
-            let servers = client.list_servers().await.unwrap_or_default();
-            let workspaces = client.list_workspaces().await.unwrap_or_default();
-            let sessions = client.list_sessions().await.unwrap_or_default();
-            let prs = client.list_prs().await.unwrap_or_default();
-            let credentials = client.list_credentials().await.ok();
-            let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
-            let approvals = client.list_approvals().await.unwrap_or_default();
-            let memory_config = client.get_memory_config().await.ok();
-            let recent_memories = client
-                .recall_memory(None, String::new(), Some(12))
-                .await
-                .unwrap_or_default();
-            Ok::<WorkbenchSnapshot, teammate_client::ClientError>(WorkbenchSnapshot {
-                status: Some(status),
-                servers,
-                workspaces,
-                sessions,
-                prs,
-                credentials,
-                bot_rules,
-                bot_runs,
-                approvals,
-                memory_config,
-                recent_memories,
-                last_error: None,
-            })
-        });
+        let res = self.runtime.block_on(fetch_snapshot(client));
 
         match res {
             Ok(snap) => {
@@ -1390,13 +1476,92 @@ impl TeammateApp {
         self.toggle_hindsight_enabled(enabled, cx);
     }
 
+    pub(crate) fn sync_mesh_now(&mut self, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.sync_mesh_now().await });
+        match res {
+            Ok(rep) => {
+                self.banner_message = Some(format!(
+                    "Mesh sync complete: {}/{} peers online (pulled {}, pushed {})",
+                    rep.peers_online, rep.peers_checked, rep.events_pulled, rep.events_pushed
+                ));
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Mesh sync failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn generate_mesh_join_token(&mut self, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.create_join_token().await });
+        match res {
+            Ok((token, mesh_addr)) => {
+                self.mesh_generated_token = Some((token, mesh_addr));
+                self.banner_message =
+                    Some("Generated one-time mTLS Mesh pairing token.".to_string());
+            }
+            Err(e) => self.banner_message = Some(format!("Join token generation failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_join_mesh_peer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let peer_addr = self
+            .mesh_peer_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let token = self
+            .mesh_peer_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if peer_addr.is_empty() || token.is_empty() {
+            self.banner_message =
+                Some("Enter both Peer Mesh Address and Join Token first.".to_string());
+            cx.notify();
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.join_peer(peer_addr, token).await });
+        match res {
+            Ok(msg) => {
+                self.mesh_peer_addr_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.mesh_peer_token_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.banner_message = Some(msg);
+                self.active_modal = None;
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Mesh join failed: {e}")),
+        }
+        cx.notify();
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let mesh_label = self
             .snapshot
             .status
             .as_ref()
-            .map(|s| format!("Mesh {}/{} online", s.online_servers, s.total_servers))
+            .map(|s| {
+                format!(
+                    "Mesh {}/{} online{}",
+                    s.online_servers,
+                    s.total_servers,
+                    if s.mesh_tls { " · mTLS" } else { "" }
+                )
+            })
             .unwrap_or_else(|| "Connecting to teammated…".to_string());
 
         TitleBar::new().child(
@@ -1638,6 +1803,38 @@ impl Render for TeammateApp {
             )
             .children(modal)
     }
+}
+
+async fn fetch_snapshot(
+    client: Arc<TeammateClient>,
+) -> Result<WorkbenchSnapshot, teammate_client::ClientError> {
+    let status = client.status().await?;
+    let servers = client.list_servers().await.unwrap_or_default();
+    let workspaces = client.list_workspaces().await.unwrap_or_default();
+    let sessions = client.list_sessions().await.unwrap_or_default();
+    let prs = client.list_prs().await.unwrap_or_default();
+    let credentials = client.list_credentials().await.ok();
+    let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
+    let approvals = client.list_approvals().await.unwrap_or_default();
+    let memory_config = client.get_memory_config().await.ok();
+    let recent_memories = client
+        .recall_memory(None, String::new(), Some(12))
+        .await
+        .unwrap_or_default();
+    Ok(WorkbenchSnapshot {
+        status: Some(status),
+        servers,
+        workspaces,
+        sessions,
+        prs,
+        credentials,
+        bot_rules,
+        bot_runs,
+        approvals,
+        memory_config,
+        recent_memories,
+        last_error: None,
+    })
 }
 
 #[cfg(test)]

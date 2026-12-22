@@ -1643,10 +1643,29 @@ impl TeammateApp {
                 h_flex()
                     .gap_1()
                     .child(
-                        Button::new("srv-reprobe")
+                        Button::new("srv-sync-mesh")
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
+                            .label(t(loc, TextKey::ActionSyncMesh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_mesh_now(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("srv-pair-mesh")
+                            .ghost()
+                            .xsmall()
+                            .label(t(loc, TextKey::ActionPairMesh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = Some(ActiveModal::PairMesh);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("srv-reprobe")
+                            .ghost()
+                            .xsmall()
                             .label(t(loc, TextKey::ActionReprobe))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reprobe_local_server(cx);
@@ -2157,13 +2176,14 @@ impl TeammateApp {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "v{} (protocol v{}) · node={} · pid={} · ipc={} · mesh={}",
+                                "v{} (protocol v{}) · node={} · pid={} · mesh={} (mTLS={}) · proxy={}",
                                 st.daemon_version,
                                 st.protocol_version,
                                 st.node_id,
                                 st.pid,
-                                st.ipc_endpoint,
-                                st.mesh_listen_addr.as_deref().unwrap_or("disabled")
+                                st.mesh_listen_addr.as_deref().unwrap_or("disabled"),
+                                if st.mesh_tls { "on" } else { "off" },
+                                st.cred_proxy_url.as_deref().unwrap_or("off")
                             )),
                     ),
             );

@@ -27,6 +27,7 @@ impl TeammateApp {
             ActiveModal::SetupServer { server_id } => self
                 .render_setup_server_modal(&server_id, cx)
                 .into_any_element(),
+            ActiveModal::PairMesh => self.render_pair_mesh_modal(cx).into_any_element(),
             ActiveModal::SwitchServer { mode } => {
                 self.render_switch_server_modal(mode, cx).into_any_element()
             }
@@ -967,6 +968,171 @@ impl TeammateApp {
                             .label(t(loc, TextKey::ActionLaunchSelfEvolve))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_launch_self_evolve(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_pair_mesh_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut body = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "All peer-to-peer Mesh traffic uses Mutual TLS (TLS 1.3 + X.509 NodeId fingerprint pinning). Pair any two online nodes once and gossip spreads membership automatically.",
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child("1. Invite Another Machine to Join This Node"),
+                            )
+                            .child(
+                                Button::new("pair-gen-token")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionGenerateJoinToken))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.generate_mesh_join_token(cx);
+                                    })),
+                            ),
+                    )
+                    .children(self.mesh_generated_token.as_ref().map(|(tok, addr)| {
+                        let cmd = format!("tmate join {addr} --token {tok}");
+                        let cmd_copy = cmd.clone();
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().green)
+                                    .child(cmd),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("Peer addr: {addr} · Token: {tok}")),
+                                    )
+                                    .child(
+                                        Button::new("pair-copy-cmd")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label(t(loc, TextKey::ActionCopy))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    cmd_copy.clone(),
+                                                ));
+                                                this.banner_message =
+                                                    Some("Copied Mesh join command.".into());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                    })),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child("2. Join an Existing Peer Node"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Peer Mesh Address (host:port)"),
+                    )
+                    .child(Input::new(&self.mesh_peer_addr_input).small())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("One-time Join Token"),
+                    )
+                    .child(Input::new(&self.mesh_peer_token_input).small()),
+            );
+
+        if let Some(st) = &self.snapshot.status {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "This node: {} · mTLS listener: {}",
+                        st.node_id,
+                        st.mesh_listen_addr.as_deref().unwrap_or("disabled")
+                    )),
+            );
+        }
+
+        v_flex()
+            .size_full()
+            .child(self.render_modal_header(
+                t(loc, TextKey::ActionPairMesh),
+                "Generate a one-time pairing token or connect this node to an online Mesh peer.",
+                cx,
+            ))
+            .child(body)
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("pair-close")
+                            .ghost()
+                            .small()
+                            .label(t(loc, TextKey::ActionClose))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("pair-join-btn")
+                            .primary()
+                            .small()
+                            .label(t(loc, TextKey::ActionJoinPeer))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_join_mesh_peer(window, cx);
                             })),
                     ),
             )
