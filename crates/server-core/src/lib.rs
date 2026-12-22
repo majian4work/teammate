@@ -32,7 +32,7 @@ use teammate_forge::{
 };
 use teammate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider};
 use teammate_mesh_sync::MeshSyncEngine;
-use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
+use teammate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
@@ -70,6 +70,8 @@ pub enum ServerError {
     Memory(#[from] teammate_memory::MemoryError),
     #[error("mesh transport error: {0}")]
     MeshTransport(#[from] teammate_mesh_transport::MeshTransportError),
+    #[error("mesh sync error: {0}")]
+    MeshSync(#[from] teammate_mesh_sync::MeshSyncError),
     #[error("protocol error: {0}")]
     Protocol(#[from] teammate_protocol::ProtocolError),
 }
@@ -265,11 +267,11 @@ impl TeammatedEngine {
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| caps.hostname.clone());
         let mesh = MeshSyncEngine::new(
-            identity.node_id.clone(),
+            identity.clone(),
             display_name.clone(),
             DAEMON_VERSION.to_string(),
             store.clone(),
-        );
+        )?;
 
         // Client-local 0600 secret vault (NEVER synced over Mesh) + loopback HTTP proxy with
         // transparent cross-machine Mesh relay to trusted credential-provider clients.
@@ -548,11 +550,33 @@ impl TeammatedEngine {
         }
     }
 
-    /// Handle an incoming Mesh frame, including authoritative cross-node forwarded requests
-    /// and over-the-Mesh Workspace Delta application.
-    pub async fn handle_mesh_frame(&self, frame: MeshFrame) -> MeshFrame {
+    /// Handle an incoming Mesh frame authenticated by Mutual TLS (`peer_node_id` derived directly
+    /// from the verified X.509 client certificate), enforcing identity binding & paired-peer trust
+    /// on privileged cross-node requests (`ForwardRequest`, `ApplyWorkspaceDelta`, `CredentialProxyRelay`).
+    pub async fn handle_mesh_frame(
+        &self,
+        frame: MeshFrame,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> MeshFrame {
         match frame {
-            MeshFrame::ForwardRequest { request, .. } => {
+            MeshFrame::ForwardRequest {
+                origin_node_id,
+                request,
+            } => {
+                if let Some(auth_id) = authenticated_peer_node_id {
+                    if auth_id != origin_node_id {
+                        return MeshFrame::Reject {
+                            reason: format!(
+                                "mTLS peer '{auth_id}' cannot spoof origin_node_id '{origin_node_id}'"
+                            ),
+                        };
+                    }
+                    if !self.mesh.is_paired_peer_node(auth_id) {
+                        return MeshFrame::Reject {
+                            reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
+                        };
+                    }
+                }
                 let env = ClientEnvelope {
                     protocol_version: PROTOCOL_VERSION,
                     request_id: new_id("fwd"),
@@ -569,12 +593,21 @@ impl TeammatedEngine {
                 target_root,
                 delta_json,
                 read_only_slot,
-            } => self.handle_apply_incoming_delta(
-                workspace_name,
-                target_root,
-                delta_json,
-                read_only_slot,
-            ),
+            } => {
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && !self.mesh.is_paired_peer_node(auth_id)
+                {
+                    return MeshFrame::Reject {
+                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for delta push"),
+                    };
+                }
+                self.handle_apply_incoming_delta(
+                    workspace_name,
+                    target_root,
+                    delta_json,
+                    read_only_slot,
+                )
+            }
             MeshFrame::CredentialProxyRelay {
                 origin_node_id,
                 method,
@@ -582,6 +615,22 @@ impl TeammatedEngine {
                 headers,
                 body,
             } => {
+                if let Some(auth_id) = authenticated_peer_node_id {
+                    if auth_id != origin_node_id {
+                        return MeshFrame::Reject {
+                            reason: format!(
+                                "mTLS peer '{auth_id}' cannot spoof credential relay origin '{origin_node_id}'"
+                            ),
+                        };
+                    }
+                    if !self.mesh.is_paired_peer_node(auth_id) {
+                        return MeshFrame::Reject {
+                            reason: format!(
+                                "unpaired mTLS peer '{auth_id}' rejected for credential relay"
+                            ),
+                        };
+                    }
+                }
                 self.record_audit(
                     &origin_node_id,
                     "credential.mesh_relay",
@@ -609,7 +658,10 @@ impl TeammatedEngine {
                     },
                 }
             }
-            other => match self.mesh.handle_incoming(other) {
+            other => match self
+                .mesh
+                .handle_incoming_authenticated(other, authenticated_peer_node_id)
+            {
                 Ok(reply) => {
                     self.refresh_credential_proxy_metadata();
                     reply
@@ -1360,6 +1412,7 @@ impl TeammatedEngine {
             sandbox_mode: self.config.sandbox_mode,
             ipc_endpoint: self.config.ipc_endpoint.clone(),
             mesh_listen_addr: self.mesh.mesh_addr(),
+            mesh_tls: self.mesh.mesh_addr().is_some(),
             cred_proxy_url: self.cred_proxy.as_ref().map(|p| p.proxy_url()),
             online_servers,
             total_servers: servers.len(),
@@ -3292,19 +3345,23 @@ where
     }
 }
 
-/// Run both the Local IPC server and the Peer-to-Peer Mesh TCP listener until shutdown.
+/// Run both the Local IPC server and the Mutual-TLS Peer-to-Peer Mesh listener until shutdown.
 pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError> {
-    // 1. Start Peer Mesh listener (non-fatal fallback to ephemeral port if default port is busy).
-    let mesh_bind = match bind_mesh_listener(&engine.config.mesh_listen_addr).await {
-        Ok(ok) => Some(ok),
-        Err(e) => {
-            tracing::warn!(
-                "mesh port {} busy ({e}); binding ephemeral port",
-                engine.config.mesh_listen_addr
-            );
-            bind_mesh_listener("127.0.0.1:0").await.ok()
-        }
-    };
+    // 1. Start mTLS Peer Mesh listener (non-fatal fallback to ephemeral port if default port is busy).
+    let mesh_bind =
+        match bind_tls_mesh_listener(&engine.config.mesh_listen_addr, engine.mesh.identity()).await
+        {
+            Ok(ok) => Some(ok),
+            Err(e) => {
+                tracing::warn!(
+                    "mesh port {} busy ({e}); binding ephemeral port",
+                    engine.config.mesh_listen_addr
+                );
+                bind_tls_mesh_listener("127.0.0.1:0", engine.mesh.identity())
+                    .await
+                    .ok()
+            }
+        };
 
     if let Some((mesh_listener, actual_addr)) = mesh_bind {
         engine.mesh.set_mesh_addr(actual_addr.to_string());
@@ -3318,14 +3375,21 @@ pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError>
             loop {
                 tokio::select! {
                     res = mesh_listener.accept() => {
-                        if let Ok((mut sock, _)) = res {
-                            let eng = Arc::clone(&mesh_daemon);
-                            tokio::spawn(async move {
-                                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
-                                    let reply = eng.handle_mesh_frame(frame).await;
-                                    let _ = write_frame(&mut sock, &reply).await;
-                                }
-                            });
+                        match res {
+                            Ok((mut sock, peer_node_id)) => {
+                                let eng = Arc::clone(&mesh_daemon);
+                                tokio::spawn(async move {
+                                    if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                                        let reply = eng
+                                            .handle_mesh_frame(frame, Some(&peer_node_id))
+                                            .await;
+                                        let _ = write_frame(&mut sock, &reply).await;
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!("rejected unauthenticated/invalid Mesh mTLS peer: {e}");
+                            }
                         }
                     }
                     _ = mesh_shutdown.changed() => {

@@ -7005,14 +7005,18 @@ dependencies = [
 name = "teammate-mesh-transport"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "hex",
  "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "sha2 0.10.9",
  "teammate-protocol",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ use teammate_domain::{
     ApprovalItem, CausalEvent, ServerCapabilities, ServerRecord, ServerSource, ServerStatus,
     VersionVector,
 };
-use teammate_mesh_transport::{MeshTransport, TcpMeshTransport};
+use teammate_mesh_transport::{NodeIdentity, TlsMeshTransport};
 use teammate_protocol::{MeshFrame, PROTOCOL_VERSION, is_compatible_version};
 use teammate_storage::{StorageError, Store};
 use thiserror::Error;
@@ -36,9 +36,10 @@ pub enum MeshSyncError {
     Rejected(String),
 }
 
-/// Manages pairing tokens, gossip peer propagation, and Version Vector anti-entropy sync.
+/// Manages pairing tokens, gossip peer propagation, and Version Vector anti-entropy sync over mTLS.
 #[derive(Clone)]
 pub struct MeshSyncEngine {
+    identity: NodeIdentity,
     local_node_id: String,
     local_display_name: String,
     daemon_version: String,
@@ -46,17 +47,20 @@ pub struct MeshSyncEngine {
     valid_tokens: Arc<Mutex<HashSet<String>>>,
     peer_vvs: Arc<Mutex<BTreeMap<String, VersionVector>>>,
     store: Store,
-    transport: TcpMeshTransport,
+    transport: TlsMeshTransport,
 }
 
 impl MeshSyncEngine {
     pub fn new(
-        local_node_id: String,
+        identity: NodeIdentity,
         local_display_name: String,
         daemon_version: String,
         store: Store,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, MeshSyncError> {
+        let local_node_id = identity.node_id.clone();
+        let transport = TlsMeshTransport::new(identity.clone())?;
+        Ok(Self {
+            identity,
             local_node_id,
             local_display_name,
             daemon_version,
@@ -64,8 +68,12 @@ impl MeshSyncEngine {
             valid_tokens: Arc::new(Mutex::new(HashSet::new())),
             peer_vvs: Arc::new(Mutex::new(BTreeMap::new())),
             store,
-            transport: TcpMeshTransport,
-        }
+            transport,
+        })
+    }
+
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.identity
     }
 
     pub fn set_mesh_addr(&self, addr: String) {
@@ -85,16 +93,56 @@ impl MeshSyncEngine {
         token
     }
 
+    fn known_peer_node_id(&self, peer_addr: &str) -> Option<String> {
+        self.store
+            .list_servers()
+            .ok()?
+            .into_iter()
+            .find(|s| {
+                s.source == ServerSource::MeshPeer && s.mesh_addr.as_deref() == Some(peer_addr)
+            })
+            .and_then(|s| s.node_id)
+    }
+
+    /// Check whether `node_id` belongs to a paired Mesh peer already recorded in our store.
+    pub fn is_paired_peer_node(&self, node_id: &str) -> bool {
+        self.store
+            .list_servers()
+            .ok()
+            .map(|list| {
+                list.into_iter().any(|s| {
+                    s.source == ServerSource::MeshPeer && s.node_id.as_deref() == Some(node_id)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Send one `MeshFrame` over mTLS, automatically pinning the peer's X.509 `NodeId`
+    /// fingerprint whenever that peer is already known in our store.
     pub async fn send_frame(
         &self,
         peer_addr: &str,
         frame: &MeshFrame,
     ) -> Result<MeshFrame, MeshSyncError> {
-        Ok(self.transport.send_and_recv(peer_addr, frame).await?)
+        let pin = self.known_peer_node_id(peer_addr);
+        let (reply, _) = self
+            .transport
+            .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
+            .await?;
+        Ok(reply)
     }
 
-    /// Handle an incoming peer `MeshFrame` and return the response frame.
+    /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
     pub fn handle_incoming(&self, frame: MeshFrame) -> Result<MeshFrame, MeshSyncError> {
+        self.handle_incoming_authenticated(frame, None)
+    }
+
+    /// Handle an incoming peer `MeshFrame` with cryptographically verified mTLS client `NodeId`.
+    pub fn handle_incoming_authenticated(
+        &self,
+        frame: MeshFrame,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> Result<MeshFrame, MeshSyncError> {
         match frame {
             MeshFrame::Hello {
                 protocol_version,
@@ -108,6 +156,15 @@ impl MeshSyncEngine {
                 if !is_compatible_version(protocol_version) {
                     return Ok(MeshFrame::Reject {
                         reason: format!("incompatible protocol version {protocol_version}"),
+                    });
+                }
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && auth_id != node_id
+                {
+                    return Ok(MeshFrame::Reject {
+                        reason: format!(
+                            "mTLS client certificate identity '{auth_id}' does not match claimed node_id '{node_id}'"
+                        ),
                     });
                 }
                 if let Some(tok) = join_token {
@@ -231,9 +288,17 @@ impl MeshSyncEngine {
             join_token: Some(token.to_string()),
         };
 
-        let reply = self.transport.send_and_recv(peer_addr, &hello).await?;
+        let (reply, verified_peer_node_id) = self
+            .transport
+            .send_and_recv_pinned(peer_addr, None, &hello)
+            .await?;
         match reply {
-            MeshFrame::Welcome { peers, .. } => {
+            MeshFrame::Welcome { node_id, peers, .. } => {
+                if node_id != verified_peer_node_id {
+                    return Err(MeshSyncError::Rejected(format!(
+                        "mTLS server certificate identity '{verified_peer_node_id}' does not match Welcome node_id '{node_id}'"
+                    )));
+                }
                 let mut merged = 0usize;
                 for mut p in peers {
                     if p.node_id.as_deref() == Some(self.local_node_id.as_str()) || p.id == "local"
@@ -247,12 +312,13 @@ impl MeshSyncEngine {
                     self.store.upsert_server(&p)?;
                     merged += 1;
                 }
-                // Pull missing causal events via Version Vector anti-entropy.
+                // Pull missing causal events via Version Vector anti-entropy (now pinned!).
                 let local_vv: VersionVector = self.store.version_vector()?;
-                let sync_reply = self
+                let (sync_reply, _) = self
                     .transport
-                    .send_and_recv(
+                    .send_and_recv_pinned(
                         peer_addr,
+                        Some(&verified_peer_node_id),
                         &MeshFrame::SyncRequest {
                             version_vector: local_vv,
                         },
@@ -295,13 +361,15 @@ impl MeshSyncEngine {
             let Some(peer_addr) = peer.mesh_addr.clone() else {
                 continue;
             };
+            let peer_pin = peer.node_id.clone();
             summary.peers_checked += 1;
 
-            // 1. Gossip membership & heartbeat liveness probe
+            // 1. Gossip membership & heartbeat liveness probe (pinned mTLS!)
             let gossip_res = self
                 .transport
-                .send_and_recv(
+                .send_and_recv_pinned(
                     &peer_addr,
+                    peer_pin.as_deref(),
                     &MeshFrame::GossipPeers {
                         peers: exportable.clone(),
                     },
@@ -309,9 +377,12 @@ impl MeshSyncEngine {
                 .await;
 
             match gossip_res {
-                Ok(MeshFrame::GossipPeers {
-                    peers: remote_peers,
-                }) => {
+                Ok((
+                    MeshFrame::GossipPeers {
+                        peers: remote_peers,
+                    },
+                    _,
+                )) => {
                     for mut rp in remote_peers {
                         if rp.node_id.as_deref() == Some(self.local_node_id.as_str())
                             || rp.id == "local"
@@ -331,10 +402,11 @@ impl MeshSyncEngine {
 
                     // 2. Pull missing causal events from peer
                     if let Ok(local_vv) = self.store.version_vector()
-                        && let Ok(MeshFrame::SyncBatch { events }) = self
+                        && let Ok((MeshFrame::SyncBatch { events }, _)) = self
                             .transport
-                            .send_and_recv(
+                            .send_and_recv_pinned(
                                 &peer_addr,
+                                peer_pin.as_deref(),
                                 &MeshFrame::SyncRequest {
                                     version_vector: local_vv,
                                 },
@@ -357,8 +429,9 @@ impl MeshSyncEngine {
                         && !to_push.is_empty()
                         && self
                             .transport
-                            .send_and_recv(
+                            .send_and_recv_pinned(
                                 &peer_addr,
+                                peer_pin.as_deref(),
                                 &MeshFrame::SyncBatch {
                                     events: to_push.clone(),
                                 },
@@ -468,7 +541,7 @@ impl MeshSyncEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teammate_mesh_transport::bind_mesh_listener;
+    use teammate_mesh_transport::bind_tls_mesh_listener;
     use teammate_protocol::{read_frame, write_frame};
 
     #[tokio::test]
@@ -476,27 +549,32 @@ mod tests {
         let store_a = Store::open_in_memory().unwrap();
         let store_b = Store::open_in_memory().unwrap();
 
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+
         let engine_a = MeshSyncEngine::new(
-            "node-a".into(),
+            id_a.clone(),
             "server-a".into(),
             "0.1.0".into(),
             store_a.clone(),
-        );
+        )
+        .unwrap();
         let engine_b = MeshSyncEngine::new(
-            "node-b".into(),
+            id_b.clone(),
             "server-b".into(),
             "0.1.0".into(),
             store_b.clone(),
-        );
+        )
+        .unwrap();
 
-        let (listener, addr) = bind_mesh_listener("127.0.0.1:0").await.unwrap();
+        let (listener, addr) = bind_tls_mesh_listener("127.0.0.1:0", &id_a).await.unwrap();
         engine_a.set_mesh_addr(addr.to_string());
         let token = engine_a.create_join_token();
 
         // Seed a server record on A before B joins
         let srv_a = ServerRecord {
             id: "server-a".into(),
-            node_id: Some("node-a".into()),
+            node_id: Some(id_a.node_id.clone()),
             display_name: "server-a".into(),
             source: ServerSource::Local,
             status: ServerStatus::Online,
@@ -508,9 +586,11 @@ mod tests {
         let eng_srv = engine_a.clone();
         let server_task = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut sock, peer_node_id) = listener.accept().await.unwrap();
                 let frame: MeshFrame = read_frame(&mut sock).await.unwrap();
-                let reply = eng_srv.handle_incoming(frame).unwrap();
+                let reply = eng_srv
+                    .handle_incoming_authenticated(frame, Some(&peer_node_id))
+                    .unwrap();
                 write_frame(&mut sock, &reply).await.unwrap();
             }
         });

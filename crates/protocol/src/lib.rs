@@ -302,6 +302,8 @@ pub struct DaemonStatus {
     pub ipc_endpoint: String,
     pub mesh_listen_addr: Option<String>,
     #[serde(default)]
+    pub mesh_tls: bool,
+    #[serde(default)]
     pub cred_proxy_url: Option<String>,
     pub online_servers: usize,
     pub total_servers: usize,

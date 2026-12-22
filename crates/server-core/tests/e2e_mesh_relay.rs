@@ -76,9 +76,33 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         daemon_binary: None,
     });
 
-    // 1. Pair `server-b` -> `server-a` using a short-lived Mesh join token
+    // 1. Pair `server-b` -> `server-a` over Mutual TLS using a short-lived Mesh join token
+    let st_a = client_a.status().await.unwrap();
+    assert!(st_a.mesh_tls, "expected Mesh listener to enforce mTLS");
     let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
-    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+    client_b
+        .join_peer(mesh_addr_a.clone(), token)
+        .await
+        .unwrap();
+
+    // Unpaired rogue mTLS client attempting ForwardRequest MUST be rejected!
+    let rogue_id = teammate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let rogue_transport = teammate_mesh_transport::TlsMeshTransport::new(rogue_id.clone()).unwrap();
+    let (rogue_reply, _) = rogue_transport
+        .send_and_recv_pinned(
+            &mesh_addr_a,
+            Some(&st_a.node_id),
+            &teammate_protocol::MeshFrame::ForwardRequest {
+                origin_node_id: rogue_id.node_id,
+                request: Box::new(teammate_protocol::ClientRequest::ListSessions),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(rogue_reply, teammate_protocol::MeshFrame::Reject { .. }),
+        "expected unpaired mTLS node to be rejected, got: {rogue_reply:?}"
+    );
 
     let servers_seen_by_a = client_a.list_servers().await.unwrap();
     let srv_b = servers_seen_by_a
