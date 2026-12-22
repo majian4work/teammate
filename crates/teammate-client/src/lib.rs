@@ -14,8 +14,8 @@ use teammate_domain::{
 };
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, PROTOCOL_VERSION, SelfEvolvePlanView, TerminalChunk,
-    read_frame, write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, PROTOCOL_VERSION, RepoDiffFile, SelfEvolvePlanView,
+    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -318,6 +318,56 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::Workspace(w) => Ok(w),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_workspace_files(
+        &self,
+        working_dir: String,
+        max_entries: Option<usize>,
+    ) -> Result<Vec<WorkspaceFileEntry>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListWorkspaceFiles {
+                working_dir,
+                max_entries,
+            })
+            .await?
+        {
+            ClientResponse::WorkspaceFiles(files) => Ok(files),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn read_workspace_file(
+        &self,
+        working_dir: String,
+        relative_path: String,
+    ) -> Result<WorkspaceFileContent, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ReadWorkspaceFile {
+                working_dir,
+                relative_path,
+            })
+            .await?
+        {
+            ClientResponse::WorkspaceFileContent(content) => Ok(content),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn get_workspace_diff(
+        &self,
+        working_dir: String,
+    ) -> Result<Vec<RepoDiffFile>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::GetWorkspaceDiff { working_dir })
+            .await?
+        {
+            ClientResponse::WorkspaceDiff(diffs) => Ok(diffs),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

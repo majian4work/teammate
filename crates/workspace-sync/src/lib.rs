@@ -37,6 +37,8 @@ pub enum WorkspaceSyncError {
     Io(#[from] std::io::Error),
     #[error("workspace root does not exist: {0}")]
     MissingRoot(String),
+    #[error("path escapes workspace root: {0}")]
+    PathTraversal(String),
     #[error("git command failed in {repo}: {message}")]
     Git { repo: String, message: String },
 }
@@ -399,6 +401,226 @@ pub fn apply_workspace_delta(
     Ok(applied_patches)
 }
 
+/// Default maximum bytes read for a single workspace file preview (256 KiB).
+pub const MAX_PREVIEW_FILE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewFile {
+    pub relative_path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub repo: String,
+    pub relative_path: String,
+    pub status: String,
+    pub diff_text: String,
+}
+
+/// Recursively list workspace files (up to `max_entries`, skipping heavy/ignored directories like
+/// `.git`, `target`, `node_modules`, and `.venv`) for the unified right-hand `Files` inspector.
+pub fn list_workspace_files(
+    root: &Path,
+    max_entries: usize,
+) -> Result<Vec<ListedFile>, WorkspaceSyncError> {
+    if !root.exists() || !root.is_dir() {
+        return Err(WorkspaceSyncError::MissingRoot(
+            root.to_string_lossy().to_string(),
+        ));
+    }
+    let cap = max_entries.clamp(1, 2000);
+    let mut out = Vec::new();
+    walk_workspace_files(root, root, 0, cap, &mut out)?;
+    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(out)
+}
+
+fn walk_workspace_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    cap: usize,
+    out: &mut Vec<ListedFile>,
+) -> Result<(), WorkspaceSyncError> {
+    if depth > 5 || out.len() >= cap {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if out.len() >= cap {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if EXCLUDED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if meta.is_dir() {
+            out.push(ListedFile {
+                relative_path: rel,
+                is_dir: true,
+                size_bytes: 0,
+            });
+            walk_workspace_files(root, &path, depth + 1, cap, out)?;
+        } else if meta.is_file() {
+            out.push(ListedFile {
+                relative_path: rel,
+                is_dir: false,
+                size_bytes: meta.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Safely read a UTF-8 (lossy) preview of a file inside `root`, rejecting any path traversal
+/// outside the workspace root and bounding memory reads to `MAX_PREVIEW_FILE_BYTES`.
+pub fn read_workspace_file_safe(
+    root: &Path,
+    relative_path: &str,
+) -> Result<PreviewFile, WorkspaceSyncError> {
+    use std::io::Read;
+
+    if !root.exists() || !root.is_dir() {
+        return Err(WorkspaceSyncError::MissingRoot(
+            root.to_string_lossy().to_string(),
+        ));
+    }
+    let canonical_root = root.canonicalize()?;
+    let target = root.join(relative_path);
+    let canonical_target = target.canonicalize()?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(WorkspaceSyncError::PathTraversal(relative_path.to_string()));
+    }
+
+    let meta = std::fs::metadata(&canonical_target)?;
+    let size_bytes = meta.len();
+    let mut file = std::fs::File::open(&canonical_target)?;
+    let mut buf = Vec::with_capacity((size_bytes as usize).min(MAX_PREVIEW_FILE_BYTES));
+    file.by_ref()
+        .take((MAX_PREVIEW_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+
+    let truncated = buf.len() > MAX_PREVIEW_FILE_BYTES;
+    if truncated {
+        buf.truncate(MAX_PREVIEW_FILE_BYTES);
+    }
+
+    Ok(PreviewFile {
+        relative_path: relative_path.replace('\\', "/"),
+        content: String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+        size_bytes,
+    })
+}
+
+/// Collect uncommitted unified diffs across a single-repo or non-Git Multi-Repo Workspace.
+pub fn collect_workspace_diffs(root: &Path) -> Result<Vec<DiffEntry>, WorkspaceSyncError> {
+    if !root.exists() || !root.is_dir() {
+        return Err(WorkspaceSyncError::MissingRoot(
+            root.to_string_lossy().to_string(),
+        ));
+    }
+
+    let mut repo_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if root.join(".git").exists() {
+        let name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "root".to_string());
+        repo_dirs.push((name, root.to_path_buf()));
+    } else if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !EXCLUDED_DIRS.contains(&name.as_str()) && p.is_dir() && p.join(".git").exists() {
+                repo_dirs.push((name, p));
+            }
+        }
+    }
+    repo_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (repo_name, repo_dir) in repo_dirs {
+        let status_out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["status", "--porcelain"])
+            .output();
+        let Ok(status_out) = status_out else {
+            continue;
+        };
+        if !status_out.status.success() {
+            continue;
+        }
+        let status_text = String::from_utf8_lossy(&status_out.stdout);
+        for line in status_text.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let code = line[..2].trim().to_string();
+            let rel_file = line[3..].trim().trim_matches('"').to_string();
+            if rel_file.is_empty() {
+                continue;
+            }
+
+            let diff_text = if code == "??" {
+                // Render untracked file preview as added diff lines (bounded)
+                match read_workspace_file_safe(&repo_dir, &rel_file) {
+                    Ok(pf) => {
+                        let mut s = format!("--- /dev/null\n+++ b/{rel_file}\n@@ -0,0 +1 @@\n");
+                        for l in pf.content.lines().take(200) {
+                            s.push('+');
+                            s.push_str(l);
+                            s.push('\n');
+                        }
+                        s
+                    }
+                    Err(_) => String::new(),
+                }
+            } else {
+                Command::new("git")
+                    .current_dir(&repo_dir)
+                    .args(["diff", "HEAD", "--", &rel_file])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default()
+            };
+
+            out.push(DiffEntry {
+                repo: repo_name.clone(),
+                relative_path: rel_file,
+                status: if code.is_empty() { "M".into() } else { code },
+                diff_text,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 /// Optional opt-in checkpoint policy (disabled by default across Teammate).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointPolicy {
@@ -470,5 +692,23 @@ mod tests {
         assert_eq!(patches, 1);
         assert!(target.path().join("AGENTS.md").exists());
         assert!(target.path().join("inference-engine/new_note.txt").exists());
+
+        // Verify workspace file listing, safe preview read, traversal guard, and multi-repo diffs
+        let files = list_workspace_files(root.path(), 100).unwrap();
+        assert!(files.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
+        assert!(!files.iter().any(|f| f.relative_path.contains(".git")));
+
+        let preview = read_workspace_file_safe(root.path(), "AGENTS.md").unwrap();
+        assert_eq!(preview.content, "# Workspace rules");
+        assert!(!preview.truncated);
+
+        assert!(matches!(
+            read_workspace_file_safe(root.path(), "../outside.txt"),
+            Err(WorkspaceSyncError::PathTraversal(_)) | Err(WorkspaceSyncError::Io(_))
+        ));
+
+        let diffs = collect_workspace_diffs(root.path()).unwrap();
+        assert!(diffs.iter().any(|d| d.repo == "inference-engine" && d.relative_path == "README.md" && d.diff_text.contains("+patched")));
+        assert!(diffs.iter().any(|d| d.repo == "inference-engine" && d.relative_path == "new_note.txt" && d.status == "??"));
     }
 }

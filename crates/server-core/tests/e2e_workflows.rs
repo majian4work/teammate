@@ -108,6 +108,23 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     assert!(!ws.auto_checkpoint_enabled);
     assert_eq!(ws.repos.len(), 1);
 
+    // 4b. Workspace inspector RPCs (Files, safe Read, Multi-Repo Git Diff)
+    let files = client
+        .list_workspace_files(ws_root.to_string_lossy().to_string(), Some(100))
+        .await
+        .unwrap();
+    assert!(files.iter().any(|f| f.relative_path == "AGENTS.md"));
+    let preview = client
+        .read_workspace_file(ws_root.to_string_lossy().to_string(), "AGENTS.md".into())
+        .await
+        .unwrap();
+    assert!(preview.content.contains("Multi-repo rules"));
+    let diffs = client
+        .get_workspace_diff(ws_root.to_string_lossy().to_string())
+        .await
+        .unwrap();
+    assert!(diffs.iter().any(|d| d.repo == "inference" && d.relative_path == "lib.rs" && d.diff_text.contains("+pub fn v() -> u32 { 2 }")));
+
     let rv = client
         .remote_verify(ws.id.clone(), "gpu-lab".into(), "cargo test".into())
         .await

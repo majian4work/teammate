@@ -25,9 +25,9 @@ use teammate_mesh_sync::MeshSyncEngine;
 use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MeshFrame, PROTOCOL_VERSION, RunnerRequest,
-    RunnerResponse, SelfEvolvePlanView, TerminalChunk, is_compatible_version, read_frame,
-    write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, MeshFrame, PROTOCOL_VERSION, RepoDiffFile,
+    RunnerRequest, RunnerResponse, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
+    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
 };
 use teammate_runner_core::{
     PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
@@ -39,8 +39,8 @@ use teammate_ssh_bootstrap::{
 };
 use teammate_storage::Store;
 use teammate_workspace_sync::{
-    apply_workspace_delta, package_workspace_delta, project_server_local_environment,
-    scan_workspace,
+    apply_workspace_delta, collect_workspace_diffs, list_workspace_files, package_workspace_delta,
+    project_server_local_environment, read_workspace_file_safe, scan_workspace,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -430,6 +430,50 @@ impl TeammatedEngine {
                 workspace_id,
                 enabled,
             } => self.handle_set_auto_checkpoint(workspace_id, enabled),
+            ClientRequest::ListWorkspaceFiles {
+                working_dir,
+                max_entries,
+            } => match list_workspace_files(Path::new(&working_dir), max_entries.unwrap_or(400)) {
+                Ok(entries) => ClientResponse::WorkspaceFiles(
+                    entries
+                        .into_iter()
+                        .map(|e| WorkspaceFileEntry {
+                            relative_path: e.relative_path,
+                            is_dir: e.is_dir,
+                            size_bytes: e.size_bytes,
+                        })
+                        .collect(),
+                ),
+                Err(e) => err_resp("workspace_files", e),
+            },
+            ClientRequest::ReadWorkspaceFile {
+                working_dir,
+                relative_path,
+            } => match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
+                Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
+                    relative_path: f.relative_path,
+                    content: f.content,
+                    truncated: f.truncated,
+                    size_bytes: f.size_bytes,
+                }),
+                Err(e) => err_resp("workspace_read", e),
+            },
+            ClientRequest::GetWorkspaceDiff { working_dir } => {
+                match collect_workspace_diffs(Path::new(&working_dir)) {
+                    Ok(diffs) => ClientResponse::WorkspaceDiff(
+                        diffs
+                            .into_iter()
+                            .map(|d| RepoDiffFile {
+                                repo: d.repo,
+                                relative_path: d.relative_path,
+                                status: d.status,
+                                diff_text: d.diff_text,
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => err_resp("workspace_diff", e),
+                }
+            }
             ClientRequest::ListSessions => match self.store.list_sessions() {
                 Ok(sessions) => ClientResponse::Sessions(sessions),
                 Err(e) => err_resp("storage", e),

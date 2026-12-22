@@ -125,6 +125,18 @@ pub enum ClientRequest {
         workspace_id: WorkspaceId,
         enabled: bool,
     },
+    ListWorkspaceFiles {
+        working_dir: String,
+        #[serde(default)]
+        max_entries: Option<usize>,
+    },
+    ReadWorkspaceFile {
+        working_dir: String,
+        relative_path: String,
+    },
+    GetWorkspaceDiff {
+        working_dir: String,
+    },
     ListSessions,
     CreateSession {
         server_id: ServerId,
@@ -287,6 +299,29 @@ pub struct SelfEvolvePlanView {
     pub bootstrap_prompt: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileContent {
+    pub relative_path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoDiffFile {
+    pub repo: String,
+    pub relative_path: String,
+    pub status: String,
+    pub diff_text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonEvent {
     pub seq: u64,
@@ -310,6 +345,9 @@ pub enum ClientResponse {
     BootstrapPlan(BootstrapPlanSummary),
     Workspaces(Vec<WorkspaceRecord>),
     Workspace(WorkspaceRecord),
+    WorkspaceFiles(Vec<WorkspaceFileEntry>),
+    WorkspaceFileContent(WorkspaceFileContent),
+    WorkspaceDiff(Vec<RepoDiffFile>),
     Sessions(Vec<SessionRecord>),
     Session(SessionRecord),
     Terminal(TerminalChunk),
