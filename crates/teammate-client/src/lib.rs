@@ -15,7 +15,7 @@ use teammate_domain::{
 };
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, PROTOCOL_VERSION,
+    DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, PROTOCOL_VERSION, PrSyncReport,
     RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, TerminalChunk,
     WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
 };
@@ -532,6 +532,14 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::Pr(pr) => Ok(pr),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn sync_prs(&self, repo: Option<String>) -> Result<PrSyncReport, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::SyncPrs { repo }).await? {
+            ClientResponse::PrSync(report) => Ok(report),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

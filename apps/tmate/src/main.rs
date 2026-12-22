@@ -304,6 +304,11 @@ enum PrCmd {
         #[arg(long)]
         session_id: Option<String>,
     },
+    /// Sync PR status, CI checks, and reviews from GitHub via local `gh` CLI.
+    Sync {
+        #[arg(long)]
+        repo: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -729,6 +734,10 @@ async fn main() -> anyhow::Result<()> {
                     .link_pr(repo, number, title, branch, workspace_id, session_id)
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&pr)?);
+            }
+            PrCmd::Sync { repo } => {
+                let report = client.sync_prs(repo).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
         Commands::Creds { action } => match action {

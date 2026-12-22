@@ -19,7 +19,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use teammate_domain::{
-    ApprovalStatus, ConfirmationPolicy, ForwardingMode, PrRecord, ServerStatus, SessionStatus,
+    ApprovalStatus, CiStatus, ConfirmationPolicy, ForwardingMode, PrRecord, PrState, ServerStatus,
+    SessionStatus,
 };
 use teammate_i18n::{TextKey, t};
 
@@ -1199,6 +1200,9 @@ impl TeammateApp {
         let loc = self.locale;
         let mut grouped: BTreeMap<&str, Vec<&PrRecord>> = BTreeMap::new();
         for pr in &self.snapshot.prs {
+            if self.hide_draft_prs && pr.state == PrState::Draft {
+                continue;
+            }
             grouped.entry(pr.repo.as_str()).or_default().push(pr);
         }
 
@@ -1211,10 +1215,41 @@ impl TeammateApp {
             .gap_3()
             .overflow_y_scrollbar()
             .child(
-                div()
-                    .text_base()
-                    .font_semibold()
-                    .child(t(loc, TextKey::NavPullRequests)),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child(t(loc, TextKey::NavPullRequests)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("pr-hide-drafts")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.hide_draft_prs)
+                                    .label(t(loc, TextKey::HideDraftPrs))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hide_draft_prs = !this.hide_draft_prs;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("pr-sync-gh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label(t(loc, TextKey::ActionSyncPrs))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_github_prs(cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
@@ -1257,6 +1292,36 @@ impl TeammateApp {
                         .child(format!("{repo} ({})", list.len())),
                 );
                 for pr in list {
+                    let ci_color = match pr.ci_status {
+                        CiStatus::Passing => cx.theme().green,
+                        CiStatus::Failing => cx.theme().red,
+                        CiStatus::Pending => cx.theme().yellow,
+                        CiStatus::Unknown => cx.theme().muted_foreground,
+                    };
+                    let mut badges = h_flex().gap_2().items_center();
+                    if pr.has_conflicts {
+                        badges = badges.child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().red)
+                                .child("Conflicts"),
+                        );
+                    }
+                    badges = badges
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(ci_color)
+                                .child(format!("CI {:?}", pr.ci_status)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{:?} · Review {:?}", pr.state, pr.review_decision)),
+                        );
+
                     col = col.child(
                         h_flex()
                             .p_2p5()
@@ -1280,12 +1345,7 @@ impl TeammateApp {
                                             )),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{:?} · CI {:?} · Review {:?}", pr.state, pr.ci_status, pr.review_decision)),
-                            ),
+                            .child(badges),
                     );
                 }
             }

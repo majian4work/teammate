@@ -87,6 +87,8 @@ pub enum TextKey {
     ActionStartSession,
     ActionAddCustomCred,
     ActionLinkPr,
+    ActionSyncPrs,
+    HideDraftPrs,
     ActionAddBot,
     ActionGeneratePlan,
     TabServerNodes,
@@ -271,6 +273,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionLinkPr) => "Link PR",
         (Locale::ZhCn, TextKey::ActionLinkPr) => "关联 PR",
+
+        (Locale::En, TextKey::ActionSyncPrs) => "Sync from GitHub (gh)",
+        (Locale::ZhCn, TextKey::ActionSyncPrs) => "从 GitHub (gh) 同步",
+
+        (Locale::En, TextKey::HideDraftPrs) => "Hide Drafts",
+        (Locale::ZhCn, TextKey::HideDraftPrs) => "隐藏草稿",
 
         (Locale::En, TextKey::ActionAddBot) => "Add rule (Paused)",
         (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则（默认暂停）",

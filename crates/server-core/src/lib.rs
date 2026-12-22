@@ -23,15 +23,18 @@ use teammate_domain::{
     PathAlias, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint,
     WorkspaceOwnership, new_id,
 };
-use teammate_forge::make_linked_pr;
+use teammate_forge::{
+    ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
+    sync_repo_prs_via_gh,
+};
 use teammate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider};
 use teammate_mesh_sync::MeshSyncEngine;
 use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, MeshFrame, PROTOCOL_VERSION,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse,
-    SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry,
+    PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerRequest,
+    RunnerResponse, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry,
     is_compatible_version, read_frame, write_frame,
 };
 use teammate_runner_core::{
@@ -830,6 +833,7 @@ impl TeammatedEngine {
                 workspace_id,
                 session_id,
             } => self.handle_link_pr(repo, number, title, branch, workspace_id, session_id),
+            ClientRequest::SyncPrs { repo } => self.handle_sync_prs(repo).await,
             ClientRequest::ListCredentials => match self.credential_catalog_view() {
                 Ok(view) => ClientResponse::Credentials(view),
                 Err(e) => err_resp("storage", e),
@@ -1692,6 +1696,7 @@ impl TeammatedEngine {
                         .expect("cred proxy state lock")
                         .vault
                         .redact_bytes(&data);
+                    self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
                     ClientResponse::Terminal(TerminalChunk {
                         session_id,
                         next_offset,
@@ -1737,6 +1742,7 @@ impl TeammatedEngine {
                     .expect("cred proxy state lock")
                     .vault
                     .redact_bytes(&data);
+                self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
                 ClientResponse::Terminal(TerminalChunk {
                     session_id,
                     next_offset,
@@ -1899,6 +1905,180 @@ impl TeammatedEngine {
         );
         self.emit_event("pr.linked", &pr.id, format!("Linked PR {}", pr.id), serde_json::json!({ "repo": pr.repo, "number": pr.number }));
         ClientResponse::Pr(pr)
+    }
+
+    fn auto_link_prs_from_terminal_output(&self, sess: &SessionRecord, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        if !text.contains("github.com/") {
+            return;
+        }
+        let refs = GitHubForgeAdapter.extract_pr_refs(&text);
+        if refs.is_empty() {
+            return;
+        }
+        let existing = self.store.list_prs().unwrap_or_default();
+        let ws_name = sess
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.store.get_workspace(id).ok().flatten())
+            .map(|w| w.name);
+
+        for (repo, number, _url) in refs {
+            let pr_id = format!("{repo}#{number}");
+            if existing.iter().any(|p| p.id == pr_id) {
+                continue;
+            }
+            let pr = make_linked_pr(
+                repo,
+                number,
+                format!("PR #{number} (detected in {})", sess.title),
+                "detected".to_string(),
+                sess.workspace_id.clone(),
+                ws_name.clone(),
+                Some(sess.id.clone()),
+                Some(sess.server_id.clone()),
+            );
+            if self.store.upsert_pr(&pr).is_ok() {
+                let _ = self.store.append_local_causal_event(
+                    &self.node_id,
+                    "pr",
+                    &pr.id,
+                    &serde_json::to_string(&pr).unwrap_or_default(),
+                );
+                self.emit_event(
+                    "pr.auto_linked",
+                    &pr.id,
+                    format!("Auto-linked PR {} from session '{}'", pr.id, sess.title),
+                    serde_json::json!({ "repo": pr.repo, "number": pr.number, "session_id": sess.id }),
+                );
+            }
+        }
+    }
+
+    async fn handle_sync_prs(&self, repo_filter: Option<String>) -> ClientResponse {
+        // Respect Two-Zone Credentials: only invoke local `gh` CLI when Dynamic `GithubCli` is enabled.
+        let gh_enabled = self
+            .store
+            .list_dynamic_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.kind == teammate_domain::DynamicCredentialKind::GithubCli)
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+
+        if !gh_enabled {
+            let prs = self.store.list_prs().unwrap_or_default();
+            return ClientResponse::PrSync(PrSyncReport {
+                repos_synced: Vec::new(),
+                prs_updated: 0,
+                prs,
+                warning: Some(
+                    "GitHub CLI (gh) dynamic credential toggle is OFF — enable it in Credentials to sync live PR status."
+                        .to_string(),
+                ),
+            });
+        }
+
+        let existing = self.store.list_prs().unwrap_or_default();
+        let mut target_repos: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        if let Some(r) = repo_filter.filter(|s| !s.trim().is_empty()) {
+            target_repos.insert(r.trim().to_string());
+        } else {
+            for pr in &existing {
+                target_repos.insert(pr.repo.clone());
+            }
+            for ws in self.store.list_workspaces().unwrap_or_default() {
+                if let Some(r) = infer_github_repo_from_git_remote(Path::new(&ws.root_path)) {
+                    target_repos.insert(r);
+                }
+                for m in &ws.repos {
+                    let repo_path = Path::new(&ws.root_path).join(&m.relative_path);
+                    if let Some(r) = infer_github_repo_from_git_remote(&repo_path) {
+                        target_repos.insert(r);
+                    }
+                }
+            }
+            if let Some(hint) = &self.config.repo_root_hint
+                && let Some(r) = infer_github_repo_from_git_remote(hint)
+            {
+                target_repos.insert(r);
+            }
+        }
+
+        if target_repos.is_empty() {
+            return ClientResponse::PrSync(PrSyncReport {
+                repos_synced: Vec::new(),
+                prs_updated: 0,
+                prs: existing,
+                warning: Some(
+                    "No GitHub repositories detected yet. Link a PR or scan a workspace with a GitHub origin remote."
+                        .to_string(),
+                ),
+            });
+        }
+
+        let existing_by_id: BTreeMap<String, teammate_domain::PrRecord> =
+            existing.into_iter().map(|p| (p.id.clone(), p)).collect();
+
+        let repos_vec: Vec<String> = target_repos.into_iter().collect();
+        let mut synced_repos = Vec::new();
+        let mut updated_count = 0usize;
+        let mut warnings = Vec::new();
+
+        for repo in repos_vec {
+            let repo_clone = repo.clone();
+            let fetched =
+                tokio::task::spawn_blocking(move || sync_repo_prs_via_gh(&repo_clone)).await;
+            match fetched {
+                Ok(Ok(prs)) => {
+                    synced_repos.push(repo);
+                    for mut pr in prs {
+                        if let Some(prev) = existing_by_id.get(&pr.id) {
+                            pr.workspace_id = prev.workspace_id.clone();
+                            pr.workspace_name = prev.workspace_name.clone();
+                            pr.session_id = prev.session_id.clone();
+                            pr.server_id = prev.server_id.clone();
+                        }
+                        if self.store.upsert_pr(&pr).is_ok() {
+                            let _ = self.store.append_local_causal_event(
+                                &self.node_id,
+                                "pr",
+                                &pr.id,
+                                &serde_json::to_string(&pr).unwrap_or_default(),
+                            );
+                            updated_count += 1;
+                        }
+                    }
+                }
+                Ok(Err(e)) => warnings.push(format!("{repo}: {e}")),
+                Err(e) => warnings.push(format!("{repo}: {e}")),
+            }
+        }
+
+        let all_prs = self.store.list_prs().unwrap_or_default();
+        self.emit_event(
+            "pr.synced",
+            &self.node_id,
+            format!(
+                "Synced {} PRs across {} GitHub repo(s)",
+                updated_count,
+                synced_repos.len()
+            ),
+            serde_json::json!({ "repos": synced_repos, "updated": updated_count }),
+        );
+        ClientResponse::PrSync(PrSyncReport {
+            repos_synced: synced_repos,
+            prs_updated: updated_count,
+            prs: all_prs,
+            warning: if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("; "))
+            },
+        })
     }
 
     fn credential_catalog_view(

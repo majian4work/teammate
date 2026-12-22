@@ -195,10 +195,11 @@ pub struct TeammateApp {
     pub(crate) cred_secret_input: Entity<InputState>,
     pub(crate) cred_new_mode: ForwardingMode,
 
-    // PRs -> Quick link form state
+    // PRs -> Quick link & filter state
     pub(crate) pr_repo_input: Entity<InputState>,
     pub(crate) pr_number_input: Entity<InputState>,
     pub(crate) pr_title_input: Entity<InputState>,
+    pub(crate) hide_draft_prs: bool,
 
     // Bots -> Quick add rule form state
     pub(crate) bot_name_input: Entity<InputState>,
@@ -440,6 +441,7 @@ impl TeammateApp {
             pr_repo_input,
             pr_number_input,
             pr_title_input,
+            hide_draft_prs: false,
             bot_name_input,
             bot_precheck_input,
             _subscriptions: vec![sub_composer, sub_drawer],
@@ -1107,6 +1109,33 @@ impl TeammateApp {
             self.pr_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_sync();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn sync_github_prs(&mut self, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.sync_prs(None).await });
+        match res {
+            Ok(report) => {
+                if let Some(warn) = report.warning {
+                    self.banner_message = Some(format!(
+                        "PR sync: {} updated across {} repo(s) ({warn})",
+                        report.prs_updated,
+                        report.repos_synced.len()
+                    ));
+                } else {
+                    self.banner_message = Some(format!(
+                        "Synced {} PRs across {} GitHub repo(s).",
+                        report.prs_updated,
+                        report.repos_synced.len()
+                    ));
+                }
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("PR sync failed: {e}")),
         }
         cx.notify();
     }

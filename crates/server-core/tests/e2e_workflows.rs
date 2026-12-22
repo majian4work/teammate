@@ -221,7 +221,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     client
         .write_terminal(
             sess.id.clone(),
-            b"echo PROXY=$TEAMMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654\n".to_vec(),
+            b"echo PROXY=$TEAMMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n".to_vec(),
         )
         .await
         .unwrap();
@@ -232,7 +232,10 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         let chunk = client.read_terminal(sess.id.clone(), offset).await.unwrap();
         offset = chunk.next_offset;
         captured.push_str(&String::from_utf8_lossy(&chunk.data));
-        if captured.contains("[REDACTED:HF_TOKEN]") && captured.contains("PROXY=http://127.0.0.1:") {
+        if captured.contains("[REDACTED:HF_TOKEN]")
+            && captured.contains("PROXY=http://127.0.0.1:")
+            && captured.contains("pull/99")
+        {
             break;
         }
     }
@@ -248,9 +251,32 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         !captured.contains("hf_e2e_top_secret_987654"),
         "plaintext secret leaked to terminal stream: {captured}"
     );
+    let sess_id_for_pr = sess.id.clone();
     let _ = client.stop_session(sess.id).await;
 
-    // 6. Link PR & Bots
+    // 6. Auto-linked PR from terminal + Manual Link PR + `gh` toggle guard
+    let auto_prs = client.list_prs().await.unwrap();
+    let auto_pr = auto_prs
+        .iter()
+        .find(|p| p.repo == "majian4work/teammate" && p.number == 99)
+        .expect("expected PR #99 to be auto-linked from live terminal output");
+    assert_eq!(auto_pr.session_id.as_deref(), Some(sess_id_for_pr.as_str()));
+
+    // When Dynamic GitHub CLI credential is toggled OFF, sync_prs refuses to invoke `gh` cleanly.
+    client
+        .toggle_dynamic_credential(DynamicCredentialKind::GithubCli, false, None)
+        .await
+        .unwrap();
+    let blocked_sync = client.sync_prs(None).await.unwrap();
+    assert_eq!(blocked_sync.prs_updated, 0);
+    assert!(
+        blocked_sync
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("OFF")
+    );
+
     let pr = client
         .link_pr(
             "majian4work/teammate".into(),

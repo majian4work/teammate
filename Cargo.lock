@@ -6957,6 +6957,7 @@ dependencies = [
  "chrono",
  "regex",
  "serde",
+ "serde_json",
  "teammate-domain",
  "thiserror 2.0.21",
 ]

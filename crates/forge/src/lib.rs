@@ -5,7 +5,10 @@
 
 use chrono::Utc;
 use regex::Regex;
+use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 use std::sync::LazyLock;
 use teammate_domain::{CiStatus, PrRecord, PrState, ReviewDecision};
 use thiserror::Error;
@@ -100,6 +103,206 @@ pub fn make_linked_pr(
     }
 }
 
+/// Parse an HTTPS or SSH GitHub remote URL into canonical `owner/repo` form.
+pub fn parse_github_remote_url(remote: &str) -> Option<String> {
+    let trimmed = remote.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("git@github.com:"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
+    let clean = rest.strip_suffix(".git").unwrap_or(rest);
+    let mut parts = clean.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Inspect a local Git repository's `origin` remote and infer `owner/repo` if hosted on GitHub.
+pub fn infer_github_repo_from_git_remote(repo_dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout);
+    parse_github_remote_url(&url)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhPrJson {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Vec<serde_json::Value>,
+}
+
+fn convert_gh_pr(repo: &str, raw: GhPrJson) -> PrRecord {
+    let state = match raw.state.to_ascii_uppercase().as_str() {
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        _ if raw.is_draft => PrState::Draft,
+        _ => PrState::Open,
+    };
+    let review_decision = match raw
+        .review_decision
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "APPROVED" => ReviewDecision::Approved,
+        "CHANGES_REQUESTED" => ReviewDecision::ChangesRequested,
+        "REVIEW_REQUIRED" => ReviewDecision::ReviewRequired,
+        _ => ReviewDecision::None,
+    };
+    let has_conflicts = raw
+        .mergeable
+        .as_deref()
+        .map(|m| m.eq_ignore_ascii_case("CONFLICTING"))
+        .unwrap_or(false);
+    let ci_status = summarize_status_checks(&raw.status_check_rollup);
+
+    PrRecord {
+        id: format!("{repo}#{}", raw.number),
+        repo: repo.to_string(),
+        number: raw.number,
+        title: if raw.title.is_empty() {
+            format!("PR #{}", raw.number)
+        } else {
+            raw.title
+        },
+        branch: raw.head_ref_name,
+        url: if raw.url.is_empty() {
+            format!("https://github.com/{repo}/pull/{}", raw.number)
+        } else {
+            raw.url
+        },
+        state,
+        ci_status,
+        review_decision,
+        has_conflicts,
+        workspace_id: None,
+        workspace_name: None,
+        session_id: None,
+        server_id: None,
+        etag: None,
+        synced_at: Utc::now(),
+        stale: false,
+    }
+}
+
+fn summarize_status_checks(checks: &[serde_json::Value]) -> CiStatus {
+    if checks.is_empty() {
+        return CiStatus::Unknown;
+    }
+    let mut saw_pending = false;
+    let mut saw_success = false;
+    for item in checks {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let status = item
+            .get("status")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("state").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            conclusion.as_str(),
+            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || matches!(status.as_str(), "FAILURE" | "ERROR")
+        {
+            return CiStatus::Failing;
+        }
+        if matches!(
+            status.as_str(),
+            "IN_PROGRESS" | "QUEUED" | "PENDING" | "WAITING" | "EXPECTED"
+        ) || (conclusion.is_empty() && !matches!(status.as_str(), "SUCCESS" | "COMPLETED"))
+        {
+            saw_pending = true;
+        } else if matches!(
+            conclusion.as_str(),
+            "SUCCESS" | "NEUTRAL" | "SKIPPED"
+        ) || status == "SUCCESS"
+        {
+            saw_success = true;
+        }
+    }
+    if saw_pending {
+        CiStatus::Pending
+    } else if saw_success {
+        CiStatus::Passing
+    } else {
+        CiStatus::Unknown
+    }
+}
+
+/// Parse the JSON array returned by `gh pr list --json ...`.
+pub fn parse_gh_pr_list_json(repo: &str, json_text: &str) -> Result<Vec<PrRecord>, ForgeError> {
+    let items: Vec<GhPrJson> = serde_json::from_str(json_text)
+        .map_err(|e| ForgeError::RequestFailed(format!("failed to parse gh pr list JSON: {e}")))?;
+    Ok(items
+        .into_iter()
+        .map(|raw| convert_gh_pr(repo, raw))
+        .collect())
+}
+
+/// Sync Pull Requests for `owner/repo` strictly by invoking the local `gh` CLI (NEVER reads or
+/// persists any GitHub token material).
+pub fn sync_repo_prs_via_gh(repo: &str) -> Result<Vec<PrRecord>, ForgeError> {
+    let out = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "all",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,headRefName,state,isDraft,url,mergeable,reviewDecision,statusCheckRollup",
+        ])
+        .output()
+        .map_err(|e| ForgeError::RequestFailed(format!("failed to execute `gh`: {e}")))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ForgeError::RequestFailed(if stderr.is_empty() {
+            format!("gh exited with {}", out.status)
+        } else {
+            stderr
+        }));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_gh_pr_list_json(repo, &stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +335,57 @@ mod tests {
         let nodes = vec!["node-c".into(), "node-a".into(), "node-b".into()];
         assert!(is_elected_pr_poller("node-a", &nodes));
         assert!(!is_elected_pr_poller("node-b", &nodes));
+    }
+
+    #[test]
+    fn parses_github_remote_urls_and_gh_pr_list_json() {
+        assert_eq!(
+            parse_github_remote_url("git@github.com:majian4work/teammate.git").as_deref(),
+            Some("majian4work/teammate")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/majian4work/teammate/").as_deref(),
+            Some("majian4work/teammate")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://gitlab.com/foo/bar.git"),
+            None
+        );
+
+        let sample = r#"[
+            {
+                "number": 12,
+                "title": "Add draft filter",
+                "headRefName": "feat/draft-filter",
+                "state": "OPEN",
+                "isDraft": true,
+                "url": "https://github.com/majian4work/teammate/pull/12",
+                "mergeable": "CONFLICTING",
+                "reviewDecision": "CHANGES_REQUESTED",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]
+            },
+            {
+                "number": 13,
+                "title": "Wire Hindsight MCP",
+                "headRefName": "feat/memory",
+                "state": "OPEN",
+                "isDraft": false,
+                "url": "https://github.com/majian4work/teammate/pull/13",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "APPROVED",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]
+            }
+        ]"#;
+        let prs = parse_gh_pr_list_json("majian4work/teammate", sample).unwrap();
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].state, PrState::Draft);
+        assert!(prs[0].has_conflicts);
+        assert_eq!(prs[0].ci_status, CiStatus::Failing);
+        assert_eq!(prs[0].review_decision, ReviewDecision::ChangesRequested);
+
+        assert_eq!(prs[1].state, PrState::Open);
+        assert!(!prs[1].has_conflicts);
+        assert_eq!(prs[1].ci_status, CiStatus::Passing);
+        assert_eq!(prs[1].review_decision, ReviewDecision::Approved);
     }
 }

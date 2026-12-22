@@ -193,6 +193,10 @@ pub enum ClientRequest {
         workspace_id: Option<WorkspaceId>,
         session_id: Option<SessionId>,
     },
+    SyncPrs {
+        #[serde(default)]
+        repo: Option<String>,
+    },
     ListCredentials,
     ToggleDynamicCredential {
         kind: DynamicCredentialKind,
@@ -371,6 +375,15 @@ pub struct MemoryConfigView {
     pub local_entries_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrSyncReport {
+    pub repos_synced: Vec<String>,
+    pub prs_updated: usize,
+    pub prs: Vec<PrRecord>,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
     pub relative_path: String,
@@ -427,6 +440,7 @@ pub enum ClientResponse {
     Terminal(TerminalChunk),
     Prs(Vec<PrRecord>),
     Pr(PrRecord),
+    PrSync(PrSyncReport),
     Credentials(CredentialCatalogView),
     Bots {
         rules: Vec<BotRule>,
