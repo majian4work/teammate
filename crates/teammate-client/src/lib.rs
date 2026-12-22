@@ -16,8 +16,8 @@ use teammate_domain::{
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView,
-    PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
-    SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
+    MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
+    RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
     WorkspaceFileEntry, read_frame, write_frame,
 };
 use thiserror::Error;
@@ -855,6 +855,14 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn sync_mesh_now(&self) -> Result<MeshSyncReport, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::SyncMeshNow).await? {
+            ClientResponse::MeshSync(report) => Ok(report),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

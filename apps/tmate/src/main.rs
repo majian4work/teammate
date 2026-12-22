@@ -172,6 +172,8 @@ enum Commands {
         #[arg(long)]
         token: String,
     },
+    /// Run an immediate Mesh heartbeat & causal anti-entropy sync with all peers.
+    Sync,
     /// Control local `teammated` lifecycle.
     Daemon {
         #[command(subcommand)]
@@ -1077,6 +1079,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Join { peer_addr, token } => {
             let msg = client.join_peer(peer_addr, token).await?;
             println!("{msg}");
+        }
+        Commands::Sync => {
+            let report = client.sync_mesh_now().await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Daemon { action } => match action {
             DaemonCmd::Stop => {

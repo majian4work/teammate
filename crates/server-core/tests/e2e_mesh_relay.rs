@@ -10,7 +10,9 @@
 use std::process::Command;
 use std::time::Duration;
 use teammate_client::{ClientOptions, TeammateClient};
-use teammate_domain::{MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership};
+use teammate_domain::{
+    BotRule, BotTrigger, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
+};
 use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
 use tempfile::tempdir;
 
@@ -259,8 +261,68 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         .unwrap();
     assert_eq!(ws_after.ownership, WorkspaceOwnership::HandedOffReadOnly);
 
-    client_a.shutdown_daemon().await.unwrap();
+    // 5. Bi-directional causal anti-entropy sync: PR & Needs You Approval created on `server-a`
+    //    replicate cleanly to `server-b` via `sync_mesh_now()`!
+    client_a
+        .link_pr(
+            "majian4work/teammate".into(),
+            108,
+            "Replicated PR across Mesh".into(),
+            "feat/mesh-sync".into(),
+            Some(ws_a.id.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    client_a
+        .upsert_bot_rule(BotRule {
+            id: "bot-mesh".into(),
+            name: "Mesh Approval Gate".into(),
+            enabled: false,
+            trigger: BotTrigger::Manual,
+            target_server_id: "local".into(),
+            require_approval_before_push: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bot_run = client_a.trigger_bot_now("bot-mesh".into()).await.unwrap();
+
+    let sync_rep = client_a.sync_mesh_now().await.unwrap();
+    assert_eq!(sync_rep.peers_online, 1);
+    assert!(sync_rep.events_pushed >= 1);
+
+    let prs_on_b = client_b.list_prs().await.unwrap();
+    assert!(
+        prs_on_b
+            .iter()
+            .any(|p| p.repo == "majian4work/teammate" && p.number == 108),
+        "expected PR #108 to replicate to server-b, got: {prs_on_b:?}"
+    );
+    let approvals_on_b = client_b.list_approvals().await.unwrap();
+    assert!(
+        approvals_on_b
+            .iter()
+            .any(|a| a.bot_run_id.as_deref() == Some(bot_run.id.as_str())),
+        "expected Needs You approval to replicate to server-b, got: {approvals_on_b:?}"
+    );
+
+    // 6. Heartbeat liveness: shut down `server-b` and verify `server-a` detects it as Offline!
     client_b.shutdown_daemon().await.unwrap();
-    task_a.await.unwrap().unwrap();
     task_b.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let offline_rep = client_a.sync_mesh_now().await.unwrap();
+    assert_eq!(offline_rep.peers_offline, 1);
+    let srv_b_after = client_a
+        .list_servers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == "server-b")
+        .unwrap();
+    assert_eq!(srv_b_after.status, ServerStatus::Offline);
+
+    client_a.shutdown_daemon().await.unwrap();
+    task_a.await.unwrap().unwrap();
 }

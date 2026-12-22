@@ -35,9 +35,10 @@ use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
-    PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
-    RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
-    WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
+    MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
+    RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView,
+    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
+    write_frame,
 };
 use teammate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
 use teammate_self_evolve::{build_self_evolve_plan, materialize_worktree};
@@ -495,12 +496,59 @@ impl TeammatedEngine {
                 read_only_slot,
             ),
             other => match self.mesh.handle_incoming(other) {
-                Ok(reply) => reply,
+                Ok(reply) => {
+                    self.refresh_credential_proxy_metadata();
+                    reply
+                }
                 Err(e) => MeshFrame::Reject {
                     reason: e.to_string(),
                 },
             },
         }
+    }
+
+    pub fn refresh_credential_proxy_metadata(&self) {
+        if let Ok(metas) = self.store.list_custom_credentials()
+            && let Ok(mut guard) = self.cred_proxy_state.write()
+        {
+            guard.metadata = metas;
+        }
+    }
+
+    pub async fn sync_mesh_and_refresh_caches(&self) -> Result<MeshSyncReport, String> {
+        let sum = self
+            .mesh
+            .sync_all_peers()
+            .await
+            .map_err(|e| e.to_string())?;
+        self.refresh_credential_proxy_metadata();
+        let report = MeshSyncReport {
+            peers_checked: sum.peers_checked,
+            peers_online: sum.peers_online,
+            peers_offline: sum.peers_offline,
+            events_pulled: sum.events_pulled,
+            events_pushed: sum.events_pushed,
+        };
+        if report.events_pulled > 0 || report.events_pushed > 0 || report.peers_offline > 0 {
+            self.emit_event(
+                "mesh.synced",
+                &self.node_id,
+                format!(
+                    "Mesh sync: {}/{} online (pulled {}, pushed {})",
+                    report.peers_online,
+                    report.peers_checked,
+                    report.events_pulled,
+                    report.events_pushed
+                ),
+                serde_json::json!({
+                    "online": report.peers_online,
+                    "offline": report.peers_offline,
+                    "pulled": report.events_pulled,
+                    "pushed": report.events_pushed
+                }),
+            );
+        }
+        Ok(report)
     }
 
     fn handle_apply_incoming_delta(
@@ -1144,6 +1192,10 @@ impl TeammatedEngine {
                         Err(e) => err_resp("mesh_join", e),
                     }
                 }
+                ClientRequest::SyncMeshNow => match self.sync_mesh_and_refresh_caches().await {
+                    Ok(report) => ClientResponse::MeshSync(report),
+                    Err(e) => err_resp("mesh_sync", e),
+                },
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),
@@ -3172,7 +3224,30 @@ pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError>
         });
     }
 
-    // 2. Start lightweight background Bot scheduler (evaluates enabled scheduled rules with
+    // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 5s).
+    {
+        let sync_engine = Arc::clone(&engine);
+        let mut sync_shutdown = engine.subscribe_shutdown();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = sync_engine.sync_mesh_and_refresh_caches().await;
+                    }
+                    _ = sync_shutdown.changed() => {
+                        if *sync_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 3. Start lightweight background Bot scheduler (evaluates enabled scheduled rules with
     //    deterministic minute-slot deduplication and zero-token Precheck gates).
     {
         let sched_engine = Arc::clone(&engine);

@@ -4,16 +4,27 @@
 //! capabilities across all peers so every server and every connected client sees an identical view.
 
 use chrono::Utc;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use teammate_domain::{
-    CausalEvent, ServerCapabilities, ServerRecord, ServerSource, ServerStatus, VersionVector,
+    ApprovalItem, CausalEvent, ServerCapabilities, ServerRecord, ServerSource, ServerStatus,
+    VersionVector,
 };
 use teammate_mesh_transport::{MeshTransport, TcpMeshTransport};
 use teammate_protocol::{MeshFrame, PROTOCOL_VERSION, is_compatible_version};
 use teammate_storage::{StorageError, Store};
 use thiserror::Error;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshSyncSummary {
+    pub peers_checked: usize,
+    pub peers_online: usize,
+    pub peers_offline: usize,
+    pub events_pulled: usize,
+    pub events_pushed: usize,
+}
 
 #[derive(Debug, Error)]
 pub enum MeshSyncError {
@@ -33,6 +44,7 @@ pub struct MeshSyncEngine {
     daemon_version: String,
     mesh_addr: Arc<Mutex<Option<String>>>,
     valid_tokens: Arc<Mutex<HashSet<String>>>,
+    peer_vvs: Arc<Mutex<BTreeMap<String, VersionVector>>>,
     store: Store,
     transport: TcpMeshTransport,
 }
@@ -50,6 +62,7 @@ impl MeshSyncEngine {
             daemon_version,
             mesh_addr: Arc::new(Mutex::new(None)),
             valid_tokens: Arc::new(Mutex::new(HashSet::new())),
+            peer_vvs: Arc::new(Mutex::new(BTreeMap::new())),
             store,
             transport: TcpMeshTransport,
         }
@@ -255,6 +268,132 @@ impl MeshSyncEngine {
         }
     }
 
+    /// Run one background anti-entropy + heartbeat liveness pass across all known `MeshPeer`s.
+    /// Unreachable peers are marked `ServerStatus::Offline`; recovered peers transition back to
+    /// `ServerStatus::Online` and immediately reconcile missed causal events bi-directionally.
+    pub async fn sync_all_peers(&self) -> Result<MeshSyncSummary, MeshSyncError> {
+        let peers: Vec<ServerRecord> = self
+            .store
+            .list_servers()?
+            .into_iter()
+            .filter(|s| {
+                s.source == ServerSource::MeshPeer
+                    && s.mesh_addr
+                        .as_deref()
+                        .map(|a| !a.trim().is_empty())
+                        .unwrap_or(false)
+                    && s.node_id.as_deref() != Some(self.local_node_id.as_str())
+            })
+            .collect();
+
+        let mut summary = MeshSyncSummary::default();
+        let exportable = self.exportable_mesh_peers()?;
+
+        for mut peer in peers {
+            let Some(peer_addr) = peer.mesh_addr.clone() else {
+                continue;
+            };
+            summary.peers_checked += 1;
+
+            // 1. Gossip membership & heartbeat liveness probe
+            let gossip_res = self
+                .transport
+                .send_and_recv(
+                    &peer_addr,
+                    &MeshFrame::GossipPeers {
+                        peers: exportable.clone(),
+                    },
+                )
+                .await;
+
+            match gossip_res {
+                Ok(MeshFrame::GossipPeers {
+                    peers: remote_peers,
+                }) => {
+                    for mut rp in remote_peers {
+                        if rp.node_id.as_deref() == Some(self.local_node_id.as_str())
+                            || rp.id == "local"
+                        {
+                            continue;
+                        }
+                        rp.source = ServerSource::MeshPeer;
+                        if rp.id == peer.id && rp.mesh_addr.is_none() {
+                            rp.mesh_addr = Some(peer_addr.clone());
+                        }
+                        let _ = self.store.upsert_server(&rp);
+                    }
+                    peer.status = ServerStatus::Online;
+                    peer.last_seen_at = Some(Utc::now());
+                    let _ = self.store.upsert_server(&peer);
+                    summary.peers_online += 1;
+
+                    // 2. Pull missing causal events from peer
+                    if let Ok(local_vv) = self.store.version_vector()
+                        && let Ok(MeshFrame::SyncBatch { events }) = self
+                            .transport
+                            .send_and_recv(
+                                &peer_addr,
+                                &MeshFrame::SyncRequest {
+                                    version_vector: local_vv,
+                                },
+                            )
+                            .await
+                        && let Ok(applied) = self.apply_causal_batch(&events)
+                    {
+                        summary.events_pulled += applied;
+                    }
+
+                    // 3. Push our missing local causal events to peer (incremental via `peer_vvs`)
+                    let peer_vv = self
+                        .peer_vvs
+                        .lock()
+                        .expect("peer_vvs lock")
+                        .get(&peer_addr)
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Ok(to_push) = self.store.events_missing_for(&peer_vv)
+                        && !to_push.is_empty()
+                        && self
+                            .transport
+                            .send_and_recv(
+                                &peer_addr,
+                                &MeshFrame::SyncBatch {
+                                    events: to_push.clone(),
+                                },
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        summary.events_pushed += to_push.len();
+                        let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
+                        let entry = map.entry(peer_addr.clone()).or_default();
+                        for ev in &to_push {
+                            let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
+                            if ev.origin_seq > *cur {
+                                *cur = ev.origin_seq;
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    peer.status = ServerStatus::Online;
+                    peer.last_seen_at = Some(Utc::now());
+                    let _ = self.store.upsert_server(&peer);
+                    summary.peers_online += 1;
+                }
+                Err(_) => {
+                    if peer.status != ServerStatus::Offline {
+                        peer.status = ServerStatus::Offline;
+                        let _ = self.store.upsert_server(&peer);
+                    }
+                    summary.peers_offline += 1;
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         for ev in events {
@@ -264,6 +403,7 @@ impl MeshSyncEngine {
                 match ev.entity_type.as_str() {
                     "server" => {
                         if let Ok(mut srv) = serde_json::from_str::<ServerRecord>(&ev.payload_json)
+                            && srv.id != "local"
                             && srv.node_id.as_deref() != Some(self.local_node_id.as_str())
                         {
                             if srv.source == ServerSource::Local {
@@ -299,6 +439,20 @@ impl MeshSyncEngine {
                     "bot_rule" => {
                         if let Ok(rule) = serde_json::from_str(&ev.payload_json) {
                             let _ = self.store.upsert_bot_rule(&rule);
+                        }
+                    }
+                    "approval" => {
+                        if let Ok(apr) = serde_json::from_str::<ApprovalItem>(&ev.payload_json) {
+                            let current_ver = self
+                                .store
+                                .list_approvals()
+                                .ok()
+                                .and_then(|list| list.into_iter().find(|a| a.id == apr.id))
+                                .map(|a| a.version)
+                                .unwrap_or(0);
+                            if apr.version >= current_ver {
+                                let _ = self.store.upsert_approval(&apr);
+                            }
                         }
                     }
                     _ => {}

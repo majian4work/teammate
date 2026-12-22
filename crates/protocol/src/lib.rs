@@ -285,6 +285,7 @@ pub enum ClientRequest {
         peer_addr: String,
         token: String,
     },
+    SyncMeshNow,
     SubscribeEvents {
         since_seq: u64,
     },
@@ -398,6 +399,15 @@ pub struct MemoryConfigView {
     pub local_entries_count: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeshSyncReport {
+    pub peers_checked: usize,
+    pub peers_online: usize,
+    pub peers_offline: usize,
+    pub events_pulled: usize,
+    pub events_pushed: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrSyncReport {
     pub repos_synced: Vec<String>,
@@ -497,6 +507,7 @@ pub enum ClientResponse {
         token: String,
         mesh_addr: String,
     },
+    MeshSync(MeshSyncReport),
     Event(DaemonEvent),
     Ok {
         message: String,
