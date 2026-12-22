@@ -557,6 +557,258 @@ pub fn build_github_release_plan(
     }
 }
 
+/// Result of a non-destructive read-only SSH OS/arch/daemon probe against an uninitialized server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSshProbe {
+    pub server_id: String,
+    pub ssh_target: String,
+    pub reachable: bool,
+    pub detected_os: Option<String>,
+    pub detected_arch: Option<String>,
+    pub hostname: Option<String>,
+    pub teammated_installed: bool,
+    pub tmate_installed: bool,
+    pub detail: String,
+}
+
+/// Outcome of attempting automatic GitHub Releases installation over SSH.
+/// Whenever automatic download fails (blocked GitHub, air-gapped, auth issue),
+/// `fallback_required` is `true` and `plan` carries copyable manual fallback commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBootstrapExecution {
+    pub succeeded: bool,
+    pub fallback_required: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub plan: ReleaseBootstrapPlan,
+}
+
+/// Build safe non-interactive `ssh` arguments honoring either an `~/.ssh/config` host alias
+/// or an explicit custom server endpoint from Teammate's `servers.toml`.
+pub fn build_ssh_base_args(
+    server_id: &str,
+    ssh: Option<&SshEndpoint>,
+    connect_timeout_secs: u64,
+) -> (String, Vec<String>) {
+    let mut args = vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={}", connect_timeout_secs.clamp(2, 30)),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ];
+
+    let target = match ssh {
+        Some(ep) => {
+            if let Some(port) = ep.port {
+                args.push("-p".to_string());
+                args.push(port.to_string());
+            }
+            if let Some(id_file) = ep.identity_file.as_deref()
+                && !id_file.trim().is_empty()
+            {
+                args.push("-i".to_string());
+                args.push(id_file.to_string());
+            }
+            if let Some(jump) = ep.proxy_jump.as_deref()
+                && !jump.trim().is_empty()
+            {
+                args.push("-J".to_string());
+                args.push(jump.to_string());
+            }
+            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
+                ep.host_alias.clone()
+            } else if let Some(u) = ep.user.as_deref()
+                && !u.trim().is_empty()
+            {
+                format!("{u}@{}", ep.hostname)
+            } else if !ep.hostname.is_empty() {
+                ep.hostname.clone()
+            } else {
+                ep.host_alias.clone()
+            }
+        }
+        None => server_id.to_string(),
+    };
+
+    args.push(target.clone());
+    (target, args)
+}
+
+/// Normalize raw `uname -s` / `uname -m` output from a remote SSH probe.
+pub fn parse_remote_probe_output(
+    server_id: &str,
+    ssh_target: &str,
+    stdout: &str,
+) -> RemoteSshProbe {
+    let mut os = None;
+    let mut arch = None;
+    let mut hostname = None;
+    let mut teammated_installed = false;
+    let mut tmate_installed = false;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("TM_OS=") {
+            let lc = val.trim().to_ascii_lowercase();
+            os = Some(if lc.contains("linux") {
+                "linux".to_string()
+            } else if lc.contains("darwin") {
+                "macos".to_string()
+            } else if lc.contains("mingw")
+                || lc.contains("msys")
+                || lc.contains("cygwin")
+                || lc.contains("windows")
+            {
+                "windows".to_string()
+            } else {
+                lc
+            });
+        } else if let Some(val) = trimmed.strip_prefix("TM_ARCH=") {
+            let lc = val.trim().to_ascii_lowercase();
+            arch = Some(match lc.as_str() {
+                "x86_64" | "amd64" => "x86_64".to_string(),
+                "aarch64" | "arm64" => "aarch64".to_string(),
+                other => other.to_string(),
+            });
+        } else if let Some(val) = trimmed.strip_prefix("TM_HOST=") {
+            if !val.trim().is_empty() {
+                hostname = Some(val.trim().to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("TM_DAEMON=") {
+            teammated_installed = !val.trim().is_empty();
+        } else if let Some(val) = trimmed.strip_prefix("TM_CLI=") {
+            tmate_installed = !val.trim().is_empty();
+        }
+    }
+
+    let detail = format!(
+        "SSH reachable: os={} arch={} host={} teammated={} tmate={}",
+        os.as_deref().unwrap_or("unknown"),
+        arch.as_deref().unwrap_or("unknown"),
+        hostname.as_deref().unwrap_or(ssh_target),
+        teammated_installed,
+        tmate_installed
+    );
+
+    RemoteSshProbe {
+        server_id: server_id.to_string(),
+        ssh_target: ssh_target.to_string(),
+        reachable: true,
+        detected_os: os,
+        detected_arch: arch,
+        hostname,
+        teammated_installed,
+        tmate_installed,
+        detail,
+    }
+}
+
+/// Probe a remote host's OS, CPU architecture, and existing Teammate binaries read-only over SSH.
+pub fn probe_remote_ssh_host(
+    server_id: &str,
+    ssh: Option<&SshEndpoint>,
+    timeout_secs: u64,
+) -> RemoteSshProbe {
+    let (target, mut args) = build_ssh_base_args(server_id, ssh, timeout_secs);
+    let remote_probe = "printf 'TM_OS=%s\\nTM_ARCH=%s\\nTM_HOST=%s\\nTM_DAEMON=%s\\nTM_CLI=%s\\n' \
+        \"$(uname -s 2>/dev/null || echo unknown)\" \
+        \"$(uname -m 2>/dev/null || echo unknown)\" \
+        \"$(hostname 2>/dev/null || echo unknown)\" \
+        \"$(command -v teammated || ls ~/.local/bin/teammated 2>/dev/null || true)\" \
+        \"$(command -v tmate || ls ~/.local/bin/tmate 2>/dev/null || true)\"";
+    args.push(remote_probe.to_string());
+
+    match Command::new("ssh").args(&args).output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_remote_probe_output(server_id, &target, &stdout)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            RemoteSshProbe {
+                server_id: server_id.to_string(),
+                ssh_target: target,
+                reachable: false,
+                detected_os: None,
+                detected_arch: None,
+                hostname: None,
+                teammated_installed: false,
+                tmate_installed: false,
+                detail: if stderr.is_empty() {
+                    format!("ssh exited with status {:?}", out.status.code())
+                } else {
+                    stderr
+                },
+            }
+        }
+        Err(e) => RemoteSshProbe {
+            server_id: server_id.to_string(),
+            ssh_target: target,
+            reachable: false,
+            detected_os: None,
+            detected_arch: None,
+            hostname: None,
+            teammated_installed: false,
+            tmate_installed: false,
+            detail: format!("failed to invoke local ssh client: {e}"),
+        },
+    }
+}
+
+/// Attempt automatic GitHub Releases download, SHA-256 verification, install, and `tmate join` over SSH.
+/// On any failure (firewalled/air-gapped host or missing release asset), returns `fallback_required = true`
+/// alongside copyable Option A (Desktop + SCP) and Option B (Direct) manual commands.
+pub fn execute_remote_github_bootstrap(
+    ssh: Option<&SshEndpoint>,
+    plan: ReleaseBootstrapPlan,
+    timeout_secs: u64,
+) -> RemoteBootstrapExecution {
+    let (_, mut args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
+    let remote_cmd = if plan.target_os == "windows" {
+        plan.manual_direct_commands
+            .iter()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        format!(
+            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+             curl -fsSL '{}' -o \"$tmp/{}\"; \
+             curl -fsSL '{}' -o \"$tmp/SHA256SUMS.txt\"; \
+             (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); \
+             tar -xzf \"$tmp/{}\" -C ~/.local/bin; \
+             echo 'BOOTSTRAP_INSTALLED_OK'",
+            plan.archive_url, plan.archive_filename, plan.checksums_url, plan.archive_filename
+        )
+    };
+    args.push(remote_cmd);
+
+    match Command::new("ssh").args(&args).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let ok = out.status.success();
+            RemoteBootstrapExecution {
+                succeeded: ok,
+                fallback_required: !ok,
+                stdout,
+                stderr,
+                plan,
+            }
+        }
+        Err(e) => RemoteBootstrapExecution {
+            succeeded: false,
+            fallback_required: true,
+            stdout: String::new(),
+            stderr: format!("failed to execute ssh bootstrap: {e}"),
+            plan,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +905,35 @@ Host gpu-02 gpu-03 *.internal
         assert!(!caps.os.is_empty());
         assert!(!caps.arch.is_empty());
         assert!(caps.probed_at.is_some());
+    }
+
+    #[test]
+    fn parses_remote_ssh_probe_output_and_builds_safe_ssh_args() {
+        let parsed = parse_remote_probe_output(
+            "gpu-03",
+            "gpu-03",
+            "TM_OS=Linux\nTM_ARCH=x86_64\nTM_HOST=gpu-node-03\nTM_DAEMON=/home/ml/.local/bin/teammated\nTM_CLI=\n",
+        );
+        assert!(parsed.reachable);
+        assert_eq!(parsed.detected_os.as_deref(), Some("linux"));
+        assert_eq!(parsed.detected_arch.as_deref(), Some("x86_64"));
+        assert_eq!(parsed.hostname.as_deref(), Some("gpu-node-03"));
+        assert!(parsed.teammated_installed);
+        assert!(!parsed.tmate_installed);
+
+        let ep = SshEndpoint {
+            host_alias: "gpu-03".into(),
+            hostname: "10.0.0.33".into(),
+            user: Some("mlops".into()),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            proxy_jump: Some("bastion".into()),
+        };
+        let (target, args) = build_ssh_base_args("gpu-03", Some(&ep), 5);
+        assert_eq!(target, "mlops@10.0.0.33");
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"2222".to_string()));
+        assert!(args.contains(&"-J".to_string()));
     }
 }

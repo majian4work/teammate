@@ -1,0 +1,210 @@
+//! Multi-node Peer-to-Peer Mesh integration test:
+//! Spins up TWO real `teammated` nodes (`server-a` and `server-b`), pairs them via join token,
+//! and verifies that a client connected ONLY to `server-a` can:
+//! 1. See `server-b` online via Mesh gossip,
+//! 2. Launch a live PTY Login Shell session on `server-b`, write input, and read output over Mesh,
+//! 3. Browse single-level directory files & read file previews from `server-b` over Mesh,
+//! 4. Execute `HandoffWorkspace` from `server-a` to `server-b`, transmitting uncommitted Git patches
+//!    + root files across the Mesh and materializing them directly on `server-b`'s disk!
+
+use std::process::Command;
+use std::time::Duration;
+use teammate_client::{ClientOptions, TeammateClient};
+use teammate_domain::{RuntimeKind, ServerStatus, WorkspaceOwnership};
+use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
+use tempfile::tempdir;
+
+#[tokio::test]
+async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+
+    let data_a = tmp_a.path().join("data");
+    let cfg_a = tmp_a.path().join("config");
+    let ipc_a = default_ipc_endpoint(&data_a, true);
+
+    let data_b = tmp_b.path().join("data");
+    let cfg_b = tmp_b.path().join("config");
+    let ipc_b = default_ipc_endpoint(&data_b, true);
+
+    let engine_a = TeammatedEngine::initialize(DaemonConfig {
+        data_dir: data_a.clone(),
+        config_dir: cfg_a,
+        ipc_endpoint: ipc_a.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("server-a".into()),
+        runner_binary: None,
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    let engine_b = TeammatedEngine::initialize(DaemonConfig {
+        data_dir: data_b.clone(),
+        config_dir: cfg_b,
+        ipc_endpoint: ipc_b.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("server-b".into()),
+        runner_binary: None,
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    let task_a = tokio::spawn(run_daemon(engine_a.clone()));
+    let task_b = tokio::spawn(run_daemon(engine_b.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client_a = TeammateClient::new(ClientOptions {
+        ipc_endpoint: ipc_a,
+        data_dir: Some(data_a),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let client_b = TeammateClient::new(ClientOptions {
+        ipc_endpoint: ipc_b,
+        data_dir: Some(data_b.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // 1. Pair `server-b` -> `server-a` using a short-lived Mesh join token
+    let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
+    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+
+    let servers_seen_by_a = client_a.list_servers().await.unwrap();
+    let srv_b = servers_seen_by_a
+        .iter()
+        .find(|s| s.id == "server-b")
+        .expect("server-a should see paired peer server-b");
+    assert_eq!(srv_b.status, ServerStatus::Online);
+    assert!(srv_b.mesh_addr.is_some());
+
+    // Confirm server-b did NOT overwrite its own `local` record and sees `server-a`
+    let servers_seen_by_b = client_b.list_servers().await.unwrap();
+    assert!(servers_seen_by_b.iter().any(|s| s.id == "local"));
+    assert!(servers_seen_by_b.iter().any(|s| s.id == "server-a"));
+
+    // 2. Prepare a remote directory on `server-b` and create a remote PTY session via `client_a` ONLY!
+    let remote_dir = tmp_b.path().join("remote-project");
+    std::fs::create_dir_all(remote_dir.join("docs")).unwrap();
+    std::fs::write(remote_dir.join("docs/README.md"), "# Hello from Server B\n").unwrap();
+
+    let remote_sess = client_a
+        .create_session(
+            "server-b".into(),
+            remote_dir.to_string_lossy().to_string(),
+            Some("remote-project".into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec!["-c".into(), "echo MESH_REMOTE_PTY_VERIFIED && cat".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(remote_sess.server_id, "server-b");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    client_a
+        .write_terminal(remote_sess.id.clone(), b"ECHO_THROUGH_MESH\n".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let chunk = client_a
+        .read_terminal(remote_sess.id.clone(), 0)
+        .await
+        .unwrap();
+    let out = String::from_utf8_lossy(&chunk.data);
+    assert!(
+        out.contains("MESH_REMOTE_PTY_VERIFIED"),
+        "expected remote PTY banner over Mesh, got: {out:?}"
+    );
+    assert!(
+        out.contains("ECHO_THROUGH_MESH"),
+        "expected remote PTY input echo over Mesh, got: {out:?}"
+    );
+
+    // 3. Remote Workspace Inspector (`Files` single-level browse + safe file preview) over Mesh!
+    let top_entries = client_a
+        .list_workspace_files(
+            remote_dir.to_string_lossy().to_string(),
+            Some("server-b".into()),
+            Some("".into()),
+            Some(50),
+        )
+        .await
+        .unwrap();
+    assert!(top_entries.iter().any(|e| e.relative_path == "docs" && e.is_dir));
+
+    let md = client_a
+        .read_workspace_file(
+            remote_dir.to_string_lossy().to_string(),
+            Some("server-b".into()),
+            "docs/README.md".into(),
+        )
+        .await
+        .unwrap();
+    assert!(md.content.contains("Hello from Server B"));
+
+    client_a.stop_session(remote_sess.id).await.unwrap();
+
+    // 4. Real over-the-Mesh `HandoffWorkspace` from `server-a` -> `server-b`!
+    let ws_a_root = tmp_a.path().join("ml-workspace");
+    std::fs::create_dir_all(&ws_a_root).unwrap();
+    std::fs::write(ws_a_root.join("AGENTS.md"), "# Handed off over Mesh\n").unwrap();
+    let repo = ws_a_root.join("trainer");
+    std::fs::create_dir_all(&repo).unwrap();
+    Command::new("git").current_dir(&repo).args(["init", "-q"]).status().unwrap();
+    Command::new("git").current_dir(&repo).args(["config", "user.email", "t@t"]).status().unwrap();
+    Command::new("git").current_dir(&repo).args(["config", "user.name", "T"]).status().unwrap();
+    std::fs::write(repo.join("train.py"), "EPOCHS = 1\n").unwrap();
+    Command::new("git").current_dir(&repo).args(["add", "."]).status().unwrap();
+    Command::new("git").current_dir(&repo).args(["commit", "-qm", "init"]).status().unwrap();
+    std::fs::write(repo.join("train.py"), "EPOCHS = 10\n").unwrap();
+    std::fs::write(repo.join("wip_notes.txt"), "untracked wip\n").unwrap();
+
+    let ws_a = client_a
+        .scan_workspace("local".into(), ws_a_root.to_string_lossy().to_string(), None)
+        .await
+        .unwrap();
+
+    let handoff = client_a
+        .handoff_workspace(ws_a.id.clone(), "server-b".into(), None)
+        .await
+        .unwrap();
+    assert!(handoff.source_marked_read_only);
+    assert_eq!(handoff.patches_packaged, 1);
+
+    // Verify files materialized on `server-b`'s actual data directory!
+    let target_on_b = std::path::PathBuf::from(&handoff.target_path);
+    assert!(
+        target_on_b.starts_with(&data_b),
+        "expected handoff to materialize on server-b's disk ({}), got {}",
+        data_b.display(),
+        target_on_b.display()
+    );
+    assert!(target_on_b.join("AGENTS.md").is_file());
+    assert!(target_on_b.join("trainer/wip_notes.txt").is_file());
+
+    // Source workspace on `server-a` must be Read-Only Archive
+    let ws_after = client_a
+        .list_workspaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == ws_a.id)
+        .unwrap();
+    assert_eq!(ws_after.ownership, WorkspaceOwnership::HandedOffReadOnly);
+
+    client_a.shutdown_daemon().await.unwrap();
+    client_b.shutdown_daemon().await.unwrap();
+    task_a.await.unwrap().unwrap();
+    task_b.await.unwrap().unwrap();
+}

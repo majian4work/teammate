@@ -22,6 +22,10 @@ struct Args {
     #[arg(long)]
     mesh_listen: Option<String>,
 
+    /// Optional display name advertised to Mesh peers (defaults to system hostname).
+    #[arg(long)]
+    name: Option<String>,
+
     /// Run in isolated sandbox mode (used by Self-Evolve daemon/protocol trials).
     #[arg(long, default_value_t = false)]
     sandbox: bool,
@@ -51,6 +55,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(mesh) = args.mesh_listen {
         cfg.mesh_listen_addr = mesh;
+    }
+    if let Some(name) = args.name {
+        cfg.node_name = Some(name);
     }
 
     let engine = TeammatedEngine::initialize(cfg).await?;

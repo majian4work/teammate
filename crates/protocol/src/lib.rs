@@ -109,7 +109,16 @@ pub enum ClientRequest {
         local_venvs: Vec<LocalVenv>,
     },
     ProbeLocalServer,
+    ProbeRemoteSsh {
+        server_id: ServerId,
+    },
     BuildBootstrapPlan {
+        server_id: ServerId,
+        target_os: String,
+        target_arch: String,
+        release_tag: Option<String>,
+    },
+    ExecuteRemoteBootstrap {
         server_id: ServerId,
         target_os: String,
         target_arch: String,
@@ -128,16 +137,22 @@ pub enum ClientRequest {
     ListWorkspaceFiles {
         working_dir: String,
         #[serde(default)]
+        server_id: Option<ServerId>,
+        #[serde(default)]
         subpath: Option<String>,
         #[serde(default)]
         max_entries: Option<usize>,
     },
     ReadWorkspaceFile {
         working_dir: String,
+        #[serde(default)]
+        server_id: Option<ServerId>,
         relative_path: String,
     },
     GetWorkspaceDiff {
         working_dir: String,
+        #[serde(default)]
+        server_id: Option<ServerId>,
     },
     ListSessions,
     CreateSession {
@@ -266,6 +281,28 @@ pub struct BootstrapPlanSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSshProbeResult {
+    pub server_id: ServerId,
+    pub ssh_target: String,
+    pub reachable: bool,
+    pub detected_os: Option<String>,
+    pub detected_arch: Option<String>,
+    pub hostname: Option<String>,
+    pub teammated_installed: bool,
+    pub tmate_installed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBootstrapOutcome {
+    pub succeeded: bool,
+    pub fallback_required: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub plan: BootstrapPlanSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalChunk {
     pub session_id: SessionId,
     pub next_offset: u64,
@@ -344,7 +381,9 @@ pub enum ClientResponse {
     Status(DaemonStatus),
     Servers(Vec<ServerRecord>),
     Server(Box<ServerRecord>),
+    RemoteSshProbe(RemoteSshProbeResult),
     BootstrapPlan(BootstrapPlanSummary),
+    BootstrapOutcome(RemoteBootstrapOutcome),
     Workspaces(Vec<WorkspaceRecord>),
     Workspace(WorkspaceRecord),
     WorkspaceFiles(Vec<WorkspaceFileEntry>),
@@ -410,6 +449,26 @@ pub enum MeshFrame {
     },
     SyncBatch {
         events: Vec<CausalEvent>,
+    },
+    /// Authoritative cross-server request relay (sessions, on-demand terminal streams, workspace files/diffs).
+    ForwardRequest {
+        origin_node_id: NodeId,
+        request: Box<ClientRequest>,
+    },
+    ForwardResponse {
+        response: Box<ClientResponse>,
+    },
+    /// Push a serialized on-demand `WorkspaceDelta` over Mesh for Handoff or Remote Verify.
+    ApplyWorkspaceDelta {
+        workspace_name: String,
+        target_root: Option<String>,
+        delta_json: String,
+        read_only_slot: bool,
+    },
+    ApplyWorkspaceDeltaAck {
+        target_path: String,
+        patches_applied: usize,
+        workspace: Option<WorkspaceRecord>,
     },
     Heartbeat {
         node_id: NodeId,

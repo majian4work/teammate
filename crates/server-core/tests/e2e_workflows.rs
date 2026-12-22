@@ -23,6 +23,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         ipc_endpoint: ipc.clone(),
         mesh_listen_addr: "127.0.0.1:0".into(),
         sandbox_mode: true,
+        node_name: None,
         runner_binary: None, // exercise inline PTY host in crate integration test
         repo_root_hint: Some(std::env::current_dir().unwrap()),
     };
@@ -110,7 +111,12 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     // 4b. Workspace inspector RPCs (single-level dir browse, safe Read, Multi-Repo Git Diff)
     let files = client
-        .list_workspace_files(ws_root.to_string_lossy().to_string(), Some("".into()), Some(100))
+        .list_workspace_files(
+            ws_root.to_string_lossy().to_string(),
+            None,
+            Some("".into()),
+            Some(100),
+        )
         .await
         .unwrap();
     assert!(files.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
@@ -119,6 +125,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     let sub_files = client
         .list_workspace_files(
             ws_root.to_string_lossy().to_string(),
+            None,
             Some("inference".into()),
             Some(100),
         )
@@ -126,12 +133,16 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .unwrap();
     assert!(sub_files.iter().any(|f| f.relative_path == "inference/lib.rs"));
     let preview = client
-        .read_workspace_file(ws_root.to_string_lossy().to_string(), "AGENTS.md".into())
+        .read_workspace_file(
+            ws_root.to_string_lossy().to_string(),
+            None,
+            "AGENTS.md".into(),
+        )
         .await
         .unwrap();
     assert!(preview.content.contains("Multi-repo rules"));
     let diffs = client
-        .get_workspace_diff(ws_root.to_string_lossy().to_string())
+        .get_workspace_diff(ws_root.to_string_lossy().to_string(), None)
         .await
         .unwrap();
     assert!(diffs.iter().any(|d| d.repo == "inference" && d.relative_path == "lib.rs" && d.diff_text.contains("+pub fn v() -> u32 { 2 }")));

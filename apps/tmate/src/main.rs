@@ -206,6 +206,18 @@ enum ServerCmd {
         #[arg(long)]
         tag: Option<String>,
     },
+    /// Probe a remote SSH host read-only for OS, CPU arch, and existing Teammate binaries.
+    SshProbe { server_id: String },
+    /// Execute GitHub Releases bootstrap over SSH (prints copyable manual fallback if blocked).
+    Bootstrap {
+        server_id: String,
+        #[arg(long, default_value = "linux")]
+        os: String,
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+        #[arg(long)]
+        tag: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -466,6 +478,52 @@ async fn main() -> anyhow::Result<()> {
                     }
                     println!("\nManual Fallback — Direct on Server:");
                     for line in &plan.manual_direct_commands {
+                        println!("  {line}");
+                    }
+                }
+            }
+            ServerCmd::SshProbe { server_id } => {
+                let res = client.probe_remote_ssh(server_id).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("SSH Probe {} ({}): reachable={}", res.server_id, res.ssh_target, res.reachable);
+                    println!("  os/arch:   {:?} / {:?}", res.detected_os, res.detected_arch);
+                    println!("  hostname:  {:?}", res.hostname);
+                    println!("  binaries:  teammated={} tmate={}", res.teammated_installed, res.tmate_installed);
+                    println!("  detail:    {}", res.detail);
+                }
+            }
+            ServerCmd::Bootstrap {
+                server_id,
+                os,
+                arch,
+                tag,
+            } => {
+                let outcome = client
+                    .execute_remote_bootstrap(server_id, os, arch, tag)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else if outcome.succeeded {
+                    println!("Bootstrap succeeded for {}!", outcome.plan.server_id);
+                    if !outcome.stdout.is_empty() {
+                        println!("{}", outcome.stdout);
+                    }
+                } else {
+                    println!(
+                        "Automatic GitHub Releases download failed for {} — use manual fallback below:",
+                        outcome.plan.server_id
+                    );
+                    if !outcome.stderr.is_empty() {
+                        println!("  error: {}\n", outcome.stderr);
+                    }
+                    println!("Option A — Download on Desktop & SCP:");
+                    for line in &outcome.plan.manual_desktop_scp_commands {
+                        println!("  {line}");
+                    }
+                    println!("\nOption B — Run Directly on Server:");
+                    for line in &outcome.plan.manual_direct_commands {
                         println!("  {line}");
                     }
                 }

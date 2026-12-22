@@ -14,8 +14,9 @@ use teammate_domain::{
 };
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, PROTOCOL_VERSION, RepoDiffFile, SelfEvolvePlanView,
-    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, PROTOCOL_VERSION, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
+    WorkspaceFileEntry, read_frame, write_frame,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -254,6 +255,20 @@ impl TeammateClient {
         }
     }
 
+    pub async fn probe_remote_ssh(
+        &self,
+        server_id: ServerId,
+    ) -> Result<RemoteSshProbeResult, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ProbeRemoteSsh { server_id })
+            .await?
+        {
+            ClientResponse::RemoteSshProbe(p) => Ok(p),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn build_bootstrap_plan(
         &self,
         server_id: ServerId,
@@ -272,6 +287,28 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::BootstrapPlan(p) => Ok(p),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn execute_remote_bootstrap(
+        &self,
+        server_id: ServerId,
+        target_os: String,
+        target_arch: String,
+        release_tag: Option<String>,
+    ) -> Result<RemoteBootstrapOutcome, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ExecuteRemoteBootstrap {
+                server_id,
+                target_os,
+                target_arch,
+                release_tag,
+            })
+            .await?
+        {
+            ClientResponse::BootstrapOutcome(o) => Ok(o),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -325,6 +362,7 @@ impl TeammateClient {
     pub async fn list_workspace_files(
         &self,
         working_dir: String,
+        server_id: Option<ServerId>,
         subpath: Option<String>,
         max_entries: Option<usize>,
     ) -> Result<Vec<WorkspaceFileEntry>, ClientError> {
@@ -332,6 +370,7 @@ impl TeammateClient {
         match self
             .send(ClientRequest::ListWorkspaceFiles {
                 working_dir,
+                server_id,
                 subpath,
                 max_entries,
             })
@@ -345,12 +384,14 @@ impl TeammateClient {
     pub async fn read_workspace_file(
         &self,
         working_dir: String,
+        server_id: Option<ServerId>,
         relative_path: String,
     ) -> Result<WorkspaceFileContent, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ReadWorkspaceFile {
                 working_dir,
+                server_id,
                 relative_path,
             })
             .await?
@@ -363,10 +404,14 @@ impl TeammateClient {
     pub async fn get_workspace_diff(
         &self,
         working_dir: String,
+        server_id: Option<ServerId>,
     ) -> Result<Vec<RepoDiffFile>, ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::GetWorkspaceDiff { working_dir })
+            .send(ClientRequest::GetWorkspaceDiff {
+                working_dir,
+                server_id,
+            })
             .await?
         {
             ClientResponse::WorkspaceDiff(diffs) => Ok(diffs),

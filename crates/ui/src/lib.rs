@@ -33,8 +33,9 @@ use teammate_domain::{
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport, RepoDiffFile,
-    SelfEvolvePlanView, WorkspaceFileEntry,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView,
+    WorkspaceFileEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,8 @@ pub struct TeammateApp {
     pub(crate) bootstrap_os: String,
     pub(crate) bootstrap_arch: String,
     pub(crate) bootstrap_plan: Option<BootstrapPlanSummary>,
+    pub(crate) bootstrap_probe: Option<RemoteSshProbeResult>,
+    pub(crate) bootstrap_outcome: Option<RemoteBootstrapOutcome>,
 
     // Switch Server / Remote Verify modal state
     pub(crate) switch_target_server: String,
@@ -389,6 +392,8 @@ impl TeammateApp {
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
             bootstrap_plan: None,
+            bootstrap_probe: None,
+            bootstrap_outcome: None,
             switch_target_server: "local".to_string(),
             verify_cmd_input,
             last_handoff_report: None,
@@ -466,16 +471,24 @@ impl TeammateApp {
         }
     }
 
+    pub(crate) fn active_server_id(&self) -> Option<String> {
+        self.active_session().map(|s| s.server_id.clone())
+    }
+
     pub(crate) fn refresh_workspace_inspector(&mut self) {
         let dir = self.active_working_dir();
+        let srv = self.active_server_id();
         let sub = self.current_files_dir.clone();
         let client = Arc::clone(&self.client);
         let (files, diffs) = self.runtime.block_on(async move {
             let files = client
-                .list_workspace_files(dir.clone(), Some(sub), Some(400))
+                .list_workspace_files(dir.clone(), srv.clone(), Some(sub), Some(400))
                 .await
                 .unwrap_or_default();
-            let diffs = client.get_workspace_diff(dir).await.unwrap_or_default();
+            let diffs = client
+                .get_workspace_diff(dir, srv)
+                .await
+                .unwrap_or_default();
             (files, diffs)
         });
         self.workspace_files = files;
@@ -509,11 +522,12 @@ impl TeammateApp {
 
     pub(crate) fn open_workspace_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
         let dir = self.active_working_dir();
+        let srv = self.active_server_id();
         let client = Arc::clone(&self.client);
         let rel = rel_path.clone();
         let res = self
             .runtime
-            .block_on(async move { client.read_workspace_file(dir, rel).await });
+            .block_on(async move { client.read_workspace_file(dir, srv, rel).await });
 
         match res {
             Ok(file) => {
@@ -740,6 +754,8 @@ impl TeammateApp {
     }
 
     pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
+        self.bootstrap_probe = None;
+        self.bootstrap_outcome = None;
         self.refresh_bootstrap_plan(&server_id);
         self.active_modal = Some(ActiveModal::SetupServer { server_id });
         cx.notify();
@@ -754,6 +770,59 @@ impl TeammateApp {
             .runtime
             .block_on(async move { client.build_bootstrap_plan(sid, os, arch, None).await })
             .ok();
+    }
+
+    pub(crate) fn run_remote_ssh_probe(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let sid = server_id.clone();
+        match self
+            .runtime
+            .block_on(async move { client.probe_remote_ssh(sid).await })
+        {
+            Ok(probe) => {
+                if let Some(os) = &probe.detected_os {
+                    self.bootstrap_os = os.clone();
+                }
+                if let Some(arch) = &probe.detected_arch {
+                    self.bootstrap_arch = arch.clone();
+                }
+                self.banner_message = Some(probe.detail.clone());
+                self.bootstrap_probe = Some(probe);
+                self.refresh_bootstrap_plan(&server_id);
+            }
+            Err(e) => {
+                self.banner_message = Some(format!("SSH probe error: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_remote_github_bootstrap(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let os = self.bootstrap_os.clone();
+        let arch = self.bootstrap_arch.clone();
+        match self
+            .runtime
+            .block_on(async move { client.execute_remote_bootstrap(server_id, os, arch, None).await })
+        {
+            Ok(outcome) => {
+                self.bootstrap_plan = Some(outcome.plan.clone());
+                self.banner_message = Some(if outcome.succeeded {
+                    format!("Bootstrapped {} from GitHub Releases.", outcome.plan.server_id)
+                } else {
+                    format!(
+                        "Auto-download failed for {} — copy manual fallback commands.",
+                        outcome.plan.server_id
+                    )
+                });
+                self.bootstrap_outcome = Some(outcome);
+                self.refresh_sync();
+            }
+            Err(e) => {
+                self.banner_message = Some(format!("Bootstrap error: {e}"));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_switch_server_modal(&mut self, mode: SwitchMode, cx: &mut Context<Self>) {

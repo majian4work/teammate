@@ -72,6 +72,14 @@ impl MeshSyncEngine {
         token
     }
 
+    pub async fn send_frame(
+        &self,
+        peer_addr: &str,
+        frame: &MeshFrame,
+    ) -> Result<MeshFrame, MeshSyncError> {
+        Ok(self.transport.send_and_recv(peer_addr, frame).await?)
+    }
+
     /// Handle an incoming peer `MeshFrame` and return the response frame.
     pub fn handle_incoming(&self, frame: MeshFrame) -> Result<MeshFrame, MeshSyncError> {
         match frame {
@@ -120,7 +128,7 @@ impl MeshSyncEngine {
                     &serde_json::to_string(&peer).unwrap_or_default(),
                 );
 
-                let peers = self.store.list_servers()?;
+                let peers = self.exportable_mesh_peers()?;
                 let vv = self.store.version_vector()?;
                 Ok(MeshFrame::Welcome {
                     protocol_version: PROTOCOL_VERSION,
@@ -130,13 +138,17 @@ impl MeshSyncEngine {
                 })
             }
             MeshFrame::GossipPeers { peers } => {
-                for peer in peers {
-                    if peer.node_id.as_deref() != Some(self.local_node_id.as_str()) {
-                        self.store.upsert_server(&peer)?;
+                for mut peer in peers {
+                    if peer.node_id.as_deref() == Some(self.local_node_id.as_str())
+                        || peer.id == "local"
+                    {
+                        continue;
                     }
+                    peer.source = ServerSource::MeshPeer;
+                    self.store.upsert_server(&peer)?;
                 }
                 Ok(MeshFrame::GossipPeers {
-                    peers: self.store.list_servers()?,
+                    peers: self.exportable_mesh_peers()?,
                 })
             }
             MeshFrame::SyncRequest { version_vector } => {
@@ -154,11 +166,36 @@ impl MeshSyncEngine {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
             }),
-            MeshFrame::Welcome { .. } | MeshFrame::Reject { .. } => Ok(MeshFrame::Heartbeat {
+            MeshFrame::Welcome { .. }
+            | MeshFrame::Reject { .. }
+            | MeshFrame::ForwardRequest { .. }
+            | MeshFrame::ForwardResponse { .. }
+            | MeshFrame::ApplyWorkspaceDelta { .. }
+            | MeshFrame::ApplyWorkspaceDeltaAck { .. } => Ok(MeshFrame::Heartbeat {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
             }),
         }
+    }
+
+    fn exportable_mesh_peers(&self) -> Result<Vec<ServerRecord>, MeshSyncError> {
+        let mut out = Vec::new();
+        for mut srv in self.store.list_servers()? {
+            match srv.source {
+                ServerSource::Local => {
+                    srv.id = self.local_display_name.clone();
+                    srv.display_name = self.local_display_name.clone();
+                    srv.source = ServerSource::MeshPeer;
+                    if srv.mesh_addr.is_none() {
+                        srv.mesh_addr = self.mesh_addr();
+                    }
+                    out.push(srv);
+                }
+                ServerSource::MeshPeer => out.push(srv),
+                ServerSource::SshConfig | ServerSource::Custom => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Join a remote peer using its address and pairing token, merge discovered Mesh peers,
@@ -184,14 +221,14 @@ impl MeshSyncEngine {
             MeshFrame::Welcome { peers, .. } => {
                 let mut merged = 0usize;
                 for mut p in peers {
-                    if p.node_id.as_deref() == Some(self.local_node_id.as_str()) {
+                    if p.node_id.as_deref() == Some(self.local_node_id.as_str())
+                        || p.id == "local"
+                    {
                         continue;
                     }
-                    if p.source == ServerSource::Local {
-                        p.source = ServerSource::MeshPeer;
-                        if p.mesh_addr.is_none() {
-                            p.mesh_addr = Some(peer_addr.to_string());
-                        }
+                    p.source = ServerSource::MeshPeer;
+                    if p.mesh_addr.is_none() {
+                        p.mesh_addr = Some(peer_addr.to_string());
                     }
                     self.store.upsert_server(&p)?;
                     merged += 1;
@@ -239,6 +276,15 @@ impl MeshSyncEngine {
                     "workspace" => {
                         if let Ok(ws) = serde_json::from_str(&ev.payload_json) {
                             let _ = self.store.upsert_workspace(&ws);
+                        }
+                    }
+                    "session" => {
+                        if let Ok(mut sess) =
+                            serde_json::from_str::<teammate_domain::SessionRecord>(&ev.payload_json)
+                        {
+                            // Never treat a remote runner's local socket path as local on another node.
+                            sess.runner_socket = None;
+                            let _ = self.store.upsert_session(&sess);
                         }
                     }
                     "pr" => {

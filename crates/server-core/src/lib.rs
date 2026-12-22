@@ -25,23 +25,25 @@ use teammate_mesh_sync::MeshSyncEngine;
 use teammate_mesh_transport::{NodeIdentity, bind_mesh_listener};
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, HandoffReport, MeshFrame, PROTOCOL_VERSION, RepoDiffFile,
-    RunnerRequest, RunnerResponse, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
-    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, HandoffReport, MeshFrame, PROTOCOL_VERSION, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolvePlanView,
+    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
+    write_frame,
 };
 use teammate_runner_core::{
     PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
 };
 use teammate_self_evolve::build_self_evolve_plan;
 use teammate_ssh_bootstrap::{
-    CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts, load_custom_servers,
-    probe_local_capabilities, save_custom_servers,
+    CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
+    execute_remote_github_bootstrap, load_custom_servers, probe_local_capabilities,
+    probe_remote_ssh_host, save_custom_servers,
 };
 use teammate_storage::Store;
 use teammate_workspace_sync::{
-    apply_workspace_delta, collect_workspace_diffs, list_workspace_dir, list_workspace_files,
-    package_workspace_delta, project_server_local_environment, read_workspace_file_safe,
-    scan_workspace,
+    WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
+    list_workspace_files, package_workspace_delta, project_server_local_environment,
+    read_workspace_file_safe, scan_workspace,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -68,6 +70,7 @@ pub struct DaemonConfig {
     pub ipc_endpoint: String,
     pub mesh_listen_addr: String,
     pub sandbox_mode: bool,
+    pub node_name: Option<String>,
     pub runner_binary: Option<PathBuf>,
     pub repo_root_hint: Option<PathBuf>,
 }
@@ -102,6 +105,7 @@ impl DaemonConfig {
             ipc_endpoint,
             mesh_listen_addr,
             sandbox_mode,
+            node_name: None,
             runner_binary: find_sibling_runner_binary(),
             repo_root_hint: std::env::current_dir().ok(),
         }
@@ -166,7 +170,11 @@ impl TeammatedEngine {
         store.set_meta("node_id", &identity.node_id)?;
 
         let caps = probe_local_capabilities();
-        let display_name = caps.hostname.clone();
+        let display_name = config
+            .node_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| caps.hostname.clone());
         let mesh = MeshSyncEngine::new(
             identity.node_id.clone(),
             display_name.clone(),
@@ -368,7 +376,157 @@ impl TeammatedEngine {
         }
     }
 
+    /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
+    fn peer_mesh_addr(&self, server_id: &str) -> Option<String> {
+        if server_id.is_empty() || server_id == "local" {
+            return None;
+        }
+        let srv = self.store.get_server(server_id).ok().flatten()?;
+        if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
+            return None;
+        }
+        if srv.status != ServerStatus::Online {
+            return None;
+        }
+        srv.mesh_addr.filter(|a| !a.is_empty())
+    }
+
+    async fn forward_request_to_peer(
+        &self,
+        peer_addr: &str,
+        request: ClientRequest,
+    ) -> ClientResponse {
+        let frame = MeshFrame::ForwardRequest {
+            origin_node_id: self.node_id.clone(),
+            request: Box::new(request),
+        };
+        match self.mesh.send_frame(peer_addr, &frame).await {
+            Ok(MeshFrame::ForwardResponse { response }) => *response,
+            Ok(MeshFrame::Reject { reason }) => ClientResponse::Error {
+                code: "mesh_rejected".into(),
+                message: reason,
+            },
+            Ok(other) => ClientResponse::Error {
+                code: "mesh_protocol".into(),
+                message: format!("unexpected peer response frame: {other:?}"),
+            },
+            Err(e) => err_resp("mesh_forward", e),
+        }
+    }
+
+    /// Handle an incoming Mesh frame, including authoritative cross-node forwarded requests
+    /// and over-the-Mesh Workspace Delta application.
+    pub async fn handle_mesh_frame(&self, frame: MeshFrame) -> MeshFrame {
+        match frame {
+            MeshFrame::ForwardRequest { request, .. } => {
+                let env = ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: new_id("fwd"),
+                    idempotency_key: None,
+                    request: *request,
+                };
+                let response = self.handle_request_inner(env, true).await;
+                MeshFrame::ForwardResponse {
+                    response: Box::new(response),
+                }
+            }
+            MeshFrame::ApplyWorkspaceDelta {
+                workspace_name,
+                target_root,
+                delta_json,
+                read_only_slot,
+            } => self.handle_apply_incoming_delta(
+                workspace_name,
+                target_root,
+                delta_json,
+                read_only_slot,
+            ),
+            other => match self.mesh.handle_incoming(other) {
+                Ok(reply) => reply,
+                Err(e) => MeshFrame::Reject {
+                    reason: e.to_string(),
+                },
+            },
+        }
+    }
+
+    fn handle_apply_incoming_delta(
+        &self,
+        workspace_name: String,
+        target_root: Option<String>,
+        delta_json: String,
+        read_only_slot: bool,
+    ) -> MeshFrame {
+        let delta: WorkspaceDelta = match serde_json::from_str(&delta_json) {
+            Ok(d) => d,
+            Err(e) => {
+                return MeshFrame::Reject {
+                    reason: format!("invalid workspace delta json: {e}"),
+                };
+            }
+        };
+        let target_dir = target_root.map(PathBuf::from).unwrap_or_else(|| {
+            if read_only_slot {
+                self.config
+                    .data_dir
+                    .join("remote-verify-slots")
+                    .join(format!("{workspace_name}--ro"))
+            } else {
+                self.config
+                    .data_dir
+                    .join("workspaces")
+                    .join(&workspace_name)
+            }
+        });
+        let patches_applied = match apply_workspace_delta(&delta, &target_dir) {
+            Ok(n) => n,
+            Err(e) => {
+                return MeshFrame::Reject {
+                    reason: format!("failed to apply workspace delta: {e}"),
+                };
+            }
+        };
+        let workspace = if read_only_slot {
+            None
+        } else {
+            scan_workspace("local", &target_dir, Some(workspace_name.clone()))
+                .ok()
+                .inspect(|ws| {
+                    let _ = self.store.upsert_workspace(ws);
+                })
+        };
+        self.emit_event(
+            if read_only_slot {
+                "workspace.remote_verify_received"
+            } else {
+                "workspace.handoff_received"
+            },
+            &workspace_name,
+            format!(
+                "Materialized workspace delta '{}' at {} ({} patches)",
+                workspace_name,
+                target_dir.display(),
+                patches_applied
+            ),
+            serde_json::json!({ "patches": patches_applied, "read_only_slot": read_only_slot }),
+        );
+        MeshFrame::ApplyWorkspaceDeltaAck {
+            target_path: target_dir.to_string_lossy().to_string(),
+            patches_applied,
+            workspace,
+        }
+    }
+
     pub async fn handle_request(&self, env: ClientEnvelope) -> ClientResponse {
+        self.handle_request_inner(env, false).await
+    }
+
+    fn handle_request_inner<'a>(
+        &'a self,
+        env: ClientEnvelope,
+        is_forwarded: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClientResponse> + Send + 'a>> {
+        Box::pin(async move {
         if !is_compatible_version(env.protocol_version) {
             return ClientResponse::Error {
                 code: "protocol_mismatch".into(),
@@ -412,12 +570,29 @@ impl TeammatedEngine {
                 local_venvs,
             } => self.handle_set_server_aliases(server_id, path_aliases, local_venvs),
             ClientRequest::ProbeLocalServer => self.handle_probe_local(),
+            ClientRequest::ProbeRemoteSsh { server_id } => {
+                self.handle_probe_remote_ssh(server_id).await
+            }
             ClientRequest::BuildBootstrapPlan {
                 server_id,
                 target_os,
                 target_arch,
                 release_tag,
             } => self.handle_build_bootstrap_plan(server_id, target_os, target_arch, release_tag),
+            ClientRequest::ExecuteRemoteBootstrap {
+                server_id,
+                target_os,
+                target_arch,
+                release_tag,
+            } => {
+                self.handle_execute_remote_bootstrap(
+                    server_id,
+                    target_os,
+                    target_arch,
+                    release_tag,
+                )
+                .await
+            }
             ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
                 Ok(ws) => ClientResponse::Workspaces(ws),
                 Err(e) => err_resp("storage", e),
@@ -426,16 +601,55 @@ impl TeammatedEngine {
                 server_id,
                 root_path,
                 name,
-            } => self.handle_scan_workspace(server_id, root_path, name),
+            } => {
+                if !is_forwarded
+                    && let Some(peer_addr) = self.peer_mesh_addr(&server_id)
+                {
+                    let resp = self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::ScanWorkspace {
+                                server_id: "local".into(),
+                                root_path,
+                                name,
+                            },
+                        )
+                        .await;
+                    if let ClientResponse::Workspace(mut ws) = resp {
+                        ws.primary_server_id = server_id;
+                        let _ = self.store.upsert_workspace(&ws);
+                        return ClientResponse::Workspace(ws);
+                    }
+                    return resp;
+                }
+                self.handle_scan_workspace(server_id, root_path, name)
+            }
             ClientRequest::SetWorkspaceAutoCheckpoint {
                 workspace_id,
                 enabled,
             } => self.handle_set_auto_checkpoint(workspace_id, enabled),
             ClientRequest::ListWorkspaceFiles {
                 working_dir,
+                server_id,
                 subpath,
                 max_entries,
             } => {
+                if !is_forwarded
+                    && let Some(sid) = server_id.as_deref()
+                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                {
+                    return self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::ListWorkspaceFiles {
+                                working_dir,
+                                server_id: Some("local".into()),
+                                subpath,
+                                max_entries,
+                            },
+                        )
+                        .await;
+                }
                 let cap = max_entries.unwrap_or(400);
                 let result = match subpath.as_deref() {
                     Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
@@ -457,17 +671,52 @@ impl TeammatedEngine {
             }
             ClientRequest::ReadWorkspaceFile {
                 working_dir,
+                server_id,
                 relative_path,
-            } => match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
-                Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
-                    relative_path: f.relative_path,
-                    content: f.content,
-                    truncated: f.truncated,
-                    size_bytes: f.size_bytes,
-                }),
-                Err(e) => err_resp("workspace_read", e),
-            },
-            ClientRequest::GetWorkspaceDiff { working_dir } => {
+            } => {
+                if !is_forwarded
+                    && let Some(sid) = server_id.as_deref()
+                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                {
+                    return self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::ReadWorkspaceFile {
+                                working_dir,
+                                server_id: Some("local".into()),
+                                relative_path,
+                            },
+                        )
+                        .await;
+                }
+                match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
+                    Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
+                        relative_path: f.relative_path,
+                        content: f.content,
+                        truncated: f.truncated,
+                        size_bytes: f.size_bytes,
+                    }),
+                    Err(e) => err_resp("workspace_read", e),
+                }
+            }
+            ClientRequest::GetWorkspaceDiff {
+                working_dir,
+                server_id,
+            } => {
+                if !is_forwarded
+                    && let Some(sid) = server_id.as_deref()
+                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                {
+                    return self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::GetWorkspaceDiff {
+                                working_dir,
+                                server_id: Some("local".into()),
+                            },
+                        )
+                        .await;
+                }
                 match collect_workspace_diffs(Path::new(&working_dir)) {
                     Ok(diffs) => ClientResponse::WorkspaceDiff(
                         diffs
@@ -508,22 +757,32 @@ impl TeammatedEngine {
                     aliases,
                     venv,
                     extra_args,
+                    is_forwarded,
                 )
                 .await
             }
-            ClientRequest::StopSession { session_id } => self.handle_stop_session(session_id).await,
+            ClientRequest::StopSession { session_id } => {
+                self.handle_stop_session(session_id, is_forwarded).await
+            }
             ClientRequest::ReadTerminal {
                 session_id,
                 since_offset,
-            } => self.handle_read_terminal(session_id, since_offset).await,
+            } => {
+                self.handle_read_terminal(session_id, since_offset, is_forwarded)
+                    .await
+            }
             ClientRequest::WriteTerminal { session_id, data } => {
-                self.handle_write_terminal(session_id, data).await
+                self.handle_write_terminal(session_id, data, is_forwarded)
+                    .await
             }
             ClientRequest::ResizeTerminal {
                 session_id,
                 cols,
                 rows,
-            } => self.handle_resize_terminal(session_id, cols, rows).await,
+            } => {
+                self.handle_resize_terminal(session_id, cols, rows, is_forwarded)
+                    .await
+            }
             ClientRequest::ListPrs => match self.store.list_prs() {
                 Ok(prs) => ClientResponse::Prs(prs),
                 Err(e) => err_resp("storage", e),
@@ -624,12 +883,18 @@ impl TeammatedEngine {
                 workspace_id,
                 target_server_id,
                 target_root_path,
-            } => self.handle_handoff_workspace(workspace_id, target_server_id, target_root_path),
+            } => {
+                self.handle_handoff_workspace(workspace_id, target_server_id, target_root_path)
+                    .await
+            }
             ClientRequest::RemoteVerify {
                 workspace_id,
                 target_server_id,
                 command,
-            } => self.handle_remote_verify(workspace_id, target_server_id, command),
+            } => {
+                self.handle_remote_verify(workspace_id, target_server_id, command)
+                    .await
+            }
             ClientRequest::PlanSelfEvolve {
                 idea,
                 agent: _,
@@ -677,6 +942,7 @@ impl TeammatedEngine {
                 }
             }
         }
+        })
     }
 
     fn handle_get_status(&self) -> ClientResponse {
@@ -838,6 +1104,128 @@ impl TeammatedEngine {
         ClientResponse::Server(Box::new(local))
     }
 
+    async fn handle_probe_remote_ssh(&self, server_id: String) -> ClientResponse {
+        let ssh = self
+            .store
+            .get_server(&server_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.ssh);
+        let sid = server_id.clone();
+        let probe =
+            tokio::task::spawn_blocking(move || probe_remote_ssh_host(&sid, ssh.as_ref(), 6)).await;
+        match probe {
+            Ok(p) => {
+                self.emit_event(
+                    "server.ssh_probed",
+                    &p.server_id,
+                    p.detail.clone(),
+                    serde_json::json!({
+                        "reachable": p.reachable,
+                        "os": p.detected_os,
+                        "arch": p.detected_arch
+                    }),
+                );
+                ClientResponse::RemoteSshProbe(RemoteSshProbeResult {
+                    server_id: p.server_id,
+                    ssh_target: p.ssh_target,
+                    reachable: p.reachable,
+                    detected_os: p.detected_os,
+                    detected_arch: p.detected_arch,
+                    hostname: p.hostname,
+                    teammated_installed: p.teammated_installed,
+                    tmate_installed: p.tmate_installed,
+                    detail: p.detail,
+                })
+            }
+            Err(e) => err_resp("ssh_probe_join", e),
+        }
+    }
+
+    async fn handle_execute_remote_bootstrap(
+        &self,
+        server_id: String,
+        target_os: String,
+        target_arch: String,
+        release_tag: Option<String>,
+    ) -> ClientResponse {
+        let ssh = self
+            .store
+            .get_server(&server_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.ssh);
+        let token = self.mesh.create_join_token();
+        let peer_addr = self
+            .mesh
+            .mesh_addr()
+            .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+        let tag = release_tag.unwrap_or_else(|| "latest".to_string());
+        let plan = build_github_release_plan(
+            &server_id,
+            ssh.as_ref(),
+            &target_os,
+            &target_arch,
+            &tag,
+            &peer_addr,
+            &token,
+        );
+
+        let res = tokio::task::spawn_blocking(move || {
+            execute_remote_github_bootstrap(ssh.as_ref(), plan, 10)
+        })
+        .await;
+
+        match res {
+            Ok(outcome) => {
+                self.record_audit(
+                    "client",
+                    "server.bootstrap_github",
+                    &outcome.plan.server_id,
+                    if outcome.succeeded {
+                        "succeeded"
+                    } else {
+                        "fallback_required"
+                    },
+                );
+                self.emit_event(
+                    "server.bootstrap",
+                    &outcome.plan.server_id,
+                    if outcome.succeeded {
+                        format!("Bootstrapped {} from GitHub Releases", outcome.plan.server_id)
+                    } else {
+                        format!(
+                            "Auto-bootstrap failed for {} — manual fallback commands ready",
+                            outcome.plan.server_id
+                        )
+                    },
+                    serde_json::json!({
+                        "succeeded": outcome.succeeded,
+                        "fallback_required": outcome.fallback_required
+                    }),
+                );
+                ClientResponse::BootstrapOutcome(RemoteBootstrapOutcome {
+                    succeeded: outcome.succeeded,
+                    fallback_required: outcome.fallback_required,
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                    plan: BootstrapPlanSummary {
+                        server_id: outcome.plan.server_id,
+                        target_os: outcome.plan.target_os,
+                        target_arch: outcome.plan.target_arch,
+                        release_tag: outcome.plan.release_tag,
+                        archive_url: outcome.plan.archive_url,
+                        checksums_url: outcome.plan.checksums_url,
+                        auto_ssh_command: outcome.plan.auto_ssh_command,
+                        manual_desktop_scp_commands: outcome.plan.manual_desktop_scp_commands,
+                        manual_direct_commands: outcome.plan.manual_direct_commands,
+                    },
+                })
+            }
+            Err(e) => err_resp("bootstrap_join", e),
+        }
+    }
+
     fn handle_build_bootstrap_plan(
         &self,
         server_id: String,
@@ -932,7 +1320,43 @@ impl TeammatedEngine {
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
+        is_forwarded: bool,
     ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(peer_addr) = self.peer_mesh_addr(&server_id)
+        {
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::CreateSession {
+                        server_id: "local".into(),
+                        working_dir,
+                        workspace_name,
+                        title,
+                        runtime,
+                        use_devcontainer,
+                        aliases,
+                        venv,
+                        extra_args,
+                    },
+                )
+                .await;
+            if let ClientResponse::Session(mut sess) = remote_resp {
+                sess.server_id = server_id;
+                // Runner socket belongs to the remote node's filesystem, never local.
+                sess.runner_socket = None;
+                let _ = self.store.upsert_session(&sess);
+                self.emit_event(
+                    "session.created_remote",
+                    &sess.id,
+                    format!("Started remote session {} on {}", sess.title, sess.server_id),
+                    serde_json::json!({ "server_id": sess.server_id }),
+                );
+                return ClientResponse::Session(sess);
+            }
+            return remote_resp;
+        }
+
         let Ok(Some(srv)) = self.store.get_server(&server_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
@@ -1088,13 +1512,32 @@ impl TeammatedEngine {
         ClientResponse::Session(session)
     }
 
-    async fn handle_stop_session(&self, session_id: String) -> ClientResponse {
+    async fn handle_stop_session(&self, session_id: String, is_forwarded: bool) -> ClientResponse {
         let Ok(Some(mut sess)) = self.store.get_session(&session_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("session {session_id} not found"),
             };
         };
+        if !is_forwarded
+            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+        {
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::StopSession {
+                        session_id: session_id.clone(),
+                    },
+                )
+                .await;
+            if let ClientResponse::Session(mut updated) = remote_resp {
+                updated.server_id = sess.server_id;
+                updated.runner_socket = None;
+                let _ = self.store.upsert_session(&updated);
+                return ClientResponse::Session(updated);
+            }
+            return remote_resp;
+        }
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
         }
@@ -1114,13 +1557,31 @@ impl TeammatedEngine {
         ClientResponse::Session(sess)
     }
 
-    async fn handle_read_terminal(&self, session_id: String, since_offset: u64) -> ClientResponse {
+    async fn handle_read_terminal(
+        &self,
+        session_id: String,
+        since_offset: u64,
+        is_forwarded: bool,
+    ) -> ClientResponse {
         let Ok(Some(sess)) = self.store.get_session(&session_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("session {session_id} not found"),
             };
         };
+        if !is_forwarded
+            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ReadTerminal {
+                        session_id,
+                        since_offset,
+                    },
+                )
+                .await;
+        }
 
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             return match send_runner_request(
@@ -1185,13 +1646,28 @@ impl TeammatedEngine {
         }
     }
 
-    async fn handle_write_terminal(&self, session_id: String, data: Vec<u8>) -> ClientResponse {
+    async fn handle_write_terminal(
+        &self,
+        session_id: String,
+        data: Vec<u8>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
         let Ok(Some(sess)) = self.store.get_session(&session_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("session {session_id} not found"),
             };
         };
+        if !is_forwarded
+            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::WriteTerminal { session_id, data },
+                )
+                .await;
+        }
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             return match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
                 Ok(RunnerResponse::Ok) => ClientResponse::Ok {
@@ -1232,6 +1708,7 @@ impl TeammatedEngine {
         session_id: String,
         cols: u16,
         rows: u16,
+        is_forwarded: bool,
     ) -> ClientResponse {
         let Ok(Some(sess)) = self.store.get_session(&session_id) else {
             return ClientResponse::Error {
@@ -1239,6 +1716,20 @@ impl TeammatedEngine {
                 message: format!("session {session_id} not found"),
             };
         };
+        if !is_forwarded
+            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ResizeTerminal {
+                        session_id,
+                        cols,
+                        rows,
+                    },
+                )
+                .await;
+        }
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             return match send_runner_request(endpoint, &RunnerRequest::Resize { cols, rows }).await
             {
@@ -1404,7 +1895,7 @@ impl TeammatedEngine {
         }
     }
 
-    fn handle_handoff_workspace(
+    async fn handle_handoff_workspace(
         &self,
         workspace_id: String,
         target_server_id: String,
@@ -1420,33 +1911,78 @@ impl TeammatedEngine {
             Ok(d) => d,
             Err(e) => return err_resp("delta_package", e),
         };
-        let delta_bytes = serde_json::to_vec(&delta).map(|v| v.len()).unwrap_or(0);
-        let target_dir = target_root_path.map(PathBuf::from).unwrap_or_else(|| {
-            self.config
-                .data_dir
-                .join("handoff-targets")
-                .join(&target_server_id)
-                .join(&ws.name)
-        });
-        let patches = match apply_workspace_delta(&delta, &target_dir) {
-            Ok(n) => n,
-            Err(e) => return err_resp("delta_apply", e),
+        let delta_json = match serde_json::to_string(&delta) {
+            Ok(j) => j,
+            Err(e) => return err_resp("delta_serialize", e),
         };
+        let delta_bytes = delta_json.len();
+
+        let (target_path_str, patches) = if let Some(peer_addr) =
+            self.peer_mesh_addr(&target_server_id)
+        {
+            // Real cross-server Mesh transfer!
+            let frame = MeshFrame::ApplyWorkspaceDelta {
+                workspace_name: ws.name.clone(),
+                target_root: target_root_path,
+                delta_json,
+                read_only_slot: false,
+            };
+            match self.mesh.send_frame(&peer_addr, &frame).await {
+                Ok(MeshFrame::ApplyWorkspaceDeltaAck {
+                    target_path,
+                    patches_applied,
+                    workspace,
+                }) => {
+                    if let Some(mut remote_ws) = workspace {
+                        remote_ws.primary_server_id = target_server_id.clone();
+                        let _ = self.store.upsert_workspace(&remote_ws);
+                    }
+                    (target_path, patches_applied)
+                }
+                Ok(MeshFrame::Reject { reason }) => {
+                    return ClientResponse::Error {
+                        code: "remote_delta_rejected".into(),
+                        message: reason,
+                    };
+                }
+                Ok(other) => {
+                    return ClientResponse::Error {
+                        code: "mesh_protocol".into(),
+                        message: format!("unexpected delta ack: {other:?}"),
+                    };
+                }
+                Err(e) => return err_resp("mesh_delta_push", e),
+            }
+        } else {
+            let target_dir = target_root_path.map(PathBuf::from).unwrap_or_else(|| {
+                self.config
+                    .data_dir
+                    .join("handoff-targets")
+                    .join(&target_server_id)
+                    .join(&ws.name)
+            });
+            let patches = match apply_workspace_delta(&delta, &target_dir) {
+                Ok(n) => n,
+                Err(e) => return err_resp("delta_apply", e),
+            };
+            if let Ok(new_ws) =
+                scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone()))
+            {
+                let _ = self.store.upsert_workspace(&new_ws);
+            }
+            (target_dir.to_string_lossy().to_string(), patches)
+        };
+
         let from_server_id = ws.primary_server_id.clone();
         ws.ownership = WorkspaceOwnership::HandedOffReadOnly;
         ws.updated_at = Utc::now();
         let _ = self.store.upsert_workspace(&ws);
 
-        // Register the new active single-writer copy on the target server.
-        if let Ok(new_ws) = scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone())) {
-            let _ = self.store.upsert_workspace(&new_ws);
-        }
-
         let report = HandoffReport {
             workspace_id: ws.id.clone(),
             from_server_id,
             to_server_id: target_server_id.clone(),
-            target_path: target_dir.to_string_lossy().to_string(),
+            target_path: target_path_str,
             repos_packaged: delta.repos.len(),
             patches_packaged: patches,
             delta_bytes,
@@ -1455,13 +1991,16 @@ impl TeammatedEngine {
         self.emit_event(
             "workspace.handed_off",
             &ws.id,
-            format!("Handed off '{}' to {} ({} patches, {} bytes)", ws.name, target_server_id, patches, delta_bytes),
+            format!(
+                "Handed off '{}' to {} ({} patches, {} bytes)",
+                ws.name, target_server_id, patches, delta_bytes
+            ),
             serde_json::json!({ "target_server": target_server_id, "patches": patches }),
         );
         ClientResponse::Handoff(report)
     }
 
-    fn handle_remote_verify(
+    async fn handle_remote_verify(
         &self,
         workspace_id: String,
         target_server_id: String,
@@ -1477,29 +2016,69 @@ impl TeammatedEngine {
             Ok(d) => d,
             Err(e) => return err_resp("delta_package", e),
         };
-        let delta_bytes = serde_json::to_vec(&delta).map(|v| v.len()).unwrap_or(0);
-        let slot_dir = self
-            .config
-            .data_dir
-            .join("remote-verify-slots")
-            .join(&target_server_id)
-            .join(format!("{}--ro", ws.name));
-        let patches = match apply_workspace_delta(&delta, &slot_dir) {
-            Ok(n) => n,
-            Err(e) => return err_resp("delta_apply", e),
+        let delta_json = match serde_json::to_string(&delta) {
+            Ok(j) => j,
+            Err(e) => return err_resp("delta_serialize", e),
+        };
+        let delta_bytes = delta_json.len();
+
+        let (slot_path_str, patches) = if let Some(peer_addr) =
+            self.peer_mesh_addr(&target_server_id)
+        {
+            let frame = MeshFrame::ApplyWorkspaceDelta {
+                workspace_name: ws.name.clone(),
+                target_root: None,
+                delta_json,
+                read_only_slot: true,
+            };
+            match self.mesh.send_frame(&peer_addr, &frame).await {
+                Ok(MeshFrame::ApplyWorkspaceDeltaAck {
+                    target_path,
+                    patches_applied,
+                    ..
+                }) => (target_path, patches_applied),
+                Ok(MeshFrame::Reject { reason }) => {
+                    return ClientResponse::Error {
+                        code: "remote_verify_rejected".into(),
+                        message: reason,
+                    };
+                }
+                Ok(other) => {
+                    return ClientResponse::Error {
+                        code: "mesh_protocol".into(),
+                        message: format!("unexpected verify delta ack: {other:?}"),
+                    };
+                }
+                Err(e) => return err_resp("mesh_delta_push", e),
+            }
+        } else {
+            let slot_dir = self
+                .config
+                .data_dir
+                .join("remote-verify-slots")
+                .join(&target_server_id)
+                .join(format!("{}--ro", ws.name));
+            let patches = match apply_workspace_delta(&delta, &slot_dir) {
+                Ok(n) => n,
+                Err(e) => return err_resp("delta_apply", e),
+            };
+            (slot_dir.to_string_lossy().to_string(), patches)
         };
 
         self.emit_event(
             "workspace.remote_verify",
             &ws.id,
-            format!("Prepared read-only Remote Verify slot on {} for `{command}`", target_server_id),
+            format!(
+                "Prepared read-only Remote Verify slot on {} for `{command}`",
+                target_server_id
+            ),
             serde_json::json!({ "target_server": target_server_id, "command": command }),
         );
         ClientResponse::Handoff(HandoffReport {
             workspace_id: ws.id,
             from_server_id: ws.primary_server_id,
             to_server_id: target_server_id,
-            target_path: slot_dir.to_string_lossy().to_string(),
+            target_path: slot_path_str,
             repos_packaged: delta.repos.len(),
             patches_packaged: patches,
             delta_bytes,
@@ -1713,18 +2292,17 @@ pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError>
             local.mesh_addr = Some(actual_addr.to_string());
             let _ = engine.store.upsert_server(&local);
         }
-        let mesh_engine = engine.mesh.clone();
+        let mesh_daemon = Arc::clone(&engine);
         let mut mesh_shutdown = engine.subscribe_shutdown();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     res = mesh_listener.accept() => {
                         if let Ok((mut sock, _)) = res {
-                            let me = mesh_engine.clone();
+                            let eng = Arc::clone(&mesh_daemon);
                             tokio::spawn(async move {
-                                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await
-                                    && let Ok(reply) = me.handle_incoming(frame)
-                                {
+                                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                                    let reply = eng.handle_mesh_frame(frame).await;
                                     let _ = write_frame(&mut sock, &reply).await;
                                 }
                             });

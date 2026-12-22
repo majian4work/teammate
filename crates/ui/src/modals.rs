@@ -434,6 +434,8 @@ impl TeammateApp {
         let sid_lin64 = server_id.to_string();
         let sid_arm64 = server_id.to_string();
         let sid_win64 = server_id.to_string();
+        let sid_probe = server_id.to_string();
+        let sid_exec = server_id.to_string();
 
         let mut body = v_flex()
             .flex_1()
@@ -443,53 +445,131 @@ impl TeammateApp {
             .overflow_y_scrollbar()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_1()
-                    .child(div().text_xs().font_semibold().child("Target OS/Arch:"))
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        Button::new("setup-lin-x64")
-                            .ghost()
-                            .xsmall()
-                            .selected(
-                                self.bootstrap_os == "linux" && self.bootstrap_arch == "x86_64",
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().font_semibold().child("Target OS/Arch:"))
+                            .child(
+                                Button::new("setup-lin-x64")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(
+                                        self.bootstrap_os == "linux"
+                                            && self.bootstrap_arch == "x86_64",
+                                    )
+                                    .label("Linux x86_64")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bootstrap_os = "linux".into();
+                                        this.bootstrap_arch = "x86_64".into();
+                                        this.refresh_bootstrap_plan(&sid_lin64);
+                                        cx.notify();
+                                    })),
                             )
-                            .label("Linux x86_64")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bootstrap_os = "linux".into();
-                                this.bootstrap_arch = "x86_64".into();
-                                this.refresh_bootstrap_plan(&sid_lin64);
-                                cx.notify();
-                            })),
+                            .child(
+                                Button::new("setup-lin-arm64")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(
+                                        self.bootstrap_os == "linux"
+                                            && self.bootstrap_arch == "aarch64",
+                                    )
+                                    .label("Linux aarch64")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bootstrap_os = "linux".into();
+                                        this.bootstrap_arch = "aarch64".into();
+                                        this.refresh_bootstrap_plan(&sid_arm64);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("setup-win-x64")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.bootstrap_os == "windows")
+                                    .label("Windows x86_64")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.bootstrap_os = "windows".into();
+                                        this.bootstrap_arch = "x86_64".into();
+                                        this.refresh_bootstrap_plan(&sid_win64);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new("setup-lin-arm64")
-                            .ghost()
-                            .xsmall()
-                            .selected(
-                                self.bootstrap_os == "linux" && self.bootstrap_arch == "aarch64",
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("setup-ssh-probe")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Probe over SSH")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_remote_ssh_probe(sid_probe.clone(), cx);
+                                    })),
                             )
-                            .label("Linux aarch64")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bootstrap_os = "linux".into();
-                                this.bootstrap_arch = "aarch64".into();
-                                this.refresh_bootstrap_plan(&sid_arm64);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("setup-win-x64")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.bootstrap_os == "windows")
-                            .label("Windows x86_64")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.bootstrap_os = "windows".into();
-                                this.bootstrap_arch = "x86_64".into();
-                                this.refresh_bootstrap_plan(&sid_win64);
-                                cx.notify();
-                            })),
+                            .child(
+                                Button::new("setup-auto-exec")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Auto-Install from GitHub Releases")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_remote_github_bootstrap(sid_exec.clone(), cx);
+                                    })),
+                            ),
                     ),
             );
+
+        if let Some(probe) = &self.bootstrap_probe {
+            let color = if probe.reachable {
+                cx.theme().green
+            } else {
+                cx.theme().yellow
+            };
+            body = body.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(color)
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(probe.detail.clone()),
+            );
+        }
+
+        if let Some(outcome) = &self.bootstrap_outcome {
+            let msg = if outcome.succeeded {
+                format!("Auto-install succeeded!\n{}", outcome.stdout)
+            } else {
+                format!(
+                    "Automatic GitHub Releases download failed (manual fallback commands shown below):\n{}",
+                    outcome.stderr
+                )
+            };
+            body = body.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(if outcome.succeeded {
+                        cx.theme().green
+                    } else {
+                        cx.theme().red
+                    })
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(msg),
+            );
+        }
 
         if let Some(plan) = &self.bootstrap_plan {
             let auto_cmd = plan.auto_ssh_command.clone();
