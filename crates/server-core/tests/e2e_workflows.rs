@@ -316,15 +316,44 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         id: "bot-test".into(),
         name: "Nightly check".into(),
         enabled: false,
-        trigger: BotTrigger::Manual,
+        trigger: BotTrigger::Schedule {
+            cron: "*/5 * * * *".into(),
+        },
         target_server_id: "local".into(),
         precheck_command: Some("exit 1".into()),
         instructions_md: "Check regressions".into(),
+        require_approval_before_push: true,
         ..Default::default()
     };
     client.upsert_bot_rule(rule).await.unwrap();
     let bot_run = client.trigger_bot_now("bot-test".into()).await.unwrap();
     assert_eq!(bot_run.rule_id, "bot-test");
+    assert_eq!(bot_run.status, teammate_domain::BotRunStatus::NeedsApproval);
+
+    // Triggering a Bot with `require_approval_before_push` creates a pending Needs You item!
+    let approvals = client.list_approvals().await.unwrap();
+    let apr = approvals
+        .iter()
+        .find(|a| a.bot_run_id.as_deref() == Some(bot_run.id.as_str()))
+        .expect("expected pending approval item linked to bot run");
+    assert_eq!(apr.version, 1);
+
+    let resolved = client.resolve_approval(apr.id.clone(), true, 1).await.unwrap();
+    assert_eq!(resolved.status, teammate_domain::ApprovalStatus::Approved);
+    assert_eq!(resolved.version, 2);
+
+    // Stale CAS version MUST be rejected cleanly (single-winner across Mesh/clients).
+    let conflict = client.resolve_approval(apr.id.clone(), false, 1).await;
+    assert!(conflict.is_err());
+
+    // Linked BotRun should now be promoted to Succeeded.
+    let (_rules, runs) = client.list_bots().await.unwrap();
+    let updated_run = runs.iter().find(|r| r.id == bot_run.id).unwrap();
+    assert_eq!(updated_run.status, teammate_domain::BotRunStatus::Succeeded);
+
+    client.delete_bot_rule("bot-test".into()).await.unwrap();
+    let (rules_after, _) = client.list_bots().await.unwrap();
+    assert!(rules_after.iter().all(|r| r.id != "bot-test"));
 
     // 7. Self-Evolve plan + real isolated worktree creation & live session launch
     let ui_plan = client

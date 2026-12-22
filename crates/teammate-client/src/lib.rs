@@ -629,6 +629,14 @@ impl TeammateClient {
         }
     }
 
+    pub async fn delete_bot_rule(&self, rule_id: BotRuleId) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::DeleteBotRule { rule_id }).await? {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn trigger_bot_now(&self, rule_id: BotRuleId) -> Result<BotRun, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::TriggerBotNow { rule_id }).await? {

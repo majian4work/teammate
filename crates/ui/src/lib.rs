@@ -203,6 +203,7 @@ pub struct TeammateApp {
 
     // Bots -> Quick add rule form state
     pub(crate) bot_name_input: Entity<InputState>,
+    pub(crate) bot_cron_input: Entity<InputState>,
     // Agent Memory & Hindsight inputs
     pub(crate) memory_note_input: Entity<InputState>,
     pub(crate) hindsight_url_input: Entity<InputState>,
@@ -291,6 +292,9 @@ impl TeammateApp {
         let pr_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
 
         let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot rule name"));
+        let bot_cron_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional cron (e.g. */5 * * * *)")
+        });
         let bot_precheck_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional Precheck command (exit 0 to run)")
         });
@@ -443,6 +447,7 @@ impl TeammateApp {
             pr_title_input,
             hide_draft_prs: false,
             bot_name_input,
+            bot_cron_input,
             bot_precheck_input,
             _subscriptions: vec![sub_composer, sub_drawer],
             _poll_task: poll_task,
@@ -1174,15 +1179,21 @@ impl TeammateApp {
 
     pub(crate) fn submit_add_bot_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.bot_name_input.read(cx).value().trim().to_string();
+        let cron_raw = self.bot_cron_input.read(cx).value().trim().to_string();
         let precheck_raw = self.bot_precheck_input.read(cx).value().trim().to_string();
         if name.is_empty() {
             return;
         }
+        let trigger = if cron_raw.is_empty() {
+            BotTrigger::Manual
+        } else {
+            BotTrigger::Schedule { cron: cron_raw }
+        };
         let rule = BotRule {
             id: new_id("bot"),
             name,
             enabled: false, // New rules always start paused for safety.
-            trigger: BotTrigger::Manual,
+            trigger,
             target_server_id: "local".into(),
             precheck_command: (!precheck_raw.is_empty()).then_some(precheck_raw),
             instructions_md: "Review failing checks and propose minimal fix.".into(),
@@ -1194,8 +1205,44 @@ impl TeammateApp {
             .block_on(async move { client.upsert_bot_rule(rule).await });
         self.bot_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.bot_cron_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.bot_precheck_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.refresh_sync();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bot_rule_enabled(
+        &mut self,
+        mut rule: BotRule,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        rule.enabled = enabled;
+        let name = rule.name.clone();
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.upsert_bot_rule(rule).await });
+        match res {
+            Ok(_) => {
+                self.banner_message = Some(format!(
+                    "Bot '{name}' {}",
+                    if enabled { "enabled" } else { "paused" }
+                ));
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Bot update failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_bot_rule_by_id(&mut self, rule_id: String, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let _ = self
+            .runtime
+            .block_on(async move { client.delete_bot_rule(rule_id).await });
         self.refresh_sync();
         cx.notify();
     }

@@ -136,6 +136,11 @@ enum Commands {
         #[command(subcommand)]
         action: BotCmd,
     },
+    /// Inspect and resolve pending Needs You approvals (optimistic CAS single-winner).
+    Approvals {
+        #[command(subcommand)]
+        action: Option<ApprovalCmd>,
+    },
     /// Stream live Mesh events (`tmate events --json`) for external connectors & scripts.
     Events {
         #[arg(long, default_value_t = 0)]
@@ -355,12 +360,37 @@ enum BotCmd {
         #[arg(long, default_value = "local")]
         server: String,
         #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
         precheck: Option<String>,
         #[arg(long, default_value = "Review failing tests and propose minimal fix.")]
         instructions: String,
     },
+    /// Enable or pause an existing Bot rule.
+    Toggle {
+        rule_id: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Delete a Bot rule.
+    Rm { rule_id: String },
     /// Manually run a Bot rule now (bypasses precheck for testing).
     Run { rule_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalCmd {
+    Ls,
+    Approve {
+        approval_id: String,
+        #[arg(long, default_value_t = 1)]
+        version: u64,
+    },
+    Reject {
+        approval_id: String,
+        #[arg(long, default_value_t = 1)]
+        version: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -817,14 +847,19 @@ async fn main() -> anyhow::Result<()> {
             BotCmd::Add {
                 name,
                 server,
+                cron,
                 precheck,
                 instructions,
             } => {
+                let trigger = match cron.filter(|c| !c.trim().is_empty()) {
+                    Some(c) => BotTrigger::Schedule { cron: c },
+                    None => BotTrigger::Manual,
+                };
                 let rule = BotRule {
                     id: new_id("bot"),
                     name,
                     enabled: false, // New rules start paused for safety.
-                    trigger: BotTrigger::Manual,
+                    trigger,
                     target_server_id: server,
                     precheck_command: precheck,
                     instructions_md: instructions,
@@ -833,9 +868,43 @@ async fn main() -> anyhow::Result<()> {
                 let msg = client.upsert_bot_rule(rule).await?;
                 println!("{msg}");
             }
+            BotCmd::Toggle { rule_id, state } => {
+                let (rules, _) = client.list_bots().await?;
+                let mut rule = rules
+                    .into_iter()
+                    .find(|r| r.id == rule_id)
+                    .ok_or_else(|| anyhow::anyhow!("bot rule {rule_id} not found"))?;
+                rule.enabled = state == "on";
+                let msg = client.upsert_bot_rule(rule).await?;
+                println!("{msg}");
+            }
+            BotCmd::Rm { rule_id } => {
+                let msg = client.delete_bot_rule(rule_id).await?;
+                println!("{msg}");
+            }
             BotCmd::Run { rule_id } => {
                 let run = client.trigger_bot_now(rule_id).await?;
                 println!("{}", serde_json::to_string_pretty(&run)?);
+            }
+        },
+        Commands::Approvals { action } => match action.unwrap_or(ApprovalCmd::Ls) {
+            ApprovalCmd::Ls => {
+                let items = client.list_approvals().await?;
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            }
+            ApprovalCmd::Approve {
+                approval_id,
+                version,
+            } => {
+                let item = client.resolve_approval(approval_id, true, version).await?;
+                println!("{}", serde_json::to_string_pretty(&item)?);
+            }
+            ApprovalCmd::Reject {
+                approval_id,
+                version,
+            } => {
+                let item = client.resolve_approval(approval_id, false, version).await?;
+                println!("{}", serde_json::to_string_pretty(&item)?);
             }
         },
         Commands::Events { since, count } => {

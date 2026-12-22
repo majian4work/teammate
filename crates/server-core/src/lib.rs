@@ -13,15 +13,16 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use teammate_agent_adapters::resolve_launch_command;
-use teammate_automation::evaluate_bot_rule;
+use teammate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
 use teammate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, LocalSecretVault,
     detect_default_dynamic_credentials,
 };
 use teammate_domain::{
-    ApprovalStatus, AuditEntry, CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind,
-    PathAlias, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint,
-    WorkspaceOwnership, new_id,
+    ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger,
+    CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind, PathAlias, ServerRecord,
+    ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint, WorkspaceOwnership,
+    new_id,
 };
 use teammate_forge::{
     ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
@@ -907,6 +908,20 @@ impl TeammatedEngine {
                 }
                 Err(e) => err_resp("storage", e),
             },
+            ClientRequest::DeleteBotRule { rule_id } => match self.store.delete_bot_rule(&rule_id) {
+                Ok(removed) => {
+                    self.record_audit("client", "bot.delete", &rule_id, "Deleted bot rule");
+                    self.emit_event("bot.deleted", &rule_id, format!("Deleted bot rule {rule_id}"), serde_json::json!({ "removed": removed }));
+                    ClientResponse::Ok {
+                        message: if removed {
+                            format!("Deleted bot rule {rule_id}")
+                        } else {
+                            format!("Bot rule {rule_id} did not exist")
+                        },
+                    }
+                }
+                Err(e) => err_resp("storage", e),
+            },
             ClientRequest::TriggerBotNow { rule_id } => self.handle_trigger_bot_now(rule_id),
             ClientRequest::ListApprovals => match self.store.list_approvals() {
                 Ok(items) => ClientResponse::Approvals(items),
@@ -921,6 +936,28 @@ impl TeammatedEngine {
                 .resolve_approval_cas(&approval_id, approved, expected_version)
             {
                 Ok(item) => {
+                    if let Some(run_id) = item.bot_run_id.as_deref()
+                        && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
+                    {
+                        run.status = if approved {
+                            BotRunStatus::Succeeded
+                        } else {
+                            BotRunStatus::Failed
+                        };
+                        run.summary = format!(
+                            "{} — {} by user",
+                            run.summary,
+                            if approved { "Approved" } else { "Rejected" }
+                        );
+                        run.finished_at = Some(Utc::now());
+                        let _ = self.store.update_bot_run(&run);
+                    }
+                    let _ = self.store.append_local_causal_event(
+                        &self.node_id,
+                        "approval",
+                        &item.id,
+                        &serde_json::to_string(&item).unwrap_or_default(),
+                    );
                     self.record_audit("client", "approval.resolve", &approval_id, if approved { "approved" } else { "rejected" });
                     self.emit_event("approval.resolved", &approval_id, format!("Approval {approval_id} resolved"), serde_json::json!({ "approved": approved }));
                     ClientResponse::Approval(item)
@@ -2199,6 +2236,68 @@ impl TeammatedEngine {
         }
     }
 
+    fn record_bot_run_and_approval(&self, rule: &BotRule, run: &BotRun) -> bool {
+        let inserted = self.store.insert_bot_run_once(run).unwrap_or(false);
+        if !inserted {
+            return false;
+        }
+        self.emit_event(
+            "bot.run",
+            &run.id,
+            run.summary.clone(),
+            serde_json::json!({ "rule_id": rule.id, "status": run.status }),
+        );
+        if let Some(apr) = build_approval_for_bot_run(rule, run)
+            && self.store.upsert_approval(&apr).is_ok()
+        {
+            let _ = self.store.append_local_causal_event(
+                &self.node_id,
+                "approval",
+                &apr.id,
+                &serde_json::to_string(&apr).unwrap_or_default(),
+            );
+            self.emit_event(
+                "approval.created",
+                &apr.id,
+                apr.summary.clone(),
+                serde_json::json!({ "bot_run_id": run.id, "rule_id": rule.id }),
+            );
+        }
+        true
+    }
+
+    /// Evaluate all enabled local scheduled Bot rules whose cron slot matches `now`.
+    /// Uses `insert_bot_run_once` with deterministic `idempotency_key` so each slot fires once.
+    pub fn run_scheduled_bots_tick(&self, now: DateTime<Utc>) -> usize {
+        let Ok(rules) = self.store.list_bot_rules() else {
+            return 0;
+        };
+        let mut fired = 0usize;
+        for rule in rules {
+            if !rule.enabled || rule.target_server_id != "local" {
+                continue;
+            }
+            let BotTrigger::Schedule { ref cron } = rule.trigger else {
+                continue;
+            };
+            let Some(slot) = cron_slot_for_time(cron, now) else {
+                continue;
+            };
+            let work_dir = rule
+                .workspace_id
+                .as_deref()
+                .and_then(|id| self.store.get_workspace(id).ok().flatten())
+                .map(|w| PathBuf::from(w.root_path))
+                .unwrap_or_else(std::env::temp_dir);
+            if let Ok(run) = evaluate_bot_rule(&rule, &self.node_id, &slot, &work_dir, false)
+                && self.record_bot_run_and_approval(&rule, &run)
+            {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
     fn handle_trigger_bot_now(&self, rule_id: String) -> ClientResponse {
         let Ok(rules) = self.store.list_bot_rules() else {
             return ClientResponse::Error {
@@ -2221,8 +2320,7 @@ impl TeammatedEngine {
         let slot = format!("manual-{}", Utc::now().timestamp_millis());
         match evaluate_bot_rule(&rule, &self.node_id, &slot, &work_dir, true) {
             Ok(run) => {
-                let _ = self.store.insert_bot_run_once(&run);
-                self.emit_event("bot.run", &run.id, run.summary.clone(), serde_json::json!({ "rule_id": rule.id, "status": run.status }));
+                self.record_bot_run_and_approval(&rule, &run);
                 ClientResponse::BotRun(run)
             }
             Err(e) => err_resp("bot_eval", e),
@@ -2925,7 +3023,35 @@ pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError>
         });
     }
 
-    // 2. Run Local IPC listener (Unix Domain Socket on Unix / Named Pipe on Windows).
+    // 2. Start lightweight background Bot scheduler (evaluates enabled scheduled rules with
+    //    deterministic minute-slot deduplication and zero-token Precheck gates).
+    {
+        let sched_engine = Arc::clone(&engine);
+        let mut sched_shutdown = engine.subscribe_shutdown();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let eng = Arc::clone(&sched_engine);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            eng.run_scheduled_bots_tick(Utc::now())
+                        })
+                        .await;
+                    }
+                    _ = sched_shutdown.changed() => {
+                        if *sched_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 3. Run Local IPC listener (Unix Domain Socket on Unix / Named Pipe on Windows).
     run_local_ipc_server(engine).await
 }
 

@@ -348,6 +348,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_bot_rule(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute("DELETE FROM bot_rules WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
     pub fn list_bot_rules(&self) -> Result<Vec<BotRule>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare("SELECT payload_json FROM bot_rules ORDER BY id ASC")?;
@@ -375,6 +381,31 @@ impl Store {
             ],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn update_bot_run(&self, run: &BotRun) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let json = serde_json::to_string(run)?;
+        conn.execute(
+            "UPDATE bot_runs SET payload_json = ?1 WHERE id = ?2",
+            params![json, run.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_bot_run(&self, id: &str) -> Result<Option<BotRun>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM bot_runs WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn list_bot_runs(&self, limit: usize) -> Result<Vec<BotRun>, StorageError> {

@@ -1378,7 +1378,8 @@ impl TeammateApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().w_48().child(Input::new(&self.bot_name_input).xsmall()))
+                    .child(div().w_32().child(Input::new(&self.bot_name_input).xsmall()))
+                    .child(div().w_32().child(Input::new(&self.bot_cron_input).xsmall()))
                     .child(div().flex_1().child(Input::new(&self.bot_precheck_input).xsmall()))
                     .child(
                         Button::new("bot-add-btn")
@@ -1402,6 +1403,16 @@ impl TeammateApp {
         } else {
             for (idx, rule) in self.snapshot.bot_rules.iter().enumerate() {
                 let rid = rule.id.clone();
+                let rid_del = rule.id.clone();
+                let rule_toggle = rule.clone();
+                let enabled = rule.enabled;
+                let trigger_label = match &rule.trigger {
+                    teammate_domain::BotTrigger::Schedule { cron } => format!("Schedule: {cron}"),
+                    teammate_domain::BotTrigger::Event { event_type } => {
+                        format!("Event: {event_type}")
+                    }
+                    teammate_domain::BotTrigger::Manual => "Manual".to_string(),
+                };
                 col = col.child(
                     h_flex()
                         .p_3()
@@ -1425,21 +1436,46 @@ impl TeammateApp {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "Server: {} · Precheck: {}",
+                                            "{trigger_label} · Server: {} · Precheck: {}",
                                             rule.target_server_id,
                                             rule.precheck_command.as_deref().unwrap_or("(none)")
                                         )),
                                 ),
                         )
                         .child(
-                            Button::new(("bot-run", idx))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Play)
-                                .label(t(loc, TextKey::ActionRunNow))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_bot_rule_now(rid.clone(), cx);
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Switch::new(("bot-enabled-sw", idx))
+                                        .checked(enabled)
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            this.toggle_bot_rule_enabled(
+                                                rule_toggle.clone(),
+                                                *next,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("bot-run", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Play)
+                                        .label(t(loc, TextKey::ActionRunNow))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_bot_rule_now(rid.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("bot-del", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(loc, TextKey::ActionDelete))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_bot_rule_by_id(rid_del.clone(), cx);
+                                        })),
+                                ),
                         ),
                 );
             }

@@ -220,6 +220,9 @@ pub enum ClientRequest {
     UpsertBotRule {
         rule: BotRule,
     },
+    DeleteBotRule {
+        rule_id: BotRuleId,
+    },
     TriggerBotNow {
         rule_id: BotRuleId,
     },

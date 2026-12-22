@@ -1,10 +1,12 @@
 //! Bots, declarative rules, low-cost `Precheck` gates, anti-loop guardrails,
 //! single-owner Mesh deduplication keys, and pluggable extension traits.
 
-use chrono::Utc;
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use std::path::Path;
 use std::process::Command;
-use teammate_domain::{BotRule, BotRun, BotRunStatus, new_id};
+use teammate_domain::{
+    ApprovalItem, ApprovalStatus, BotRule, BotRun, BotRunStatus, new_id,
+};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -38,6 +40,96 @@ pub struct PrecheckOutcome {
 /// Build a deterministic Mesh-wide deduplication key so an event/cron slot fires strictly once.
 pub fn build_idempotency_key(rule_id: &str, trigger_slot: &str) -> String {
     format!("{rule_id}:{trigger_slot}")
+}
+
+/// Evaluate whether `now` matches a lightweight cron / interval expression, returning a
+/// deterministic minute-level trigger slot (e.g. `cron-2026-12-22T09:30`) when due.
+///
+/// Supported expressions:
+/// - `@hourly`, `@daily`
+/// - `@every <N>m` (e.g. `@every 5m`, `@every 15m`)
+/// - Standard 5-field cron: `<min> <hour> <dom> <month> <dow>` supporting `*`, `*/N`, single
+///   integers, and comma-separated lists (e.g. `*/5 * * * *`, `0,30 9 * * *`).
+pub fn cron_slot_for_time(expr: &str, now: DateTime<Utc>) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let minute = now.minute();
+    let hour = now.hour();
+    let dom = now.day();
+    let month = now.month();
+    let dow = now.weekday().num_days_from_sunday(); // 0 = Sunday .. 6 = Saturday
+
+    let matched = if trimmed.eq_ignore_ascii_case("@hourly") {
+        minute == 0
+    } else if trimmed.eq_ignore_ascii_case("@daily") {
+        minute == 0 && hour == 0
+    } else if let Some(rest) = trimmed.strip_prefix("@every ") {
+        let mins = rest
+            .trim()
+            .strip_suffix('m')
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n > 0)?;
+        let total_minutes = (now.timestamp() / 60).rem_euclid(mins as i64);
+        total_minutes == 0
+    } else {
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() != 5 {
+            return None;
+        }
+        cron_field_matches(fields[0], minute)
+            && cron_field_matches(fields[1], hour)
+            && cron_field_matches(fields[2], dom)
+            && cron_field_matches(fields[3], month)
+            && cron_field_matches(fields[4], dow)
+    };
+
+    if matched {
+        Some(format!("cron-{}", now.format("%Y-%m-%dT%H:%M")))
+    } else {
+        None
+    }
+}
+
+fn cron_field_matches(field: &str, value: u32) -> bool {
+    field.split(',').any(|part| {
+        let p = part.trim();
+        if p == "*" {
+            return true;
+        }
+        if let Some(step_str) = p.strip_prefix("*/") {
+            return step_str
+                .parse::<u32>()
+                .ok()
+                .filter(|s| *s > 0)
+                .map(|s| value.is_multiple_of(s))
+                .unwrap_or(false);
+        }
+        p.parse::<u32>().map(|v| v == value).unwrap_or(false)
+    })
+}
+
+/// When a Bot run reaches `NeedsApproval`, construct a pending `ApprovalItem` for the
+/// **Needs You** queue (with optimistic concurrency `version = 1`).
+pub fn build_approval_for_bot_run(rule: &BotRule, run: &BotRun) -> Option<ApprovalItem> {
+    if run.status != BotRunStatus::NeedsApproval {
+        return None;
+    }
+    Some(ApprovalItem {
+        id: new_id("apr"),
+        session_id: None,
+        bot_run_id: Some(run.id.clone()),
+        server_id: rule.target_server_id.clone(),
+        kind: "bot_push_gate".to_string(),
+        summary: format!(
+            "Bot '{}' requires approval before applying/pushing changes (run {})",
+            rule.name, run.id
+        ),
+        status: ApprovalStatus::Pending,
+        version: 1,
+        created_at: Utc::now(),
+    })
 }
 
 /// Run a deterministic low-cost `Precheck` shell command before spending any Agent/LLM quota.
@@ -134,5 +226,35 @@ mod tests {
 
         let forced = evaluate_bot_rule(&rule, "node-a", "manual-1", &temp_dir(), true).unwrap();
         assert_eq!(forced.status, BotRunStatus::NeedsApproval);
+        let apr = build_approval_for_bot_run(&rule, &forced).expect("approval generated");
+        assert_eq!(apr.bot_run_id.as_deref(), Some(forced.id.as_str()));
+        assert_eq!(apr.status, ApprovalStatus::Pending);
+        assert_eq!(apr.version, 1);
+    }
+
+    #[test]
+    fn cron_expression_matches_slots_deterministically() {
+        let t = DateTime::parse_from_rfc3339("2026-12-22T09:15:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            cron_slot_for_time("*/5 * * * *", t).as_deref(),
+            Some("cron-2026-12-22T09:15")
+        );
+        assert_eq!(cron_slot_for_time("*/10 * * * *", t), None);
+        assert_eq!(
+            cron_slot_for_time("15,45 9 * * *", t).as_deref(),
+            Some("cron-2026-12-22T09:15")
+        );
+        assert_eq!(
+            cron_slot_for_time("@every 15m", t).as_deref(),
+            Some("cron-2026-12-22T09:15")
+        );
+
+        let top_of_hour = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(cron_slot_for_time("@hourly", top_of_hour).is_some());
+        assert!(cron_slot_for_time("@daily", top_of_hour).is_some());
     }
 }
