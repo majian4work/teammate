@@ -17,6 +17,28 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     let config_dir = tmp.path().join("config");
     let ipc = default_ipc_endpoint(&data_dir, true);
 
+    // Seed an isolated temporary Teammate git repo for Self-Evolve worktree testing.
+    let self_repo = tmp.path().join("teammate-src");
+    std::fs::create_dir_all(&self_repo).unwrap();
+    std::fs::write(self_repo.join("AGENTS.md"), "# Test AGENTS\n").unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@teammate.local"],
+        vec!["config", "user.name", "Teammate Test"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&self_repo)
+                .args(&args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     let cfg = DaemonConfig {
         data_dir: data_dir.clone(),
         config_dir: config_dir.clone(),
@@ -25,7 +47,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         sandbox_mode: true,
         node_name: None,
         runner_binary: None, // exercise inline PTY host in crate integration test
-        repo_root_hint: Some(std::env::current_dir().unwrap()),
+        repo_root_hint: Some(self_repo.clone()),
     };
 
     let engine = TeammatedEngine::initialize(cfg).await.unwrap();
@@ -304,7 +326,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     let bot_run = client.trigger_bot_now("bot-test".into()).await.unwrap();
     assert_eq!(bot_run.rule_id, "bot-test");
 
-    // 7. Self-Evolve plan (UI-only vs protocol/daemon classification)
+    // 7. Self-Evolve plan + real isolated worktree creation & live session launch
     let ui_plan = client
         .plan_self_evolve("Add hide-draft filter to PR panel".into(), RuntimeKind::CopilotCli, "local".into())
         .await
@@ -316,6 +338,20 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .await
         .unwrap();
     assert_eq!(daemon_plan.trial_mode, "isolated_sandbox_daemon");
+
+    let launched = client
+        .launch_self_evolve(
+            "Add compact badge to sidebar".into(),
+            RuntimeKind::LoginShell,
+            "local".into(),
+        )
+        .await
+        .unwrap();
+    assert!(launched.worktree_created);
+    assert!(std::path::Path::new(&launched.plan.worktree_path).join(".git").exists());
+    assert!(std::path::Path::new(&launched.brief_path).is_file());
+    assert_eq!(launched.session.working_dir, launched.plan.worktree_path);
+    let _ = client.stop_session(launched.session.id).await;
 
     // 8. Launch a real Login Shell session with local alias projected into `.tm/models`
     let sess = client

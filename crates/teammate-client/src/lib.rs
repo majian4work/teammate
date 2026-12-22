@@ -16,8 +16,9 @@ use teammate_domain::{
 use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, PROTOCOL_VERSION, PrSyncReport,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, TerminalChunk,
-    WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView,
+    SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, read_frame,
+    write_frame,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -720,6 +721,26 @@ impl TeammateClient {
             .await?
         {
             ClientResponse::SelfEvolvePlan(p) => Ok(p),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn launch_self_evolve(
+        &self,
+        idea: String,
+        agent: RuntimeKind,
+        target_server_id: ServerId,
+    ) -> Result<SelfEvolveLaunchView, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::LaunchSelfEvolve {
+                idea,
+                agent,
+                target_server_id,
+            })
+            .await?
+        {
+            ClientResponse::SelfEvolveLaunched(v) => Ok(*v),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

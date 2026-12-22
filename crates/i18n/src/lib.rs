@@ -91,6 +91,7 @@ pub enum TextKey {
     HideDraftPrs,
     ActionAddBot,
     ActionGeneratePlan,
+    ActionLaunchSelfEvolve,
     TabServerNodes,
     EmptyNoSessions,
     EmptyNoFiles,
@@ -285,6 +286,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionGeneratePlan) => "Plan Self-Evolve",
         (Locale::ZhCn, TextKey::ActionGeneratePlan) => "生成自我改进计划",
+
+        (Locale::En, TextKey::ActionLaunchSelfEvolve) => "Create Worktree & Launch",
+        (Locale::ZhCn, TextKey::ActionLaunchSelfEvolve) => "创建隔离 Worktree 并启动",
 
         (Locale::En, TextKey::TabServerNodes) => "Nodes",
         (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",

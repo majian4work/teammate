@@ -7057,6 +7057,8 @@ name = "teammate-self-evolve"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

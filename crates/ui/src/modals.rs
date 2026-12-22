@@ -937,12 +937,22 @@ impl TeammateApp {
                             })),
                     )
                     .child(
-                        Button::new("evolve-run")
-                            .primary()
+                        Button::new("evolve-plan")
+                            .ghost()
                             .small()
                             .label(t(loc, TextKey::ActionGeneratePlan))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_self_evolve_plan(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("evolve-launch")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label(t(loc, TextKey::ActionLaunchSelfEvolve))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_launch_self_evolve(cx);
                             })),
                     ),
             )

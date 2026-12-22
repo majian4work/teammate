@@ -244,6 +244,11 @@ pub enum ClientRequest {
         agent: RuntimeKind,
         target_server_id: ServerId,
     },
+    LaunchSelfEvolve {
+        idea: String,
+        agent: RuntimeKind,
+        target_server_id: ServerId,
+    },
     RememberNote {
         workspace_name: String,
         kind: MemoryKind,
@@ -370,6 +375,14 @@ pub struct SelfEvolvePlanView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfEvolveLaunchView {
+    pub plan: SelfEvolvePlanView,
+    pub worktree_created: bool,
+    pub brief_path: String,
+    pub session: SessionRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfigView {
     pub hindsight: HindsightConfig,
     pub local_entries_count: usize,
@@ -451,6 +464,7 @@ pub enum ClientResponse {
     Approval(ApprovalItem),
     Handoff(HandoffReport),
     SelfEvolvePlan(SelfEvolvePlanView),
+    SelfEvolveLaunched(Box<SelfEvolveLaunchView>),
     MemoryEntry(MemoryEntry),
     MemoryEntries(Vec<MemoryEntry>),
     MemoryConfig(MemoryConfigView),

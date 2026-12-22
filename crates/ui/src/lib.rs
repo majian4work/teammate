@@ -941,6 +941,38 @@ impl TeammateApp {
         cx.notify();
     }
 
+    pub(crate) fn submit_launch_self_evolve(&mut self, cx: &mut Context<Self>) {
+        let idea = self.evolve_idea_input.read(cx).value().trim().to_string();
+        if idea.is_empty() {
+            self.banner_message = Some("Please describe an improvement idea first.".into());
+            cx.notify();
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        let res = self.runtime.block_on(async move {
+            client
+                .launch_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
+                .await
+        });
+        match res {
+            Ok(launched) => {
+                self.banner_message = Some(format!(
+                    "Self-Evolve worktree ready ({}) — session launched!",
+                    launched.plan.branch
+                ));
+                self.last_evolve_plan = Some(launched.plan);
+                self.selected_session_id = Some(launched.session.id.clone());
+                self.current_files_dir.clear();
+                self.active_view = ActiveView::Sessions;
+                self.active_modal = None;
+                self.refresh_sync();
+                self.refresh_workspace_inspector();
+            }
+            Err(e) => self.banner_message = Some(format!("Self-Evolve launch failed: {e}")),
+        }
+        cx.notify();
+    }
+
     pub(crate) fn reprobe_local_server(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
         let _ = self

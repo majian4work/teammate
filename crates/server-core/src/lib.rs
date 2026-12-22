@@ -34,13 +34,13 @@ use teammate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, HandoffReport, MemoryConfigView, MeshFrame, PROTOCOL_VERSION,
     PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerRequest,
-    RunnerResponse, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry,
-    is_compatible_version, read_frame, write_frame,
+    RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
+    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
 };
 use teammate_runner_core::{
     PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
 };
-use teammate_self_evolve::build_self_evolve_plan;
+use teammate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use teammate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
     execute_remote_github_bootstrap, load_custom_servers, probe_local_capabilities,
@@ -948,6 +948,14 @@ impl TeammatedEngine {
                 agent: _,
                 target_server_id: _,
             } => self.handle_plan_self_evolve(idea),
+            ClientRequest::LaunchSelfEvolve {
+                idea,
+                agent,
+                target_server_id,
+            } => {
+                self.handle_launch_self_evolve(idea, agent, target_server_id)
+                    .await
+            }
             ClientRequest::RememberNote {
                 workspace_name,
                 kind,
@@ -2509,6 +2517,102 @@ impl TeammatedEngine {
             trial_mode: plan.trial_mode.as_label().to_string(),
             bootstrap_prompt: plan.bootstrap_prompt,
         })
+    }
+
+    async fn handle_launch_self_evolve(
+        &self,
+        idea: String,
+        agent: teammate_domain::RuntimeKind,
+        target_server_id: String,
+    ) -> ClientResponse {
+        let repo_root = self
+            .config
+            .repo_root_hint
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let worktrees_root = self.config.data_dir.join("self-evolve-worktrees");
+        let plan = build_self_evolve_plan(&repo_root, &idea, &worktrees_root);
+
+        let plan_for_git = plan.clone();
+        let repo_for_git = repo_root.clone();
+        let provision = tokio::task::spawn_blocking(move || {
+            materialize_worktree(&repo_for_git, &plan_for_git)
+        })
+        .await;
+
+        let prov = match provision {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return err_resp("self_evolve_worktree", e),
+            Err(e) => return err_resp("self_evolve_join", e),
+        };
+
+        // Pick requested runtime if live-probed installed; otherwise cleanly fall back to LoginShell.
+        let effective_runtime = match self.store.get_server(&target_server_id).ok().flatten() {
+            Some(srv) => match agent {
+                teammate_domain::RuntimeKind::CopilotCli
+                    if !srv.capabilities.copilot_cli.installed =>
+                {
+                    teammate_domain::RuntimeKind::LoginShell
+                }
+                teammate_domain::RuntimeKind::OpenCode if !srv.capabilities.opencode.installed => {
+                    teammate_domain::RuntimeKind::LoginShell
+                }
+                other => other,
+            },
+            None => teammate_domain::RuntimeKind::LoginShell,
+        };
+
+        let ws_name = format!("self-evolve-{}", plan.slug);
+        let title = format!("Self-Evolve · {}", plan.slug);
+        let worktree_str = prov.worktree_path.to_string_lossy().to_string();
+
+        let sess_resp = self
+            .handle_create_session(
+                target_server_id,
+                worktree_str.clone(),
+                Some(ws_name),
+                Some(title),
+                effective_runtime,
+                false,
+                vec![],
+                None,
+                vec![],
+                false,
+            )
+            .await;
+
+        let session = match sess_resp {
+            ClientResponse::Session(s) => s,
+            other => return other,
+        };
+
+        self.emit_event(
+            "self_evolve.launched",
+            &plan.slug,
+            format!(
+                "Launched Self-Evolve session '{}' in isolated worktree {}",
+                plan.branch, worktree_str
+            ),
+            serde_json::json!({
+                "branch": plan.branch,
+                "worktree_path": worktree_str,
+                "session_id": session.id,
+                "created_new": prov.created_new
+            }),
+        );
+
+        ClientResponse::SelfEvolveLaunched(Box::new(SelfEvolveLaunchView {
+            plan: SelfEvolvePlanView {
+                slug: plan.slug,
+                branch: plan.branch,
+                worktree_path: worktree_str,
+                trial_mode: plan.trial_mode.as_label().to_string(),
+                bootstrap_prompt: plan.bootstrap_prompt,
+            },
+            worktree_created: prov.created_new,
+            brief_path: prov.brief_path.to_string_lossy().to_string(),
+            session,
+        }))
     }
 
     fn load_hindsight_config(&self) -> HindsightConfig {

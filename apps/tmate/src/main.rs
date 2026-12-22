@@ -143,13 +143,16 @@ enum Commands {
         #[arg(long)]
         count: Option<usize>,
     },
-    /// Plan / bootstrap an isolated Self-Evolve improvement session.
+    /// Plan or launch an isolated Self-Evolve improvement worktree & session.
     Evolve {
         idea: String,
         #[arg(long, default_value = "local")]
         server: String,
         #[arg(long, value_enum, default_value_t = RuntimeArg::Copilot)]
         agent: RuntimeArg,
+        /// Materialize the isolated `git worktree` and immediately start a live session in it.
+        #[arg(long, default_value_t = false)]
+        launch: bool,
     },
     /// Two-Tier Agent Memory (Layer 1 SQLite FTS5 + HANDOFF.md, optional Layer 2 Hindsight MCP).
     Memory {
@@ -851,11 +854,19 @@ async fn main() -> anyhow::Result<()> {
             idea,
             server,
             agent,
+            launch,
         } => {
-            let plan = client
-                .plan_self_evolve(idea, agent.into(), server)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if launch {
+                let launched = client
+                    .launch_self_evolve(idea, agent.into(), server)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&launched)?);
+            } else {
+                let plan = client
+                    .plan_self_evolve(idea, agent.into(), server)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
         }
         Commands::Memory { action } => match action {
             MemoryCmd::Add {
