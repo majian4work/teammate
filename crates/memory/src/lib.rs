@@ -44,13 +44,17 @@ static SECRET_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| 
     vec![
         (
             "private_key",
-            Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-                .expect("valid pem regex"),
+            Regex::new(
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            )
+            .expect("valid pem regex"),
         ),
         (
             "github_token",
-            Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")
-                .expect("valid github token regex"),
+            Regex::new(
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+            )
+            .expect("valid github token regex"),
         ),
         (
             "hf_token",
@@ -113,7 +117,9 @@ impl HandoffDossier {
             self.generated_at.to_rfc3339()
         ));
         if let Some(url) = &self.hindsight_mcp_url {
-            md.push_str(&format!("- **Long-Term Memory Bank (Hindsight MCP)**: `{url}`\n"));
+            md.push_str(&format!(
+                "- **Long-Term Memory Bank (Hindsight MCP)**: `{url}`\n"
+            ));
         }
         md.push_str("\n## Active Goal\n\n");
         md.push_str(&scrub_sensitive_text(&self.goal));
@@ -390,8 +396,16 @@ fn query_rows<P: rusqlite::Params>(
 
     let mut out = Vec::new();
     for row in rows {
-        let (id, workspace_name, kind_str, content, tags_json, source_server_id, provider, created_str) =
-            row?;
+        let (
+            id,
+            workspace_name,
+            kind_str,
+            content,
+            tags_json,
+            source_server_id,
+            provider,
+            created_str,
+        ) = row?;
         let kind: MemoryKind = serde_json::from_str(&kind_str).unwrap_or(MemoryKind::Fact);
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         let created_at = DateTime::parse_from_rfc3339(&created_str)
@@ -569,7 +583,9 @@ impl MemoryProvider for HindsightProvider {
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(MemoryError::Http(format!("Hindsight retain HTTP {code}: {txt}")));
+                return Err(MemoryError::Http(format!(
+                    "Hindsight retain HTTP {code}: {txt}"
+                )));
             }
             Ok(())
         })
@@ -602,7 +618,9 @@ impl MemoryProvider for HindsightProvider {
             if !resp.status().is_success() {
                 let code = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(MemoryError::Http(format!("Hindsight recall HTTP {code}: {txt}")));
+                return Err(MemoryError::Http(format!(
+                    "Hindsight recall HTTP {code}: {txt}"
+                )));
             }
             let env: HindsightRecallEnvelope = resp
                 .json()
@@ -736,7 +754,10 @@ mod tests {
             format!("http://{addr}/mcp/tm-ws-rag-platform/")
         );
         let env = provider.build_agent_env_vars("RAG Platform");
-        assert_eq!(env.get("HINDSIGHT_BANK_ID").map(String::as_str), Some("tm-ws-rag-platform"));
+        assert_eq!(
+            env.get("HINDSIGHT_BANK_ID").map(String::as_str),
+            Some("tm-ws-rag-platform")
+        );
 
         provider
             .retain(

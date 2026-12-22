@@ -182,11 +182,7 @@ fn expand_tilde_or_relative(pattern: &str, base_dir: &Path) -> PathBuf {
         return home.join(stripped);
     }
     let p = PathBuf::from(pattern);
-    if p.is_absolute() {
-        p
-    } else {
-        base_dir.join(p)
-    }
+    if p.is_absolute() { p } else { base_dir.join(p) }
 }
 
 /// Teammate-owned `servers.toml` file (stores custom servers + server-local Path Aliases & Venvs).
@@ -478,7 +474,11 @@ pub fn build_github_release_plan(
         other => other,
     };
 
-    let ext = if norm_os == "windows" { "zip" } else { "tar.gz" };
+    let ext = if norm_os == "windows" {
+        "zip"
+    } else {
+        "tar.gz"
+    };
     let archive_filename = format!("teammate-server-{release_tag}-{norm_os}-{norm_arch}.{ext}");
     let base_url = if release_tag == "latest" {
         format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download")
@@ -497,12 +497,13 @@ pub fn build_github_release_plan(
         None => server_id.to_string(),
     };
 
-    let (auto_ssh_command, manual_desktop_scp_commands, manual_direct_commands) =
-        if norm_os == "windows" {
-            let remote_ps = format!(
-                "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\teammate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\teammate\\bin; & $env:LOCALAPPDATA\\teammate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\""
-            );
-            (
+    let (auto_ssh_command, manual_desktop_scp_commands, manual_direct_commands) = if norm_os
+        == "windows"
+    {
+        let remote_ps = format!(
+            "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\teammate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\teammate\\bin; & $env:LOCALAPPDATA\\teammate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\""
+        );
+        (
                 format!("ssh {ssh_target} {remote_ps}"),
                 vec![
                     "# Option A (air-gapped / blocked GitHub on server): download on your desktop and scp".to_string(),
@@ -518,29 +519,40 @@ pub fn build_github_release_plan(
                     format!("& \"$env:LOCALAPPDATA\\teammate\\bin\\tmate.exe\" join {join_peer_addr} --token {join_token}"),
                 ],
             )
-        } else {
-            let remote_sh = format!(
-                "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"
-            );
-            (
-                format!("ssh {ssh_target} bash -lc \"{}\"", remote_sh.replace('"', "\\\"")),
-                vec![
-                    format!("# Option A (if {server_id} cannot reach GitHub Releases): download locally & scp"),
-                    format!("curl -fL \"{archive_url}\" -o \"{archive_filename}\""),
-                    format!("curl -fL \"{checksums_url}\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt"),
-                    format!("scp \"{archive_filename}\" {ssh_target}:/tmp/{archive_filename}"),
-                    format!("ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'\""),
-                ],
-                vec![
-                    format!("# Option B (run directly on {server_id})"),
-                    "mkdir -p ~/.local/bin".to_string(),
-                    format!("curl -fL \"{archive_url}\" -o /tmp/{archive_filename}"),
-                    format!("curl -fL \"{checksums_url}\" -o /tmp/SHA256SUMS.txt && (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS.txt)"),
-                    format!("tar -xzf /tmp/{archive_filename} -C ~/.local/bin"),
-                    format!("~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"),
-                ],
-            )
-        };
+    } else {
+        let remote_sh = format!(
+            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"
+        );
+        (
+            format!(
+                "ssh {ssh_target} bash -lc \"{}\"",
+                remote_sh.replace('"', "\\\"")
+            ),
+            vec![
+                format!(
+                    "# Option A (if {server_id} cannot reach GitHub Releases): download locally & scp"
+                ),
+                format!("curl -fL \"{archive_url}\" -o \"{archive_filename}\""),
+                format!(
+                    "curl -fL \"{checksums_url}\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt"
+                ),
+                format!("scp \"{archive_filename}\" {ssh_target}:/tmp/{archive_filename}"),
+                format!(
+                    "ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'\""
+                ),
+            ],
+            vec![
+                format!("# Option B (run directly on {server_id})"),
+                "mkdir -p ~/.local/bin".to_string(),
+                format!("curl -fL \"{archive_url}\" -o /tmp/{archive_filename}"),
+                format!(
+                    "curl -fL \"{checksums_url}\" -o /tmp/SHA256SUMS.txt && (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS.txt)"
+                ),
+                format!("tar -xzf /tmp/{archive_filename} -C ~/.local/bin"),
+                format!("~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"),
+            ],
+        )
+    };
 
     ReleaseBootstrapPlan {
         server_id: server_id.to_string(),
@@ -894,9 +906,20 @@ Host gpu-02 gpu-03 *.internal
             "10.0.0.1:47200",
             "tok-abc",
         );
-        assert!(plan.archive_url.contains("teammate-server-v0.1.0-linux-x86_64.tar.gz"));
-        assert!(plan.manual_desktop_scp_commands.iter().any(|l| l.contains("scp")));
-        assert!(plan.manual_direct_commands.iter().any(|l| l.contains("tmate join")));
+        assert!(
+            plan.archive_url
+                .contains("teammate-server-v0.1.0-linux-x86_64.tar.gz")
+        );
+        assert!(
+            plan.manual_desktop_scp_commands
+                .iter()
+                .any(|l| l.contains("scp"))
+        );
+        assert!(
+            plan.manual_direct_commands
+                .iter()
+                .any(|l| l.contains("tmate join"))
+        );
     }
 
     #[test]

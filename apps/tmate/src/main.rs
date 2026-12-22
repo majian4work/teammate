@@ -354,7 +354,9 @@ enum CredCmd {
         secret_env: Option<String>,
     },
     /// Delete a Custom forwarded credential.
-    Rm { name: String },
+    Rm {
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -379,9 +381,13 @@ enum BotCmd {
         state: String,
     },
     /// Delete a Bot rule.
-    Rm { rule_id: String },
+    Rm {
+        rule_id: String,
+    },
     /// Manually run a Bot rule now (bypasses precheck for testing).
-    Run { rule_id: String },
+    Run {
+        rule_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -438,12 +444,25 @@ async fn main() -> anyhow::Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
-                println!("teammated v{} (protocol v{})", st.daemon_version, st.protocol_version);
+                println!(
+                    "teammated v{} (protocol v{})",
+                    st.daemon_version, st.protocol_version
+                );
                 println!("  node_id:           {}", st.node_id);
-                println!("  pid:               {}{}", st.pid, if st.sandbox_mode { " [SANDBOX]" } else { "" });
+                println!(
+                    "  pid:               {}{}",
+                    st.pid,
+                    if st.sandbox_mode { " [SANDBOX]" } else { "" }
+                );
                 println!("  ipc:               {}", st.ipc_endpoint);
-                println!("  mesh:              {}", st.mesh_listen_addr.as_deref().unwrap_or("disabled"));
-                println!("  servers:           {}/{} online", st.online_servers, st.total_servers);
+                println!(
+                    "  mesh:              {}",
+                    st.mesh_listen_addr.as_deref().unwrap_or("disabled")
+                );
+                println!(
+                    "  servers:           {}/{} online",
+                    st.online_servers, st.total_servers
+                );
                 println!("  active_sessions:   {}", st.active_sessions);
                 println!("  pending_approvals: {}", st.pending_approvals);
             }
@@ -457,10 +476,28 @@ async fn main() -> anyhow::Result<()> {
                     for s in servers {
                         let tools = format!(
                             "copilot={} opencode={} docker={} gh={}",
-                            if s.capabilities.copilot_cli.installed { "yes" } else { "no" },
-                            if s.capabilities.opencode.installed { "yes" } else { "no" },
-                            if s.capabilities.docker_daemon_running { "live" } else if s.capabilities.docker.installed { "stopped" } else { "no" },
-                            if s.capabilities.gh.installed { "yes" } else { "no" },
+                            if s.capabilities.copilot_cli.installed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            if s.capabilities.opencode.installed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            if s.capabilities.docker_daemon_running {
+                                "live"
+                            } else if s.capabilities.docker.installed {
+                                "stopped"
+                            } else {
+                                "no"
+                            },
+                            if s.capabilities.gh.installed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
                         );
                         println!(
                             "{:<20} {:<16} {:<12} {} (aliases={}, venvs={})",
@@ -479,11 +516,31 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&s)?);
                 } else {
-                    println!("Probed {} ({}/{}):", s.display_name, s.capabilities.os, s.capabilities.arch);
+                    println!(
+                        "Probed {} ({}/{}):",
+                        s.display_name, s.capabilities.os, s.capabilities.arch
+                    );
                     println!("  shell:       {}", s.capabilities.default_shell);
-                    println!("  copilot-cli: {:?}", s.capabilities.copilot_cli.version.as_deref().unwrap_or("not installed"));
-                    println!("  opencode:    {:?}", s.capabilities.opencode.version.as_deref().unwrap_or("not installed"));
-                    println!("  docker:      installed={} daemon_live={}", s.capabilities.docker.installed, s.capabilities.docker_daemon_running);
+                    println!(
+                        "  copilot-cli: {:?}",
+                        s.capabilities
+                            .copilot_cli
+                            .version
+                            .as_deref()
+                            .unwrap_or("not installed")
+                    );
+                    println!(
+                        "  opencode:    {:?}",
+                        s.capabilities
+                            .opencode
+                            .version
+                            .as_deref()
+                            .unwrap_or("not installed")
+                    );
+                    println!(
+                        "  docker:      installed={} daemon_live={}",
+                        s.capabilities.docker.installed, s.capabilities.docker_daemon_running
+                    );
                     println!("  gpus:        {}", s.capabilities.gpus.len());
                 }
             }
@@ -548,11 +605,16 @@ async fn main() -> anyhow::Result<()> {
                 arch,
                 tag,
             } => {
-                let plan = client.build_bootstrap_plan(server_id, os, arch, tag).await?;
+                let plan = client
+                    .build_bootstrap_plan(server_id, os, arch, tag)
+                    .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {
-                    println!("GitHub Releases Bootstrap Plan for {} ({}/{}):", plan.server_id, plan.target_os, plan.target_arch);
+                    println!(
+                        "GitHub Releases Bootstrap Plan for {} ({}/{}):",
+                        plan.server_id, plan.target_os, plan.target_arch
+                    );
                     println!("Archive:   {}", plan.archive_url);
                     println!("Checksums: {}", plan.checksums_url);
                     println!("\nAuto SSH Command:\n  {}\n", plan.auto_ssh_command);
@@ -571,10 +633,19 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
-                    println!("SSH Probe {} ({}): reachable={}", res.server_id, res.ssh_target, res.reachable);
-                    println!("  os/arch:   {:?} / {:?}", res.detected_os, res.detected_arch);
+                    println!(
+                        "SSH Probe {} ({}): reachable={}",
+                        res.server_id, res.ssh_target, res.reachable
+                    );
+                    println!(
+                        "  os/arch:   {:?} / {:?}",
+                        res.detected_os, res.detected_arch
+                    );
                     println!("  hostname:  {:?}", res.hostname);
-                    println!("  binaries:  teammated={} tmate={}", res.teammated_installed, res.tmate_installed);
+                    println!(
+                        "  binaries:  teammated={} tmate={}",
+                        res.teammated_installed, res.tmate_installed
+                    );
                     println!("  detail:    {}", res.detail);
                 }
             }
@@ -851,7 +922,9 @@ async fn main() -> anyhow::Result<()> {
                 let (rules, runs) = client.list_bots().await?;
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "rules": rules, "runs": runs }))?
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "rules": rules, "runs": runs })
+                    )?
                 );
             }
             BotCmd::Add {
@@ -941,9 +1014,7 @@ async fn main() -> anyhow::Result<()> {
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&launched)?);
             } else {
-                let plan = client
-                    .plan_self_evolve(idea, agent.into(), server)
-                    .await?;
+                let plan = client.plan_self_evolve(idea, agent.into(), server).await?;
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             }
         }
@@ -972,9 +1043,8 @@ async fn main() -> anyhow::Result<()> {
                 bank_prefix,
             } => {
                 let mut view = client.get_memory_config().await?;
-                let changed = enable_hindsight.is_some()
-                    || base_url.is_some()
-                    || bank_prefix.is_some();
+                let changed =
+                    enable_hindsight.is_some() || base_url.is_some() || bank_prefix.is_some();
                 if changed {
                     if let Some(en) = enable_hindsight {
                         view.hindsight.enabled = en;
@@ -993,7 +1063,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Token => {
             let (token, mesh_addr) = client.create_join_token().await?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "token": token, "mesh_addr": mesh_addr }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "token": token, "mesh_addr": mesh_addr })
+                    )?
+                );
             } else {
                 println!("Join command for another server:");
                 println!("  tmate join {mesh_addr} --token {token}");

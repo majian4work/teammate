@@ -39,9 +39,7 @@ use teammate_protocol::{
     RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
     WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
 };
-use teammate_runner_core::{
-    PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request,
-};
+use teammate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
 use teammate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use teammate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
@@ -95,13 +93,14 @@ impl DaemonConfig {
             } else {
                 "teammate"
             });
-        let base_cfg = dirs::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join(if sandbox_mode {
-                "teammate-sandbox"
-            } else {
-                "teammate"
-            });
+        let base_cfg =
+            dirs::config_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(if sandbox_mode {
+                    "teammate-sandbox"
+                } else {
+                    "teammate"
+                });
 
         let ipc_endpoint = default_ipc_endpoint(&base_data, sandbox_mode);
         let mesh_listen_addr = if sandbox_mode {
@@ -127,7 +126,10 @@ pub fn default_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
     #[cfg(unix)]
     {
         let _ = sandbox_mode;
-        data_dir.join("teammated.sock").to_string_lossy().to_string()
+        data_dir
+            .join("teammated.sock")
+            .to_string_lossy()
+            .to_string()
     }
     #[cfg(windows)]
     {
@@ -196,7 +198,10 @@ impl TeammatedEngine {
         let cred_proxy = match CredentialForwardingProxy::start(Arc::clone(&cred_proxy_state)).await
         {
             Ok(proxy) => {
-                tracing::info!("credential forwarding proxy listening at {}", proxy.proxy_url());
+                tracing::info!(
+                    "credential forwarding proxy listening at {}",
+                    proxy.proxy_url()
+                );
                 Some(proxy)
             }
             Err(e) => {
@@ -249,7 +254,13 @@ impl TeammatedEngine {
         self.shutdown_tx.subscribe()
     }
 
-    fn emit_event(&self, event_type: &str, entity_id: &str, summary: impl Into<String>, payload: serde_json::Value) {
+    fn emit_event(
+        &self,
+        event_type: &str,
+        entity_id: &str,
+        summary: impl Into<String>,
+        payload: serde_json::Value,
+    ) {
         let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let ev = DaemonEvent {
             seq,
@@ -299,7 +310,9 @@ impl TeammatedEngine {
             default_workspace_root: existing_local
                 .as_ref()
                 .and_then(|s| s.default_workspace_root.clone())
-                .or_else(|| dirs::home_dir().map(|h| h.join("workspaces").to_string_lossy().to_string())),
+                .or_else(|| {
+                    dirs::home_dir().map(|h| h.join("workspaces").to_string_lossy().to_string())
+                }),
             capabilities: caps,
             path_aliases: existing_local
                 .as_ref()
@@ -567,275 +580,259 @@ impl TeammatedEngine {
         is_forwarded: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClientResponse> + Send + 'a>> {
         Box::pin(async move {
-        if !is_compatible_version(env.protocol_version) {
-            return ClientResponse::Error {
-                code: "protocol_mismatch".into(),
-                message: format!(
-                    "Client protocol {} incompatible with daemon protocol {}",
-                    env.protocol_version, PROTOCOL_VERSION
-                ),
-            };
-        }
-
-        match env.request {
-            ClientRequest::Ping => ClientResponse::Pong {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_version: DAEMON_VERSION.to_string(),
-            },
-            ClientRequest::GetStatus => self.handle_get_status(),
-            ClientRequest::ListServers => match self.store.list_servers() {
-                Ok(servers) => ClientResponse::Servers(servers),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::AddCustomServer {
-                id,
-                display_name,
-                hostname,
-                user,
-                port,
-                identity_file,
-                default_workspace_root,
-            } => self.handle_add_custom_server(
-                id,
-                display_name,
-                hostname,
-                user,
-                port,
-                identity_file,
-                default_workspace_root,
-            ),
-            ClientRequest::SetServerAliases {
-                server_id,
-                path_aliases,
-                local_venvs,
-            } => self.handle_set_server_aliases(server_id, path_aliases, local_venvs),
-            ClientRequest::ProbeLocalServer => self.handle_probe_local(),
-            ClientRequest::ProbeRemoteSsh { server_id } => {
-                self.handle_probe_remote_ssh(server_id).await
+            if !is_compatible_version(env.protocol_version) {
+                return ClientResponse::Error {
+                    code: "protocol_mismatch".into(),
+                    message: format!(
+                        "Client protocol {} incompatible with daemon protocol {}",
+                        env.protocol_version, PROTOCOL_VERSION
+                    ),
+                };
             }
-            ClientRequest::BuildBootstrapPlan {
-                server_id,
-                target_os,
-                target_arch,
-                release_tag,
-            } => self.handle_build_bootstrap_plan(server_id, target_os, target_arch, release_tag),
-            ClientRequest::ExecuteRemoteBootstrap {
-                server_id,
-                target_os,
-                target_arch,
-                release_tag,
-            } => {
-                self.handle_execute_remote_bootstrap(
+
+            match env.request {
+                ClientRequest::Ping => ClientResponse::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: DAEMON_VERSION.to_string(),
+                },
+                ClientRequest::GetStatus => self.handle_get_status(),
+                ClientRequest::ListServers => match self.store.list_servers() {
+                    Ok(servers) => ClientResponse::Servers(servers),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::AddCustomServer {
+                    id,
+                    display_name,
+                    hostname,
+                    user,
+                    port,
+                    identity_file,
+                    default_workspace_root,
+                } => self.handle_add_custom_server(
+                    id,
+                    display_name,
+                    hostname,
+                    user,
+                    port,
+                    identity_file,
+                    default_workspace_root,
+                ),
+                ClientRequest::SetServerAliases {
+                    server_id,
+                    path_aliases,
+                    local_venvs,
+                } => self.handle_set_server_aliases(server_id, path_aliases, local_venvs),
+                ClientRequest::ProbeLocalServer => self.handle_probe_local(),
+                ClientRequest::ProbeRemoteSsh { server_id } => {
+                    self.handle_probe_remote_ssh(server_id).await
+                }
+                ClientRequest::BuildBootstrapPlan {
                     server_id,
                     target_os,
                     target_arch,
                     release_tag,
-                )
-                .await
-            }
-            ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
-                Ok(ws) => ClientResponse::Workspaces(ws),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::ScanWorkspace {
-                server_id,
-                root_path,
-                name,
-            } => {
-                if !is_forwarded
-                    && let Some(peer_addr) = self.peer_mesh_addr(&server_id)
-                {
-                    let resp = self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::ScanWorkspace {
-                                server_id: "local".into(),
-                                root_path,
-                                name,
-                            },
-                        )
-                        .await;
-                    if let ClientResponse::Workspace(mut ws) = resp {
-                        ws.primary_server_id = server_id;
-                        let _ = self.store.upsert_workspace(&ws);
-                        return ClientResponse::Workspace(ws);
+                } => {
+                    self.handle_build_bootstrap_plan(server_id, target_os, target_arch, release_tag)
+                }
+                ClientRequest::ExecuteRemoteBootstrap {
+                    server_id,
+                    target_os,
+                    target_arch,
+                    release_tag,
+                } => {
+                    self.handle_execute_remote_bootstrap(
+                        server_id,
+                        target_os,
+                        target_arch,
+                        release_tag,
+                    )
+                    .await
+                }
+                ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
+                    Ok(ws) => ClientResponse::Workspaces(ws),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::ScanWorkspace {
+                    server_id,
+                    root_path,
+                    name,
+                } => {
+                    if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+                        let resp = self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::ScanWorkspace {
+                                    server_id: "local".into(),
+                                    root_path,
+                                    name,
+                                },
+                            )
+                            .await;
+                        if let ClientResponse::Workspace(mut ws) = resp {
+                            ws.primary_server_id = server_id;
+                            let _ = self.store.upsert_workspace(&ws);
+                            return ClientResponse::Workspace(ws);
+                        }
+                        return resp;
                     }
-                    return resp;
+                    self.handle_scan_workspace(server_id, root_path, name)
                 }
-                self.handle_scan_workspace(server_id, root_path, name)
-            }
-            ClientRequest::SetWorkspaceAutoCheckpoint {
-                workspace_id,
-                enabled,
-            } => self.handle_set_auto_checkpoint(workspace_id, enabled),
-            ClientRequest::ListWorkspaceFiles {
-                working_dir,
-                server_id,
-                subpath,
-                max_entries,
-            } => {
-                if !is_forwarded
-                    && let Some(sid) = server_id.as_deref()
-                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                {
-                    return self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::ListWorkspaceFiles {
-                                working_dir,
-                                server_id: Some("local".into()),
-                                subpath,
-                                max_entries,
-                            },
-                        )
-                        .await;
+                ClientRequest::SetWorkspaceAutoCheckpoint {
+                    workspace_id,
+                    enabled,
+                } => self.handle_set_auto_checkpoint(workspace_id, enabled),
+                ClientRequest::ListWorkspaceFiles {
+                    working_dir,
+                    server_id,
+                    subpath,
+                    max_entries,
+                } => {
+                    if !is_forwarded
+                        && let Some(sid) = server_id.as_deref()
+                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                    {
+                        return self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::ListWorkspaceFiles {
+                                    working_dir,
+                                    server_id: Some("local".into()),
+                                    subpath,
+                                    max_entries,
+                                },
+                            )
+                            .await;
+                    }
+                    let cap = max_entries.unwrap_or(400);
+                    let result = match subpath.as_deref() {
+                        Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
+                        None => list_workspace_files(Path::new(&working_dir), cap),
+                    };
+                    match result {
+                        Ok(entries) => ClientResponse::WorkspaceFiles(
+                            entries
+                                .into_iter()
+                                .map(|e| WorkspaceFileEntry {
+                                    relative_path: e.relative_path,
+                                    is_dir: e.is_dir,
+                                    size_bytes: e.size_bytes,
+                                })
+                                .collect(),
+                        ),
+                        Err(e) => err_resp("workspace_files", e),
+                    }
                 }
-                let cap = max_entries.unwrap_or(400);
-                let result = match subpath.as_deref() {
-                    Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
-                    None => list_workspace_files(Path::new(&working_dir), cap),
-                };
-                match result {
-                    Ok(entries) => ClientResponse::WorkspaceFiles(
-                        entries
-                            .into_iter()
-                            .map(|e| WorkspaceFileEntry {
-                                relative_path: e.relative_path,
-                                is_dir: e.is_dir,
-                                size_bytes: e.size_bytes,
-                            })
-                            .collect(),
-                    ),
-                    Err(e) => err_resp("workspace_files", e),
+                ClientRequest::ReadWorkspaceFile {
+                    working_dir,
+                    server_id,
+                    relative_path,
+                } => {
+                    if !is_forwarded
+                        && let Some(sid) = server_id.as_deref()
+                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                    {
+                        return self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::ReadWorkspaceFile {
+                                    working_dir,
+                                    server_id: Some("local".into()),
+                                    relative_path,
+                                },
+                            )
+                            .await;
+                    }
+                    match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
+                        Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
+                            relative_path: f.relative_path,
+                            content: f.content,
+                            truncated: f.truncated,
+                            size_bytes: f.size_bytes,
+                        }),
+                        Err(e) => err_resp("workspace_read", e),
+                    }
                 }
-            }
-            ClientRequest::ReadWorkspaceFile {
-                working_dir,
-                server_id,
-                relative_path,
-            } => {
-                if !is_forwarded
-                    && let Some(sid) = server_id.as_deref()
-                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                {
-                    return self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::ReadWorkspaceFile {
-                                working_dir,
-                                server_id: Some("local".into()),
-                                relative_path,
-                            },
-                        )
-                        .await;
+                ClientRequest::GetWorkspaceDiff {
+                    working_dir,
+                    server_id,
+                } => {
+                    if !is_forwarded
+                        && let Some(sid) = server_id.as_deref()
+                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                    {
+                        return self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::GetWorkspaceDiff {
+                                    working_dir,
+                                    server_id: Some("local".into()),
+                                },
+                            )
+                            .await;
+                    }
+                    match collect_workspace_diffs(Path::new(&working_dir)) {
+                        Ok(diffs) => ClientResponse::WorkspaceDiff(
+                            diffs
+                                .into_iter()
+                                .map(|d| RepoDiffFile {
+                                    repo: d.repo,
+                                    relative_path: d.relative_path,
+                                    status: d.status,
+                                    diff_text: d.diff_text,
+                                })
+                                .collect(),
+                        ),
+                        Err(e) => err_resp("workspace_diff", e),
+                    }
                 }
-                match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
-                    Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
-                        relative_path: f.relative_path,
-                        content: f.content,
-                        truncated: f.truncated,
-                        size_bytes: f.size_bytes,
-                    }),
-                    Err(e) => err_resp("workspace_read", e),
-                }
-            }
-            ClientRequest::GetWorkspaceDiff {
-                working_dir,
-                server_id,
-            } => {
-                if !is_forwarded
-                    && let Some(sid) = server_id.as_deref()
-                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                {
-                    return self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::GetWorkspaceDiff {
-                                working_dir,
-                                server_id: Some("local".into()),
-                            },
-                        )
-                        .await;
-                }
-                match collect_workspace_diffs(Path::new(&working_dir)) {
-                    Ok(diffs) => ClientResponse::WorkspaceDiff(
-                        diffs
-                            .into_iter()
-                            .map(|d| RepoDiffFile {
-                                repo: d.repo,
-                                relative_path: d.relative_path,
-                                status: d.status,
-                                diff_text: d.diff_text,
-                            })
-                            .collect(),
-                    ),
-                    Err(e) => err_resp("workspace_diff", e),
-                }
-            }
-            ClientRequest::InspectDevContainer {
-                working_dir,
-                server_id,
-            } => {
-                if !is_forwarded
-                    && let Some(sid) = server_id.as_deref()
-                    && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                {
-                    return self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::InspectDevContainer {
-                                working_dir,
-                                server_id: Some("local".into()),
-                            },
-                        )
-                        .await;
-                }
-                let engine = self
-                    .store
-                    .get_server("local")
-                    .ok()
-                    .flatten()
-                    .and_then(|s| {
+                ClientRequest::InspectDevContainer {
+                    working_dir,
+                    server_id,
+                } => {
+                    if !is_forwarded
+                        && let Some(sid) = server_id.as_deref()
+                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
+                    {
+                        return self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::InspectDevContainer {
+                                    working_dir,
+                                    server_id: Some("local".into()),
+                                },
+                            )
+                            .await;
+                    }
+                    let engine = self.store.get_server("local").ok().flatten().and_then(|s| {
                         s.capabilities
                             .preferred_container_engine()
                             .map(str::to_string)
                     });
-                let dir_clone = working_dir.clone();
-                let info = tokio::task::spawn_blocking(move || {
-                    inspect_workspace_devcontainer(Path::new(&dir_clone), engine.as_deref())
-                })
-                .await;
-                match info {
-                    Ok(i) => ClientResponse::DevContainerInfo(DevContainerInfoView {
-                        detected: i.detected,
-                        config_path: i.config_path,
-                        name: i.name,
-                        image: i.image,
-                        workspace_folder: i.workspace_folder,
-                        remote_user: i.remote_user,
-                        forward_ports: i.forward_ports,
-                        container_engine: i.container_engine,
-                        running_container: i.running_container,
-                    }),
-                    Err(e) => err_resp("devcontainer_inspect", e),
+                    let dir_clone = working_dir.clone();
+                    let info = tokio::task::spawn_blocking(move || {
+                        inspect_workspace_devcontainer(Path::new(&dir_clone), engine.as_deref())
+                    })
+                    .await;
+                    match info {
+                        Ok(i) => ClientResponse::DevContainerInfo(DevContainerInfoView {
+                            detected: i.detected,
+                            config_path: i.config_path,
+                            name: i.name,
+                            image: i.image,
+                            workspace_folder: i.workspace_folder,
+                            remote_user: i.remote_user,
+                            forward_ports: i.forward_ports,
+                            container_engine: i.container_engine,
+                            running_container: i.running_container,
+                        }),
+                        Err(e) => err_resp("devcontainer_inspect", e),
+                    }
                 }
-            }
-            ClientRequest::ListSessions => match self.store.list_sessions() {
-                Ok(sessions) => ClientResponse::Sessions(sessions),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::CreateSession {
-                server_id,
-                working_dir,
-                workspace_name,
-                title,
-                runtime,
-                use_devcontainer,
-                aliases,
-                venv,
-                extra_args,
-            } => {
-                self.handle_create_session(
+                ClientRequest::ListSessions => match self.store.list_sessions() {
+                    Ok(sessions) => ClientResponse::Sessions(sessions),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::CreateSession {
                     server_id,
                     working_dir,
                     workspace_name,
@@ -845,267 +842,323 @@ impl TeammatedEngine {
                     aliases,
                     venv,
                     extra_args,
-                    is_forwarded,
-                )
-                .await
-            }
-            ClientRequest::StopSession { session_id } => {
-                self.handle_stop_session(session_id, is_forwarded).await
-            }
-            ClientRequest::ReadTerminal {
-                session_id,
-                since_offset,
-            } => {
-                self.handle_read_terminal(session_id, since_offset, is_forwarded)
+                } => {
+                    self.handle_create_session(
+                        server_id,
+                        working_dir,
+                        workspace_name,
+                        title,
+                        runtime,
+                        use_devcontainer,
+                        aliases,
+                        venv,
+                        extra_args,
+                        is_forwarded,
+                    )
                     .await
-            }
-            ClientRequest::WriteTerminal { session_id, data } => {
-                self.handle_write_terminal(session_id, data, is_forwarded)
-                    .await
-            }
-            ClientRequest::ResizeTerminal {
-                session_id,
-                cols,
-                rows,
-            } => {
-                self.handle_resize_terminal(session_id, cols, rows, is_forwarded)
-                    .await
-            }
-            ClientRequest::ListPrs => match self.store.list_prs() {
-                Ok(prs) => ClientResponse::Prs(prs),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::LinkPr {
-                repo,
-                number,
-                title,
-                branch,
-                workspace_id,
-                session_id,
-            } => self.handle_link_pr(repo, number, title, branch, workspace_id, session_id),
-            ClientRequest::SyncPrs { repo } => self.handle_sync_prs(repo).await,
-            ClientRequest::ListCredentials => match self.credential_catalog_view() {
-                Ok(view) => ClientResponse::Credentials(view),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::ToggleDynamicCredential {
-                kind,
-                enabled,
-                policy,
-            } => self.handle_toggle_dynamic_cred(kind, enabled, policy),
-            ClientRequest::UpsertCustomCredential {
-                name,
-                enabled,
-                mode,
-                domain_allowlist,
-                header_name,
-                header_prefix,
-                secret_value,
-            } => self.handle_upsert_custom_cred(
-                name,
-                enabled,
-                mode,
-                domain_allowlist,
-                header_name,
-                header_prefix,
-                secret_value,
-            ),
-            ClientRequest::DeleteCustomCredential { name } => {
-                match self.store.delete_custom_credential(&name) {
-                    Ok(removed) => {
-                        {
-                            let mut guard = self
-                                .cred_proxy_state
-                                .write()
-                                .expect("cred proxy state lock");
-                            guard.vault.remove(&name);
-                            guard.metadata = self
-                                .store
-                                .list_custom_credentials()
-                                .unwrap_or_default();
-                            let _ = guard.vault.save_file(&self.vault_path);
+                }
+                ClientRequest::StopSession { session_id } => {
+                    self.handle_stop_session(session_id, is_forwarded).await
+                }
+                ClientRequest::ReadTerminal {
+                    session_id,
+                    since_offset,
+                } => {
+                    self.handle_read_terminal(session_id, since_offset, is_forwarded)
+                        .await
+                }
+                ClientRequest::WriteTerminal { session_id, data } => {
+                    self.handle_write_terminal(session_id, data, is_forwarded)
+                        .await
+                }
+                ClientRequest::ResizeTerminal {
+                    session_id,
+                    cols,
+                    rows,
+                } => {
+                    self.handle_resize_terminal(session_id, cols, rows, is_forwarded)
+                        .await
+                }
+                ClientRequest::ListPrs => match self.store.list_prs() {
+                    Ok(prs) => ClientResponse::Prs(prs),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::LinkPr {
+                    repo,
+                    number,
+                    title,
+                    branch,
+                    workspace_id,
+                    session_id,
+                } => self.handle_link_pr(repo, number, title, branch, workspace_id, session_id),
+                ClientRequest::SyncPrs { repo } => self.handle_sync_prs(repo).await,
+                ClientRequest::ListCredentials => match self.credential_catalog_view() {
+                    Ok(view) => ClientResponse::Credentials(view),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::ToggleDynamicCredential {
+                    kind,
+                    enabled,
+                    policy,
+                } => self.handle_toggle_dynamic_cred(kind, enabled, policy),
+                ClientRequest::UpsertCustomCredential {
+                    name,
+                    enabled,
+                    mode,
+                    domain_allowlist,
+                    header_name,
+                    header_prefix,
+                    secret_value,
+                } => self.handle_upsert_custom_cred(
+                    name,
+                    enabled,
+                    mode,
+                    domain_allowlist,
+                    header_name,
+                    header_prefix,
+                    secret_value,
+                ),
+                ClientRequest::DeleteCustomCredential { name } => {
+                    match self.store.delete_custom_credential(&name) {
+                        Ok(removed) => {
+                            {
+                                let mut guard = self
+                                    .cred_proxy_state
+                                    .write()
+                                    .expect("cred proxy state lock");
+                                guard.vault.remove(&name);
+                                guard.metadata =
+                                    self.store.list_custom_credentials().unwrap_or_default();
+                                let _ = guard.vault.save_file(&self.vault_path);
+                            }
+                            self.record_audit(
+                                "client",
+                                "credential.delete",
+                                &name,
+                                "Deleted custom credential metadata & local secret",
+                            );
+                            self.emit_event(
+                                "credential.deleted",
+                                &name,
+                                format!("Removed custom credential {name}"),
+                                serde_json::json!({ "removed": removed }),
+                            );
+                            ClientResponse::Ok {
+                                message: if removed {
+                                    format!("Deleted custom credential {name}")
+                                } else {
+                                    format!("Credential {name} did not exist")
+                                },
+                            }
                         }
-                        self.record_audit("client", "credential.delete", &name, "Deleted custom credential metadata & local secret");
-                        self.emit_event("credential.deleted", &name, format!("Removed custom credential {name}"), serde_json::json!({ "removed": removed }));
+                        Err(e) => err_resp("storage", e),
+                    }
+                }
+                ClientRequest::ListBots => {
+                    match (self.store.list_bot_rules(), self.store.list_bot_runs(50)) {
+                        (Ok(rules), Ok(runs)) => ClientResponse::Bots { rules, runs },
+                        (Err(e), _) | (_, Err(e)) => err_resp("storage", e),
+                    }
+                }
+                ClientRequest::UpsertBotRule { rule } => match self.store.upsert_bot_rule(&rule) {
+                    Ok(()) => {
+                        let _ = self.store.append_local_causal_event(
+                            &self.node_id,
+                            "bot_rule",
+                            &rule.id,
+                            &serde_json::to_string(&rule).unwrap_or_default(),
+                        );
+                        self.emit_event(
+                            "bot.updated",
+                            &rule.id,
+                            format!("Saved bot rule '{}'", rule.name),
+                            serde_json::json!({ "enabled": rule.enabled }),
+                        );
                         ClientResponse::Ok {
-                            message: if removed {
-                                format!("Deleted custom credential {name}")
-                            } else {
-                                format!("Credential {name} did not exist")
-                            },
+                            message: format!("Saved bot rule {}", rule.id),
                         }
                     }
                     Err(e) => err_resp("storage", e),
-                }
-            }
-            ClientRequest::ListBots => match (self.store.list_bot_rules(), self.store.list_bot_runs(50)) {
-                (Ok(rules), Ok(runs)) => ClientResponse::Bots { rules, runs },
-                (Err(e), _) | (_, Err(e)) => err_resp("storage", e),
-            },
-            ClientRequest::UpsertBotRule { rule } => match self.store.upsert_bot_rule(&rule) {
-                Ok(()) => {
-                    let _ = self.store.append_local_causal_event(
-                        &self.node_id,
-                        "bot_rule",
-                        &rule.id,
-                        &serde_json::to_string(&rule).unwrap_or_default(),
-                    );
-                    self.emit_event("bot.updated", &rule.id, format!("Saved bot rule '{}'", rule.name), serde_json::json!({ "enabled": rule.enabled }));
-                    ClientResponse::Ok {
-                        message: format!("Saved bot rule {}", rule.id),
-                    }
-                }
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::DeleteBotRule { rule_id } => match self.store.delete_bot_rule(&rule_id) {
-                Ok(removed) => {
-                    self.record_audit("client", "bot.delete", &rule_id, "Deleted bot rule");
-                    self.emit_event("bot.deleted", &rule_id, format!("Deleted bot rule {rule_id}"), serde_json::json!({ "removed": removed }));
-                    ClientResponse::Ok {
-                        message: if removed {
-                            format!("Deleted bot rule {rule_id}")
-                        } else {
-                            format!("Bot rule {rule_id} did not exist")
-                        },
-                    }
-                }
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::TriggerBotNow { rule_id } => self.handle_trigger_bot_now(rule_id),
-            ClientRequest::ListApprovals => match self.store.list_approvals() {
-                Ok(items) => ClientResponse::Approvals(items),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::ResolveApproval {
-                approval_id,
-                approved,
-                expected_version,
-            } => match self
-                .store
-                .resolve_approval_cas(&approval_id, approved, expected_version)
-            {
-                Ok(item) => {
-                    if let Some(run_id) = item.bot_run_id.as_deref()
-                        && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
-                    {
-                        run.status = if approved {
-                            BotRunStatus::Succeeded
-                        } else {
-                            BotRunStatus::Failed
-                        };
-                        run.summary = format!(
-                            "{} — {} by user",
-                            run.summary,
-                            if approved { "Approved" } else { "Rejected" }
-                        );
-                        run.finished_at = Some(Utc::now());
-                        let _ = self.store.update_bot_run(&run);
-                    }
-                    let _ = self.store.append_local_causal_event(
-                        &self.node_id,
-                        "approval",
-                        &item.id,
-                        &serde_json::to_string(&item).unwrap_or_default(),
-                    );
-                    self.record_audit("client", "approval.resolve", &approval_id, if approved { "approved" } else { "rejected" });
-                    self.emit_event("approval.resolved", &approval_id, format!("Approval {approval_id} resolved"), serde_json::json!({ "approved": approved }));
-                    ClientResponse::Approval(item)
-                }
-                Err(e) => err_resp("conflict", e),
-            },
-            ClientRequest::HandoffWorkspace {
-                workspace_id,
-                target_server_id,
-                target_root_path,
-            } => {
-                self.handle_handoff_workspace(workspace_id, target_server_id, target_root_path)
-                    .await
-            }
-            ClientRequest::RemoteVerify {
-                workspace_id,
-                target_server_id,
-                command,
-            } => {
-                self.handle_remote_verify(workspace_id, target_server_id, command)
-                    .await
-            }
-            ClientRequest::PlanSelfEvolve {
-                idea,
-                agent: _,
-                target_server_id: _,
-            } => self.handle_plan_self_evolve(idea),
-            ClientRequest::LaunchSelfEvolve {
-                idea,
-                agent,
-                target_server_id,
-            } => {
-                self.handle_launch_self_evolve(idea, agent, target_server_id)
-                    .await
-            }
-            ClientRequest::RememberNote {
-                workspace_name,
-                kind,
-                content,
-                tags,
-            } => {
-                self.handle_remember_note(workspace_name, kind, content, tags)
-                    .await
-            }
-            ClientRequest::RecallMemory {
-                workspace_name,
-                query,
-                limit,
-            } => {
-                self.handle_recall_memory(workspace_name, query, limit.unwrap_or(10))
-                    .await
-            }
-            ClientRequest::GetMemoryConfig => self.handle_get_memory_config(),
-            ClientRequest::SetMemoryConfig { config } => self.handle_set_memory_config(config),
-            ClientRequest::ListAuditLog { limit } => match self.store.list_audit(limit) {
-                Ok(entries) => ClientResponse::AuditLog(entries),
-                Err(e) => err_resp("storage", e),
-            },
-            ClientRequest::CreateJoinToken => {
-                let token = self.mesh.create_join_token();
-                let mesh_addr = self
-                    .mesh
-                    .mesh_addr()
-                    .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
-                self.record_audit("client", "mesh.join_token", &self.node_id, "Generated short-lived join token");
-                ClientResponse::JoinToken { token, mesh_addr }
-            }
-            ClientRequest::JoinPeer { peer_addr, token } => {
-                let caps = self
-                    .store
-                    .get_server("local")
-                    .ok()
-                    .flatten()
-                    .map(|s| s.capabilities)
-                    .unwrap_or_else(probe_local_capabilities);
-                match self.mesh.join_peer(&peer_addr, &token, caps).await {
-                    Ok(merged) => {
-                        self.emit_event("mesh.peer_joined", &peer_addr, format!("Joined mesh peer {peer_addr} ({merged} peers synced)"), serde_json::json!({ "merged": merged }));
-                        ClientResponse::Ok {
-                            message: format!("Joined Mesh peer {peer_addr} (synced {merged} peer record(s))"),
+                },
+                ClientRequest::DeleteBotRule { rule_id } => {
+                    match self.store.delete_bot_rule(&rule_id) {
+                        Ok(removed) => {
+                            self.record_audit("client", "bot.delete", &rule_id, "Deleted bot rule");
+                            self.emit_event(
+                                "bot.deleted",
+                                &rule_id,
+                                format!("Deleted bot rule {rule_id}"),
+                                serde_json::json!({ "removed": removed }),
+                            );
+                            ClientResponse::Ok {
+                                message: if removed {
+                                    format!("Deleted bot rule {rule_id}")
+                                } else {
+                                    format!("Bot rule {rule_id} did not exist")
+                                },
+                            }
                         }
+                        Err(e) => err_resp("storage", e),
                     }
-                    Err(e) => err_resp("mesh_join", e),
+                }
+                ClientRequest::TriggerBotNow { rule_id } => self.handle_trigger_bot_now(rule_id),
+                ClientRequest::ListApprovals => match self.store.list_approvals() {
+                    Ok(items) => ClientResponse::Approvals(items),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::ResolveApproval {
+                    approval_id,
+                    approved,
+                    expected_version,
+                } => match self
+                    .store
+                    .resolve_approval_cas(&approval_id, approved, expected_version)
+                {
+                    Ok(item) => {
+                        if let Some(run_id) = item.bot_run_id.as_deref()
+                            && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
+                        {
+                            run.status = if approved {
+                                BotRunStatus::Succeeded
+                            } else {
+                                BotRunStatus::Failed
+                            };
+                            run.summary = format!(
+                                "{} — {} by user",
+                                run.summary,
+                                if approved { "Approved" } else { "Rejected" }
+                            );
+                            run.finished_at = Some(Utc::now());
+                            let _ = self.store.update_bot_run(&run);
+                        }
+                        let _ = self.store.append_local_causal_event(
+                            &self.node_id,
+                            "approval",
+                            &item.id,
+                            &serde_json::to_string(&item).unwrap_or_default(),
+                        );
+                        self.record_audit(
+                            "client",
+                            "approval.resolve",
+                            &approval_id,
+                            if approved { "approved" } else { "rejected" },
+                        );
+                        self.emit_event(
+                            "approval.resolved",
+                            &approval_id,
+                            format!("Approval {approval_id} resolved"),
+                            serde_json::json!({ "approved": approved }),
+                        );
+                        ClientResponse::Approval(item)
+                    }
+                    Err(e) => err_resp("conflict", e),
+                },
+                ClientRequest::HandoffWorkspace {
+                    workspace_id,
+                    target_server_id,
+                    target_root_path,
+                } => {
+                    self.handle_handoff_workspace(workspace_id, target_server_id, target_root_path)
+                        .await
+                }
+                ClientRequest::RemoteVerify {
+                    workspace_id,
+                    target_server_id,
+                    command,
+                } => {
+                    self.handle_remote_verify(workspace_id, target_server_id, command)
+                        .await
+                }
+                ClientRequest::PlanSelfEvolve {
+                    idea,
+                    agent: _,
+                    target_server_id: _,
+                } => self.handle_plan_self_evolve(idea),
+                ClientRequest::LaunchSelfEvolve {
+                    idea,
+                    agent,
+                    target_server_id,
+                } => {
+                    self.handle_launch_self_evolve(idea, agent, target_server_id)
+                        .await
+                }
+                ClientRequest::RememberNote {
+                    workspace_name,
+                    kind,
+                    content,
+                    tags,
+                } => {
+                    self.handle_remember_note(workspace_name, kind, content, tags)
+                        .await
+                }
+                ClientRequest::RecallMemory {
+                    workspace_name,
+                    query,
+                    limit,
+                } => {
+                    self.handle_recall_memory(workspace_name, query, limit.unwrap_or(10))
+                        .await
+                }
+                ClientRequest::GetMemoryConfig => self.handle_get_memory_config(),
+                ClientRequest::SetMemoryConfig { config } => self.handle_set_memory_config(config),
+                ClientRequest::ListAuditLog { limit } => match self.store.list_audit(limit) {
+                    Ok(entries) => ClientResponse::AuditLog(entries),
+                    Err(e) => err_resp("storage", e),
+                },
+                ClientRequest::CreateJoinToken => {
+                    let token = self.mesh.create_join_token();
+                    let mesh_addr = self
+                        .mesh
+                        .mesh_addr()
+                        .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+                    self.record_audit(
+                        "client",
+                        "mesh.join_token",
+                        &self.node_id,
+                        "Generated short-lived join token",
+                    );
+                    ClientResponse::JoinToken { token, mesh_addr }
+                }
+                ClientRequest::JoinPeer { peer_addr, token } => {
+                    let caps = self
+                        .store
+                        .get_server("local")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.capabilities)
+                        .unwrap_or_else(probe_local_capabilities);
+                    match self.mesh.join_peer(&peer_addr, &token, caps).await {
+                        Ok(merged) => {
+                            self.emit_event(
+                                "mesh.peer_joined",
+                                &peer_addr,
+                                format!("Joined mesh peer {peer_addr} ({merged} peers synced)"),
+                                serde_json::json!({ "merged": merged }),
+                            );
+                            ClientResponse::Ok {
+                                message: format!(
+                                    "Joined Mesh peer {peer_addr} (synced {merged} peer record(s))"
+                                ),
+                            }
+                        }
+                        Err(e) => err_resp("mesh_join", e),
+                    }
+                }
+                ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
+                    code: "streaming_handled_by_transport".into(),
+                    message: "SubscribeEvents must be handled at the stream loop".into(),
+                },
+                ClientRequest::ShutdownDaemon => {
+                    if let Some(proxy) = &self.cred_proxy {
+                        proxy.shutdown();
+                    }
+                    let _ = self.shutdown_tx.send(true);
+                    ClientResponse::Ok {
+                        message: "teammated shutting down cleanly (detached runners remain alive)"
+                            .into(),
+                    }
                 }
             }
-            ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
-                code: "streaming_handled_by_transport".into(),
-                message: "SubscribeEvents must be handled at the stream loop".into(),
-            },
-            ClientRequest::ShutdownDaemon => {
-                if let Some(proxy) = &self.cred_proxy {
-                    proxy.shutdown();
-                }
-                let _ = self.shutdown_tx.send(true);
-                ClientResponse::Ok {
-                    message: "teammated shutting down cleanly (detached runners remain alive)".into(),
-                }
-            }
-        }
         })
     }
 
@@ -1217,8 +1270,18 @@ impl TeammatedEngine {
         if let Err(e) = self.store.upsert_server(&rec) {
             return err_resp("storage", e);
         }
-        self.record_audit("client", "server.add_custom", &rec.id, "Saved custom server to Teammate servers.toml");
-        self.emit_event("server.added", &rec.id, format!("Added custom server {}", rec.id), serde_json::json!({ "source": "custom" }));
+        self.record_audit(
+            "client",
+            "server.add_custom",
+            &rec.id,
+            "Saved custom server to Teammate servers.toml",
+        );
+        self.emit_event(
+            "server.added",
+            &rec.id,
+            format!("Added custom server {}", rec.id),
+            serde_json::json!({ "source": "custom" }),
+        );
         ClientResponse::Server(Box::new(rec))
     }
 
@@ -1248,7 +1311,12 @@ impl TeammatedEngine {
             entry.local_venvs = local_venvs;
             let _ = save_custom_servers(&servers_toml, &file);
         }
-        self.emit_event("server.aliases_updated", &server_id, format!("Updated server-local path aliases/venvs for {server_id}"), serde_json::json!({}));
+        self.emit_event(
+            "server.aliases_updated",
+            &server_id,
+            format!("Updated server-local path aliases/venvs for {server_id}"),
+            serde_json::json!({}),
+        );
         ClientResponse::Server(Box::new(srv))
     }
 
@@ -1265,7 +1333,12 @@ impl TeammatedEngine {
         if let Err(e) = self.store.upsert_server(&local) {
             return err_resp("storage", e);
         }
-        self.emit_event("server.probed", "local", "Re-probed local server capabilities", serde_json::json!({}));
+        self.emit_event(
+            "server.probed",
+            "local",
+            "Re-probed local server capabilities",
+            serde_json::json!({}),
+        );
         ClientResponse::Server(Box::new(local))
     }
 
@@ -1357,7 +1430,10 @@ impl TeammatedEngine {
                     "server.bootstrap",
                     &outcome.plan.server_id,
                     if outcome.succeeded {
-                        format!("Bootstrapped {} from GitHub Releases", outcome.plan.server_id)
+                        format!(
+                            "Bootstrapped {} from GitHub Releases",
+                            outcome.plan.server_id
+                        )
                     } else {
                         format!(
                             "Auto-bootstrap failed for {} — manual fallback commands ready",
@@ -1445,7 +1521,12 @@ impl TeammatedEngine {
                     &ws.id,
                     &serde_json::to_string(&ws).unwrap_or_default(),
                 );
-                self.emit_event("workspace.scanned", &ws.id, format!("Scanned workspace '{}' ({} repos)", ws.name, ws.repos.len()), serde_json::json!({ "repos": ws.repos.len() }));
+                self.emit_event(
+                    "workspace.scanned",
+                    &ws.id,
+                    format!("Scanned workspace '{}' ({} repos)", ws.name, ws.repos.len()),
+                    serde_json::json!({ "repos": ws.repos.len() }),
+                );
                 ClientResponse::Workspace(ws)
             }
             Err(e) => err_resp("workspace_scan", e),
@@ -1487,9 +1568,7 @@ impl TeammatedEngine {
         extra_args: Vec<String>,
         is_forwarded: bool,
     ) -> ClientResponse {
-        if !is_forwarded
-            && let Some(peer_addr) = self.peer_mesh_addr(&server_id)
-        {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
             let remote_resp = self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1514,7 +1593,10 @@ impl TeammatedEngine {
                 self.emit_event(
                     "session.created_remote",
                     &sess.id,
-                    format!("Started remote session {} on {}", sess.title, sess.server_id),
+                    format!(
+                        "Started remote session {} on {}",
+                        sess.title, sess.server_id
+                    ),
                     serde_json::json!({ "server_id": sess.server_id }),
                 );
                 return ClientResponse::Session(sess);
@@ -1531,7 +1613,10 @@ impl TeammatedEngine {
         if srv.status != ServerStatus::Online {
             return ClientResponse::Error {
                 code: "server_not_online".into(),
-                message: format!("server {server_id} is {:?}; initialize/connect it first", srv.status),
+                message: format!(
+                    "server {server_id} is {:?}; initialize/connect it first",
+                    srv.status
+                ),
             };
         }
 
@@ -1583,10 +1668,7 @@ impl TeammatedEngine {
             env_vars.insert("TEAMMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
         }
         {
-            let guard = self
-                .cred_proxy_state
-                .read()
-                .expect("cred proxy state lock");
+            let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
             env_vars.extend(guard.vault.ephemeral_env_vars(&guard.metadata));
         }
         let hs_cfg = self.load_hindsight_config();
@@ -1623,11 +1705,11 @@ impl TeammatedEngine {
                 &launch.args,
                 &env_vars,
             ) {
-                Ok(()) => {
-                    wait_for_runner_ready(&runner_endpoint).await
-                }
+                Ok(()) => wait_for_runner_ready(&runner_endpoint).await,
                 Err(e) => {
-                    tracing::warn!("failed to spawn detached teammate-runner ({e}); falling back to inline host");
+                    tracing::warn!(
+                        "failed to spawn detached teammate-runner ({e}); falling back to inline host"
+                    );
                     false
                 }
             }
@@ -1661,7 +1743,8 @@ impl TeammatedEngine {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "workspace".to_string())
         });
-        let session_title = title.unwrap_or_else(|| format!("{} · {}", launch.agent_label, ws_name));
+        let session_title =
+            title.unwrap_or_else(|| format!("{} · {}", launch.agent_label, ws_name));
         let now = Utc::now();
         let session = SessionRecord {
             id: session_id.clone(),
@@ -1707,9 +1790,7 @@ impl TeammatedEngine {
                 message: format!("session {session_id} not found"),
             };
         };
-        if !is_forwarded
-            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-        {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
             let remote_resp = self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1741,7 +1822,12 @@ impl TeammatedEngine {
         sess.updated_at = Utc::now();
         sess.version += 1;
         let _ = self.store.upsert_session(&sess);
-        self.emit_event("session.stopped", &session_id, format!("Stopped session {session_id}"), serde_json::json!({}));
+        self.emit_event(
+            "session.stopped",
+            &session_id,
+            format!("Stopped session {session_id}"),
+            serde_json::json!({}),
+        );
         ClientResponse::Session(sess)
     }
 
@@ -1757,9 +1843,7 @@ impl TeammatedEngine {
                 message: format!("session {session_id} not found"),
             };
         };
-        if !is_forwarded
-            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-        {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
             return self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1772,11 +1856,8 @@ impl TeammatedEngine {
         }
 
         if let Some(endpoint) = sess.runner_socket.as_deref() {
-            return match send_runner_request(
-                endpoint,
-                &RunnerRequest::ReadOutput { since_offset },
-            )
-            .await
+            return match send_runner_request(endpoint, &RunnerRequest::ReadOutput { since_offset })
+                .await
             {
                 Ok(RunnerResponse::Output {
                     next_offset,
@@ -1864,9 +1945,7 @@ impl TeammatedEngine {
                 message: format!("session {session_id} not found"),
             };
         };
-        if !is_forwarded
-            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-        {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
             return self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1922,9 +2001,7 @@ impl TeammatedEngine {
                 message: format!("session {session_id} not found"),
             };
         };
-        if !is_forwarded
-            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-        {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
             return self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1997,7 +2074,12 @@ impl TeammatedEngine {
             &pr.id,
             &serde_json::to_string(&pr).unwrap_or_default(),
         );
-        self.emit_event("pr.linked", &pr.id, format!("Linked PR {}", pr.id), serde_json::json!({ "repo": pr.repo, "number": pr.number }));
+        self.emit_event(
+            "pr.linked",
+            &pr.id,
+            format!("Linked PR {}", pr.id),
+            serde_json::json!({ "repo": pr.repo, "number": pr.number }),
+        );
         ClientResponse::Pr(pr)
     }
 
@@ -2077,7 +2159,8 @@ impl TeammatedEngine {
         }
 
         let existing = self.store.list_prs().unwrap_or_default();
-        let mut target_repos: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut target_repos: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         if let Some(r) = repo_filter.filter(|s| !s.trim().is_empty()) {
             target_repos.insert(r.trim().to_string());
         } else {
@@ -2181,10 +2264,7 @@ impl TeammatedEngine {
         let dynamic = self.store.list_dynamic_credentials()?;
         let custom = self.store.list_custom_credentials()?;
         let secret_stored_locally = {
-            let guard = self
-                .cred_proxy_state
-                .read()
-                .expect("cred proxy state lock");
+            let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
             custom
                 .iter()
                 .filter(|c| guard.vault.has_secret(&c.name))
@@ -2224,8 +2304,18 @@ impl TeammatedEngine {
         if let Err(e) = self.store.upsert_dynamic_credential(cred) {
             return err_resp("storage", e);
         }
-        self.record_audit("client", "credential.toggle_dynamic", &cred.id, &format!("enabled={enabled}"));
-        self.emit_event("credential.toggled", &cred.id, format!("Toggled {} -> {}", cred.display_name, enabled), serde_json::json!({ "enabled": enabled }));
+        self.record_audit(
+            "client",
+            "credential.toggle_dynamic",
+            &cred.id,
+            &format!("enabled={enabled}"),
+        );
+        self.emit_event(
+            "credential.toggled",
+            &cred.id,
+            format!("Toggled {} -> {}", cred.display_name, enabled),
+            serde_json::json!({ "enabled": enabled }),
+        );
         match self.credential_catalog_view() {
             Ok(view) => ClientResponse::Credentials(view),
             Err(e) => err_resp("storage", e),
@@ -2277,8 +2367,18 @@ impl TeammatedEngine {
             &cred.name,
             &serde_json::to_string(&cred).unwrap_or_default(),
         );
-        self.record_audit("client", "credential.upsert_custom", &cred.name, "Synced custom credential metadata (secret isolated to client 0600 vault)");
-        self.emit_event("credential.updated", &cred.name, format!("Updated custom credential {}", cred.name), serde_json::json!({ "enabled": cred.enabled }));
+        self.record_audit(
+            "client",
+            "credential.upsert_custom",
+            &cred.name,
+            "Synced custom credential metadata (secret isolated to client 0600 vault)",
+        );
+        self.emit_event(
+            "credential.updated",
+            &cred.name,
+            format!("Updated custom credential {}", cred.name),
+            serde_json::json!({ "enabled": cred.enabled }),
+        );
         match self.credential_catalog_view() {
             Ok(view) => ClientResponse::Credentials(view),
             Err(e) => err_resp("storage", e),
@@ -2474,61 +2574,60 @@ impl TeammatedEngine {
         };
         let delta_bytes = delta_json.len();
 
-        let (target_path_str, patches) = if let Some(peer_addr) =
-            self.peer_mesh_addr(&target_server_id)
-        {
-            // Real cross-server Mesh transfer!
-            let frame = MeshFrame::ApplyWorkspaceDelta {
-                workspace_name: ws.name.clone(),
-                target_root: target_root_path,
-                delta_json,
-                read_only_slot: false,
-            };
-            match self.mesh.send_frame(&peer_addr, &frame).await {
-                Ok(MeshFrame::ApplyWorkspaceDeltaAck {
-                    target_path,
-                    patches_applied,
-                    workspace,
-                }) => {
-                    if let Some(mut remote_ws) = workspace {
-                        remote_ws.primary_server_id = target_server_id.clone();
-                        let _ = self.store.upsert_workspace(&remote_ws);
+        let (target_path_str, patches) =
+            if let Some(peer_addr) = self.peer_mesh_addr(&target_server_id) {
+                // Real cross-server Mesh transfer!
+                let frame = MeshFrame::ApplyWorkspaceDelta {
+                    workspace_name: ws.name.clone(),
+                    target_root: target_root_path,
+                    delta_json,
+                    read_only_slot: false,
+                };
+                match self.mesh.send_frame(&peer_addr, &frame).await {
+                    Ok(MeshFrame::ApplyWorkspaceDeltaAck {
+                        target_path,
+                        patches_applied,
+                        workspace,
+                    }) => {
+                        if let Some(mut remote_ws) = workspace {
+                            remote_ws.primary_server_id = target_server_id.clone();
+                            let _ = self.store.upsert_workspace(&remote_ws);
+                        }
+                        (target_path, patches_applied)
                     }
-                    (target_path, patches_applied)
+                    Ok(MeshFrame::Reject { reason }) => {
+                        return ClientResponse::Error {
+                            code: "remote_delta_rejected".into(),
+                            message: reason,
+                        };
+                    }
+                    Ok(other) => {
+                        return ClientResponse::Error {
+                            code: "mesh_protocol".into(),
+                            message: format!("unexpected delta ack: {other:?}"),
+                        };
+                    }
+                    Err(e) => return err_resp("mesh_delta_push", e),
                 }
-                Ok(MeshFrame::Reject { reason }) => {
-                    return ClientResponse::Error {
-                        code: "remote_delta_rejected".into(),
-                        message: reason,
-                    };
+            } else {
+                let target_dir = target_root_path.map(PathBuf::from).unwrap_or_else(|| {
+                    self.config
+                        .data_dir
+                        .join("handoff-targets")
+                        .join(&target_server_id)
+                        .join(&ws.name)
+                });
+                let patches = match apply_workspace_delta(&delta, &target_dir) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("delta_apply", e),
+                };
+                if let Ok(new_ws) =
+                    scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone()))
+                {
+                    let _ = self.store.upsert_workspace(&new_ws);
                 }
-                Ok(other) => {
-                    return ClientResponse::Error {
-                        code: "mesh_protocol".into(),
-                        message: format!("unexpected delta ack: {other:?}"),
-                    };
-                }
-                Err(e) => return err_resp("mesh_delta_push", e),
-            }
-        } else {
-            let target_dir = target_root_path.map(PathBuf::from).unwrap_or_else(|| {
-                self.config
-                    .data_dir
-                    .join("handoff-targets")
-                    .join(&target_server_id)
-                    .join(&ws.name)
-            });
-            let patches = match apply_workspace_delta(&delta, &target_dir) {
-                Ok(n) => n,
-                Err(e) => return err_resp("delta_apply", e),
+                (target_dir.to_string_lossy().to_string(), patches)
             };
-            if let Ok(new_ws) =
-                scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone()))
-            {
-                let _ = self.store.upsert_workspace(&new_ws);
-            }
-            (target_dir.to_string_lossy().to_string(), patches)
-        };
 
         let from_server_id = ws.primary_server_id.clone();
         ws.ownership = WorkspaceOwnership::HandedOffReadOnly;
@@ -2579,48 +2678,47 @@ impl TeammatedEngine {
         };
         let delta_bytes = delta_json.len();
 
-        let (slot_path_str, patches) = if let Some(peer_addr) =
-            self.peer_mesh_addr(&target_server_id)
-        {
-            let frame = MeshFrame::ApplyWorkspaceDelta {
-                workspace_name: ws.name.clone(),
-                target_root: None,
-                delta_json,
-                read_only_slot: true,
-            };
-            match self.mesh.send_frame(&peer_addr, &frame).await {
-                Ok(MeshFrame::ApplyWorkspaceDeltaAck {
-                    target_path,
-                    patches_applied,
-                    ..
-                }) => (target_path, patches_applied),
-                Ok(MeshFrame::Reject { reason }) => {
-                    return ClientResponse::Error {
-                        code: "remote_verify_rejected".into(),
-                        message: reason,
-                    };
+        let (slot_path_str, patches) =
+            if let Some(peer_addr) = self.peer_mesh_addr(&target_server_id) {
+                let frame = MeshFrame::ApplyWorkspaceDelta {
+                    workspace_name: ws.name.clone(),
+                    target_root: None,
+                    delta_json,
+                    read_only_slot: true,
+                };
+                match self.mesh.send_frame(&peer_addr, &frame).await {
+                    Ok(MeshFrame::ApplyWorkspaceDeltaAck {
+                        target_path,
+                        patches_applied,
+                        ..
+                    }) => (target_path, patches_applied),
+                    Ok(MeshFrame::Reject { reason }) => {
+                        return ClientResponse::Error {
+                            code: "remote_verify_rejected".into(),
+                            message: reason,
+                        };
+                    }
+                    Ok(other) => {
+                        return ClientResponse::Error {
+                            code: "mesh_protocol".into(),
+                            message: format!("unexpected verify delta ack: {other:?}"),
+                        };
+                    }
+                    Err(e) => return err_resp("mesh_delta_push", e),
                 }
-                Ok(other) => {
-                    return ClientResponse::Error {
-                        code: "mesh_protocol".into(),
-                        message: format!("unexpected verify delta ack: {other:?}"),
-                    };
-                }
-                Err(e) => return err_resp("mesh_delta_push", e),
-            }
-        } else {
-            let slot_dir = self
-                .config
-                .data_dir
-                .join("remote-verify-slots")
-                .join(&target_server_id)
-                .join(format!("{}--ro", ws.name));
-            let patches = match apply_workspace_delta(&delta, &slot_dir) {
-                Ok(n) => n,
-                Err(e) => return err_resp("delta_apply", e),
+            } else {
+                let slot_dir = self
+                    .config
+                    .data_dir
+                    .join("remote-verify-slots")
+                    .join(&target_server_id)
+                    .join(format!("{}--ro", ws.name));
+                let patches = match apply_workspace_delta(&delta, &slot_dir) {
+                    Ok(n) => n,
+                    Err(e) => return err_resp("delta_apply", e),
+                };
+                (slot_dir.to_string_lossy().to_string(), patches)
             };
-            (slot_dir.to_string_lossy().to_string(), patches)
-        };
 
         self.emit_event(
             "workspace.remote_verify",
@@ -2654,7 +2752,11 @@ impl TeammatedEngine {
         self.emit_event(
             "self_evolve.planned",
             &plan.slug,
-            format!("Planned Self-Evolve branch {} ({})", plan.branch, plan.trial_mode.as_label()),
+            format!(
+                "Planned Self-Evolve branch {} ({})",
+                plan.branch,
+                plan.trial_mode.as_label()
+            ),
             serde_json::json!({ "branch": plan.branch, "trial_mode": plan.trial_mode.as_label() }),
         );
         ClientResponse::SelfEvolvePlan(SelfEvolvePlanView {
@@ -2682,10 +2784,9 @@ impl TeammatedEngine {
 
         let plan_for_git = plan.clone();
         let repo_for_git = repo_root.clone();
-        let provision = tokio::task::spawn_blocking(move || {
-            materialize_worktree(&repo_for_git, &plan_for_git)
-        })
-        .await;
+        let provision =
+            tokio::task::spawn_blocking(move || materialize_worktree(&repo_for_git, &plan_for_git))
+                .await;
 
         let prov = match provision {
             Ok(Ok(p)) => p,
@@ -2793,7 +2894,11 @@ impl TeammatedEngine {
             "hindsight",
             format!(
                 "Hindsight integration {}",
-                if config.enabled { "enabled" } else { "disabled" }
+                if config.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
             ),
             serde_json::json!({ "enabled": config.enabled, "base_url": config.base_url }),
         );
@@ -2807,13 +2912,14 @@ impl TeammatedEngine {
         content: String,
         tags: Vec<String>,
     ) -> ClientResponse {
-        let entry = match self
-            .memory
-            .remember(&workspace_name, kind, &content, tags.clone(), "local")
-        {
-            Ok(e) => e,
-            Err(e) => return err_resp("memory_store", e),
-        };
+        let entry =
+            match self
+                .memory
+                .remember(&workspace_name, kind, &content, tags.clone(), "local")
+            {
+                Ok(e) => e,
+                Err(e) => return err_resp("memory_store", e),
+            };
         let hs_cfg = self.load_hindsight_config();
         if hs_cfg.enabled {
             let provider = HindsightProvider::new(hs_cfg, None);
@@ -2840,10 +2946,7 @@ impl TeammatedEngine {
         query: String,
         limit: usize,
     ) -> ClientResponse {
-        let mut results = match self
-            .memory
-            .recall(workspace_name.as_deref(), &query, limit)
-        {
+        let mut results = match self.memory.recall(workspace_name.as_deref(), &query, limit) {
             Ok(entries) => entries,
             Err(e) => return err_resp("memory_recall", e),
         };
@@ -2990,10 +3093,7 @@ where
             let mut rx = engine.events_tx.subscribe();
             let replay: Vec<DaemonEvent> = {
                 let hist = engine.event_history.lock().expect("event_history lock");
-                hist.iter()
-                    .filter(|e| e.seq > since_seq)
-                    .cloned()
-                    .collect()
+                hist.iter().filter(|e| e.seq > since_seq).cloned().collect()
             };
             for ev in replay {
                 if write_frame(&mut stream, &ClientResponse::Event(ev))

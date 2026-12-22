@@ -271,9 +271,7 @@ pub struct CredentialForwardingProxy {
 }
 
 impl CredentialForwardingProxy {
-    pub async fn start(
-        state: Arc<RwLock<CredentialProxyStore>>,
-    ) -> Result<Self, CredentialError> {
+    pub async fn start(state: Arc<RwLock<CredentialProxyStore>>) -> Result<Self, CredentialError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -516,7 +514,12 @@ mod tests {
                 "Bearer hf_super_secret_token_999".to_string()
             ))
         );
-        assert!(vault.resolve_proxy_header(&meta, "cdn.hf.co").unwrap().is_some());
+        assert!(
+            vault
+                .resolve_proxy_header(&meta, "cdn.hf.co")
+                .unwrap()
+                .is_some()
+        );
 
         let denied = vault.resolve_proxy_header(&meta, "evil.example.com");
         assert!(matches!(denied, Err(CredentialError::DomainDenied { .. })));

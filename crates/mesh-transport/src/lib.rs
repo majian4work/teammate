@@ -67,8 +67,7 @@ impl NodeIdentity {
             .push(DnType::CommonName, "teammated-node");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
 
-        let key_pair =
-            KeyPair::generate().map_err(|e| MeshTransportError::Cert(e.to_string()))?;
+        let key_pair = KeyPair::generate().map_err(|e| MeshTransportError::Cert(e.to_string()))?;
         let cert = params
             .self_signed(&key_pair)
             .map_err(|e| MeshTransportError::Cert(e.to_string()))?;
@@ -122,7 +121,9 @@ impl MeshTransport for TcpMeshTransport {
     }
 }
 
-pub async fn bind_mesh_listener(addr: &str) -> Result<(TcpListener, SocketAddr), MeshTransportError> {
+pub async fn bind_mesh_listener(
+    addr: &str,
+) -> Result<(TcpListener, SocketAddr), MeshTransportError> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     Ok((listener, local_addr))

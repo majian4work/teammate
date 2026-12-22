@@ -4,7 +4,10 @@ use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, 
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "teammated", about = "Teammate persistent daemon & peer-to-peer Mesh node")]
+#[command(
+    name = "teammated",
+    about = "Teammate persistent daemon & peer-to-peer Mesh node"
+)]
 struct Args {
     /// Custom data directory (SQLite store, node identity, runner descriptors).
     #[arg(long)]

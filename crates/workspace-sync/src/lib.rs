@@ -176,10 +176,9 @@ pub fn project_server_local_environment(
             projection
                 .env_vars
                 .insert(alias.env_var_name(), alias.local_path.clone());
-            projection.container_ro_mounts.push((
-                alias.local_path.clone(),
-                format!("/tm/{}", alias.name),
-            ));
+            projection
+                .container_ro_mounts
+                .push((alias.local_path.clone(), format!("/tm/{}", alias.name)));
         }
     }
 
@@ -299,7 +298,11 @@ pub fn package_workspace_delta(
             .unwrap_or_default();
 
         let mut untracked_files = Vec::new();
-        for rel in untracked_list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for rel in untracked_list
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
             let full = repo_dir.join(rel);
             if let Ok(meta) = full.metadata()
                 && meta.is_file()
@@ -490,9 +493,11 @@ pub fn list_workspace_dir(
 
     // Folders first, then files; alphabetical within each group.
     out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.relative_path.to_ascii_lowercase().cmp(&b.relative_path.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.relative_path
+                .to_ascii_lowercase()
+                .cmp(&b.relative_path.to_ascii_lowercase())
+        })
     });
     out.truncate(cap);
     Ok(out)
@@ -726,15 +731,39 @@ mod tests {
         for name in ["api-service", "inference-engine"] {
             let r = root.path().join(name);
             std::fs::create_dir_all(&r).unwrap();
-            Command::new("git").current_dir(&r).args(["init", "-q"]).status().unwrap();
-            Command::new("git").current_dir(&r).args(["config", "user.email", "t@t"]).status().unwrap();
-            Command::new("git").current_dir(&r).args(["config", "user.name", "T"]).status().unwrap();
+            Command::new("git")
+                .current_dir(&r)
+                .args(["init", "-q"])
+                .status()
+                .unwrap();
+            Command::new("git")
+                .current_dir(&r)
+                .args(["config", "user.email", "t@t"])
+                .status()
+                .unwrap();
+            Command::new("git")
+                .current_dir(&r)
+                .args(["config", "user.name", "T"])
+                .status()
+                .unwrap();
             std::fs::write(r.join("README.md"), "init\n").unwrap();
-            Command::new("git").current_dir(&r).args(["add", "."]).status().unwrap();
-            Command::new("git").current_dir(&r).args(["commit", "-qm", "init"]).status().unwrap();
+            Command::new("git")
+                .current_dir(&r)
+                .args(["add", "."])
+                .status()
+                .unwrap();
+            Command::new("git")
+                .current_dir(&r)
+                .args(["commit", "-qm", "init"])
+                .status()
+                .unwrap();
         }
         // Create an uncommitted modification + untracked file in inference-engine
-        std::fs::write(root.path().join("inference-engine/README.md"), "init\npatched\n").unwrap();
+        std::fs::write(
+            root.path().join("inference-engine/README.md"),
+            "init\npatched\n",
+        )
+        .unwrap();
         std::fs::write(root.path().join("inference-engine/new_note.txt"), "wip").unwrap();
 
         let ws = scan_workspace("gpu-01", root.path(), None).unwrap();
@@ -766,18 +795,33 @@ mod tests {
 
         // Verify workspace file listing, safe preview read, traversal guard, and multi-repo diffs
         let files = list_workspace_files(root.path(), 100).unwrap();
-        assert!(files.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
+        assert!(
+            files
+                .iter()
+                .any(|f| f.relative_path == "AGENTS.md" && !f.is_dir)
+        );
         assert!(!files.iter().any(|f| f.relative_path.contains(".git")));
 
         // Verify single-level directory listing (folders first, no deep flattening)
         let top_level = list_workspace_dir(root.path(), "", 100).unwrap();
-        assert!(top_level.iter().any(|f| f.relative_path == "api-service" && f.is_dir));
-        assert!(top_level.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
+        assert!(
+            top_level
+                .iter()
+                .any(|f| f.relative_path == "api-service" && f.is_dir)
+        );
+        assert!(
+            top_level
+                .iter()
+                .any(|f| f.relative_path == "AGENTS.md" && !f.is_dir)
+        );
         assert!(!top_level.iter().any(|f| f.relative_path.contains('/')));
         assert!(top_level[0].is_dir);
 
         let sub = list_workspace_dir(root.path(), "inference-engine", 100).unwrap();
-        assert!(sub.iter().any(|f| f.relative_path == "inference-engine/README.md" && !f.is_dir));
+        assert!(
+            sub.iter()
+                .any(|f| f.relative_path == "inference-engine/README.md" && !f.is_dir)
+        );
 
         let preview = read_workspace_file_safe(root.path(), "AGENTS.md").unwrap();
         assert_eq!(preview.content, "# Workspace rules");
@@ -789,7 +833,11 @@ mod tests {
         ));
 
         let diffs = collect_workspace_diffs(root.path()).unwrap();
-        assert!(diffs.iter().any(|d| d.repo == "inference-engine" && d.relative_path == "README.md" && d.diff_text.contains("+patched")));
-        assert!(diffs.iter().any(|d| d.repo == "inference-engine" && d.relative_path == "new_note.txt" && d.status == "??"));
+        assert!(diffs.iter().any(|d| d.repo == "inference-engine"
+            && d.relative_path == "README.md"
+            && d.diff_text.contains("+patched")));
+        assert!(diffs.iter().any(|d| d.repo == "inference-engine"
+            && d.relative_path == "new_note.txt"
+            && d.status == "??"));
     }
 }

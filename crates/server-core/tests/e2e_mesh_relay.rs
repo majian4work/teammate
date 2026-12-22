@@ -141,7 +141,11 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         )
         .await
         .unwrap();
-    assert!(top_entries.iter().any(|e| e.relative_path == "docs" && e.is_dir));
+    assert!(
+        top_entries
+            .iter()
+            .any(|e| e.relative_path == "docs" && e.is_dir)
+    );
 
     let md = client_a
         .read_workspace_file(
@@ -161,17 +165,41 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     std::fs::write(ws_a_root.join("AGENTS.md"), "# Handed off over Mesh\n").unwrap();
     let repo = ws_a_root.join("trainer");
     std::fs::create_dir_all(&repo).unwrap();
-    Command::new("git").current_dir(&repo).args(["init", "-q"]).status().unwrap();
-    Command::new("git").current_dir(&repo).args(["config", "user.email", "t@t"]).status().unwrap();
-    Command::new("git").current_dir(&repo).args(["config", "user.name", "T"]).status().unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.email", "t@t"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.name", "T"])
+        .status()
+        .unwrap();
     std::fs::write(repo.join("train.py"), "EPOCHS = 1\n").unwrap();
-    Command::new("git").current_dir(&repo).args(["add", "."]).status().unwrap();
-    Command::new("git").current_dir(&repo).args(["commit", "-qm", "init"]).status().unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "."])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-qm", "init"])
+        .status()
+        .unwrap();
     std::fs::write(repo.join("train.py"), "EPOCHS = 10\n").unwrap();
     std::fs::write(repo.join("wip_notes.txt"), "untracked wip\n").unwrap();
 
     let ws_a = client_a
-        .scan_workspace("local".into(), ws_a_root.to_string_lossy().to_string(), None)
+        .scan_workspace(
+            "local".into(),
+            ws_a_root.to_string_lossy().to_string(),
+            None,
+        )
         .await
         .unwrap();
 
@@ -184,7 +212,8 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         .remember_note(
             ws_a.name.clone(),
             MemoryKind::Decision,
-            "Use AWQ 4-bit quantization; never leak ghp_1234567890abcdef1234567890abcdef1234".into(),
+            "Use AWQ 4-bit quantization; never leak ghp_1234567890abcdef1234567890abcdef1234"
+                .into(),
             vec!["gpu".into()],
         )
         .await

@@ -14,7 +14,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
-    #[error("{tool} is not installed on this server; open a Login Shell to install or authenticate it")]
+    #[error(
+        "{tool} is not installed on this server; open a Login Shell to install or authenticate it"
+    )]
     ToolNotInstalled { tool: &'static str },
     #[error("no running Docker or Podman daemon was probed on this server")]
     ContainerEngineUnavailable,
@@ -102,7 +104,9 @@ impl AgentAdapter for CopilotCliAdapter {
         if caps.copilot_cli.installed {
             Ok(())
         } else {
-            Err(AdapterError::ToolNotInstalled { tool: "copilot-cli" })
+            Err(AdapterError::ToolNotInstalled {
+                tool: "copilot-cli",
+            })
         }
     }
 
@@ -286,6 +290,9 @@ mod tests {
             &[],
         )
         .unwrap_err();
-        assert!(matches!(err, AdapterError::ToolNotInstalled { tool: "opencode" }));
+        assert!(matches!(
+            err,
+            AdapterError::ToolNotInstalled { tool: "opencode" }
+        ));
     }
 }

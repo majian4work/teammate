@@ -28,7 +28,9 @@ pub enum ProtocolError {
     Serde(#[from] serde_json::Error),
     #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
     FrameTooLarge(usize),
-    #[error("protocol version mismatch: peer={peer}, supported={MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}")]
+    #[error(
+        "protocol version mismatch: peer={peer}, supported={MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}"
+    )]
     VersionMismatch { peer: u32 },
     #[error("unexpected EOF while reading frame")]
     Eof,
@@ -572,20 +574,11 @@ pub enum MeshFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunnerRequest {
-    Hello {
-        protocol_version: u32,
-    },
+    Hello { protocol_version: u32 },
     GetInfo,
-    ReadOutput {
-        since_offset: u64,
-    },
-    WriteInput {
-        data: Vec<u8>,
-    },
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
+    ReadOutput { since_offset: u64 },
+    WriteInput { data: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
     Terminate,
 }
 

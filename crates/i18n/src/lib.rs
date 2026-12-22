@@ -218,8 +218,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::LanguageSetting) => "Interface Language",
         (Locale::ZhCn, TextKey::LanguageSetting) => "界面语言",
 
-        (Locale::En, TextKey::ManualFallbackTitle) => "Automatic GitHub Releases download failed — Manual setup commands",
-        (Locale::ZhCn, TextKey::ManualFallbackTitle) => "自动从 GitHub Releases 下载失败 — 请使用以下手动安装指令",
+        (Locale::En, TextKey::ManualFallbackTitle) => {
+            "Automatic GitHub Releases download failed — Manual setup commands"
+        }
+        (Locale::ZhCn, TextKey::ManualFallbackTitle) => {
+            "自动从 GitHub Releases 下载失败 — 请使用以下手动安装指令"
+        }
 
         (Locale::En, TextKey::StatusOnline) => "Online",
         (Locale::ZhCn, TextKey::StatusOnline) => "在线",
@@ -306,7 +310,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::EmptyNoChanges) => "Working tree clean across workspace repos.",
         (Locale::ZhCn, TextKey::EmptyNoChanges) => "工作区下各仓库均无未提交变更。",
 
-        (Locale::En, TextKey::EmptyNoApprovals) => "All clear — no pending approvals across the Mesh.",
+        (Locale::En, TextKey::EmptyNoApprovals) => {
+            "All clear — no pending approvals across the Mesh."
+        }
         (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — Mesh 中暂无待你审批项。",
 
         (Locale::En, TextKey::EmptyNoPrs) => {

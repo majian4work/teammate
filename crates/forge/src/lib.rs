@@ -244,10 +244,8 @@ fn summarize_status_checks(checks: &[serde_json::Value]) -> CiStatus {
         ) || (conclusion.is_empty() && !matches!(status.as_str(), "SUCCESS" | "COMPLETED"))
         {
             saw_pending = true;
-        } else if matches!(
-            conclusion.as_str(),
-            "SUCCESS" | "NEUTRAL" | "SKIPPED"
-        ) || status == "SUCCESS"
+        } else if matches!(conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED")
+            || status == "SUCCESS"
         {
             saw_success = true;
         }

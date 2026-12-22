@@ -269,7 +269,8 @@ impl Store {
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT payload_json FROM workspaces ORDER BY updated_at DESC")?;
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM workspaces ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -306,7 +307,8 @@ impl Store {
 
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT payload_json FROM sessions ORDER BY updated_at DESC")?;
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM sessions ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -328,7 +330,8 @@ impl Store {
 
     pub fn list_prs(&self) -> Result<Vec<PrRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT payload_json FROM prs ORDER BY repo ASC, updated_at DESC")?;
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM prs ORDER BY repo ASC, updated_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -436,7 +439,8 @@ impl Store {
 
     pub fn list_dynamic_credentials(&self) -> Result<Vec<DynamicCredentialState>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT payload_json FROM dynamic_credentials ORDER BY id ASC")?;
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM dynamic_credentials ORDER BY id ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -539,7 +543,8 @@ impl Store {
 
     pub fn list_approvals(&self) -> Result<Vec<ApprovalItem>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT payload_json FROM approvals ORDER BY created_at DESC")?;
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM approvals ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -580,12 +585,11 @@ impl Store {
         payload_json: &str,
     ) -> Result<CausalEvent, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let last_seq: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1",
-                params![origin_node_id],
-                |row| row.get(0),
-            )?;
+        let last_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1",
+            params![origin_node_id],
+            |row| row.get(0),
+        )?;
         let next_seq = (last_seq as u64) + 1;
         let hlc = HlcTimestamp::now(origin_node_id);
         conn.execute(
@@ -634,7 +638,9 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT origin_node_id, MAX(origin_seq) FROM causal_events GROUP BY origin_node_id",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
         let mut vv = VersionVector::new();
         for row in rows {
             let (node, seq) = row?;
@@ -643,7 +649,10 @@ impl Store {
         Ok(vv)
     }
 
-    pub fn events_missing_for(&self, remote_vv: &VersionVector) -> Result<Vec<CausalEvent>, StorageError> {
+    pub fn events_missing_for(
+        &self,
+        remote_vv: &VersionVector,
+    ) -> Result<Vec<CausalEvent>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json
@@ -703,7 +712,9 @@ mod tests {
         assert_eq!(e1.origin_seq, 1);
         assert_eq!(e2.origin_seq, 2);
 
-        let missing = store_a.events_missing_for(&store_b.version_vector().unwrap()).unwrap();
+        let missing = store_a
+            .events_missing_for(&store_b.version_vector().unwrap())
+            .unwrap();
         assert_eq!(missing.len(), 2);
         for ev in &missing {
             assert!(store_b.apply_remote_causal_event(ev).unwrap());
@@ -762,6 +773,9 @@ mod tests {
         store.checkpoint_and_backup(&backup_path).unwrap();
 
         let restored = Store::open(&backup_path).unwrap();
-        assert_eq!(restored.get_meta("node_id").unwrap().as_deref(), Some("node-test"));
+        assert_eq!(
+            restored.get_meta("node_id").unwrap().as_deref(),
+            Some("node-test")
+        );
     }
 }

@@ -84,7 +84,11 @@ async fn main() -> anyhow::Result<()> {
                 println!("OK sha256={actual}");
                 Ok(())
             } else {
-                bail!("SHA-256 mismatch: expected={}, actual={}", expected.trim(), actual);
+                bail!(
+                    "SHA-256 mismatch: expected={}, actual={}",
+                    expected.trim(),
+                    actual
+                );
             }
         }
         Cmd::OnlineUpgrade {
@@ -102,7 +106,8 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755));
+                let _ =
+                    std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755));
             }
 
             let pointer_path = install_root.join("current.json");

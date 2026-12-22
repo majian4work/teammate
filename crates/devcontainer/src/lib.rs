@@ -389,7 +389,14 @@ mod tests {
             description: "Forbidden".into(),
         };
         assert!(matches!(
-            build_container_run_plan("docker", "sess-2", Path::new("/srv/ws"), &[bad_alias], None, &["bash".into()]),
+            build_container_run_plan(
+                "docker",
+                "sess-2",
+                Path::new("/srv/ws"),
+                &[bad_alias],
+                None,
+                &["bash".into()]
+            ),
             Err(DevContainerError::ForbiddenMount(_))
         ));
     }
@@ -423,7 +430,10 @@ mod tests {
             "tm-existing",
             "/workspace",
             Some("vscode"),
-            &BTreeMap::from([("TEAMMATE_CRED_PROXY_URL".into(), "http://127.0.0.1:9999".into())]),
+            &BTreeMap::from([(
+                "TEAMMATE_CRED_PROXY_URL".into(),
+                "http://127.0.0.1:9999".into(),
+            )]),
             &["/bin/bash".into(), "-l".into()],
         );
         assert_eq!(exec[0], "exec");

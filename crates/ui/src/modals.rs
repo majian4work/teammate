@@ -24,9 +24,9 @@ impl TeammateApp {
         let body = match modal {
             ActiveModal::NewSession => self.render_new_session_modal(cx).into_any_element(),
             ActiveModal::AddServer => self.render_add_server_modal(cx).into_any_element(),
-            ActiveModal::SetupServer { server_id } => {
-                self.render_setup_server_modal(&server_id, cx).into_any_element()
-            }
+            ActiveModal::SetupServer { server_id } => self
+                .render_setup_server_modal(&server_id, cx)
+                .into_any_element(),
             ActiveModal::SwitchServer { mode } => {
                 self.render_switch_server_modal(mode, cx).into_any_element()
             }
@@ -396,7 +396,12 @@ impl TeammateApp {
                     .child(Input::new(&self.add_srv_host_input).small())
                     .child(div().text_xs().font_semibold().child("SSH User (optional)"))
                     .child(Input::new(&self.add_srv_user_input).small())
-                    .child(div().text_xs().font_semibold().child("Default Workspace Root (optional)"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child("Default Workspace Root (optional)"),
+                    )
                     .child(Input::new(&self.add_srv_root_input).small()),
             )
             .child(
@@ -429,7 +434,11 @@ impl TeammateApp {
             )
     }
 
-    fn render_setup_server_modal(&self, server_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_setup_server_modal(
+        &self,
+        server_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let loc = self.locale;
         let sid_lin64 = server_id.to_string();
         let sid_arm64 = server_id.to_string();
@@ -656,8 +665,9 @@ impl TeammateApp {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 scp_copy.clone(),
                                             ));
-                                            this.banner_message =
-                                                Some("Copied Option A (Desktop + SCP) commands.".into());
+                                            this.banner_message = Some(
+                                                "Copied Option A (Desktop + SCP) commands.".into(),
+                                            );
                                             cx.notify();
                                         })),
                                 ),
@@ -788,7 +798,12 @@ impl TeammateApp {
 
         if mode == SwitchMode::RemoteVerify {
             body = body
-                .child(div().text_xs().font_semibold().child("Verification Command"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .child("Verification Command"),
+                )
                 .child(Input::new(&self.verify_cmd_input).small());
         }
 
@@ -850,15 +865,11 @@ impl TeammateApp {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Button::new("sw-run")
-                            .primary()
-                            .small()
-                            .label(cta)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.execute_server_switch(mode, cx);
-                            })),
-                    ),
+                    .child(Button::new("sw-run").primary().small().label(cta).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.execute_server_switch(mode, cx);
+                        }),
+                    )),
             )
     }
 
@@ -898,7 +909,10 @@ impl TeammateApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(cx.theme().green)
-                            .child(format!("Branch: {} · Trial mode: {}", plan.branch, plan.trial_mode)),
+                            .child(format!(
+                                "Branch: {} · Trial mode: {}",
+                                plan.branch, plan.trial_mode
+                            )),
                     )
                     .child(
                         div()

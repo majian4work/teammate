@@ -67,7 +67,10 @@ pub fn default_client_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> Strin
     #[cfg(unix)]
     {
         let _ = sandbox_mode;
-        data_dir.join("teammated.sock").to_string_lossy().to_string()
+        data_dir
+            .join("teammated.sock")
+            .to_string_lossy()
+            .to_string()
     }
     #[cfg(windows)]
     {
@@ -135,7 +138,12 @@ impl TeammateClient {
             });
         }
 
-        let Some(bin) = self.options.daemon_binary.clone().or_else(find_daemon_binary) else {
+        let Some(bin) = self
+            .options
+            .daemon_binary
+            .clone()
+            .or_else(find_daemon_binary)
+        else {
             return Err(ClientError::DaemonUnavailable {
                 endpoint: self.options.ipc_endpoint.clone(),
                 reason: "teammated binary not found alongside executable or in PATH".into(),
@@ -826,10 +834,7 @@ impl TeammateClient {
         config: HindsightConfig,
     ) -> Result<MemoryConfigView, ClientError> {
         self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::SetMemoryConfig { config })
-            .await?
-        {
+        match self.send(ClientRequest::SetMemoryConfig { config }).await? {
             ClientResponse::MemoryConfig(cfg) => Ok(cfg),
             _ => Err(ClientError::UnexpectedResponse),
         }

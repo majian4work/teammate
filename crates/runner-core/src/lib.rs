@@ -194,10 +194,7 @@ impl PtySessionHost {
         std::thread::Builder::new()
             .name(format!("pty-wait-{}", spec.runner_id))
             .spawn(move || {
-                let code = child
-                    .wait()
-                    .ok()
-                    .map(|status| status.exit_code() as i32);
+                let code = child.wait().ok().map(|status| status.exit_code() as i32);
                 let mut st = waiter_state.lock().expect("pty state lock");
                 st.running = false;
                 st.exit_code = code;
@@ -509,7 +506,11 @@ mod tests {
         let (program, args) = if cfg!(windows) {
             (
                 "powershell.exe".to_string(),
-                vec!["-NoProfile".into(), "-Command".into(), "Write-Output 'hello-teammate'".into()],
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Write-Output 'hello-teammate'".into(),
+                ],
             )
         } else {
             (
@@ -532,9 +533,14 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         match host.read_output(0) {
-            RunnerResponse::Output { data, next_offset, .. } => {
+            RunnerResponse::Output {
+                data, next_offset, ..
+            } => {
                 let text = String::from_utf8_lossy(&data);
-                assert!(text.contains("hello-teammate"), "unexpected pty output: {text:?}");
+                assert!(
+                    text.contains("hello-teammate"),
+                    "unexpected pty output: {text:?}"
+                );
                 assert!(next_offset > 0);
             }
             other => panic!("unexpected response: {other:?}"),

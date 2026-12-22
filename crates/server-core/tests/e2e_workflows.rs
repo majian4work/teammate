@@ -84,10 +84,18 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     assert!(config_dir.join("servers.toml").is_file());
 
     let plan = client
-        .build_bootstrap_plan("gpu-lab".into(), "linux".into(), "x86_64".into(), Some("v0.1.0".into()))
+        .build_bootstrap_plan(
+            "gpu-lab".into(),
+            "linux".into(),
+            "x86_64".into(),
+            Some("v0.1.0".into()),
+        )
         .await
         .unwrap();
-    assert!(plan.archive_url.contains("github.com/majian4work/teammate/releases"));
+    assert!(
+        plan.archive_url
+            .contains("github.com/majian4work/teammate/releases")
+    );
     assert!(!plan.manual_desktop_scp_commands.is_empty());
     assert!(!plan.manual_direct_commands.is_empty());
 
@@ -116,12 +124,32 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     std::fs::write(ws_root.join("AGENTS.md"), "# Multi-repo rules\n").unwrap();
     let repo_dir = ws_root.join("inference");
     std::fs::create_dir_all(&repo_dir).unwrap();
-    Command::new("git").current_dir(&repo_dir).args(["init", "-q"]).status().unwrap();
-    Command::new("git").current_dir(&repo_dir).args(["config", "user.email", "t@t"]).status().unwrap();
-    Command::new("git").current_dir(&repo_dir).args(["config", "user.name", "T"]).status().unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["config", "user.email", "t@t"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["config", "user.name", "T"])
+        .status()
+        .unwrap();
     std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
-    Command::new("git").current_dir(&repo_dir).args(["add", "."]).status().unwrap();
-    Command::new("git").current_dir(&repo_dir).args(["commit", "-qm", "init"]).status().unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "."])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-qm", "init"])
+        .status()
+        .unwrap();
     std::fs::write(repo_dir.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
 
     let ws = client
@@ -141,8 +169,16 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         )
         .await
         .unwrap();
-    assert!(files.iter().any(|f| f.relative_path == "AGENTS.md" && !f.is_dir));
-    assert!(files.iter().any(|f| f.relative_path == "inference" && f.is_dir));
+    assert!(
+        files
+            .iter()
+            .any(|f| f.relative_path == "AGENTS.md" && !f.is_dir)
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f.relative_path == "inference" && f.is_dir)
+    );
     assert!(!files.iter().any(|f| f.relative_path.contains('/')));
     let sub_files = client
         .list_workspace_files(
@@ -153,7 +189,11 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         )
         .await
         .unwrap();
-    assert!(sub_files.iter().any(|f| f.relative_path == "inference/lib.rs"));
+    assert!(
+        sub_files
+            .iter()
+            .any(|f| f.relative_path == "inference/lib.rs")
+    );
     let preview = client
         .read_workspace_file(
             ws_root.to_string_lossy().to_string(),
@@ -167,7 +207,9 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .get_workspace_diff(ws_root.to_string_lossy().to_string(), None)
         .await
         .unwrap();
-    assert!(diffs.iter().any(|d| d.repo == "inference" && d.relative_path == "lib.rs" && d.diff_text.contains("+pub fn v() -> u32 { 2 }")));
+    assert!(diffs.iter().any(|d| d.repo == "inference"
+        && d.relative_path == "lib.rs"
+        && d.diff_text.contains("+pub fn v() -> u32 { 2 }")));
 
     // 4c. Dev Container detection & inspection (JSONC with comments & loopback ports)
     std::fs::create_dir_all(ws_root.join(".devcontainer")).unwrap();
@@ -209,7 +251,10 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .into_iter()
         .find(|w| w.id == ws.id)
         .unwrap();
-    assert_eq!(refreshed_ws.ownership, WorkspaceOwnership::HandedOffReadOnly);
+    assert_eq!(
+        refreshed_ws.ownership,
+        WorkspaceOwnership::HandedOffReadOnly
+    );
 
     // 5. Two-Zone Credentials: Dynamic toggle-only + Custom CRUD
     let creds = client
@@ -220,7 +265,12 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         )
         .await
         .unwrap();
-    assert!(creds.dynamic.iter().any(|c| c.kind == DynamicCredentialKind::SshAgent && c.enabled));
+    assert!(
+        creds
+            .dynamic
+            .iter()
+            .any(|c| c.kind == DynamicCredentialKind::SshAgent && c.enabled)
+    );
 
     let creds = client
         .upsert_custom_credential(
@@ -235,7 +285,11 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .await
         .unwrap();
     assert_eq!(creds.custom.len(), 1);
-    assert!(creds.secret_stored_locally.contains(&"HF_TOKEN".to_string()));
+    assert!(
+        creds
+            .secret_stored_locally
+            .contains(&"HF_TOKEN".to_string())
+    );
     assert!(
         creds
             .proxy_url
@@ -358,7 +412,10 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .expect("expected pending approval item linked to bot run");
     assert_eq!(apr.version, 1);
 
-    let resolved = client.resolve_approval(apr.id.clone(), true, 1).await.unwrap();
+    let resolved = client
+        .resolve_approval(apr.id.clone(), true, 1)
+        .await
+        .unwrap();
     assert_eq!(resolved.status, teammate_domain::ApprovalStatus::Approved);
     assert_eq!(resolved.version, 2);
 
@@ -377,13 +434,21 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     // 7. Self-Evolve plan + real isolated worktree creation & live session launch
     let ui_plan = client
-        .plan_self_evolve("Add hide-draft filter to PR panel".into(), RuntimeKind::CopilotCli, "local".into())
+        .plan_self_evolve(
+            "Add hide-draft filter to PR panel".into(),
+            RuntimeKind::CopilotCli,
+            "local".into(),
+        )
         .await
         .unwrap();
     assert_eq!(ui_plan.trial_mode, "preview_build");
 
     let daemon_plan = client
-        .plan_self_evolve("Add new sqlite index to teammated protocol".into(), RuntimeKind::CopilotCli, "local".into())
+        .plan_self_evolve(
+            "Add new sqlite index to teammated protocol".into(),
+            RuntimeKind::CopilotCli,
+            "local".into(),
+        )
         .await
         .unwrap();
     assert_eq!(daemon_plan.trial_mode, "isolated_sandbox_daemon");
@@ -397,7 +462,11 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .await
         .unwrap();
     assert!(launched.worktree_created);
-    assert!(std::path::Path::new(&launched.plan.worktree_path).join(".git").exists());
+    assert!(
+        std::path::Path::new(&launched.plan.worktree_path)
+            .join(".git")
+            .exists()
+    );
     assert!(std::path::Path::new(&launched.brief_path).is_file());
     assert_eq!(launched.session.working_dir, launched.plan.worktree_path);
     let _ = client.stop_session(launched.session.id).await;
@@ -421,8 +490,14 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let chunk = client.read_terminal(sess.id.clone(), 0).await.unwrap();
     let output = String::from_utf8_lossy(&chunk.data);
-    assert!(output.contains("SHELL_ALIAS_OK"), "unexpected terminal output: {output:?}");
-    assert!(output.contains("model.bin"), "alias symlink missing in shell output: {output:?}");
+    assert!(
+        output.contains("SHELL_ALIAS_OK"),
+        "unexpected terminal output: {output:?}"
+    );
+    assert!(
+        output.contains("model.bin"),
+        "alias symlink missing in shell output: {output:?}"
+    );
 
     client.stop_session(sess.id).await.unwrap();
     client.shutdown_daemon().await.unwrap();

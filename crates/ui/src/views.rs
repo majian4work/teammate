@@ -88,7 +88,12 @@ impl TeammateApp {
                                             .gap_1p5()
                                             .overflow_hidden()
                                             .child(div().size_2().rounded_full().bg(dot_color))
-                                            .child(div().text_xs().truncate().child(sess.title.clone())),
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .child(sess.title.clone()),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -227,7 +232,12 @@ impl TeammateApp {
                     .items_center()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.composer_input).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.composer_input).small()),
+                    )
                     .child(
                         Button::new("composer-send")
                             .primary()
@@ -401,7 +411,12 @@ impl TeammateApp {
                         h_flex()
                             .flex_shrink_0()
                             .gap_1()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.drawer_term_input).xsmall()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.drawer_term_input).xsmall()),
+                            )
                             .child(
                                 Button::new("term-drawer-send")
                                     .ghost()
@@ -743,7 +758,12 @@ impl TeammateApp {
                     }
                 }
 
-                let mut list = v_flex().flex_1().min_w_0().min_h_0().gap_0p5().overflow_y_scrollbar();
+                let mut list = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap_0p5()
+                    .overflow_y_scrollbar();
 
                 if !self.current_files_dir.is_empty() {
                     list = list.child(
@@ -884,14 +904,12 @@ impl TeammateApp {
                                 .ghost()
                                 .xsmall()
                                 .w_full()
-                                .child(
-                                    h_flex().w_full().min_w_0().child(
-                                        div().text_xs().truncate().child(format!(
-                                            "[{}] {}/{}",
-                                            diff.status, diff.repo, diff.relative_path
-                                        )),
-                                    ),
-                                )
+                                .child(h_flex().w_full().min_w_0().child(
+                                    div().text_xs().truncate().child(format!(
+                                        "[{}] {}/{}",
+                                        diff.status, diff.repo, diff.relative_path
+                                    )),
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.preview = Some(PreviewContent::Diff {
                                         repo: d.repo.clone(),
@@ -914,7 +932,12 @@ impl TeammateApp {
                 let mut col = v_flex().flex_1().min_h_0().gap_2().overflow_y_scrollbar();
                 if let Some(s) = srv {
                     col = col
-                        .child(div().text_xs().font_semibold().child(format!("Host: {}", s.display_name)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child(format!("Host: {}", s.display_name)),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -932,9 +955,21 @@ impl TeammateApp {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
                                     "Probed: copilot={} · opencode={} · docker={}",
-                                    if s.capabilities.copilot_cli.installed { "yes" } else { "no" },
-                                    if s.capabilities.opencode.installed { "yes" } else { "no" },
-                                    if s.capabilities.docker_daemon_running { "live" } else { "off" },
+                                    if s.capabilities.copilot_cli.installed {
+                                        "yes"
+                                    } else {
+                                        "no"
+                                    },
+                                    if s.capabilities.opencode.installed {
+                                        "yes"
+                                    } else {
+                                        "no"
+                                    },
+                                    if s.capabilities.docker_daemon_running {
+                                        "live"
+                                    } else {
+                                        "off"
+                                    },
                                 )),
                         )
                         .child(
@@ -1302,8 +1337,16 @@ impl TeammateApp {
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
                     .child(div().w_48().child(Input::new(&self.pr_repo_input).xsmall()))
-                    .child(div().w_20().child(Input::new(&self.pr_number_input).xsmall()))
-                    .child(div().flex_1().child(Input::new(&self.pr_title_input).xsmall()))
+                    .child(
+                        div()
+                            .w_20()
+                            .child(Input::new(&self.pr_number_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.pr_title_input).xsmall()),
+                    )
                     .child(
                         Button::new("pr-link-btn")
                             .primary()
@@ -1374,7 +1417,12 @@ impl TeammateApp {
                             .child(
                                 v_flex()
                                     .gap_0p5()
-                                    .child(div().text_xs().font_semibold().child(format!("#{} {}", pr.number, pr.title)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child(format!("#{} {}", pr.number, pr.title)),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -1419,9 +1467,21 @@ impl TeammateApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().w_32().child(Input::new(&self.bot_name_input).xsmall()))
-                    .child(div().w_32().child(Input::new(&self.bot_cron_input).xsmall()))
-                    .child(div().flex_1().child(Input::new(&self.bot_precheck_input).xsmall()))
+                    .child(
+                        div()
+                            .w_32()
+                            .child(Input::new(&self.bot_name_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .w_32()
+                            .child(Input::new(&self.bot_cron_input).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.bot_precheck_input).xsmall()),
+                    )
                     .child(
                         Button::new("bot-add-btn")
                             .primary()
@@ -1465,13 +1525,11 @@ impl TeammateApp {
                         .child(
                             v_flex()
                                 .gap_0p5()
-                                .child(
-                                    div().text_sm().font_semibold().child(format!(
-                                        "{}  [{}]",
-                                        rule.name,
-                                        if rule.enabled { "Active" } else { "Paused" }
-                                    )),
-                                )
+                                .child(div().text_sm().font_semibold().child(format!(
+                                    "{}  [{}]",
+                                    rule.name,
+                                    if rule.enabled { "Active" } else { "Paused" }
+                                )))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1532,7 +1590,10 @@ impl TeammateApp {
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(cx.theme().radius)
-                        .child(format!("[{:?}] {} — {}", run.status, run.rule_id, run.summary)),
+                        .child(format!(
+                            "[{:?}] {} — {}",
+                            run.status, run.rule_id, run.summary
+                        )),
                 );
             }
         }
@@ -1549,7 +1610,12 @@ impl TeammateApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().text_base().font_semibold().child(t(loc, TextKey::NavServers)))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child(t(loc, TextKey::NavServers)),
+                    )
                     .child(
                         Button::new("srv-tab-nodes")
                             .ghost()
@@ -1635,9 +1701,21 @@ impl TeammateApp {
                             "{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
                             srv.capabilities.os,
                             srv.capabilities.arch,
-                            if srv.capabilities.copilot_cli.installed { "yes" } else { "no" },
-                            if srv.capabilities.opencode.installed { "yes" } else { "no" },
-                            if srv.capabilities.docker_daemon_running { "live" } else { "off" },
+                            if srv.capabilities.copilot_cli.installed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            if srv.capabilities.opencode.installed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            if srv.capabilities.docker_daemon_running {
+                                "live"
+                            } else {
+                                "off"
+                            },
                             srv.path_aliases.len(),
                         )
                     } else if let Some(ssh) = &srv.ssh {
@@ -1689,7 +1767,12 @@ impl TeammateApp {
                                     .child(
                                         v_flex()
                                             .gap_0p5()
-                                            .child(div().text_sm().font_semibold().child(srv.display_name.clone()))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child(srv.display_name.clone()),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -1733,8 +1816,16 @@ impl TeammateApp {
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(cx.theme().radius)
-                        .child(div().w_32().child(Input::new(&self.alias_name_input).xsmall()))
-                        .child(div().flex_1().child(Input::new(&self.alias_path_input).xsmall()))
+                        .child(
+                            div()
+                                .w_32()
+                                .child(Input::new(&self.alias_name_input).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.alias_path_input).xsmall()),
+                        )
                         .child(
                             Button::new("alias-add-btn")
                                 .primary()
@@ -1896,9 +1987,21 @@ impl TeammateApp {
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(cx.theme().radius)
-                        .child(div().w_32().child(Input::new(&self.cred_name_input).xsmall()))
-                        .child(div().flex_1().child(Input::new(&self.cred_domains_input).xsmall()))
-                        .child(div().w_48().child(Input::new(&self.cred_secret_input).xsmall()))
+                        .child(
+                            div()
+                                .w_32()
+                                .child(Input::new(&self.cred_name_input).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.cred_domains_input).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .w_48()
+                                .child(Input::new(&self.cred_secret_input).xsmall()),
+                        )
                         .child(
                             Button::new("cred-mode-toggle")
                                 .ghost()
@@ -2007,12 +2110,19 @@ impl TeammateApp {
                     .rounded(cx.theme().radius)
                     .child(
                         v_flex()
-                            .child(div().text_sm().font_semibold().child(t(loc, TextKey::LanguageSetting)))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::LanguageSetting)),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("English-first default with instant EN / 简体中文 toggle."),
+                                    .child(
+                                        "English-first default with instant EN / 简体中文 toggle.",
+                                    ),
                             ),
                     )
                     .child(
@@ -2035,7 +2145,12 @@ impl TeammateApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().text_sm().font_semibold().child("Local teammated Daemon"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("Local teammated Daemon"),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -2159,14 +2274,16 @@ impl TeammateApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().text_xs().child(format!("{} ({})", ws.name, ws.root_path)))
                     .child(
-                        Switch::new(("ws-auto-cp", idx))
-                            .checked(enabled)
-                            .on_click(cx.listener(move |this, next: &bool, _, cx| {
-                                this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
-                            })),
-                    ),
+                        div()
+                            .text_xs()
+                            .child(format!("{} ({})", ws.name, ws.root_path)),
+                    )
+                    .child(Switch::new(("ws-auto-cp", idx)).checked(enabled).on_click(
+                        cx.listener(move |this, next: &bool, _, cx| {
+                            this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
+                        }),
+                    )),
             );
         }
 

@@ -4,9 +4,7 @@
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use std::path::Path;
 use std::process::Command;
-use teammate_domain::{
-    ApprovalItem, ApprovalStatus, BotRule, BotRun, BotRunStatus, new_id,
-};
+use teammate_domain::{ApprovalItem, ApprovalStatus, BotRule, BotRun, BotRunStatus, new_id};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -177,7 +175,10 @@ pub fn evaluate_bot_rule(
                 idempotency_key,
                 owner_node_id: owner_node_id.to_string(),
                 status: BotRunStatus::SkippedPrecheck,
-                summary: format!("Precheck exited with code {}; agent skipped.", check.exit_code),
+                summary: format!(
+                    "Precheck exited with code {}; agent skipped.",
+                    check.exit_code
+                ),
                 started_at: Utc::now(),
                 finished_at: Some(Utc::now()),
             });

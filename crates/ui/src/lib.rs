@@ -33,8 +33,8 @@ use teammate_domain::{
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView,
-    HandoffReport, MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView, HandoffReport,
+    MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
     SelfEvolvePlanView, WorkspaceFileEntry,
 };
 
@@ -293,9 +293,8 @@ impl TeammateApp {
         let pr_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
 
         let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot rule name"));
-        let bot_cron_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional cron (e.g. */5 * * * *)")
-        });
+        let bot_cron_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Optional cron (e.g. */5 * * * *)"));
         let bot_precheck_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional Precheck command (exit 0 to run)")
         });
@@ -766,11 +765,7 @@ impl TeammateApp {
         cx.notify();
     }
 
-    pub(crate) fn submit_add_custom_server(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn submit_add_custom_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.add_srv_id_input.read(cx).value().trim().to_string();
         let host = self.add_srv_host_input.read(cx).value().trim().to_string();
         let user_raw = self.add_srv_user_input.read(cx).value().trim().to_string();
@@ -847,18 +842,26 @@ impl TeammateApp {
         cx.notify();
     }
 
-    pub(crate) fn run_remote_github_bootstrap(&mut self, server_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn run_remote_github_bootstrap(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let client = Arc::clone(&self.client);
         let os = self.bootstrap_os.clone();
         let arch = self.bootstrap_arch.clone();
-        match self
-            .runtime
-            .block_on(async move { client.execute_remote_bootstrap(server_id, os, arch, None).await })
-        {
+        match self.runtime.block_on(async move {
+            client
+                .execute_remote_bootstrap(server_id, os, arch, None)
+                .await
+        }) {
             Ok(outcome) => {
                 self.bootstrap_plan = Some(outcome.plan.clone());
                 self.banner_message = Some(if outcome.succeeded {
-                    format!("Bootstrapped {} from GitHub Releases.", outcome.plan.server_id)
+                    format!(
+                        "Bootstrapped {} from GitHub Releases.",
+                        outcome.plan.server_id
+                    )
                 } else {
                     format!(
                         "Auto-download failed for {} — copy manual fallback commands.",
@@ -1060,9 +1063,11 @@ impl TeammateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.toggle_dynamic_credential(kind, enabled, policy).await });
+        let _ = self.runtime.block_on(async move {
+            client
+                .toggle_dynamic_credential(kind, enabled, policy)
+                .await
+        });
         self.refresh_sync();
         cx.notify();
     }
@@ -1271,9 +1276,11 @@ impl TeammateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.resolve_approval(id, approved, expected_version).await });
+        let res = self.runtime.block_on(async move {
+            client
+                .resolve_approval(id, approved, expected_version)
+                .await
+        });
         match res {
             Ok(_) => self.refresh_sync(),
             Err(e) => self.banner_message = Some(format!("Approval conflict: {e}")),
@@ -1448,13 +1455,37 @@ impl TeammateApp {
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let items = [
-            (ActiveView::Sessions, IconName::SquareTerminal, t(loc, TextKey::NavSessions)),
-            (ActiveView::NeedsYou, IconName::Bell, t(loc, TextKey::NavNeedsYou)),
-            (ActiveView::PullRequests, IconName::Github, t(loc, TextKey::NavPullRequests)),
+            (
+                ActiveView::Sessions,
+                IconName::SquareTerminal,
+                t(loc, TextKey::NavSessions),
+            ),
+            (
+                ActiveView::NeedsYou,
+                IconName::Bell,
+                t(loc, TextKey::NavNeedsYou),
+            ),
+            (
+                ActiveView::PullRequests,
+                IconName::Github,
+                t(loc, TextKey::NavPullRequests),
+            ),
             (ActiveView::Bots, IconName::Bot, t(loc, TextKey::NavBots)),
-            (ActiveView::Servers, IconName::Network, t(loc, TextKey::NavServers)),
-            (ActiveView::Credentials, IconName::EyeOff, t(loc, TextKey::NavCredentials)),
-            (ActiveView::Settings, IconName::Settings, t(loc, TextKey::NavSettings)),
+            (
+                ActiveView::Servers,
+                IconName::Network,
+                t(loc, TextKey::NavServers),
+            ),
+            (
+                ActiveView::Credentials,
+                IconName::EyeOff,
+                t(loc, TextKey::NavCredentials),
+            ),
+            (
+                ActiveView::Settings,
+                IconName::Settings,
+                t(loc, TextKey::NavSettings),
+            ),
         ];
 
         let mut bar = v_flex()

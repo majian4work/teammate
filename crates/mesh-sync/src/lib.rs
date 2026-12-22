@@ -221,8 +221,7 @@ impl MeshSyncEngine {
             MeshFrame::Welcome { peers, .. } => {
                 let mut merged = 0usize;
                 for mut p in peers {
-                    if p.node_id.as_deref() == Some(self.local_node_id.as_str())
-                        || p.id == "local"
+                    if p.node_id.as_deref() == Some(self.local_node_id.as_str()) || p.id == "local"
                     {
                         continue;
                     }
@@ -321,8 +320,18 @@ mod tests {
         let store_a = Store::open_in_memory().unwrap();
         let store_b = Store::open_in_memory().unwrap();
 
-        let engine_a = MeshSyncEngine::new("node-a".into(), "server-a".into(), "0.1.0".into(), store_a.clone());
-        let engine_b = MeshSyncEngine::new("node-b".into(), "server-b".into(), "0.1.0".into(), store_b.clone());
+        let engine_a = MeshSyncEngine::new(
+            "node-a".into(),
+            "server-a".into(),
+            "0.1.0".into(),
+            store_a.clone(),
+        );
+        let engine_b = MeshSyncEngine::new(
+            "node-b".into(),
+            "server-b".into(),
+            "0.1.0".into(),
+            store_b.clone(),
+        );
 
         let (listener, addr) = bind_mesh_listener("127.0.0.1:0").await.unwrap();
         engine_a.set_mesh_addr(addr.to_string());
