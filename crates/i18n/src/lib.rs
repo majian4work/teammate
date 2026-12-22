@@ -68,6 +68,29 @@ pub enum TextKey {
     StatusNotInitialized,
     StatusOffline,
     StatusUpgrading,
+    ActionSend,
+    ActionStop,
+    ActionClose,
+    ActionCancel,
+    ActionCopy,
+    ActionRefresh,
+    ActionRunNow,
+    ActionApprove,
+    ActionReject,
+    ActionDelete,
+    ActionReprobe,
+    ActionStartSession,
+    ActionAddCustomCred,
+    ActionLinkPr,
+    ActionAddBot,
+    ActionGeneratePlan,
+    TabServerNodes,
+    EmptyNoSessions,
+    EmptyNoFiles,
+    EmptyNoChanges,
+    EmptyNoApprovals,
+    EmptyNoPrs,
+    EmptyNoBots,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -182,6 +205,87 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::StatusUpgrading) => "Upgrading",
         (Locale::ZhCn, TextKey::StatusUpgrading) => "升级中",
+
+        (Locale::En, TextKey::ActionSend) => "Send",
+        (Locale::ZhCn, TextKey::ActionSend) => "发送",
+
+        (Locale::En, TextKey::ActionStop) => "Stop",
+        (Locale::ZhCn, TextKey::ActionStop) => "停止",
+
+        (Locale::En, TextKey::ActionClose) => "Close",
+        (Locale::ZhCn, TextKey::ActionClose) => "关闭",
+
+        (Locale::En, TextKey::ActionCancel) => "Cancel",
+        (Locale::ZhCn, TextKey::ActionCancel) => "取消",
+
+        (Locale::En, TextKey::ActionCopy) => "Copy",
+        (Locale::ZhCn, TextKey::ActionCopy) => "复制",
+
+        (Locale::En, TextKey::ActionRefresh) => "Refresh",
+        (Locale::ZhCn, TextKey::ActionRefresh) => "刷新",
+
+        (Locale::En, TextKey::ActionRunNow) => "Run now",
+        (Locale::ZhCn, TextKey::ActionRunNow) => "立即运行",
+
+        (Locale::En, TextKey::ActionApprove) => "Approve",
+        (Locale::ZhCn, TextKey::ActionApprove) => "批准",
+
+        (Locale::En, TextKey::ActionReject) => "Reject",
+        (Locale::ZhCn, TextKey::ActionReject) => "拒绝",
+
+        (Locale::En, TextKey::ActionDelete) => "Delete",
+        (Locale::ZhCn, TextKey::ActionDelete) => "删除",
+
+        (Locale::En, TextKey::ActionReprobe) => "Re-probe",
+        (Locale::ZhCn, TextKey::ActionReprobe) => "重新探测",
+
+        (Locale::En, TextKey::ActionStartSession) => "Start session",
+        (Locale::ZhCn, TextKey::ActionStartSession) => "启动会话",
+
+        (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
+        (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",
+
+        (Locale::En, TextKey::ActionLinkPr) => "Link PR",
+        (Locale::ZhCn, TextKey::ActionLinkPr) => "关联 PR",
+
+        (Locale::En, TextKey::ActionAddBot) => "Add rule (Paused)",
+        (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则（默认暂停）",
+
+        (Locale::En, TextKey::ActionGeneratePlan) => "Plan Self-Evolve",
+        (Locale::ZhCn, TextKey::ActionGeneratePlan) => "生成自我改进计划",
+
+        (Locale::En, TextKey::TabServerNodes) => "Nodes",
+        (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",
+
+        (Locale::En, TextKey::EmptyNoSessions) => {
+            "No sessions yet. Click New session to launch a persistent Login Shell or live-probed Agent."
+        }
+        (Locale::ZhCn, TextKey::EmptyNoSessions) => {
+            "暂无会话。点击「新建会话」启动持久化 Login Shell 或已探测到的 Agent。"
+        }
+
+        (Locale::En, TextKey::EmptyNoFiles) => "No workspace files listed yet.",
+        (Locale::ZhCn, TextKey::EmptyNoFiles) => "当前目录暂无可展示的文件。",
+
+        (Locale::En, TextKey::EmptyNoChanges) => "Working tree clean across workspace repos.",
+        (Locale::ZhCn, TextKey::EmptyNoChanges) => "工作区下各仓库均无未提交变更。",
+
+        (Locale::En, TextKey::EmptyNoApprovals) => "All clear — no pending approvals across the Mesh.",
+        (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — Mesh 中暂无待你审批项。",
+
+        (Locale::En, TextKey::EmptyNoPrs) => {
+            "No Pull Requests tracked yet. Agent PRs appear automatically grouped by GitHub Repo."
+        }
+        (Locale::ZhCn, TextKey::EmptyNoPrs) => {
+            "暂未关联 Pull Request。Agent 创建的 PR 会自动按 GitHub 仓库分组展示。"
+        }
+
+        (Locale::En, TextKey::EmptyNoBots) => {
+            "No Bot rules configured yet. New rules start paused so you can test with Run now."
+        }
+        (Locale::ZhCn, TextKey::EmptyNoBots) => {
+            "暂无 Bot 规则。新增规则默认暂停，方便先通过「立即运行」验证。"
+        }
     }
 }
 

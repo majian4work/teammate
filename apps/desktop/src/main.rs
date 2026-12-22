@@ -21,8 +21,8 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(opts, cx, |_, cx| {
-                cx.new(|cx| TeammateApp::new(TeammateClient::connect_default(), cx))
+            gpui_kit::open_window(opts, cx, |window, cx| {
+                cx.new(|cx| TeammateApp::new(TeammateClient::connect_default(), window, cx))
             })
             .detach_and_log_err(cx);
         });

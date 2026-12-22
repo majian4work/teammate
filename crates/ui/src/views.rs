@@ -1,0 +1,1612 @@
+//! Feature views for all 7 Activity Bar destinations in Teammate Desktop.
+//!
+//! Strictly uses `cx.theme()` semantic tokens (`ActiveTheme`) with zero hardcoded hex/RGB values.
+
+use crate::{
+    ActiveModal, GroupMode, PreviewContent, RightInspectorTab, ServerSubTab, SwitchMode,
+    TeammateApp,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    scroll::ScrollableElement as _,
+    switch::Switch,
+    text::{html, markdown},
+    v_flex,
+};
+use gpui_kit::*;
+use std::collections::BTreeMap;
+use teammate_domain::{
+    ApprovalStatus, ConfirmationPolicy, ForwardingMode, PrRecord, ServerStatus, SessionStatus,
+};
+use teammate_i18n::{TextKey, t};
+
+impl TeammateApp {
+    pub(crate) fn render_sessions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+
+        // 1. Left Session Sidebar — single owner of the session list (no duplicate top tabs).
+        let mut session_list = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
+        if self.snapshot.sessions.is_empty() {
+            session_list = session_list.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoSessions)),
+            );
+        } else {
+            let mut groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
+                BTreeMap::new();
+            for (idx, sess) in self.snapshot.sessions.iter().enumerate() {
+                let key = match self.group_mode {
+                    GroupMode::ByWorkspace => sess.workspace_name.clone(),
+                    GroupMode::ByServer => sess.server_id.clone(),
+                };
+                groups.entry(key).or_default().push((idx, sess));
+            }
+
+            for (group_name, rows) in groups {
+                session_list = session_list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_0p5()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(group_name),
+                );
+                for (idx, sess) in rows {
+                    let sid = sess.id.clone();
+                    let selected = self.selected_session_id.as_deref() == Some(sess.id.as_str());
+                    let dot_color = match sess.status {
+                        SessionStatus::Running | SessionStatus::Starting => cx.theme().green,
+                        SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
+                            cx.theme().yellow
+                        }
+                        SessionStatus::Failed => cx.theme().red,
+                        _ => cx.theme().muted_foreground,
+                    };
+                    session_list = session_list.child(
+                        Button::new(("sess-row", idx))
+                            .ghost()
+                            .small()
+                            .selected(selected)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .overflow_hidden()
+                                            .child(div().size_2().rounded_full().bg(dot_color))
+                                            .child(div().text_xs().truncate().child(sess.title.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(sess.server_id.clone()),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_session(sid.clone(), cx);
+                            })),
+                    );
+                }
+            }
+        }
+
+        let sidebar = v_flex()
+            .w_64()
+            .h_full()
+            .p_2()
+            .gap_2()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::NavSessions)),
+                    )
+                    .child(
+                        Button::new("new-session-btn")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::NewSession))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_session_modal(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("grp-ws")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.group_mode == GroupMode::ByWorkspace)
+                            .label(t(loc, TextKey::ByWorkspace))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_mode = GroupMode::ByWorkspace;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("grp-srv")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.group_mode == GroupMode::ByServer)
+                            .label(t(loc, TextKey::ByServer))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.group_mode = GroupMode::ByServer;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(session_list);
+
+        // 2. Center Workbench: Primary Session Stream + Optional Preview Split + Bottom Terminal Drawer
+        let active_session = self.active_session().cloned();
+        let header_title = active_session
+            .as_ref()
+            .map(|s| format!("{}  ·  {}  ({})", s.title, s.server_id, s.working_dir))
+            .unwrap_or_else(|| "Select or launch a session".to_string());
+        let active_is_running = active_session
+            .as_ref()
+            .map(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .unwrap_or(false);
+
+        let term_text = self
+            .selected_session_id
+            .as_deref()
+            .and_then(|id| self.terminal_buffers.get(id))
+            .map(|b| b.text.as_str())
+            .unwrap_or("");
+
+        let stream_display = if active_session.is_none() {
+            "No session selected.\n\nClick '+ New session' in the left rail to start a detached Login Shell, copilot-cli, opencode, or Dev Container session.".to_string()
+        } else if term_text.is_empty() {
+            "$ waiting for output from detached teammate-runner PTY…\nType a command below and press Enter.".to_string()
+        } else {
+            term_text.to_string()
+        };
+
+        let primary_pane = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .id("session-stream-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().foreground)
+                            .child(stream_display),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .p_2()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().child(Input::new(&self.composer_input).small()))
+                    .child(
+                        Button::new("composer-send")
+                            .primary()
+                            .small()
+                            .label(t(loc, TextKey::ActionSend))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_composer_input(window, cx);
+                            })),
+                    ),
+            );
+
+        let preview_split = self.render_preview_split(cx);
+
+        let mut center_header_actions = h_flex()
+            .gap_1()
+            .child(
+                Button::new("toggle-term")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.terminal_drawer_open)
+                    .label(t(loc, TextKey::TerminalDrawer))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.terminal_drawer_open = !this.terminal_drawer_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("btn-remote-verify")
+                    .ghost()
+                    .xsmall()
+                    .label(t(loc, TextKey::RemoteVerify))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_switch_server_modal(SwitchMode::RemoteVerify, cx);
+                    })),
+            )
+            .child(
+                Button::new("btn-switch-srv")
+                    .ghost()
+                    .xsmall()
+                    .label(t(loc, TextKey::SwitchServer))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_switch_server_modal(SwitchMode::Handoff, cx);
+                    })),
+            );
+
+        if active_is_running {
+            center_header_actions = center_header_actions.child(
+                Button::new("btn-stop-session")
+                    .danger()
+                    .xsmall()
+                    .label(t(loc, TextKey::ActionStop))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_active_session(cx);
+                    })),
+            );
+        }
+
+        let mut center = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .truncate()
+                            .child(header_title),
+                    )
+                    .child(center_header_actions),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(primary_pane)
+                    .children(preview_split),
+            );
+
+        if self.terminal_drawer_open {
+            let tail: String = term_text
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            center = center.child(
+                v_flex()
+                    .h_48()
+                    .p_2()
+                    .gap_1()
+                    .bg(cx.theme().secondary)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} (detached teammate-runner PTY)",
+                                        t(loc, TextKey::TerminalDrawer)
+                                    )),
+                            )
+                            .child(
+                                Button::new("term-drawer-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.terminal_drawer_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("term-drawer-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().foreground)
+                                    .child(if tail.is_empty() {
+                                        "$ ready".to_string()
+                                    } else {
+                                        tail
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().flex_1().child(Input::new(&self.drawer_term_input).xsmall()))
+                            .child(
+                                Button::new("term-drawer-send")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionSend))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_drawer_terminal_input(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        // 3. Right Unified Workspace Inspector (`Files` / `Changes` / `Env`)
+        let right_panel = self.render_right_inspector(cx);
+
+        h_flex()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .child(sidebar)
+            .child(center)
+            .child(right_panel)
+    }
+
+    fn render_preview_split(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let loc = self.locale;
+        let preview = self.preview.as_ref()?;
+
+        let (title, body_el): (String, AnyElement) = match preview {
+            PreviewContent::Markdown { path, content, .. } => (
+                format!("Markdown · {path}"),
+                div()
+                    .id("preview-md-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_y_scrollbar()
+                    .child(markdown(content.clone()))
+                    .into_any_element(),
+            ),
+            PreviewContent::Html { path, content, .. } => (
+                format!("HTML · {path}"),
+                div()
+                    .id("preview-html-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_y_scrollbar()
+                    .child(html(content.clone()))
+                    .into_any_element(),
+            ),
+            PreviewContent::Code {
+                path,
+                content,
+                truncated,
+            } => {
+                let mut lines_col = v_flex().gap_0p5();
+                for (i, line) in content.lines().take(500).enumerate() {
+                    lines_col = lines_col.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_8()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{:>4}", i + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().foreground)
+                                    .child(line.to_string()),
+                            ),
+                    );
+                }
+                if *truncated {
+                    lines_col = lines_col.child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(cx.theme().yellow)
+                            .child("(Preview truncated at 256 KiB to preserve low memory)"),
+                    );
+                }
+                (
+                    format!("File · {path}"),
+                    div()
+                        .id("preview-code-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .overflow_y_scrollbar()
+                        .child(lines_col)
+                        .into_any_element(),
+                )
+            }
+            PreviewContent::Diff {
+                repo,
+                path,
+                diff_text,
+            } => {
+                let mut diff_col = v_flex().gap_0p5();
+                for line in diff_text.lines().take(500) {
+                    let color = if line.starts_with('+') && !line.starts_with("+++") {
+                        cx.theme().green
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        cx.theme().red
+                    } else if line.starts_with("@@") {
+                        cx.theme().accent_foreground
+                    } else {
+                        cx.theme().foreground
+                    };
+                    diff_col = diff_col.child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(color)
+                            .child(line.to_string()),
+                    );
+                }
+
+                let repo_clone = repo.clone();
+                let path_clone = path.clone();
+
+                (
+                    format!("Diff · {repo}/{path}"),
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("preview-diff-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .p_3()
+                                .overflow_y_scrollbar()
+                                .child(diff_col),
+                        )
+                        .child(
+                            h_flex()
+                                .p_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.diff_comment_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new("diff-comment-send")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Send review note")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.send_diff_comment(
+                                                &repo_clone,
+                                                &path_clone,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+        };
+
+        Some(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .border_l_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .bg(cx.theme().secondary)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().truncate().child(title))
+                        .child(
+                            Button::new("preview-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip(t(loc, TextKey::ActionClose))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(body_el)
+                .into_any_element(),
+        )
+    }
+
+    fn render_right_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let changes_count = self.workspace_diffs.len();
+        let changes_label = if changes_count > 0 {
+            format!("{} ({changes_count})", t(loc, TextKey::TabChanges))
+        } else {
+            t(loc, TextKey::TabChanges).to_string()
+        };
+
+        let body = match self.right_tab {
+            RightInspectorTab::Files => {
+                let mut col = v_flex().flex_1().min_h_0().gap_0p5().overflow_y_scrollbar();
+                if self.workspace_files.is_empty() {
+                    col = col.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoFiles)),
+                    );
+                } else {
+                    for (idx, entry) in self.workspace_files.iter().take(250).enumerate() {
+                        if entry.is_dir {
+                            col = col.child(
+                                h_flex()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(Icon::new(IconName::Folder).xsmall())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(entry.relative_path.clone()),
+                                    ),
+                            );
+                        } else {
+                            let rel = entry.relative_path.clone();
+                            col = col.child(
+                                Button::new(("ws-file", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FileText)
+                                    .label(entry.relative_path.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_workspace_file_preview(rel.clone(), cx);
+                                    })),
+                            );
+                        }
+                    }
+                }
+                col.into_any_element()
+            }
+            RightInspectorTab::Changes => {
+                let mut col = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
+                if self.workspace_diffs.is_empty() {
+                    col = col.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoChanges)),
+                    );
+                } else {
+                    for (idx, diff) in self.workspace_diffs.iter().enumerate() {
+                        let d = diff.clone();
+                        col = col.child(
+                            Button::new(("ws-diff", idx))
+                                .ghost()
+                                .xsmall()
+                                .label(format!("[{}] {}/{}", diff.status, diff.repo, diff.relative_path))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview = Some(PreviewContent::Diff {
+                                        repo: d.repo.clone(),
+                                        path: d.relative_path.clone(),
+                                        diff_text: d.diff_text.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                col.into_any_element()
+            }
+            RightInspectorTab::Env => {
+                let active = self.active_session();
+                let srv = active
+                    .and_then(|s| self.snapshot.servers.iter().find(|x| x.id == s.server_id))
+                    .or_else(|| self.snapshot.servers.iter().find(|x| x.id == "local"));
+
+                let mut col = v_flex().flex_1().min_h_0().gap_2().overflow_y_scrollbar();
+                if let Some(s) = srv {
+                    col = col
+                        .child(div().text_xs().font_semibold().child(format!("Host: {}", s.display_name)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "OS/Arch: {}/{} · Shell: {}",
+                                    s.capabilities.os,
+                                    s.capabilities.arch,
+                                    s.capabilities.default_shell
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Probed: copilot={} · opencode={} · docker={}",
+                                    if s.capabilities.copilot_cli.installed { "yes" } else { "no" },
+                                    if s.capabilities.opencode.installed { "yes" } else { "no" },
+                                    if s.capabilities.docker_daemon_running { "live" } else { "off" },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .text_xs()
+                                .font_semibold()
+                                .child("Server-Local Path Aliases (never synced)"),
+                        );
+                    if s.path_aliases.is_empty() {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("None configured on this server."),
+                        );
+                    } else {
+                        for alias in &s.path_aliases {
+                            col = col.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(format!(
+                                        ".tm/{} (${}) -> {}",
+                                        alias.name,
+                                        alias.env_var_name(),
+                                        alias.local_path
+                                    )),
+                            );
+                        }
+                    }
+                }
+                col.into_any_element()
+            }
+        };
+
+        v_flex()
+            .w_72()
+            .h_full()
+            .p_2()
+            .gap_2()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("rp-files")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.right_tab == RightInspectorTab::Files)
+                                    .label(t(loc, TextKey::TabFiles))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.right_tab = RightInspectorTab::Files;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("rp-changes")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.right_tab == RightInspectorTab::Changes)
+                                    .label(changes_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.right_tab = RightInspectorTab::Changes;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("rp-env")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(self.right_tab == RightInspectorTab::Env)
+                                    .label(t(loc, TextKey::TabEnv))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.right_tab = RightInspectorTab::Env;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("rp-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(t(loc, TextKey::ActionRefresh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_workspace_inspector();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(body)
+    }
+
+    pub(crate) fn render_needs_you_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::NavNeedsYou)),
+            );
+
+        if self.snapshot.approvals.is_empty() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoApprovals)),
+            );
+        } else {
+            for (idx, item) in self.snapshot.approvals.iter().enumerate() {
+                let id_ok = item.id.clone();
+                let id_no = item.id.clone();
+                let ver = item.version;
+                let pending = item.status == ApprovalStatus::Pending;
+
+                let mut row = h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_sm().font_semibold().child(item.summary.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · {} · {:?} (v{})",
+                                        item.server_id, item.kind, item.status, item.version
+                                    )),
+                            ),
+                    );
+
+                if pending {
+                    row = row.child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("apr-ok", idx))
+                                    .primary()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionApprove))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_approval_item(id_ok.clone(), true, ver, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("apr-no", idx))
+                                    .danger()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionReject))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_approval_item(id_no.clone(), false, ver, cx);
+                                    })),
+                            ),
+                    );
+                }
+                col = col.child(row);
+            }
+        }
+        col
+    }
+
+    pub(crate) fn render_prs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut grouped: BTreeMap<&str, Vec<&PrRecord>> = BTreeMap::new();
+        for pr in &self.snapshot.prs {
+            grouped.entry(pr.repo.as_str()).or_default().push(pr);
+        }
+
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::NavPullRequests)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .p_2()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().w_48().child(Input::new(&self.pr_repo_input).xsmall()))
+                    .child(div().w_20().child(Input::new(&self.pr_number_input).xsmall()))
+                    .child(div().flex_1().child(Input::new(&self.pr_title_input).xsmall()))
+                    .child(
+                        Button::new("pr-link-btn")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::ActionLinkPr))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_link_pr(window, cx);
+                            })),
+                    ),
+            );
+
+        if grouped.is_empty() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoPrs)),
+            );
+        } else {
+            for (repo, list) in grouped {
+                col = col.child(
+                    div()
+                        .pt_2()
+                        .text_sm()
+                        .font_semibold()
+                        .child(format!("{repo} ({})", list.len())),
+                );
+                for pr in list {
+                    col = col.child(
+                        h_flex()
+                            .p_2p5()
+                            .justify_between()
+                            .items_center()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(div().text_xs().font_semibold().child(format!("#{} {}", pr.number, pr.title)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "branch: {} · Workspace: {}",
+                                                pr.branch,
+                                                pr.workspace_name.as_deref().unwrap_or("-")
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{:?} · CI {:?} · Review {:?}", pr.state, pr.ci_status, pr.review_decision)),
+                            ),
+                    );
+                }
+            }
+        }
+        col
+    }
+
+    pub(crate) fn render_bots_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::NavBots)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .p_2()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().w_48().child(Input::new(&self.bot_name_input).xsmall()))
+                    .child(div().flex_1().child(Input::new(&self.bot_precheck_input).xsmall()))
+                    .child(
+                        Button::new("bot-add-btn")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::ActionAddBot))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_add_bot_rule(window, cx);
+                            })),
+                    ),
+            );
+
+        if self.snapshot.bot_rules.is_empty() {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoBots)),
+            );
+        } else {
+            for (idx, rule) in self.snapshot.bot_rules.iter().enumerate() {
+                let rid = rule.id.clone();
+                col = col.child(
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div().text_sm().font_semibold().child(format!(
+                                        "{}  [{}]",
+                                        rule.name,
+                                        if rule.enabled { "Active" } else { "Paused" }
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "Server: {} · Precheck: {}",
+                                            rule.target_server_id,
+                                            rule.precheck_command.as_deref().unwrap_or("(none)")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Button::new(("bot-run", idx))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Play)
+                                .label(t(loc, TextKey::ActionRunNow))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_bot_rule_now(rid.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        if !self.snapshot.bot_runs.is_empty() {
+            col = col.child(div().pt_2().text_sm().font_semibold().child("Recent Runs"));
+            for run in self.snapshot.bot_runs.iter().take(15) {
+                col = col.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(format!("[{:?}] {} — {}", run.status, run.rule_id, run.summary)),
+                );
+            }
+        }
+
+        col
+    }
+
+    pub(crate) fn render_servers_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let header = h_flex()
+            .justify_between()
+            .items_center()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_base().font_semibold().child(t(loc, TextKey::NavServers)))
+                    .child(
+                        Button::new("srv-tab-nodes")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.server_sub_tab == ServerSubTab::Nodes)
+                            .label(t(loc, TextKey::TabServerNodes))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_sub_tab = ServerSubTab::Nodes;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("srv-tab-aliases")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.server_sub_tab == ServerSubTab::Aliases)
+                            .label(t(loc, TextKey::PathAliasesAndVenvs))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_sub_tab = ServerSubTab::Aliases;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("srv-reprobe")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label(t(loc, TextKey::ActionReprobe))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reprobe_local_server(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("srv-add-btn")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::AddServer))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = Some(ActiveModal::AddServer);
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(header);
+
+        match self.server_sub_tab {
+            ServerSubTab::Nodes => {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Read-only ~/.ssh/config auto-discovery + custom servers saved strictly to Teammate servers.toml."),
+                );
+                for (idx, srv) in self.snapshot.servers.iter().enumerate() {
+                    let status_txt = match srv.status {
+                        ServerStatus::Online => t(loc, TextKey::StatusOnline),
+                        ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
+                        ServerStatus::Offline => t(loc, TextKey::StatusOffline),
+                        ServerStatus::Upgrading => t(loc, TextKey::StatusUpgrading),
+                    };
+                    let dot_color = match srv.status {
+                        ServerStatus::Online => cx.theme().green,
+                        ServerStatus::NotInitialized => cx.theme().yellow,
+                        ServerStatus::Offline => cx.theme().red,
+                        ServerStatus::Upgrading => cx.theme().accent_foreground,
+                    };
+                    let detail = if srv.status == ServerStatus::Online {
+                        format!(
+                            "{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
+                            srv.capabilities.os,
+                            srv.capabilities.arch,
+                            if srv.capabilities.copilot_cli.installed { "yes" } else { "no" },
+                            if srv.capabilities.opencode.installed { "yes" } else { "no" },
+                            if srv.capabilities.docker_daemon_running { "live" } else { "off" },
+                            srv.path_aliases.len(),
+                        )
+                    } else if let Some(ssh) = &srv.ssh {
+                        format!(
+                            "ssh {}{}",
+                            ssh.user
+                                .as_deref()
+                                .map(|u| format!("{u}@"))
+                                .unwrap_or_default(),
+                            ssh.hostname
+                        )
+                    } else {
+                        "Not initialized".to_string()
+                    };
+
+                    let sid = srv.id.clone();
+                    let mut right = h_flex().gap_2().items_center().child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{:?} · {status_txt}", srv.source)),
+                    );
+
+                    if srv.status != ServerStatus::Online {
+                        right = right.child(
+                            Button::new(("srv-setup", idx))
+                                .ghost()
+                                .xsmall()
+                                .label(t(loc, TextKey::SetupServer))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_setup_server_modal(sid.clone(), cx);
+                                })),
+                        );
+                    }
+
+                    col = col.child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .items_center()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().size_2().rounded_full().bg(dot_color))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_semibold().child(srv.display_name.clone()))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .child(right),
+                    );
+                }
+            }
+            ServerSubTab::Aliases => {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Model weights & Python venvs stay strictly on each server's own local disk (never synced). Projected into sessions as .tm/<alias>, $TM_<ALIAS>, and container /tm/<alias>:ro."),
+                );
+                let mut srv_picker = h_flex().flex_wrap().gap_1();
+                for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
+                    let sid = srv.id.clone();
+                    srv_picker = srv_picker.child(
+                        Button::new(("alias-srv", idx))
+                            .ghost()
+                            .xsmall()
+                            .selected(self.alias_target_server == srv.id)
+                            .label(srv.id.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.alias_target_server = sid.clone();
+                                cx.notify();
+                            })),
+                    );
+                }
+                col = col.child(srv_picker).child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(div().w_32().child(Input::new(&self.alias_name_input).xsmall()))
+                        .child(div().flex_1().child(Input::new(&self.alias_path_input).xsmall()))
+                        .child(
+                            Button::new("alias-add-btn")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label("Add Path Alias")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_add_path_alias(window, cx);
+                                })),
+                        ),
+                );
+
+                if let Some(srv) = self
+                    .snapshot
+                    .servers
+                    .iter()
+                    .find(|s| s.id == self.alias_target_server)
+                {
+                    for (idx, alias) in srv.path_aliases.iter().enumerate() {
+                        let aname = alias.name.clone();
+                        col = col.child(
+                            h_flex()
+                                .p_2p5()
+                                .justify_between()
+                                .items_center()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded(cx.theme().radius)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(format!(
+                                            ".tm/{}  (${})  ->  {}",
+                                            alias.name,
+                                            alias.env_var_name(),
+                                            alias.local_path
+                                        )),
+                                )
+                                .child(
+                                    Button::new(("alias-rm", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(loc, TextKey::ActionDelete))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_path_alias(&aname, cx);
+                                        })),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        col
+    }
+
+    pub(crate) fn render_credentials_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::DynamicCredentialsTitle)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::DynamicCredentialsNote)),
+            );
+
+        if let Some(catalog) = &self.snapshot.credentials {
+            for (idx, dyn_cred) in catalog.dynamic.iter().enumerate() {
+                let kind = dyn_cred.kind;
+                let checked = dyn_cred.enabled;
+                let next_policy = match dyn_cred.policy {
+                    ConfirmationPolicy::ConfirmEveryUse => ConfirmationPolicy::AllowForSession,
+                    ConfirmationPolicy::AllowForSession => ConfirmationPolicy::ConfirmEveryUse,
+                };
+                col = col.child(
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().text_sm().font_semibold().child(dyn_cred.display_name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "Detected locally: {} · Policy: {:?} (content never read/stored)",
+                                            dyn_cred.detected_locally, dyn_cred.policy
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(("dyn-pol", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(format!("{:?}", dyn_cred.policy))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_dynamic_cred(kind, checked, Some(next_policy), cx);
+                                        })),
+                                )
+                                .child(
+                                    Switch::new(("dyn-cred-sw", idx))
+                                        .checked(checked)
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            this.toggle_dynamic_cred(kind, *next, None, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
+            col = col
+                .child(
+                    div()
+                        .pt_2()
+                        .text_base()
+                        .font_semibold()
+                        .child(t(loc, TextKey::CustomCredentialsTitle)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::CustomCredentialsNote)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .p_2()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(div().w_32().child(Input::new(&self.cred_name_input).xsmall()))
+                        .child(div().flex_1().child(Input::new(&self.cred_domains_input).xsmall()))
+                        .child(
+                            Button::new("cred-mode-toggle")
+                                .ghost()
+                                .xsmall()
+                                .label(match self.cred_new_mode {
+                                    ForwardingMode::HttpProxyHeader => "HTTP Proxy (0 plaintext)",
+                                    ForwardingMode::EphemeralEnvMemory => "Ephemeral Memory Env",
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cred_new_mode = match this.cred_new_mode {
+                                        ForwardingMode::HttpProxyHeader => {
+                                            ForwardingMode::EphemeralEnvMemory
+                                        }
+                                        ForwardingMode::EphemeralEnvMemory => {
+                                            ForwardingMode::HttpProxyHeader
+                                        }
+                                    };
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cred-add-btn")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label(t(loc, TextKey::ActionAddCustomCred))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_add_custom_credential(window, cx);
+                                })),
+                        ),
+                );
+
+            for (idx, custom) in catalog.custom.iter().enumerate() {
+                let cname = custom.name.clone();
+                col = col.child(
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().text_sm().font_semibold().child(custom.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{:?} · domains: {}",
+                                            custom.mode,
+                                            custom.domain_allowlist.join(", ")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Button::new(("cred-del", idx))
+                                .ghost()
+                                .xsmall()
+                                .label(t(loc, TextKey::ActionDelete))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_custom_credential(cname.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        col
+    }
+
+    pub(crate) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mut col = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .child(t(loc, TextKey::NavSettings)),
+            )
+            .child(
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        v_flex()
+                            .child(div().text_sm().font_semibold().child(t(loc, TextKey::LanguageSetting)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("English-first default with instant EN / 简体中文 toggle."),
+                            ),
+                    )
+                    .child(
+                        Button::new("settings-locale-btn")
+                            .ghost()
+                            .small()
+                            .label(loc.display_name())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.locale = this.locale.toggle();
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(st) = &self.snapshot.status {
+            col = col.child(
+                v_flex()
+                    .p_3()
+                    .gap_1()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().text_sm().font_semibold().child("Local teammated Daemon"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "v{} (protocol v{}) · node={} · pid={} · ipc={} · mesh={}",
+                                st.daemon_version,
+                                st.protocol_version,
+                                st.node_id,
+                                st.pid,
+                                st.ipc_endpoint,
+                                st.mesh_listen_addr.as_deref().unwrap_or("disabled")
+                            )),
+                    ),
+            );
+        }
+
+        col = col
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_semibold()
+                    .child(t(loc, TextKey::AutoCheckpointSetting)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::AutoCheckpointOffNote)),
+            );
+
+        for (idx, ws) in self.snapshot.workspaces.iter().enumerate() {
+            let wid = ws.id.clone();
+            let enabled = ws.auto_checkpoint_enabled;
+            col = col.child(
+                h_flex()
+                    .p_2p5()
+                    .justify_between()
+                    .items_center()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().text_xs().child(format!("{} ({})", ws.name, ws.root_path)))
+                    .child(
+                        Switch::new(("ws-auto-cp", idx))
+                            .checked(enabled)
+                            .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
+                            })),
+                    ),
+            );
+        }
+
+        col
+    }
+}
