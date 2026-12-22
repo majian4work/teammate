@@ -569,6 +569,22 @@ pub enum MeshFrame {
         patches_applied: usize,
         workspace: Option<WorkspaceRecord>,
     },
+    /// Zero-plaintext remote HTTP credential relay: executed on the trusted client node holding
+    /// the local `0600` secret vault so plaintext tokens NEVER leave the client machine!
+    CredentialProxyRelay {
+        origin_node_id: NodeId,
+        method: String,
+        target_url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    CredentialProxyReply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,

@@ -184,7 +184,9 @@ impl MeshSyncEngine {
             | MeshFrame::ForwardRequest { .. }
             | MeshFrame::ForwardResponse { .. }
             | MeshFrame::ApplyWorkspaceDelta { .. }
-            | MeshFrame::ApplyWorkspaceDeltaAck { .. } => Ok(MeshFrame::Heartbeat {
+            | MeshFrame::ApplyWorkspaceDeltaAck { .. }
+            | MeshFrame::CredentialProxyRelay { .. }
+            | MeshFrame::CredentialProxyReply { .. } => Ok(MeshFrame::Heartbeat {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
             }),

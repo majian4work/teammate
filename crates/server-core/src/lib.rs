@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use teammate_agent_adapters::resolve_launch_command;
 use teammate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
 use teammate_credentials::{
-    CredentialForwardingProxy, CredentialProxyStore, LocalSecretVault,
-    detect_default_dynamic_credentials,
+    CredentialForwardingProxy, CredentialProxyStore, CredentialRemoteRelay, LocalSecretVault,
+    RelayHttpRequest, RelayHttpResponse, detect_default_dynamic_credentials,
+    execute_outbound_http_with_default_client,
 };
 use teammate_devcontainer::inspect_workspace_devcontainer;
 use teammate_domain::{
@@ -159,6 +160,75 @@ pub fn find_sibling_runner_binary() -> Option<PathBuf> {
     }
 }
 
+/// Relays domain-allowlisted HTTP requests from a remote server's loopback proxy to the
+/// trusted Mesh peer holding the local `0600` secret vault so plaintext tokens NEVER leave
+/// the trusted client machine.
+struct MeshCredentialRelay {
+    local_node_id: String,
+    store: Store,
+    mesh: MeshSyncEngine,
+}
+
+impl CredentialRemoteRelay for MeshCredentialRelay {
+    fn relay<'a>(
+        &'a self,
+        provider_node_id: &'a str,
+        req: RelayHttpRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RelayHttpResponse, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let peer_addr = self
+                .store
+                .list_servers()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|s| {
+                    s.node_id.as_deref() == Some(provider_node_id)
+                        && s.status == ServerStatus::Online
+                        && s.mesh_addr.is_some()
+                })
+                .and_then(|s| s.mesh_addr)
+                .ok_or_else(|| {
+                    format!(
+                        "credential provider client '{provider_node_id}' is offline or unreachable"
+                    )
+                })?;
+
+            let frame = MeshFrame::CredentialProxyRelay {
+                origin_node_id: self.local_node_id.clone(),
+                method: req.method,
+                target_url: req.target_url,
+                headers: req.headers,
+                body: req.body,
+            };
+            match self.mesh.send_frame(&peer_addr, &frame).await {
+                Ok(MeshFrame::CredentialProxyReply {
+                    status,
+                    headers,
+                    body,
+                    error,
+                }) => {
+                    if let Some(err) = error {
+                        Err(err)
+                    } else {
+                        Ok(RelayHttpResponse {
+                            status,
+                            headers,
+                            body,
+                        })
+                    }
+                }
+                Ok(MeshFrame::Reject { reason }) => {
+                    Err(format!("provider rejected relay: {reason}"))
+                }
+                Ok(other) => Err(format!("unexpected credential relay reply: {other:?}")),
+                Err(e) => Err(format!("mesh credential relay transport failed: {e}")),
+            }
+        })
+    }
+}
+
 pub struct TeammatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
@@ -188,7 +258,21 @@ impl TeammatedEngine {
         let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
 
-        // Client-local 0600 secret vault (NEVER synced over Mesh) + loopback HTTP proxy
+        let caps = probe_local_capabilities();
+        let display_name = config
+            .node_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| caps.hostname.clone());
+        let mesh = MeshSyncEngine::new(
+            identity.node_id.clone(),
+            display_name.clone(),
+            DAEMON_VERSION.to_string(),
+            store.clone(),
+        );
+
+        // Client-local 0600 secret vault (NEVER synced over Mesh) + loopback HTTP proxy with
+        // transparent cross-machine Mesh relay to trusted credential-provider clients.
         let vault_path = config.data_dir.join("secrets.vault.json");
         let vault = LocalSecretVault::load_file(&vault_path).unwrap_or_default();
         let initial_custom_creds = store.list_custom_credentials().unwrap_or_default();
@@ -196,7 +280,16 @@ impl TeammatedEngine {
             vault,
             metadata: initial_custom_creds,
         }));
-        let cred_proxy = match CredentialForwardingProxy::start(Arc::clone(&cred_proxy_state)).await
+        let remote_relay: Arc<dyn CredentialRemoteRelay> = Arc::new(MeshCredentialRelay {
+            local_node_id: identity.node_id.clone(),
+            store: store.clone(),
+            mesh: mesh.clone(),
+        });
+        let cred_proxy = match CredentialForwardingProxy::start_with_relay(
+            Arc::clone(&cred_proxy_state),
+            Some(remote_relay),
+        )
+        .await
         {
             Ok(proxy) => {
                 tracing::info!(
@@ -210,19 +303,6 @@ impl TeammatedEngine {
                 None
             }
         };
-
-        let caps = probe_local_capabilities();
-        let display_name = config
-            .node_name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| caps.hostname.clone());
-        let mesh = MeshSyncEngine::new(
-            identity.node_id.clone(),
-            display_name.clone(),
-            DAEMON_VERSION.to_string(),
-            store.clone(),
-        );
 
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
@@ -495,6 +575,40 @@ impl TeammatedEngine {
                 delta_json,
                 read_only_slot,
             ),
+            MeshFrame::CredentialProxyRelay {
+                origin_node_id,
+                method,
+                target_url,
+                headers,
+                body,
+            } => {
+                self.record_audit(
+                    &origin_node_id,
+                    "credential.mesh_relay",
+                    &target_url,
+                    "Executed zero-plaintext credential relay from local 0600 vault",
+                );
+                let req = RelayHttpRequest {
+                    method,
+                    target_url,
+                    headers,
+                    body,
+                };
+                match execute_outbound_http_with_default_client(&self.cred_proxy_state, req).await {
+                    Ok(resp) => MeshFrame::CredentialProxyReply {
+                        status: resp.status,
+                        headers: resp.headers,
+                        body: resp.body,
+                        error: None,
+                    },
+                    Err(err) => MeshFrame::CredentialProxyReply {
+                        status: 502,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        error: Some(err),
+                    },
+                }
+            }
             other => match self.mesh.handle_incoming(other) {
                 Ok(reply) => {
                     self.refresh_credential_proxy_metadata();

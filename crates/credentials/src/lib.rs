@@ -6,8 +6,10 @@
 //!    Full Add/Edit/Delete on trusted clients, with domain-allowlist header injection & live redaction.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
 use teammate_domain::{
@@ -256,6 +258,105 @@ pub struct CredentialProxyStore {
     pub metadata: Vec<CustomCredentialMetadata>,
 }
 
+/// Portable outbound HTTP request passed to a remote trusted credential-provider peer.
+#[derive(Debug, Clone)]
+pub struct RelayHttpRequest {
+    pub method: String,
+    pub target_url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Dependency-injected Mesh relay hook: when a remote server needs an allowlisted credential
+/// whose plaintext lives strictly in a trusted client's `0600` vault, the request is relayed
+/// to that provider node so plaintext tokens NEVER leave the trusted client machine.
+pub trait CredentialRemoteRelay: Send + Sync {
+    fn relay<'a>(
+        &'a self,
+        provider_node_id: &'a str,
+        req: RelayHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<RelayHttpResponse, String>> + Send + 'a>>;
+}
+
+/// Execute an outbound HTTP request injecting ONLY allowlisted headers from `state`'s local vault.
+/// Shared by both local loopback forwarding and incoming Mesh `CredentialProxyRelay` requests.
+pub async fn execute_outbound_http_with_default_client(
+    state: &Arc<RwLock<CredentialProxyStore>>,
+    req: RelayHttpRequest,
+) -> Result<RelayHttpResponse, String> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_default();
+    execute_outbound_http_with_local_vault(&http, state, req).await
+}
+
+pub async fn execute_outbound_http_with_local_vault(
+    http: &reqwest::Client,
+    state: &Arc<RwLock<CredentialProxyStore>>,
+    req: RelayHttpRequest,
+) -> Result<RelayHttpResponse, String> {
+    let parsed_url =
+        reqwest::Url::parse(&req.target_url).map_err(|e| format!("invalid target url: {e}"))?;
+    let target_host = parsed_url
+        .host_str()
+        .ok_or_else(|| "target url has no host".to_string())?;
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| format!("unsupported http method: {e}"))?;
+
+    let injected = {
+        let guard = state.read().expect("credential proxy state poisoned");
+        guard
+            .vault
+            .resolve_all_proxy_headers(&guard.metadata, target_host)
+    };
+
+    let mut out_req = http.request(method, parsed_url);
+    for (k, v) in req.headers {
+        if !k.eq_ignore_ascii_case("host") {
+            out_req = out_req.header(&k, &v);
+        }
+    }
+    for (_cred_name, header_name, header_val) in injected {
+        out_req = out_req.header(&header_name, &header_val);
+    }
+    if !req.body.is_empty() {
+        out_req = out_req.body(req.body);
+    }
+
+    let resp = out_req
+        .send()
+        .await
+        .map_err(|e| format!("upstream error: {e}"))?;
+    let status = resp.status().as_u16();
+    let mut headers = Vec::new();
+    for (k, v) in resp.headers().iter() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            headers.push((name.to_string(), val.to_string()));
+        }
+    }
+    let body = resp.bytes().await.unwrap_or_default().to_vec();
+    Ok(RelayHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
 /// Localhost-only HTTP forwarding proxy injected into agent sessions via `TEAMMATE_CRED_PROXY_URL`.
 ///
 /// Agents send requests either as:
@@ -272,6 +373,13 @@ pub struct CredentialForwardingProxy {
 
 impl CredentialForwardingProxy {
     pub async fn start(state: Arc<RwLock<CredentialProxyStore>>) -> Result<Self, CredentialError> {
+        Self::start_with_relay(state, None).await
+    }
+
+    pub async fn start_with_relay(
+        state: Arc<RwLock<CredentialProxyStore>>,
+        remote_relay: Option<Arc<dyn CredentialRemoteRelay>>,
+    ) -> Result<Self, CredentialError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -294,8 +402,9 @@ impl CredentialForwardingProxy {
                         };
                         let st = Arc::clone(&state);
                         let client = http.clone();
+                        let relay = remote_relay.clone();
                         tokio::spawn(async move {
-                            let _ = handle_proxy_connection(stream, st, client).await;
+                            let _ = handle_proxy_connection(stream, st, client, relay).await;
                         });
                     }
                 }
@@ -318,6 +427,7 @@ async fn handle_proxy_connection(
     mut stream: TcpStream,
     state: Arc<RwLock<CredentialProxyStore>>,
     http: reqwest::Client,
+    remote_relay: Option<Arc<dyn CredentialRemoteRelay>>,
 ) -> std::io::Result<()> {
     // Read HTTP request headers + optional Content-Length body (capped at 4 MiB).
     let mut buf = Vec::with_capacity(4096);
@@ -389,7 +499,7 @@ async fn handle_proxy_connection(
     let target_url = if let Some(t) = explicit_target {
         t
     } else if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
-        raw_target.to_string()
+        raw_target
     } else if let Some(h) = host_header.as_deref() {
         format!("http://{h}{raw_target}")
     } else {
@@ -406,67 +516,64 @@ async fn handle_proxy_connection(
         write_simple_http_error(&mut stream, 400, "Target URL has no host").await?;
         return Ok(());
     };
-    let Ok(method) = reqwest::Method::from_bytes(method_str.as_bytes()) else {
-        write_simple_http_error(&mut stream, 405, "Unsupported Method").await?;
-        return Ok(());
-    };
 
-    // Resolve allowlisted credential headers strictly in memory.
-    let injected = {
+    // Check if an allowlisted credential for `target_host` is hosted on a remote trusted client.
+    let remote_provider = {
         let guard = state.read().expect("credential proxy state poisoned");
-        guard
+        let local_hits = guard
             .vault
-            .resolve_all_proxy_headers(&guard.metadata, target_host)
+            .resolve_all_proxy_headers(&guard.metadata, target_host);
+        if local_hits.is_empty() {
+            guard
+                .metadata
+                .iter()
+                .find(|m| {
+                    m.enabled
+                        && m.mode == ForwardingMode::HttpProxyHeader
+                        && domain_matches_allowlist(target_host, &m.domain_allowlist)
+                        && !guard.vault.has_secret(&m.name)
+                })
+                .and_then(|m| m.provider_clients.first().cloned())
+        } else {
+            None
+        }
     };
 
-    let mut out_req = http.request(method, parsed_url.clone());
-    for (k, v) in req_headers {
-        if !k.eq_ignore_ascii_case("host") {
-            out_req = out_req.header(&k, &v);
-        }
-    }
-    for (_cred_name, header_name, header_val) in injected {
-        out_req = out_req.header(&header_name, &header_val);
-    }
-    if !body.is_empty() {
-        out_req = out_req.body(body);
-    }
+    let relay_req = RelayHttpRequest {
+        method: method_str,
+        target_url,
+        headers: req_headers,
+        body,
+    };
 
-    let resp = match out_req.send().await {
+    let relay_resp = if let (Some(provider_id), Some(relay)) = (remote_provider, remote_relay) {
+        relay.relay(&provider_id, relay_req).await
+    } else {
+        execute_outbound_http_with_local_vault(&http, &state, relay_req).await
+    };
+
+    let resp = match relay_resp {
         Ok(r) => r,
         Err(e) => {
-            write_simple_http_error(&mut stream, 502, &format!("Upstream error: {e}")).await?;
+            write_simple_http_error(&mut stream, 502, &e).await?;
             return Ok(());
         }
     };
 
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    let resp_body = resp.bytes().await.unwrap_or_default();
-
-    let mut head = format!(
-        "HTTP/1.1 {} {}\r\n",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("OK")
-    );
-    for (k, v) in resp_headers.iter() {
-        let name = k.as_str();
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
-        {
-            continue;
-        }
-        if let Ok(val) = v.to_str() {
-            head.push_str(&format!("{name}: {val}\r\n"));
-        }
+    let reason = reqwest::StatusCode::from_u16(resp.status)
+        .ok()
+        .and_then(|c| c.canonical_reason())
+        .unwrap_or("OK");
+    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
+    for (name, val) in resp.headers {
+        head.push_str(&format!("{name}: {val}\r\n"));
     }
     head.push_str(&format!(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        resp_body.len()
+        resp.body.len()
     ));
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&resp_body).await?;
+    stream.write_all(&resp.body).await?;
     Ok(())
 }
 
