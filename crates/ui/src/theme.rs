@@ -25,27 +25,28 @@ use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 
 const TEAMMATE_DARK_THEME_NAME: &str = "Teammate Dark";
 
-const TEAMMATE_THEME_JSON: &str = r#"{
+const TEAMMATE_THEME_JSON: &str = r##"{
   "name": "Teammate",
   "themes": [
     {
       "name": "Teammate Dark",
       "mode": "dark",
       "colors": {
-        "background": "neutral-900",
-        "popover.background": "neutral-900",
-        "sidebar.background": "neutral-900",
-        "list.background": "neutral-900",
-        "table.background": "neutral-900",
-        "accordion.background": "neutral-900",
-        "border": "neutral-700",
-        "input.border": "neutral-700",
-        "sidebar.border": "neutral-700",
-        "title_bar.border": "neutral-700",
-        "title_bar.background": "neutral-800",
-        "tab_bar.background": "neutral-800",
-        "tab_bar.segmented.background": "neutral-800",
-        "tab.active.background": "neutral-800",
+        "background": "#21252b",
+        "popover.background": "#21252b",
+        "sidebar.background": "#1c2026",
+        "list.background": "#1c2026",
+        "table.background": "#21252b",
+        "accordion.background": "#21252b",
+        "secondary.background": "#2c313c",
+        "border": "#2d323b",
+        "input.border": "#363c48",
+        "sidebar.border": "#2b303a",
+        "title_bar.border": "#282c34",
+        "title_bar.background": "#181b20",
+        "tab_bar.background": "#181b20",
+        "tab_bar.segmented.background": "#181b20",
+        "tab.active.background": "#21252b",
         "primary.background": "indigo-500",
         "primary.foreground": "white",
         "primary.hover.background": "indigo-400",
@@ -62,7 +63,7 @@ const TEAMMATE_THEME_JSON: &str = r#"{
       }
     }
   ]
-}"#;
+}"##;
 
 /// Register Teammate's own dark theme and make it the active dark theme.
 ///

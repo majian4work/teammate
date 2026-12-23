@@ -537,6 +537,26 @@ impl TeammateClient {
         }
     }
 
+    pub async fn resize_terminal(
+        &self,
+        session_id: SessionId,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ResizeTerminal {
+                session_id,
+                cols,
+                rows,
+            })
+            .await?
+        {
+            ClientResponse::Ok { .. } => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn list_prs(&self) -> Result<Vec<PrRecord>, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::ListPrs).await? {

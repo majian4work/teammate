@@ -28,9 +28,17 @@ impl TeammateApp {
     pub(crate) fn render_sessions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
 
-        // 1. Left Session Sidebar — single owner of the session list (no duplicate top tabs).
+        // 1. Left Session Sidebar — shows active sessions aligned with the top terminal tabs.
+        let active_sessions: Vec<(usize, &teammate_domain::SessionRecord)> = self
+            .snapshot
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+            .collect();
+
         let mut session_list = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
-        if self.snapshot.sessions.is_empty() {
+        if active_sessions.is_empty() {
             session_list = session_list.child(
                 div()
                     .p_3()
@@ -41,7 +49,7 @@ impl TeammateApp {
         } else {
             let mut groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
                 BTreeMap::new();
-            for (idx, sess) in self.snapshot.sessions.iter().enumerate() {
+            for (idx, sess) in active_sessions {
                 let key = match self.group_mode {
                     GroupMode::ByWorkspace => sess.workspace_name.clone(),
                     GroupMode::ByServer => sess.server_id.clone(),
@@ -171,109 +179,223 @@ impl TeammateApp {
             )
             .child(session_list);
 
-        // 2. Center Workbench: Primary Session Stream + Optional Preview Split + Bottom Terminal Drawer
-        let active_session = self.active_session().cloned();
-        let header_title = active_session
-            .as_ref()
-            .map(|s| format!("{}  ·  {}  ({})", s.title, s.server_id, s.working_dir))
-            .unwrap_or_else(|| "Select or launch a session".to_string());
-        let active_is_running = active_session
-            .as_ref()
-            .map(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
-            .unwrap_or(false);
+        // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
+        let stream_placeholder = "No session selected.\n\nClick '+' to start a Login Shell terminal, or '+ New session' in the left rail for more options (copilot-cli, opencode, Dev Container…).";
 
-        let term_text = self
+        // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
+        // colors/cursor and real-time keyboard capture — no separate bordered input box or
+        // "Send" button; typing goes straight to the PTY like any native terminal emulator.
+        let primary_pane = match self
             .selected_session_id
-            .as_deref()
-            .and_then(|id| self.terminal_buffers.get(id))
-            .map(|b| b.text.as_str())
-            .unwrap_or("");
-
-        let stream_display = if active_session.is_none() {
-            "No session selected.\n\nClick '+ New session' in the left rail to start a detached Login Shell, copilot-cli, opencode, or Dev Container session.".to_string()
-        } else if term_text.is_empty() {
-            "$ waiting for output from detached teammate-runner PTY…\nType a command below and press Enter.".to_string()
-        } else {
-            term_text.to_string()
-        };
-
-        let primary_pane = v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                div()
+            .clone()
+            .and_then(|sid| self.terminal_buffers.get(&sid).map(|_| sid))
+        {
+            Some(sid) => {
+                let buf = self.terminal_buffers.get(&sid).expect("checked above");
+                let app_cursor = buf.grid.app_cursor_keys();
+                let negotiated_size = (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
+                let key_sid = sid.clone();
+                let scroll_sid = sid.clone();
+                let resize_sid = sid.clone();
+                v_flex()
                     .flex_1()
-                    .w_full()
+                    .h_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("session-stream-scroll")
-                            .size_full()
-                            .p_3()
-                            .overflow_scrollbar()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().foreground)
-                                    .child(stream_display),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .p_2()
-                    .gap_2()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.composer_input).small()),
-                    )
-                    .child(
-                        Button::new("composer-send")
-                            .primary()
-                            .small()
-                            .label(t(loc, TextKey::ActionSend))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_composer_input(window, cx);
-                            })),
-                    ),
-            );
+                    .child(crate::term::render_terminal(
+                        &buf.grid,
+                        self.terminal_font.clone(),
+                        px(self.terminal_font_size),
+                        cx.theme().background,
+                        negotiated_size,
+                        self.term_focus_handle.clone(),
+                        cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.modifiers.control
+                                && ev.keystroke.modifiers.shift
+                                && ev.keystroke.key.eq_ignore_ascii_case("v")
+                            {
+                                this.paste_clipboard_to_terminal(&key_sid, cx);
+                                return;
+                            }
+                            if let Some(bytes) =
+                                crate::term::encode_keystroke(&ev.keystroke, app_cursor)
+                            {
+                                this.send_terminal_bytes(&key_sid, bytes, cx);
+                            }
+                        }),
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.term_focus_handle, cx);
+                        }),
+                        cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                            let lines = match ev.delta {
+                                ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
+                                ScrollDelta::Pixels(p) => (f32::from(p.y) / 16.0).round() as i32,
+                            };
+                            if lines != 0 {
+                                this.scroll_terminal(&scroll_sid, lines, cx);
+                            }
+                        }),
+                        cx.processor(move |this, (cols, rows), _, cx| {
+                            this.handle_terminal_resize(&resize_sid, cols, rows, cx);
+                        }),
+                    ))
+            }
+            None => v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(stream_placeholder),
+                ),
+        };
 
         let preview_split = self.render_preview_split(cx);
 
-        let mut center_header_actions = h_flex()
+        let mut terminal_tabs = h_flex()
+            .id("term-tabs-strip")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(2.0))
+            .items_end()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if dy > 0.0 {
+                    this.cycle_terminal_tab(-1, cx);
+                    window.focus(&this.term_focus_handle, cx);
+                } else if dy < 0.0 {
+                    this.cycle_terminal_tab(1, cx);
+                    window.focus(&this.term_focus_handle, cx);
+                }
+            }));
+
+        for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
+            let Some(sess) = self.snapshot.sessions.iter().find(|s| &s.id == tab_sid) else {
+                continue;
+            };
+            let is_active = self.selected_session_id.as_deref() == Some(tab_sid.as_str());
+            let select_sid = tab_sid.clone();
+            let close_sid = tab_sid.clone();
+            let dot_color = match sess.status {
+                SessionStatus::Running => cx.theme().success,
+                SessionStatus::Starting => cx.theme().warning,
+                SessionStatus::Failed => cx.theme().danger,
+                _ => cx.theme().muted_foreground,
+            };
+            let label = if sess.server_id == "local" {
+                sess.title.clone()
+            } else {
+                format!("{} · {}", sess.title, sess.server_id)
+            };
+
+            let mut tab = h_flex()
+                .id(("term-tab", idx))
+                .flex_shrink_0()
+                .max_w(px(200.0))
+                .pl(px(10.0))
+                .pr(px(6.0))
+                .gap(px(6.0))
+                .items_center()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_session(select_sid.clone(), cx);
+                    window.focus(&this.term_focus_handle, cx);
+                }));
+
+            tab = if is_active {
+                tab.h(px(31.0))
+                    .mb(px(-1.0))
+                    .rounded_t(px(7.0))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .text_color(cx.theme().foreground)
+            } else {
+                tab.h(px(28.0))
+                    .mb(px(2.0))
+                    .rounded(px(6.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            };
+
+            tab = tab
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_medium()
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(("term-tab-close", idx))
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_terminal_tab(close_sid.clone(), cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.0))),
+                );
+
+            terminal_tabs = terminal_tabs.child(tab);
+        }
+
+        terminal_tabs = terminal_tabs.child(
+            div()
+                .id("btn-new-terminal")
+                .size(px(26.0))
+                .mb(px(3.0))
+                .ml(px(2.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .text_color(cx.theme().muted_foreground)
+                .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.quick_new_terminal(cx);
+                    window.focus(&this.term_focus_handle, cx);
+                }))
+                .child(Icon::new(IconName::Plus).size(px(13.0))),
+        );
+
+        let center_header_actions = h_flex()
             .flex_shrink_0()
-            .gap_1()
-            .child(
-                Button::new("toggle-term")
-                    .ghost()
-                    .xsmall()
-                    .selected(self.terminal_drawer_open)
-                    .label(t(loc, TextKey::TerminalDrawer))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.terminal_drawer_open = !this.terminal_drawer_open;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("btn-remote-verify")
-                    .ghost()
-                    .xsmall()
-                    .label(t(loc, TextKey::RemoteVerify))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_switch_server_modal(SwitchMode::RemoteVerify, cx);
-                    })),
-            )
+            .pb(px(4.0))
+            .gap(px(4.0))
+            .items_center()
             .child(
                 Button::new("btn-switch-srv")
                     .ghost()
@@ -282,21 +404,24 @@ impl TeammateApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_switch_server_modal(SwitchMode::Handoff, cx);
                     })),
-            );
-
-        if active_is_running {
-            center_header_actions = center_header_actions.child(
-                Button::new("btn-stop-session")
-                    .danger()
+            )
+            .child(
+                Button::new("btn-toggle-inspector")
+                    .ghost()
                     .xsmall()
-                    .label(t(loc, TextKey::ActionStop))
+                    .selected(self.right_panel_open)
+                    .icon(IconName::PanelRight)
+                    .tooltip(t(loc, TextKey::ToggleInspector))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.stop_active_session(cx);
+                        this.right_panel_open = !this.right_panel_open;
+                        if this.right_panel_open {
+                            this.refresh_workspace_inspector();
+                        }
+                        cx.notify();
                     })),
             );
-        }
 
-        let mut center = v_flex()
+        let center = v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -306,22 +431,17 @@ impl TeammateApp {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .pt(px(5.0))
+                    .pb_0()
+                    .gap(px(6.0))
                     .justify_between()
-                    .items_center()
+                    .items_end()
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .font_semibold()
-                            .truncate()
-                            .child(header_title),
-                    )
+                    .child(terminal_tabs)
                     .child(center_header_actions),
             )
             .child(
@@ -330,108 +450,17 @@ impl TeammateApp {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
+                    .items_stretch()
                     .overflow_hidden()
                     .child(primary_pane)
                     .children(preview_split),
             );
 
-        if self.terminal_drawer_open {
-            let tail: String = term_text
-                .lines()
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            center = center.child(
-                v_flex()
-                    .h_48()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .p_2()
-                    .gap_1()
-                    .bg(cx.theme().secondary)
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} (detached teammate-runner PTY)",
-                                        t(loc, TextKey::TerminalDrawer)
-                                    )),
-                            )
-                            .child(
-                                Button::new("term-drawer-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.terminal_drawer_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("term-drawer-scroll")
-                                    .size_full()
-                                    .overflow_scrollbar()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(cx.theme().foreground)
-                                            .child(if tail.is_empty() {
-                                                "$ ready".to_string()
-                                            } else {
-                                                tail
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.drawer_term_input).xsmall()),
-                            )
-                            .child(
-                                Button::new("term-drawer-send")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(t(loc, TextKey::ActionSend))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send_drawer_terminal_input(window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
-        // 3. Right Unified Workspace Inspector (`Files` / `Changes` / `Env`)
-        let right_panel = self.render_right_inspector(cx);
+        // 3. Right Unified Workspace Inspector (`Files` / `Changes` / `Env`) — collapsed by default,
+        // toggled via the `btn-toggle-inspector` button in the center header.
+        let right_panel = self
+            .right_panel_open
+            .then(|| self.render_right_inspector(cx).into_any_element());
 
         h_flex()
             .flex_1()
@@ -441,7 +470,7 @@ impl TeammateApp {
             .overflow_hidden()
             .child(sidebar)
             .child(center)
-            .child(right_panel)
+            .children(right_panel)
     }
 
     fn render_preview_split(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2305,7 +2334,98 @@ impl TeammateApp {
                                 cx.notify();
                             })),
                     ),
-            );
+            )
+            .child({
+                let current_size = self.terminal_font_size;
+                let mut presets = h_flex().gap_1().items_center();
+                for preset in [12.0_f32, 13.0, 14.0, 15.0, 16.0, 18.0] {
+                    let is_selected = (current_size - preset).abs() < 0.1;
+                    presets = presets.child(
+                        Button::new(("settings-font-preset", preset as usize))
+                            .ghost()
+                            .xsmall()
+                            .selected(is_selected)
+                            .label(format!("{}", preset as u32))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_terminal_font_size(preset, cx);
+                            })),
+                    );
+                }
+
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::TerminalFontSizeSetting)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} ({})",
+                                        t(loc, TextKey::TerminalFontSizeNote),
+                                        self.terminal_font.family
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(presets)
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("settings-font-dec")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("−")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_terminal_font_size(
+                                                    this.terminal_font_size - 1.0,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(44.0))
+                                            .text_center()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .child(format!("{:.0} px", current_size)),
+                                    )
+                                    .child(
+                                        Button::new("settings-font-inc")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("+")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_terminal_font_size(
+                                                    this.terminal_font_size + 1.0,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+            });
 
         if let Some(st) = &self.snapshot.status {
             col = col.child(

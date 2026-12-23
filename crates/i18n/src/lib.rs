@@ -45,6 +45,8 @@ pub enum TextKey {
     NavSettings,
     ImproveTeammate,
     NewSession,
+    NewTerminal,
+    ToggleInspector,
     ByWorkspace,
     ByServer,
     TabFiles,
@@ -68,6 +70,8 @@ pub enum TextKey {
     ActionRemember,
     ActionSave,
     LanguageSetting,
+    TerminalFontSizeSetting,
+    TerminalFontSizeNote,
     ManualFallbackTitle,
     StatusOnline,
     StatusNotInitialized,
@@ -143,6 +147,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NewSession) => "New session",
         (Locale::ZhCn, TextKey::NewSession) => "新建会话",
+
+        (Locale::En, TextKey::NewTerminal) => "New terminal",
+        (Locale::ZhCn, TextKey::NewTerminal) => "新建终端",
+
+        (Locale::En, TextKey::ToggleInspector) => "Toggle inspector panel",
+        (Locale::ZhCn, TextKey::ToggleInspector) => "切换检查器面板",
 
         (Locale::En, TextKey::ByWorkspace) => "By Workspace",
         (Locale::ZhCn, TextKey::ByWorkspace) => "按工作区",
@@ -228,6 +238,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::LanguageSetting) => "Interface Language",
         (Locale::ZhCn, TextKey::LanguageSetting) => "界面语言",
+
+        (Locale::En, TextKey::TerminalFontSizeSetting) => "Terminal Font Size",
+        (Locale::ZhCn, TextKey::TerminalFontSizeSetting) => "终端字体大小",
+
+        (Locale::En, TextKey::TerminalFontSizeNote) => {
+            "Adjust the embedded terminal font size (takes effect immediately)."
+        }
+        (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
 
         (Locale::En, TextKey::ManualFallbackTitle) => {
             "Automatic GitHub Releases download failed — Manual setup commands"

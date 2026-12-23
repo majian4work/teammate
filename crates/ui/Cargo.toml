@@ -12,3 +12,4 @@ teammate-domain.workspace = true
 teammate-i18n.workspace = true
 teammate-protocol.workspace = true
 tokio.workspace = true
+alacritty_terminal = "0.25"

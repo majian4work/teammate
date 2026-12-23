@@ -10,15 +10,15 @@ extern crate gpui_kit as gpui;
 
 pub mod ansi;
 mod modals;
+pub mod term;
 pub mod theme;
 mod views;
 
-use ansi::append_bounded_terminal_text;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{InputEvent, InputState},
+    input::InputState,
     theme::{Theme, ThemeMode},
     v_flex,
 };
@@ -30,7 +30,7 @@ use teammate_client::TeammateClient;
 use teammate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, ConfirmationPolicy,
     DynamicCredentialKind, ForwardingMode, MemoryEntry, MemoryKind, PathAlias, PrRecord,
-    RuntimeKind, ServerRecord, ServerStatus, SessionRecord, WorkspaceRecord, new_id,
+    RuntimeKind, ServerRecord, ServerStatus, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
 };
 use teammate_i18n::{Locale, TextKey, t};
 use teammate_protocol::{
@@ -38,6 +38,7 @@ use teammate_protocol::{
     MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
     SelfEvolvePlanView, WorkspaceFileEntry,
 };
+use term::TermGrid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -109,11 +110,78 @@ pub enum PreviewContent {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+pub(crate) const DEFAULT_TERMINAL_FONT_SIZE: f32 = 14.0;
+pub(crate) const MIN_TERMINAL_FONT_SIZE: f32 = 10.0;
+pub(crate) const MAX_TERMINAL_FONT_SIZE: f32 = 28.0;
+
+fn ui_prefs_path() -> Option<std::path::PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg).join("teammate/ui-prefs.conf"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(std::path::PathBuf::from(home).join(".config/teammate/ui-prefs.conf"));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.is_empty()
+    {
+        return Some(std::path::PathBuf::from(appdata).join("teammate/ui-prefs.conf"));
+    }
+    None
+}
+
+fn load_terminal_font_size() -> f32 {
+    let Some(path) = ui_prefs_path() else {
+        return DEFAULT_TERMINAL_FONT_SIZE;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DEFAULT_TERMINAL_FONT_SIZE;
+    };
+    raw.lines()
+        .find_map(|line| line.strip_prefix("terminal_font_size="))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .map(|v| v.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE))
+        .unwrap_or(DEFAULT_TERMINAL_FONT_SIZE)
+}
+
+fn save_terminal_font_size(size: f32) {
+    let Some(path) = ui_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("terminal_font_size={size}\n"));
+}
+
+/// Live terminal state for one session: raw-offset bookkeeping for the 250ms PTY-output poll
+/// loop, plus a real VT100 grid (`alacritty_terminal`) fed from that polled output so the
+/// center pane can render actual colors/cursor-addressed redraws instead of flat stripped text.
 pub struct SessionTerminalBuffer {
     pub next_offset: u64,
-    pub text: String,
     pub exited: bool,
+    pub grid: TermGrid,
+    /// Last (cols, rows) we told both the grid and the remote PTY about, so repeated
+    /// `on_measured` callbacks from every single paint pass can cheaply no-op.
+    pub negotiated_cols: u16,
+    pub negotiated_rows: u16,
+}
+
+impl SessionTerminalBuffer {
+    fn new() -> Self {
+        const DEFAULT_COLS: usize = 120;
+        const DEFAULT_ROWS: usize = 32;
+        Self {
+            next_offset: 0,
+            exited: false,
+            grid: TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS),
+            negotiated_cols: DEFAULT_COLS as u16,
+            negotiated_rows: DEFAULT_ROWS as u16,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,11 +208,20 @@ pub struct TeammateApp {
     pub(crate) active_view: ActiveView,
     pub(crate) group_mode: GroupMode,
     pub(crate) right_tab: RightInspectorTab,
+    pub(crate) right_panel_open: bool,
     pub(crate) server_sub_tab: ServerSubTab,
-    pub(crate) terminal_drawer_open: bool,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) selected_session_id: Option<String>,
+    pub(crate) open_terminal_tabs: Vec<String>,
+    pub(crate) tabs_initialized: bool,
     pub(crate) terminal_buffers: BTreeMap<String, SessionTerminalBuffer>,
+    /// Shared keyboard focus target for the center-pane terminal canvas element (there's only
+    /// ever one visible at a time, so a single handle is enough — click-to-focus via
+    /// `on_mouse_down`, real-time key capture via `on_key_down`).
+    pub(crate) term_focus_handle: FocusHandle,
+    pub(crate) terminal_font: Font,
+    pub(crate) terminal_font_size: f32,
+    pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
@@ -154,8 +231,6 @@ pub struct TeammateApp {
     pub(crate) banner_message: Option<String>,
 
     // Interactive inputs
-    pub(crate) composer_input: Entity<InputState>,
-    pub(crate) drawer_term_input: Entity<InputState>,
     pub(crate) diff_comment_input: Entity<InputState>,
 
     // New Session modal state
@@ -242,13 +317,6 @@ impl TeammateApp {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string());
 
-        let composer_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Send input or command to active session (Enter)…")
-        });
-        let drawer_term_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Run shell command in terminal drawer (Enter)…")
-        });
         let diff_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Add inline review comment for the agent…")
         });
@@ -334,33 +402,31 @@ impl TeammateApp {
         let mesh_peer_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("tmjoin-…"));
 
-        // Subscribe to Enter key inside primary composer & bottom terminal drawer.
-        let sub_composer = cx.subscribe_in(
-            &composer_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.send_composer_input(window, cx);
-                }
-            },
+        let term_focus_handle = cx.focus_handle();
+        let installed_fonts = window.text_system().all_font_names();
+        let terminal_font = crate::term::resolve_terminal_font(
+            cx.theme().mono_font_family.clone(),
+            &installed_fonts,
         );
-        let sub_drawer = cx.subscribe_in(
-            &drawer_term_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.send_drawer_terminal_input(window, cx);
-                }
-            },
-        );
+        let terminal_font_size = load_terminal_font_size();
 
         let client = Arc::new(client);
+        let poll_boost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let poll_boost_bg = Arc::clone(&poll_boost);
 
         let poll_task = cx.spawn(async move |weak, cx| {
+            let mut active_ticks: u8 = 20;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+                if poll_boost_bg.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    active_ticks = 20;
+                }
+                let delay = if active_ticks > 0 {
+                    active_ticks -= 1;
+                    Duration::from_millis(25)
+                } else {
+                    Duration::from_millis(100)
+                };
+                cx.background_executor().timer(delay).await;
 
                 let maybe_req = weak
                     .read_with(cx, |this, _| {
@@ -397,18 +463,46 @@ impl TeammateApp {
                 if let Ok(chunk) = chunk
                     && (!chunk.data.is_empty() || chunk.exited)
                 {
-                    let _ = weak.update(cx, |this, cx| {
+                    active_ticks = 20;
+                    let answerbacks = weak.update(cx, |this, cx| {
                         let buf = this
                             .terminal_buffers
                             .entry(chunk.session_id.clone())
-                            .or_default();
+                            .or_insert_with(SessionTerminalBuffer::new);
+                        let mut answerbacks = Vec::new();
                         if chunk.next_offset > buf.next_offset {
-                            append_bounded_terminal_text(&mut buf.text, &chunk.data);
+                            answerbacks = buf.grid.feed(&chunk.data);
                             buf.next_offset = chunk.next_offset;
                         }
                         buf.exited = chunk.exited;
+                        if chunk.exited {
+                            buf.grid.set_exited(true);
+                        }
                         cx.notify();
+                        (
+                            answerbacks,
+                            Arc::clone(&this.client),
+                            Arc::clone(&this.runtime),
+                        )
                     });
+
+                    // Some terminal escape sequences (cursor position reports, OSC color
+                    // queries, …) expect an immediate reply written back to the PTY — forward
+                    // any the VT100 parser generated while processing this chunk.
+                    if let Ok((answerbacks, client, rt)) = answerbacks {
+                        for bytes in answerbacks {
+                            let client = Arc::clone(&client);
+                            let rt = Arc::clone(&rt);
+                            let sid = chunk.session_id.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = rt.block_on(async move {
+                                        client.write_terminal(sid, bytes).await
+                                    });
+                                })
+                                .detach();
+                        }
+                    }
                 }
             }
         });
@@ -495,9 +589,7 @@ impl TeammateApp {
 
                 if let Ok(snap) = snap_res {
                     let _ = weak.update(cx, |this, cx| {
-                        if this.selected_session_id.is_none() {
-                            this.selected_session_id = snap.sessions.first().map(|s| s.id.clone());
-                        }
+                        this.sync_tabs_with_snapshot(&snap);
                         this.snapshot = snap;
                         if let Some(msg) = latest_banner {
                             this.banner_message = Some(msg);
@@ -515,11 +607,17 @@ impl TeammateApp {
             active_view: ActiveView::Sessions,
             group_mode: GroupMode::ByWorkspace,
             right_tab: RightInspectorTab::Files,
+            right_panel_open: false,
             server_sub_tab: ServerSubTab::Nodes,
-            terminal_drawer_open: false,
             active_modal: None,
             selected_session_id: None,
+            open_terminal_tabs: Vec::new(),
+            tabs_initialized: false,
             terminal_buffers: BTreeMap::new(),
+            term_focus_handle,
+            terminal_font,
+            terminal_font_size,
+            poll_boost,
             current_files_dir: String::new(),
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
@@ -527,8 +625,6 @@ impl TeammateApp {
             preview: None,
             snapshot: WorkbenchSnapshot::default(),
             banner_message: None,
-            composer_input,
-            drawer_term_input,
             diff_comment_input,
             ns_server_id: "local".to_string(),
             ns_cwd_input,
@@ -571,7 +667,7 @@ impl TeammateApp {
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
-            _subscriptions: vec![sub_composer, sub_drawer],
+            _subscriptions: Vec::new(),
             _poll_task: poll_task,
             _event_task: event_task,
         };
@@ -601,15 +697,105 @@ impl TeammateApp {
 
         match res {
             Ok(snap) => {
-                if self.selected_session_id.is_none() {
-                    self.selected_session_id = snap.sessions.first().map(|s| s.id.clone());
-                }
+                self.sync_tabs_with_snapshot(&snap);
                 self.snapshot = snap;
             }
             Err(err) => {
                 self.snapshot.last_error = Some(err.to_string());
             }
         }
+    }
+
+    pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
+        self.open_terminal_tabs.retain(|id| {
+            snap.sessions.iter().any(|s| {
+                &s.id == id && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            })
+        });
+
+        if !self.tabs_initialized && !snap.sessions.is_empty() {
+            self.tabs_initialized = true;
+            let active: Vec<String> = snap
+                .sessions
+                .iter()
+                .filter(|s| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+                .map(|s| s.id.clone())
+                .collect();
+            if !active.is_empty() {
+                self.open_terminal_tabs = active;
+                self.selected_session_id = self.open_terminal_tabs.first().cloned();
+            }
+        }
+
+        if let Some(sid) = self.selected_session_id.clone() {
+            let is_active = snap.sessions.iter().any(|s| {
+                s.id == sid && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            });
+            if is_active {
+                if !self.open_terminal_tabs.contains(&sid) {
+                    self.open_terminal_tabs.push(sid.clone());
+                }
+                self.terminal_buffers
+                    .entry(sid)
+                    .or_insert_with(SessionTerminalBuffer::new);
+            } else {
+                self.selected_session_id = self.open_terminal_tabs.first().cloned();
+            }
+        }
+    }
+
+    pub(crate) fn open_session_tab(&mut self, sid: String) {
+        if !self.open_terminal_tabs.contains(&sid) {
+            self.open_terminal_tabs.push(sid.clone());
+        }
+        self.terminal_buffers
+            .entry(sid.clone())
+            .or_insert_with(SessionTerminalBuffer::new);
+        self.selected_session_id = Some(sid);
+    }
+
+    pub(crate) fn close_terminal_tab(&mut self, sid: String, cx: &mut Context<Self>) {
+        let removed_idx = self.open_terminal_tabs.iter().position(|id| id == &sid);
+        if let Some(idx) = removed_idx {
+            self.open_terminal_tabs.remove(idx);
+        }
+
+        let is_running = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .unwrap_or(false);
+
+        if is_running {
+            let client = Arc::clone(&self.client);
+            let stop_id = sid.clone();
+            if let Err(e) = self
+                .runtime
+                .block_on(async move { client.stop_session(stop_id).await })
+            {
+                self.banner_message = Some(format!("Close terminal error: {e}"));
+            }
+        }
+
+        self.terminal_buffers.remove(&sid);
+
+        if self.selected_session_id.as_deref() == Some(sid.as_str()) {
+            let next_sid = if self.open_terminal_tabs.is_empty() {
+                None
+            } else {
+                let next_idx = removed_idx
+                    .unwrap_or(0)
+                    .min(self.open_terminal_tabs.len() - 1);
+                self.open_terminal_tabs.get(next_idx).cloned()
+            };
+            self.selected_session_id = next_sid;
+        }
+
+        self.refresh_sync();
+        self.refresh_workspace_inspector();
+        cx.notify();
     }
 
     pub(crate) fn active_server_id(&self) -> Option<String> {
@@ -657,9 +843,77 @@ impl TeammateApp {
     }
 
     pub(crate) fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
-        self.selected_session_id = Some(sid);
+        self.open_session_tab(sid);
+        self.poll_boost
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.current_files_dir.clear();
-        self.refresh_workspace_inspector();
+        if self.right_panel_open {
+            self.refresh_workspace_inspector();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.open_terminal_tabs.len() <= 1 {
+            return;
+        }
+        let current = self
+            .selected_session_id
+            .as_deref()
+            .and_then(|sid| self.open_terminal_tabs.iter().position(|id| id == sid))
+            .unwrap_or(0);
+        let len = self.open_terminal_tabs.len() as isize;
+        let next = ((current as isize + delta).rem_euclid(len)) as usize;
+        if let Some(sid) = self.open_terminal_tabs.get(next).cloned() {
+            self.select_session(sid, cx);
+        }
+    }
+
+    pub(crate) fn scroll_terminal(
+        &mut self,
+        session_id: &str,
+        delta_lines: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+            buf.grid.scroll_display(delta_lines);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn paste_clipboard_to_terminal(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .terminal_buffers
+            .get(session_id)
+            .map(|b| b.grid.bracketed_paste())
+            .unwrap_or(false);
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        if bracketed {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        self.send_terminal_bytes(session_id, bytes, cx);
+    }
+
+    pub(crate) fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+        if (self.terminal_font_size - clamped).abs() < f32::EPSILON {
+            return;
+        }
+        self.terminal_font_size = clamped;
+        save_terminal_font_size(clamped);
         cx.notify();
     }
 
@@ -720,28 +974,64 @@ impl TeammateApp {
         cx.notify();
     }
 
-    pub(crate) fn send_composer_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer_input.read(cx).value().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.send_text_to_active_session(text, cx);
-    }
-
-    pub(crate) fn send_drawer_terminal_input(
+    /// Send raw, unbuffered bytes straight to a session's PTY — used by the terminal canvas
+    /// element's `on_key_down` handler so every keystroke (including control sequences) reaches
+    /// the shell immediately, the same way a real terminal emulator works (no forced trailing
+    /// newline, no line buffering).
+    pub(crate) fn send_terminal_bytes(
         &mut self,
-        window: &mut Window,
+        session_id: &str,
+        bytes: Vec<u8>,
         cx: &mut Context<Self>,
     ) {
-        let text = self.drawer_term_input.read(cx).value().to_string();
-        if text.is_empty() {
+        if bytes.is_empty() {
             return;
         }
-        self.drawer_term_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.send_text_to_active_session(text, cx);
+        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+            buf.grid.scroll_to_bottom();
+        }
+        self.poll_boost
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = session_id.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rt.block_on(async move { client.write_terminal(sid, bytes).await });
+            })
+            .detach();
+    }
+
+    /// Called (cheaply) from every paint of the terminal canvas with the just-measured
+    /// viewport size; no-ops unless the negotiated size actually changed, then resizes both the
+    /// local VT100 grid and the remote PTY (`ResizeTerminal`) to match.
+    pub(crate) fn handle_terminal_resize(
+        &mut self,
+        session_id: &str,
+        cols: usize,
+        rows: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let cols = cols.clamp(1, u16::MAX as usize) as u16;
+        let rows = rows.clamp(1, u16::MAX as usize) as u16;
+        let buf = self
+            .terminal_buffers
+            .entry(session_id.to_string())
+            .or_insert_with(SessionTerminalBuffer::new);
+        if buf.negotiated_cols == cols && buf.negotiated_rows == rows {
+            return;
+        }
+        buf.negotiated_cols = cols;
+        buf.negotiated_rows = rows;
+        buf.grid.resize(cols as usize, rows as usize);
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = session_id.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rt.block_on(async move { client.resize_terminal(sid, cols, rows).await });
+            })
+            .detach();
     }
 
     pub(crate) fn send_diff_comment(
@@ -760,24 +1050,6 @@ impl TeammateApp {
         let formatted = format!("# Review comment on {repo}/{path}: {}", note.trim());
         self.send_text_to_active_session(formatted, cx);
         self.banner_message = Some(format!("Sent diff review note on {path}."));
-        cx.notify();
-    }
-
-    pub(crate) fn stop_active_session(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = self.selected_session_id.clone() else {
-            return;
-        };
-        let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.stop_session(sid).await });
-        match res {
-            Ok(s) => {
-                self.banner_message = Some(format!("Stopped session {}", s.id));
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Stop error: {e}")),
-        }
         cx.notify();
     }
 
@@ -854,7 +1126,7 @@ impl TeammateApp {
 
         match res {
             Ok(sess) => {
-                self.selected_session_id = Some(sess.id.clone());
+                self.open_session_tab(sess.id.clone());
                 self.active_modal = None;
                 self.ns_title_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
@@ -864,6 +1136,53 @@ impl TeammateApp {
             }
             Err(e) => {
                 self.banner_message = Some(format!("Failed to start session: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Fast path for the center pane's `+` button: start a new Login Shell terminal on the
+    /// same server as the currently active session (or the last-picked new-session server,
+    /// falling back to `local`) without going through the full New Session modal.
+    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
+        let server_id = self
+            .active_session()
+            .map(|s| s.server_id.clone())
+            .unwrap_or_else(|| {
+                if self.ns_server_id.is_empty() {
+                    "local".to_string()
+                } else {
+                    self.ns_server_id.clone()
+                }
+            });
+        let cwd = self.active_working_dir();
+
+        let client = Arc::clone(&self.client);
+        let res = self.runtime.block_on(async move {
+            client
+                .create_session(
+                    server_id,
+                    cwd,
+                    None,
+                    None,
+                    RuntimeKind::LoginShell,
+                    false,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+                .await
+        });
+
+        match res {
+            Ok(sess) => {
+                self.open_session_tab(sess.id.clone());
+                self.banner_message = Some(format!("Started {} on {}", sess.title, sess.server_id));
+                self.refresh_sync();
+                self.refresh_workspace_inspector();
+            }
+            Err(e) => {
+                self.banner_message = Some(format!("Failed to start terminal: {e}"));
             }
         }
         cx.notify();

@@ -1,0 +1,13 @@
+//! Builds an `mod.rs` entry point for the embedded VT100 terminal emulator — plugs
+//! `alacritty_terminal` into Teammate's GPUI-rendered session pane so the center pane behaves
+//! like a real terminal (colors, cursor-addressed redraws, full-screen apps) instead of a flat
+//! "strip ANSI and append text" scrollback (see `crates/ui/src/ansi.rs` for the old approach,
+//! still used for simpler non-interactive log buffers elsewhere).
+mod element;
+mod grid;
+mod keys;
+mod palette;
+
+pub use element::{render_terminal, resolve_terminal_font};
+pub use grid::{GridCursor, RenderRow, RenderRun, TermGrid};
+pub use keys::encode_keystroke;
