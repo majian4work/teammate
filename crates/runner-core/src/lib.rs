@@ -803,17 +803,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let (program, args) = if cfg!(windows) {
             (
-                "powershell.exe".to_string(),
-                vec![
-                    "-NoProfile".into(),
-                    "-Command".into(),
-                    "Write-Output 'hello-teammate'".into(),
-                ],
+                "cmd.exe".to_string(),
+                vec!["/C".into(), "echo hello-tmate".into()],
             )
         } else {
             (
                 "/bin/sh".to_string(),
-                vec!["-c".into(), "echo hello-teammate".into()],
+                vec!["-c".into(), "echo hello-tmate".into()],
             )
         };
 
@@ -829,19 +825,30 @@ mod tests {
         })
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        match host.read_output(0) {
-            RunnerResponse::Output {
-                data, next_offset, ..
-            } => {
-                let text = String::from_utf8_lossy(&data);
-                assert!(
-                    text.contains("hello-teammate"),
-                    "unexpected pty output: {text:?}"
-                );
-                assert!(next_offset > 0);
+        let mut last_text = String::new();
+        let mut last_offset = 0u64;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match host.read_output(0) {
+                RunnerResponse::Output {
+                    data, next_offset, ..
+                } => {
+                    last_offset = next_offset;
+                    last_text = String::from_utf8_lossy(&data).into_owned();
+                    if last_text.contains("\x1b[6n") {
+                        let _ = host.write_input(b"\x1b[1;1R");
+                    }
+                    if last_text.contains("hello-tmate") {
+                        break;
+                    }
+                }
+                other => panic!("unexpected response: {other:?}"),
             }
-            other => panic!("unexpected response: {other:?}"),
         }
+        assert!(
+            last_text.contains("hello-tmate"),
+            "unexpected pty output: {last_text:?}"
+        );
+        assert!(last_offset > 0);
     }
 }

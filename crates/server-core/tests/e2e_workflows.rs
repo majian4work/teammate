@@ -394,20 +394,29 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         )
         .await
         .unwrap();
+    let redaction_cmd: &[u8] = if cfg!(windows) {
+        b"Write-Output \"PROXY=$env:TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\"\r\n"
+    } else {
+        b"echo PROXY=$TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n"
+    };
     client
-        .write_terminal(
-            sess.id.clone(),
-            b"echo PROXY=$TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n".to_vec(),
-        )
+        .write_terminal(sess.id.clone(), redaction_cmd.to_vec())
         .await
         .unwrap();
     let mut captured = String::new();
     let mut offset = 0u64;
-    for _ in 0..25 {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let max_polls = if cfg!(windows) { 80 } else { 25 };
+    for _ in 0..max_polls {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let chunk = client.read_terminal(sess.id.clone(), offset).await.unwrap();
         offset = chunk.next_offset;
-        captured.push_str(&String::from_utf8_lossy(&chunk.data));
+        let chunk_str = String::from_utf8_lossy(&chunk.data);
+        if chunk_str.contains("\x1b[6n") {
+            let _ = client
+                .write_terminal(sess.id.clone(), b"\x1b[1;1R".to_vec())
+                .await;
+        }
+        captured.push_str(&chunk_str);
         if captured.contains("[REDACTED:HF_TOKEN]")
             && captured.contains("PROXY=http://127.0.0.1:")
             && captured.contains("pull/99")
