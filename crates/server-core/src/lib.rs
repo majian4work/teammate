@@ -516,11 +516,25 @@ impl TeammatedEngine {
         }
     }
 
-    /// Collapse `ServerRecord`s that all refer to this same physical machine — e.g. a
-    /// `~/.ssh/config` alias that merely loops back to localhost, or the self-advertised Mesh
-    /// peer record created when this node's own `tmate join` targets itself — into a single
-    /// entry carrying the live `local` status/capabilities. Purely a presentation transform for
-    /// `ListServers`: the underlying stored records are left untouched.
+    /// Collapse `ServerRecord`s that all refer to this same physical machine into a tidy
+    /// presentation for `ListServers`.
+    /// - **Ghost self-records**: a Mesh peer whose `node_id` equals this daemon's own identity
+    ///   (i.e. this node joined its own Mesh). This is the only fully unambiguous signal — it
+    ///   carries no information beyond what `local` already shows, so it is dropped entirely.
+    ///   (Hostname alone is deliberately NOT used to detect ghosts: multiple distinct `teammated`
+    ///   instances — e.g. two dev/test peers on the same box — can legitimately share an OS
+    ///   hostname while still being different machines/identities worth keeping visible, even
+    ///   while Offline. Use `RemoveServer` to explicitly forget a genuinely stale record.)
+    /// - **Loopback aliases**: a `~/.ssh/config`/Custom entry whose configured host is literally
+    ///   `localhost`/`127.0.0.1`/`::1`, or whose probed hostname already matches this machine's —
+    ///   these keep the user's friendly id/config but are merged with `local`'s live
+    ///   status/capabilities and flagged `is_local_alias` so the UI can label it "(local)".
+    ///
+    /// An alias that merely *used* to point at this machine (e.g. a stale LAN IP that no longer
+    /// resolves here) is left untouched — there is no reliable way to confirm identity for an
+    /// unreachable/never-probed target, so it must not be auto-merged.
+    ///
+    /// Purely a presentation transform: the underlying stored records are left untouched.
     fn dedupe_local_servers(&self, servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
         let local_hostname = servers
             .iter()
@@ -528,13 +542,14 @@ impl TeammatedEngine {
             .map(|s| s.capabilities.hostname.clone())
             .unwrap_or_default();
 
-        let is_local_dup = |srv: &ServerRecord| -> bool {
+        let is_self_ghost = |srv: &ServerRecord| -> bool {
             if srv.source == ServerSource::Local {
                 return false;
             }
-            if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
-                return true;
-            }
+            srv.node_id.as_deref() == Some(self.node_id.as_str())
+        };
+
+        let is_loopback_alias = |srv: &ServerRecord| -> bool {
             if !matches!(srv.source, ServerSource::SshConfig | ServerSource::Custom) {
                 return false;
             }
@@ -558,28 +573,26 @@ impl TeammatedEngine {
             false
         };
 
-        let mut duplicates: Vec<ServerRecord> = Vec::new();
+        let mut alias_dups: Vec<ServerRecord> = Vec::new();
         let mut rest: Vec<ServerRecord> = Vec::new();
         for srv in servers {
-            if is_local_dup(&srv) {
-                duplicates.push(srv);
+            if is_self_ghost(&srv) {
+                continue; // pure noise — `local` already represents this machine faithfully
+            }
+            if is_loopback_alias(&srv) {
+                alias_dups.push(srv);
             } else {
                 rest.push(srv);
             }
         }
 
-        if duplicates.is_empty() {
+        if alias_dups.is_empty() {
             return rest;
         }
 
-        // Prefer a user-named SSH/Custom alias as the surviving row (keeps the friendly id,
-        // path aliases, and local venvs the user configured); fall back to whichever duplicate
-        // was found first (e.g. a self-joined Mesh peer record) otherwise.
-        duplicates.sort_by_key(|s| match s.source {
-            ServerSource::SshConfig | ServerSource::Custom => 0,
-            _ => 1,
-        });
-        let mut survivor = duplicates.remove(0);
+        // Deterministic pick when multiple aliases all resolve to this machine.
+        alias_dups.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut survivor = alias_dups.remove(0);
 
         if let Some(canon) = rest.iter().find(|s| s.source == ServerSource::Local) {
             survivor.status = canon.status;
@@ -592,8 +605,8 @@ impl TeammatedEngine {
         }
         survivor.is_local_alias = true;
 
-        // Drop the canonical `local` row and any other self-referential duplicates — the
-        // surviving row now represents this physical machine.
+        // Drop the canonical `local` row and any remaining alias duplicates — the surviving row
+        // now represents this physical machine.
         rest.retain(|s| s.source != ServerSource::Local);
         rest.push(survivor);
         rest
@@ -901,6 +914,7 @@ impl TeammatedEngine {
                     Ok(servers) => ClientResponse::Servers(self.dedupe_local_servers(servers)),
                     Err(e) => err_resp("storage", e),
                 },
+                ClientRequest::RemoveServer { server_id } => self.handle_remove_server(server_id),
                 ClientRequest::AddCustomServer {
                     id,
                     display_name,
@@ -1612,6 +1626,50 @@ impl TeammatedEngine {
             serde_json::json!({ "source": "custom" }),
         );
         ClientResponse::Server(Box::new(rec))
+    }
+
+    /// Explicitly forget a server record (e.g. a stale self-identity Mesh peer ghost, or a
+    /// no-longer-wanted custom/SSH-discovered entry). For a `Custom` record this also removes it
+    /// from Teammate's own `servers.toml` so it is not re-seeded on next daemon startup; `local`
+    /// can never be removed since it represents this running daemon itself.
+    fn handle_remove_server(&self, server_id: String) -> ClientResponse {
+        if server_id == "local" {
+            return ClientResponse::Error {
+                code: "invalid_arg".into(),
+                message: "the 'local' server cannot be removed".into(),
+            };
+        }
+        let Ok(Some(srv)) = self.store.get_server(&server_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("server {server_id} not found"),
+            };
+        };
+        if srv.source == ServerSource::Custom {
+            let servers_toml = self.config.config_dir.join("servers.toml");
+            if let Ok(mut file) = load_custom_servers(&servers_toml) {
+                file.servers.retain(|s| s.id != server_id);
+                let _ = save_custom_servers(&servers_toml, &file);
+            }
+        }
+        if let Err(e) = self.store.remove_server(&server_id) {
+            return err_resp("storage", e);
+        }
+        self.record_audit(
+            "client",
+            "server.removed",
+            &server_id,
+            "Removed server record",
+        );
+        self.emit_event(
+            "server.removed",
+            &server_id,
+            format!("Removed server {server_id}"),
+            serde_json::json!({}),
+        );
+        ClientResponse::Ok {
+            message: format!("Removed server {server_id}"),
+        }
     }
 
     fn handle_set_server_aliases(

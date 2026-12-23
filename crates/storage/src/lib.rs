@@ -241,6 +241,12 @@ impl Store {
         Ok(out)
     }
 
+    pub fn remove_server(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     // --- Workspaces ---
     pub fn upsert_workspace(&self, ws: &WorkspaceRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");

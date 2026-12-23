@@ -1501,6 +1501,21 @@ impl TeammateApp {
         cx.notify();
     }
 
+    pub(crate) fn remove_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let res = self
+            .runtime
+            .block_on(async move { client.remove_server(server_id).await });
+        match res {
+            Ok(msg) => {
+                self.banner_message = Some(msg);
+                self.refresh_sync();
+            }
+            Err(e) => self.banner_message = Some(format!("Remove server failed: {e}")),
+        }
+        cx.notify();
+    }
+
     pub(crate) fn generate_mesh_join_token(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
         let res = self

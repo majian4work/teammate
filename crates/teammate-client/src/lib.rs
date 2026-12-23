@@ -237,6 +237,14 @@ impl TeammateClient {
         }
     }
 
+    pub async fn remove_server(&self, server_id: ServerId) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::RemoveServer { server_id }).await? {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn set_server_aliases(
         &self,
         server_id: ServerId,

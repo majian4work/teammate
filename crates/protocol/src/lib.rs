@@ -106,6 +106,9 @@ pub enum ClientRequest {
         identity_file: Option<String>,
         default_workspace_root: Option<String>,
     },
+    RemoveServer {
+        server_id: ServerId,
+    },
     SetServerAliases {
         server_id: ServerId,
         path_aliases: Vec<PathAlias>,

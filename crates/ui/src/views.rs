@@ -1751,6 +1751,7 @@ impl TeammateApp {
                     };
 
                     let sid = srv.id.clone();
+                    let sid_rm = srv.id.clone();
                     let mut right = h_flex().gap_2().items_center().child(
                         div()
                             .text_xs()
@@ -1766,6 +1767,18 @@ impl TeammateApp {
                                 .label(t(loc, TextKey::SetupServer))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_setup_server_modal(sid.clone(), cx);
+                                })),
+                        );
+                    }
+
+                    if srv.id != "local" {
+                        right = right.child(
+                            Button::new(("srv-rm", idx))
+                                .ghost()
+                                .xsmall()
+                                .label(t(loc, TextKey::ActionRemoveServer))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_server(sid_rm.clone(), cx);
                                 })),
                         );
                     }

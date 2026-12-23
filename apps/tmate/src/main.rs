@@ -239,6 +239,9 @@ enum ServerCmd {
         #[arg(long)]
         workspace_root: Option<String>,
     },
+    /// Remove (forget) a server record — e.g. a stale self-identity Mesh peer ghost, or a
+    /// no-longer-wanted custom/SSH-discovered entry. The `local` server cannot be removed.
+    Rm { server_id: String },
     /// Configure server-local Path Aliases (`name=path`) and Local Venvs (`name=path`) — never synced.
     Aliases {
         server_id: String,
@@ -586,6 +589,10 @@ async fn main() -> anyhow::Result<()> {
                     )
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&srv)?);
+            }
+            ServerCmd::Rm { server_id } => {
+                let msg = client.remove_server(server_id).await?;
+                println!("{msg}");
             }
             ServerCmd::Aliases {
                 server_id,
