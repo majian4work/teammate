@@ -58,7 +58,7 @@ use tmate_workspace_sync::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, watch};
 
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_VERSION: &str = tmate_domain::BUILD_VERSION;
 
 #[derive(Debug, Error)]
 pub enum ServerError {

@@ -12,7 +12,7 @@ use tmate_domain::{
 #[derive(Debug, Parser)]
 #[command(
     name = "tmate-ctl",
-    version,
+    version = tmate_domain::FULL_VERSION,
     about = "Teammate CLI — lightweight multi-machine coding-agent workbench"
 )]
 struct Cli {

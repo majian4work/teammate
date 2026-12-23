@@ -16,6 +16,7 @@ use tmate_storage::Store;
 #[derive(Debug, Parser)]
 #[command(
     name = "tmate-supervisor",
+    version = tmate_domain::FULL_VERSION,
     about = "Atomic versioned switcher, online upgrade health-checker, and Self-Evolve trial supervisor"
 )]
 struct Cli {

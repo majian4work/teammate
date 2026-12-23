@@ -267,7 +267,7 @@ impl PtySessionHost {
             total_bytes_written: st.ring.end_offset(),
             ring_start_offset: st.ring.start_offset(),
             detected_agent,
-            runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            runner_version: Some(tmate_domain::BUILD_VERSION.to_string()),
             executable_path,
             build_mtime,
             started_at: Some(self.started_at),

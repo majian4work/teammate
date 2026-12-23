@@ -7290,6 +7290,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "tmate-domain",
  "tmate-runner-core",
  "tokio",
  "tracing-subscriber",
@@ -7306,6 +7307,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tmate-domain",
  "tmate-protocol",
  "tokio",
  "tracing",
@@ -7390,6 +7392,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tmate-client",
+ "tmate-domain",
  "tmate-protocol",
  "tmate-storage",
  "tokio",
@@ -7426,6 +7429,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "tmate-domain",
  "tmate-server-core",
  "tokio",
  "tracing",

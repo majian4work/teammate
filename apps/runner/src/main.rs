@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "tmate-runner",
+    version = tmate_domain::FULL_VERSION,
     about = "Minimal detached PTY/ConPTY session host surviving tmated online upgrades"
 )]
 struct Args {

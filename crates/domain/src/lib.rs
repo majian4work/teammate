@@ -16,6 +16,21 @@ pub type BotRuleId = String;
 pub type CredentialId = String;
 pub type ApprovalId = String;
 
+/// Semantic Cargo package version (e.g. `"0.1.0"`).
+pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Short git commit SHA baked in at compile time (e.g. `"8e2bb8a"` or `"8e2bb8a-dirty"`).
+pub const GIT_SHA: &str = env!("TMATE_GIT_SHA");
+
+/// Cargo build profile baked in at compile time (e.g. `"debug"` or `"release"`).
+pub const BUILD_PROFILE: &str = env!("TMATE_BUILD_PROFILE");
+
+/// Semver with git SHA build metadata (e.g. `"0.1.0+8e2bb8a"`).
+pub const BUILD_VERSION: &str = env!("TMATE_BUILD_VERSION");
+
+/// Full human-readable version string with build profile (e.g. `"0.1.0+8e2bb8a (release)"`).
+pub const FULL_VERSION: &str = env!("TMATE_FULL_VERSION");
+
 /// Generate a prefixed short unique identifier suitable for logs and CLI usage.
 pub fn new_id(prefix: &str) -> String {
     let raw = Uuid::new_v4().simple().to_string();

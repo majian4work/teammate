@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "tmated",
+    version = tmate_domain::FULL_VERSION,
     about = "Teammate persistent daemon & peer-to-peer Mesh node"
 )]
 struct Args {

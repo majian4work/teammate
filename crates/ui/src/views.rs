@@ -77,7 +77,7 @@ impl TmateApp {
             .enumerate()
             .filter(|(_, s)| {
                 !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && !s.workspace_name.starts_with("self-evolve-")
+                    && !Self::is_self_evolve_session(s)
             })
             .collect();
 
@@ -670,7 +670,12 @@ impl TmateApp {
         let active_group_id = self.active_session_group_id();
         let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
         for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
-            let Some(sess) = self.snapshot.sessions.iter().find(|s| &s.id == tab_sid) else {
+            let Some(sess) = self
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| &s.id == tab_sid && !Self::is_self_evolve_session(s))
+            else {
                 continue;
             };
             if let Some(ref cur_group) = active_group_id
@@ -3457,8 +3462,9 @@ impl TmateApp {
                                     .font_family(mono.clone())
                                     .text_color(cx.theme().primary)
                                     .child(format!(
-                                        "v{} · proto v{} · pid {}",
-                                        env!("CARGO_PKG_VERSION"),
+                                        "v{} ({}) · proto v{} · pid {}",
+                                        tmate_domain::BUILD_VERSION,
+                                        tmate_domain::BUILD_PROFILE,
                                         tmate_protocol::PROTOCOL_VERSION,
                                         std::process::id()
                                     )),

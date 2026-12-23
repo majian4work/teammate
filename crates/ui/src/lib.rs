@@ -857,9 +857,16 @@ impl TmateApp {
         app
     }
 
+    pub(crate) fn is_self_evolve_session(sess: &SessionRecord) -> bool {
+        sess.workspace_name.starts_with("self-evolve-")
+    }
+
     pub(crate) fn active_session(&self) -> Option<&SessionRecord> {
         let id = self.selected_session_id.as_deref()?;
-        self.snapshot.sessions.iter().find(|s| s.id == id)
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == id && !Self::is_self_evolve_session(s))
     }
 
     /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
@@ -934,7 +941,9 @@ impl TmateApp {
     pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
         self.open_terminal_tabs.retain(|id| {
             snap.sessions.iter().any(|s| {
-                &s.id == id && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                &s.id == id
+                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                    && !Self::is_self_evolve_session(s)
             })
         });
 
@@ -943,7 +952,10 @@ impl TmateApp {
             let active: Vec<String> = snap
                 .sessions
                 .iter()
-                .filter(|s| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+                .filter(|s| {
+                    !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                        && !Self::is_self_evolve_session(s)
+                })
                 .map(|s| s.id.clone())
                 .collect();
             if !active.is_empty() {
@@ -954,7 +966,9 @@ impl TmateApp {
 
         if let Some(sid) = self.selected_session_id.clone() {
             let is_active = snap.sessions.iter().any(|s| {
-                s.id == sid && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                s.id == sid
+                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                    && !Self::is_self_evolve_session(s)
             });
             if is_active {
                 if !self.open_terminal_tabs.contains(&sid) {
@@ -1416,12 +1430,11 @@ impl TmateApp {
         {
             return root;
         }
-        if let Some(sess) = self
-            .snapshot
-            .sessions
-            .iter()
-            .find(|s| s.server_id == server_id && !s.working_dir.is_empty())
-        {
+        if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
+            s.server_id == server_id
+                && !s.working_dir.is_empty()
+                && !Self::is_self_evolve_session(s)
+        }) {
             return sess.working_dir.clone();
         }
         if server_id == "local" {
@@ -1445,7 +1458,7 @@ impl TmateApp {
             push_unique(root.clone());
         }
         for sess in &self.snapshot.sessions {
-            if sess.server_id == server_id {
+            if sess.server_id == server_id && !Self::is_self_evolve_session(sess) {
                 push_unique(sess.working_dir.clone());
             }
         }
@@ -2057,12 +2070,14 @@ impl TmateApp {
                     launched.plan.branch
                 ));
                 self.last_evolve_plan = Some(launched.plan);
-                self.selected_session_id = Some(launched.session.id.clone());
-                self.current_files_dir.clear();
-                self.active_view = ActiveView::Sessions;
+                self.self_evolve_session_id = Some(launched.session.id.clone());
+                self.terminal_buffers
+                    .entry(launched.session.id.clone())
+                    .or_insert_with(SessionTerminalBuffer::new);
+                self.active_view = ActiveView::SelfImproveDebug;
+                self.self_improve_tab = SelfImproveSubTab::SelfImprove;
                 self.active_modal = None;
                 self.refresh_sync();
-                self.refresh_workspace_inspector();
             }
             Err(e) => self.banner_message = Some(format!("Self-Evolve launch failed: {e}")),
         }
