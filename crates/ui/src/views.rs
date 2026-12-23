@@ -1702,124 +1702,151 @@ impl TeammateApp {
                         .text_color(cx.theme().muted_foreground)
                         .child("Read-only ~/.ssh/config auto-discovery + custom servers saved strictly to Teammate servers.toml."),
                 );
-                for (idx, srv) in self.snapshot.servers.iter().enumerate() {
-                    let status_txt = match srv.status {
-                        ServerStatus::Online => t(loc, TextKey::StatusOnline),
-                        ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
-                        ServerStatus::Offline => t(loc, TextKey::StatusOffline),
-                        ServerStatus::Upgrading => t(loc, TextKey::StatusUpgrading),
-                    };
-                    let dot_color = match srv.status {
-                        ServerStatus::Online => cx.theme().green,
-                        ServerStatus::NotInitialized => cx.theme().yellow,
-                        ServerStatus::Offline => cx.theme().red,
-                        ServerStatus::Upgrading => cx.theme().accent_foreground,
-                    };
-                    let detail = if srv.status == ServerStatus::Online {
-                        format!(
-                            "{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
-                            srv.capabilities.os,
-                            srv.capabilities.arch,
-                            if srv.capabilities.copilot_cli.installed {
-                                "yes"
-                            } else {
-                                "no"
-                            },
-                            if srv.capabilities.opencode.installed {
-                                "yes"
-                            } else {
-                                "no"
-                            },
-                            if srv.capabilities.docker_daemon_running {
-                                "live"
-                            } else {
-                                "off"
-                            },
-                            srv.path_aliases.len(),
-                        )
-                    } else if let Some(ssh) = &srv.ssh {
-                        format!(
-                            "ssh {}{}",
-                            ssh.user
-                                .as_deref()
-                                .map(|u| format!("{u}@"))
-                                .unwrap_or_default(),
-                            ssh.hostname
-                        )
-                    } else {
-                        "Not initialized".to_string()
-                    };
 
-                    let sid = srv.id.clone();
-                    let sid_rm = srv.id.clone();
-                    let mut right = h_flex().gap_2().items_center().child(
+                let mut online_idx: Vec<usize> = Vec::new();
+                let mut other_idx: Vec<usize> = Vec::new();
+                for (i, s) in self.snapshot.servers.iter().enumerate() {
+                    if s.status == ServerStatus::Online {
+                        online_idx.push(i);
+                    } else {
+                        other_idx.push(i);
+                    }
+                }
+
+                for (group_label, group_idx) in [
+                    (TextKey::ServerGroupOnline, &online_idx),
+                    (TextKey::ServerGroupOther, &other_idx),
+                ] {
+                    if group_idx.is_empty() {
+                        continue;
+                    }
+                    col = col.child(
                         div()
                             .text_xs()
+                            .font_semibold()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{:?} · {status_txt}", srv.source)),
+                            .child(format!("{} ({})", t(loc, group_label), group_idx.len())),
                     );
-
-                    if srv.status != ServerStatus::Online {
-                        right = right.child(
-                            Button::new(("srv-setup", idx))
-                                .ghost()
-                                .xsmall()
-                                .label(t(loc, TextKey::SetupServer))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_setup_server_modal(sid.clone(), cx);
-                                })),
-                        );
-                    }
-
-                    if srv.id != "local" {
-                        right = right.child(
-                            Button::new(("srv-rm", idx))
-                                .ghost()
-                                .xsmall()
-                                .label(t(loc, TextKey::ActionRemoveServer))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_server(sid_rm.clone(), cx);
-                                })),
-                        );
-                    }
-
-                    col = col.child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(cx.theme().radius)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().size_2().rounded_full().bg(dot_color))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_sm().font_semibold().child(
-                                                if srv.is_local_alias {
-                                                    format!(
-                                                        "{} {}",
-                                                        srv.display_name,
-                                                        t(loc, TextKey::ServerLocalAliasSuffix)
-                                                    )
-                                                } else {
-                                                    srv.display_name.clone()
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(detail),
-                                            ),
-                                    ),
+                    for &idx in group_idx {
+                        let srv = &self.snapshot.servers[idx];
+                        let status_txt = match srv.status {
+                            ServerStatus::Online => t(loc, TextKey::StatusOnline),
+                            ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
+                            ServerStatus::Offline => t(loc, TextKey::StatusOffline),
+                            ServerStatus::Upgrading => t(loc, TextKey::StatusUpgrading),
+                        };
+                        let dot_color = match srv.status {
+                            ServerStatus::Online => cx.theme().green,
+                            ServerStatus::NotInitialized => cx.theme().yellow,
+                            ServerStatus::Offline => cx.theme().red,
+                            ServerStatus::Upgrading => cx.theme().accent_foreground,
+                        };
+                        let detail = if srv.status == ServerStatus::Online {
+                            format!(
+                                "{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
+                                srv.capabilities.os,
+                                srv.capabilities.arch,
+                                if srv.capabilities.copilot_cli.installed {
+                                    "yes"
+                                } else {
+                                    "no"
+                                },
+                                if srv.capabilities.opencode.installed {
+                                    "yes"
+                                } else {
+                                    "no"
+                                },
+                                if srv.capabilities.docker_daemon_running {
+                                    "live"
+                                } else {
+                                    "off"
+                                },
+                                srv.path_aliases.len(),
                             )
-                            .child(right),
-                    );
+                        } else if let Some(ssh) = &srv.ssh {
+                            format!(
+                                "ssh {}{}",
+                                ssh.user
+                                    .as_deref()
+                                    .map(|u| format!("{u}@"))
+                                    .unwrap_or_default(),
+                                ssh.hostname
+                            )
+                        } else {
+                            "Not initialized".to_string()
+                        };
+
+                        let sid = srv.id.clone();
+                        let sid_rm = srv.id.clone();
+                        let mut right = h_flex().gap_2().items_center().child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{:?} · {status_txt}", srv.source)),
+                        );
+
+                        if srv.status != ServerStatus::Online {
+                            right = right.child(
+                                Button::new(("srv-setup", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::SetupServer))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_setup_server_modal(sid.clone(), cx);
+                                    })),
+                            );
+                        }
+
+                        if srv.id != "local" {
+                            right = right.child(
+                                Button::new(("srv-rm", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionRemoveServer))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_server(sid_rm.clone(), cx);
+                                    })),
+                            );
+                        }
+
+                        col = col.child(
+                            h_flex()
+                                .p_3()
+                                .justify_between()
+                                .items_center()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded(cx.theme().radius)
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().size_2().rounded_full().bg(dot_color))
+                                        .child(
+                                            v_flex()
+                                                .gap_0p5()
+                                                .child(div().text_sm().font_semibold().child(
+                                                    if srv.is_local_alias {
+                                                        format!(
+                                                            "{} {}",
+                                                            srv.display_name,
+                                                            t(loc, TextKey::ServerLocalAliasSuffix)
+                                                        )
+                                                    } else {
+                                                        srv.display_name.clone()
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(detail),
+                                                ),
+                                        ),
+                                )
+                                .child(right),
+                        );
+                    }
                 }
             }
             ServerSubTab::Aliases => {

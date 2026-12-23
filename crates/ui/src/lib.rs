@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 pub mod ansi;
 mod modals;
+pub mod theme;
 mod views;
 
 use ansi::append_bounded_terminal_text;
@@ -781,7 +782,17 @@ impl TeammateApp {
     }
 
     pub(crate) fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ns_server_id = "local".to_string();
+        // Default to whatever server the user picked last time this session; fall back to
+        // "local" if nothing was picked yet or that server has since disappeared from the list.
+        if self.ns_server_id.is_empty()
+            || !self
+                .snapshot
+                .servers
+                .iter()
+                .any(|s| s.id == self.ns_server_id)
+        {
+            self.ns_server_id = "local".to_string();
+        }
         self.ns_runtime = RuntimeKind::LoginShell;
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();

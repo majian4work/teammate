@@ -75,6 +75,8 @@ pub enum TextKey {
     StatusUpgrading,
     ServerLocalAliasSuffix,
     ActionRemoveServer,
+    ServerGroupOnline,
+    ServerGroupOther,
     ActionSend,
     ActionStop,
     ActionClose,
@@ -251,6 +253,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionRemoveServer) => "Remove",
         (Locale::ZhCn, TextKey::ActionRemoveServer) => "移除",
+
+        (Locale::En, TextKey::ServerGroupOnline) => "Online",
+        (Locale::ZhCn, TextKey::ServerGroupOnline) => "在线",
+
+        (Locale::En, TextKey::ServerGroupOther) => "Not Online",
+        (Locale::ZhCn, TextKey::ServerGroupOther) => "未在线",
 
         (Locale::En, TextKey::ActionSend) => "Send",
         (Locale::ZhCn, TextKey::ActionSend) => "发送",

@@ -11,6 +11,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
+    menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -112,35 +113,73 @@ impl TeammateApp {
         let opencode_ok = caps.map(|c| c.opencode.installed).unwrap_or(false);
         let container_ok = caps.map(|c| c.container_engine_ready()).unwrap_or(false);
 
-        let mut server_row = h_flex().flex_wrap().gap_1();
-        for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
-            let sid = srv.id.clone();
-            let selected = self.ns_server_id == srv.id;
-            let suffix = if srv.status == ServerStatus::Online {
+        let mut servers_sorted: Vec<teammate_domain::ServerRecord> = self.snapshot.servers.clone();
+        servers_sorted.sort_by(|a, b| {
+            let a_online = a.status == ServerStatus::Online;
+            let b_online = b.status == ServerStatus::Online;
+            b_online.cmp(&a_online).then_with(|| a.id.cmp(&b.id))
+        });
+
+        fn server_label(loc: teammate_i18n::Locale, srv: &teammate_domain::ServerRecord) -> String {
+            let dot = if srv.status == ServerStatus::Online {
                 "●"
             } else {
                 "○"
             };
-            let chip_label = if srv.is_local_alias {
+            if srv.is_local_alias {
                 format!(
-                    "{suffix} {} {}",
+                    "{dot} {} {}",
                     srv.id,
                     t(loc, TextKey::ServerLocalAliasSuffix)
                 )
             } else {
-                format!("{suffix} {}", srv.id)
-            };
-            server_row = server_row.child(
-                Button::new(("ns-srv", idx))
-                    .ghost()
-                    .xsmall()
-                    .selected(selected)
-                    .label(chip_label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_new_session_server(sid.clone(), window, cx);
-                    })),
-            );
+                format!("{dot} {}", srv.id)
+            }
         }
+
+        let trigger_label = selected_srv
+            .map(|s| server_label(loc, s))
+            .unwrap_or_else(|| self.ns_server_id.clone());
+        let weak = cx.weak_entity();
+        let current_server_id = self.ns_server_id.clone();
+        let server_picker = Button::new("ns-srv-picker")
+            .outline()
+            .small()
+            .w_full()
+            .justify_between()
+            .label(trigger_label)
+            .icon(IconName::ChevronDown)
+            .dropdown_menu(move |mut menu, _window, _cx| {
+                let mut last_was_online: Option<bool> = None;
+                for srv in &servers_sorted {
+                    let is_online = srv.status == ServerStatus::Online;
+                    if last_was_online != Some(is_online) {
+                        if last_was_online.is_some() {
+                            menu = menu.separator();
+                        }
+                        menu = menu.label(if is_online {
+                            t(loc, TextKey::ServerGroupOnline)
+                        } else {
+                            t(loc, TextKey::ServerGroupOther)
+                        });
+                    }
+                    last_was_online = Some(is_online);
+
+                    let sid = srv.id.clone();
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(server_label(loc, srv))
+                            .checked(sid == current_server_id)
+                            .on_click(move |_, window, cx| {
+                                let sid = sid.clone();
+                                _ = weak.update(cx, |this, cx| {
+                                    this.select_new_session_server(sid, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
 
         let mut content = v_flex()
             .flex_1()
@@ -157,7 +196,7 @@ impl TeammateApp {
                             .font_semibold()
                             .child("1. Target Server (Local, ~/.ssh/config & Custom)"),
                     )
-                    .child(server_row),
+                    .child(server_picker),
             );
 
         if !is_online {

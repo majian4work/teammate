@@ -9,6 +9,7 @@ use teammate_ui::TeammateApp;
 fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        teammate_ui::theme::init_teammate_theme(cx);
         cx.set_app_identity("dev.teammate.desktop", "Teammate");
         cx.activate(true);
 
