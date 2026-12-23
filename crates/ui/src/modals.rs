@@ -121,12 +121,21 @@ impl TeammateApp {
             } else {
                 "○"
             };
+            let chip_label = if srv.is_local_alias {
+                format!(
+                    "{suffix} {} {}",
+                    srv.id,
+                    t(loc, TextKey::ServerLocalAliasSuffix)
+                )
+            } else {
+                format!("{suffix} {}", srv.id)
+            };
             server_row = server_row.child(
                 Button::new(("ns-srv", idx))
                     .ghost()
                     .xsmall()
                     .selected(selected)
-                    .label(format!("{suffix} {}", srv.id))
+                    .label(chip_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_new_session_server(sid.clone(), window, cx);
                     })),

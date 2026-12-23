@@ -73,6 +73,7 @@ pub enum TextKey {
     StatusNotInitialized,
     StatusOffline,
     StatusUpgrading,
+    ServerLocalAliasSuffix,
     ActionSend,
     ActionStop,
     ActionClose,
@@ -243,6 +244,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::StatusUpgrading) => "Upgrading",
         (Locale::ZhCn, TextKey::StatusUpgrading) => "升级中",
+
+        (Locale::En, TextKey::ServerLocalAliasSuffix) => "(local)",
+        (Locale::ZhCn, TextKey::ServerLocalAliasSuffix) => "（本机）",
 
         (Locale::En, TextKey::ActionSend) => "Send",
         (Locale::ZhCn, TextKey::ActionSend) => "发送",

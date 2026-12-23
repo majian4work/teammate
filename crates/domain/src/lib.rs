@@ -230,6 +230,11 @@ pub struct ServerRecord {
     pub path_aliases: Vec<PathAlias>,
     pub local_venvs: Vec<LocalVenv>,
     pub last_seen_at: Option<DateTime<Utc>>,
+    /// Transient presentation flag: set only on the `ListServers` response when this record was
+    /// merged with the daemon's own `local` entry because it resolved to the same physical
+    /// machine (e.g. a `~/.ssh/config` alias pointing at localhost). Never persisted as `true`.
+    #[serde(default)]
+    pub is_local_alias: bool,
 }
 
 impl Default for ServerRecord {
@@ -248,6 +253,7 @@ impl Default for ServerRecord {
             path_aliases: Vec::new(),
             local_venvs: Vec::new(),
             last_seen_at: None,
+            is_local_alias: false,
         }
     }
 }

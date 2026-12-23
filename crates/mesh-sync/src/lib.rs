@@ -189,6 +189,7 @@ impl MeshSyncEngine {
                     path_aliases: Vec::new(),
                     local_venvs: Vec::new(),
                     last_seen_at: Some(Utc::now()),
+                    is_local_alias: false,
                 };
                 self.store.upsert_server(&peer)?;
                 let _ = self.store.append_local_causal_event(

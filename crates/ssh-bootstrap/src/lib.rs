@@ -60,6 +60,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Result<Vec<ServerRecord>, Bootstrap
             path_aliases: Vec::new(),
             local_venvs: Vec::new(),
             last_seen_at: None,
+            is_local_alias: false,
         })
         .collect())
 }
@@ -234,6 +235,7 @@ impl CustomServerEntry {
             path_aliases: self.path_aliases,
             local_venvs: self.local_venvs,
             last_seen_at: None,
+            is_local_alias: false,
         }
     }
 }

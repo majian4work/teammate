@@ -1786,12 +1786,17 @@ impl TeammateApp {
                                     .child(
                                         v_flex()
                                             .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child(srv.display_name.clone()),
-                                            )
+                                            .child(div().text_sm().font_semibold().child(
+                                                if srv.is_local_alias {
+                                                    format!(
+                                                        "{} {}",
+                                                        srv.display_name,
+                                                        t(loc, TextKey::ServerLocalAliasSuffix)
+                                                    )
+                                                } else {
+                                                    srv.display_name.clone()
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .text_xs()

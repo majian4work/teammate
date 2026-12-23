@@ -409,6 +409,7 @@ impl TeammatedEngine {
                 .map(|s| s.local_venvs.clone())
                 .unwrap_or_default(),
             last_seen_at: Some(Utc::now()),
+            is_local_alias: false,
         };
         self.store.upsert_server(&local_server)?;
 
@@ -513,6 +514,89 @@ impl TeammatedEngine {
                 Ok(_) => {}
             }
         }
+    }
+
+    /// Collapse `ServerRecord`s that all refer to this same physical machine — e.g. a
+    /// `~/.ssh/config` alias that merely loops back to localhost, or the self-advertised Mesh
+    /// peer record created when this node's own `tmate join` targets itself — into a single
+    /// entry carrying the live `local` status/capabilities. Purely a presentation transform for
+    /// `ListServers`: the underlying stored records are left untouched.
+    fn dedupe_local_servers(&self, servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
+        let local_hostname = servers
+            .iter()
+            .find(|s| s.source == ServerSource::Local)
+            .map(|s| s.capabilities.hostname.clone())
+            .unwrap_or_default();
+
+        let is_local_dup = |srv: &ServerRecord| -> bool {
+            if srv.source == ServerSource::Local {
+                return false;
+            }
+            if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
+                return true;
+            }
+            if !matches!(srv.source, ServerSource::SshConfig | ServerSource::Custom) {
+                return false;
+            }
+            if !local_hostname.is_empty()
+                && srv
+                    .capabilities
+                    .hostname
+                    .eq_ignore_ascii_case(&local_hostname)
+            {
+                return true;
+            }
+            if let Some(ep) = &srv.ssh {
+                let h = ep.hostname.trim().to_ascii_lowercase();
+                if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+                    return true;
+                }
+                if !local_hostname.is_empty() && h == local_hostname.to_ascii_lowercase() {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut duplicates: Vec<ServerRecord> = Vec::new();
+        let mut rest: Vec<ServerRecord> = Vec::new();
+        for srv in servers {
+            if is_local_dup(&srv) {
+                duplicates.push(srv);
+            } else {
+                rest.push(srv);
+            }
+        }
+
+        if duplicates.is_empty() {
+            return rest;
+        }
+
+        // Prefer a user-named SSH/Custom alias as the surviving row (keeps the friendly id,
+        // path aliases, and local venvs the user configured); fall back to whichever duplicate
+        // was found first (e.g. a self-joined Mesh peer record) otherwise.
+        duplicates.sort_by_key(|s| match s.source {
+            ServerSource::SshConfig | ServerSource::Custom => 0,
+            _ => 1,
+        });
+        let mut survivor = duplicates.remove(0);
+
+        if let Some(canon) = rest.iter().find(|s| s.source == ServerSource::Local) {
+            survivor.status = canon.status;
+            survivor.capabilities = canon.capabilities.clone();
+            survivor.daemon_version = canon
+                .daemon_version
+                .clone()
+                .or(survivor.daemon_version.clone());
+            survivor.last_seen_at = canon.last_seen_at.or(survivor.last_seen_at);
+        }
+        survivor.is_local_alias = true;
+
+        // Drop the canonical `local` row and any other self-referential duplicates — the
+        // surviving row now represents this physical machine.
+        rest.retain(|s| s.source != ServerSource::Local);
+        rest.push(survivor);
+        rest
     }
 
     /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
@@ -814,7 +898,7 @@ impl TeammatedEngine {
                 },
                 ClientRequest::GetStatus => self.handle_get_status(),
                 ClientRequest::ListServers => match self.store.list_servers() {
-                    Ok(servers) => ClientResponse::Servers(servers),
+                    Ok(servers) => ClientResponse::Servers(self.dedupe_local_servers(servers)),
                     Err(e) => err_resp("storage", e),
                 },
                 ClientRequest::AddCustomServer {
@@ -1510,6 +1594,7 @@ impl TeammatedEngine {
             path_aliases: Vec::new(),
             local_venvs: Vec::new(),
             last_seen_at: None,
+            is_local_alias: false,
         };
         if let Err(e) = self.store.upsert_server(&rec) {
             return err_resp("storage", e);
