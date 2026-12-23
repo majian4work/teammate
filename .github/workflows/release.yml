@@ -18,8 +18,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI Gate
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build ${{ matrix.os_label }}-${{ matrix.arch }}
+    needs: ci
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -35,7 +40,7 @@ jobs:
             arch: aarch64
             deb_arch: arm64
             ext: tar.gz
-          - runner: macos-14
+          - runner: macos-15
             os_label: macos
             arch: aarch64
             ext: tar.gz

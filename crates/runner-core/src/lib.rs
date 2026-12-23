@@ -802,10 +802,9 @@ mod tests {
     async fn pty_host_executes_command_and_retains_output_for_reattach() {
         let dir = tempdir().unwrap();
         let (program, args) = if cfg!(windows) {
-            (
-                "cmd.exe".to_string(),
-                vec!["/C".into(), "echo hello-tmate".into()],
-            )
+            // Keep cmd.exe interactive until ConPTY flushes output; a one-shot
+            // `cmd.exe /C echo ...` can exit before ConPTY renders the line.
+            ("cmd.exe".to_string(), vec!["/Q".into()])
         } else {
             (
                 "/bin/sh".to_string(),
@@ -825,9 +824,14 @@ mod tests {
         })
         .unwrap();
 
+        if cfg!(windows) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = host.write_input(b"echo hello-tmate\r\n");
+        }
+
         let mut last_text = String::new();
         let mut last_offset = 0u64;
-        for _ in 0..50 {
+        for attempt in 0..80 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             match host.read_output(0) {
                 RunnerResponse::Output {
@@ -838,12 +842,18 @@ mod tests {
                     if last_text.contains("\x1b[6n") {
                         let _ = host.write_input(b"\x1b[1;1R");
                     }
+                    if cfg!(windows) && attempt == 15 && !last_text.contains("hello-tmate") {
+                        let _ = host.write_input(b"echo hello-tmate\r\n");
+                    }
                     if last_text.contains("hello-tmate") {
                         break;
                     }
                 }
                 other => panic!("unexpected response: {other:?}"),
             }
+        }
+        if cfg!(windows) {
+            host.terminate();
         }
         assert!(
             last_text.contains("hello-tmate"),
