@@ -52,12 +52,6 @@ pub enum ActiveView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupMode {
-    ByWorkspace,
-    ByServer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightInspectorTab {
     Files,
     Changes,
@@ -157,6 +151,42 @@ fn save_terminal_font_size(size: f32) {
     let _ = std::fs::write(path, format!("terminal_font_size={size}\n"));
 }
 
+/// Compact working-directory label for sidebar rows and quick-pick directory chips:
+/// replaces the user's `$HOME` prefix with `~` and trims deep paths to their tail.
+pub(crate) fn shorten_path_display(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return ".".to_string();
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
+    let display = if let Some(home) = home.as_deref()
+        && !home.is_empty()
+    {
+        if trimmed == home {
+            "~".to_string()
+        } else if let Some(rest) = trimmed.strip_prefix(home)
+            && (rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            format!("~{rest}")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let parts: Vec<&str> = display
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() > 3 {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        display
+    }
+}
+
 /// Live terminal state for one session: raw-offset bookkeeping for the 250ms PTY-output poll
 /// loop, plus a real VT100 grid (`alacritty_terminal`) fed from that polled output so the
 /// center pane can render actual colors/cursor-addressed redraws instead of flat stripped text.
@@ -206,7 +236,6 @@ pub struct TeammateApp {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) locale: Locale,
     pub(crate) active_view: ActiveView,
-    pub(crate) group_mode: GroupMode,
     pub(crate) right_tab: RightInspectorTab,
     pub(crate) right_panel_open: bool,
     pub(crate) server_sub_tab: ServerSubTab,
@@ -416,71 +445,136 @@ impl TeammateApp {
 
         let poll_task = cx.spawn(async move |weak, cx| {
             let mut active_ticks: u8 = 20;
+            let mut poll_tick: u64 = 0;
+            let mut bg_cursor: usize = 0;
             loop {
+                poll_tick = poll_tick.wrapping_add(1);
                 if poll_boost_bg.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     active_ticks = 20;
                 }
                 let delay = if active_ticks > 0 {
                     active_ticks -= 1;
-                    Duration::from_millis(25)
+                    Duration::from_millis(12)
                 } else {
                     Duration::from_millis(100)
                 };
                 cx.background_executor().timer(delay).await;
 
-                let maybe_req = weak
+                let maybe_reqs = weak
                     .read_with(cx, |this, _| {
-                        let sid = this.selected_session_id.clone()?;
-                        let offset = this
-                            .terminal_buffers
-                            .get(&sid)
-                            .map(|b| b.next_offset)
-                            .unwrap_or(0);
-                        Some((
-                            Arc::clone(&this.client),
-                            Arc::clone(&this.runtime),
-                            sid,
-                            offset,
-                        ))
+                        let mut targets: Vec<(String, u64)> = Vec::new();
+                        if let Some(sid) = this.selected_session_id.clone() {
+                            let offset = this
+                                .terminal_buffers
+                                .get(&sid)
+                                .map(|b| b.next_offset)
+                                .unwrap_or(0);
+                            targets.push((sid, offset));
+                        }
+                        // Also round-robin poll one background open tab every 8 ticks so its
+                        // dynamic OSC title/cwd stays fresh even when unfocused.
+                        if poll_tick.is_multiple_of(8) {
+                            let bg_tabs: Vec<&String> = this
+                                .open_terminal_tabs
+                                .iter()
+                                .filter(|id| {
+                                    this.selected_session_id.as_deref() != Some(id.as_str())
+                                })
+                                .collect();
+                            if !bg_tabs.is_empty() {
+                                let bg_sid = bg_tabs[bg_cursor % bg_tabs.len()].clone();
+                                let bg_offset = this
+                                    .terminal_buffers
+                                    .get(&bg_sid)
+                                    .map(|b| b.next_offset)
+                                    .unwrap_or(0);
+                                targets.push((bg_sid, bg_offset));
+                            }
+                        }
+                        if targets.is_empty() {
+                            None
+                        } else {
+                            Some((Arc::clone(&this.client), Arc::clone(&this.runtime), targets))
+                        }
                     })
                     .ok()
                     .flatten();
 
-                let Some((client, rt, sid, offset)) = maybe_req else {
+                let Some((client, rt, targets)) = maybe_reqs else {
                     if weak.upgrade().is_none() {
                         break;
                     }
                     continue;
                 };
+                if targets.len() > 1 {
+                    bg_cursor = bg_cursor.wrapping_add(1);
+                }
 
-                let chunk = cx
+                let chunks = cx
                     .background_executor()
                     .spawn(async move {
-                        rt.block_on(async move { client.read_terminal(sid.clone(), offset).await })
+                        rt.block_on(async move {
+                            let mut out = Vec::with_capacity(targets.len());
+                            for (sid, offset) in targets {
+                                if let Ok(mut chunk) =
+                                    client.read_terminal(sid.clone(), offset).await
+                                    && (!chunk.data.is_empty() || chunk.exited)
+                                {
+                                    // Burst-coalesce multi-write shell redraws (e.g. zsh-autocomplete
+                                    // clear + command output + prompt redraw) over a brief 4ms window
+                                    // so intermediate cleared/partial frames are never painted.
+                                    if !chunk.exited {
+                                        for _ in 0..3 {
+                                            tokio::time::sleep(Duration::from_millis(4)).await;
+                                            match client
+                                                .read_terminal(sid.clone(), chunk.next_offset)
+                                                .await
+                                            {
+                                                Ok(more)
+                                                    if !more.data.is_empty() || more.exited =>
+                                                {
+                                                    chunk.data.extend_from_slice(&more.data);
+                                                    chunk.next_offset = more.next_offset;
+                                                    chunk.exited = more.exited;
+                                                    if more.exited {
+                                                        break;
+                                                    }
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                    }
+                                    out.push(chunk);
+                                }
+                            }
+                            out
+                        })
                     })
                     .await;
 
-                if let Ok(chunk) = chunk
-                    && (!chunk.data.is_empty() || chunk.exited)
-                {
+                if !chunks.is_empty() {
                     active_ticks = 20;
                     let answerbacks = weak.update(cx, |this, cx| {
-                        let buf = this
-                            .terminal_buffers
-                            .entry(chunk.session_id.clone())
-                            .or_insert_with(SessionTerminalBuffer::new);
-                        let mut answerbacks = Vec::new();
-                        if chunk.next_offset > buf.next_offset {
-                            answerbacks = buf.grid.feed(&chunk.data);
-                            buf.next_offset = chunk.next_offset;
-                        }
-                        buf.exited = chunk.exited;
-                        if chunk.exited {
-                            buf.grid.set_exited(true);
+                        let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
+                        for chunk in &chunks {
+                            let buf = this
+                                .terminal_buffers
+                                .entry(chunk.session_id.clone())
+                                .or_insert_with(SessionTerminalBuffer::new);
+                            if chunk.next_offset > buf.next_offset {
+                                for bytes in buf.grid.feed(&chunk.data) {
+                                    all_answerbacks.push((chunk.session_id.clone(), bytes));
+                                }
+                                buf.next_offset = chunk.next_offset;
+                            }
+                            buf.exited = chunk.exited;
+                            if chunk.exited {
+                                buf.grid.set_exited(true);
+                            }
                         }
                         cx.notify();
                         (
-                            answerbacks,
+                            all_answerbacks,
                             Arc::clone(&this.client),
                             Arc::clone(&this.runtime),
                         )
@@ -490,10 +584,9 @@ impl TeammateApp {
                     // queries, …) expect an immediate reply written back to the PTY — forward
                     // any the VT100 parser generated while processing this chunk.
                     if let Ok((answerbacks, client, rt)) = answerbacks {
-                        for bytes in answerbacks {
+                        for (sid, bytes) in answerbacks {
                             let client = Arc::clone(&client);
                             let rt = Arc::clone(&rt);
-                            let sid = chunk.session_id.clone();
                             cx.background_executor()
                                 .spawn(async move {
                                     let _ = rt.block_on(async move {
@@ -605,7 +698,6 @@ impl TeammateApp {
             runtime,
             locale: Locale::En,
             active_view: ActiveView::Sessions,
-            group_mode: GroupMode::ByWorkspace,
             right_tab: RightInspectorTab::Files,
             right_panel_open: false,
             server_sub_tab: ServerSubTab::Nodes,
@@ -682,9 +774,34 @@ impl TeammateApp {
         self.snapshot.sessions.iter().find(|s| s.id == id)
     }
 
+    /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
+    /// when available, falling back to the session's static title.
+    pub(crate) fn session_display_title(&self, sess: &SessionRecord) -> String {
+        if let Some(title) = self
+            .terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.title())
+        {
+            return title;
+        }
+        sess.title.clone()
+    }
+
+    /// Prefer the live OSC 7 working directory reported by the shell when available.
+    pub(crate) fn session_display_cwd(&self, sess: &SessionRecord) -> String {
+        if let Some(cwd) = self
+            .terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.cwd())
+        {
+            return cwd.to_string();
+        }
+        sess.working_dir.clone()
+    }
+
     pub(crate) fn active_working_dir(&self) -> String {
         if let Some(sess) = self.active_session() {
-            return sess.working_dir.clone();
+            return self.session_display_cwd(sess);
         }
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
@@ -1053,10 +1170,15 @@ impl TeammateApp {
         cx.notify();
     }
 
-    pub(crate) fn open_new_session_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Default to whatever server the user picked last time this session; fall back to
-        // "local" if nothing was picked yet or that server has since disappeared from the list.
-        if self.ns_server_id.is_empty()
+    pub(crate) fn open_new_session_modal(
+        &mut self,
+        server_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = server_id {
+            self.ns_server_id = sid;
+        } else if self.ns_server_id.is_empty()
             || !self
                 .snapshot
                 .servers
@@ -1068,11 +1190,85 @@ impl TeammateApp {
         self.ns_runtime = RuntimeKind::LoginShell;
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();
-        let cwd = self.active_working_dir();
+        let cwd = self.default_cwd_for_server(&self.ns_server_id);
         self.ns_cwd_input
             .update(cx, |s, cx| s.set_value(cwd, window, cx));
         self.active_modal = Some(ActiveModal::NewSession);
         cx.notify();
+    }
+
+    pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
+        if let Some(active) = self.active_session()
+            && active.server_id == server_id
+            && !active.working_dir.is_empty()
+        {
+            return active.working_dir.clone();
+        }
+        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+            && let Some(root) = srv.default_workspace_root.clone()
+            && !root.is_empty()
+        {
+            return root;
+        }
+        if let Some(sess) = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.server_id == server_id && !s.working_dir.is_empty())
+        {
+            return sess.working_dir.clone();
+        }
+        if server_id == "local" {
+            self.active_working_dir()
+        } else {
+            "~".to_string()
+        }
+    }
+
+    pub(crate) fn recent_dirs_for_server(&self, server_id: &str) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        let mut push_unique = |p: String| {
+            let trimmed = p.trim().to_string();
+            if !trimmed.is_empty() && !dirs.iter().any(|d| d == &trimmed) {
+                dirs.push(trimmed);
+            }
+        };
+        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+            && let Some(root) = &srv.default_workspace_root
+        {
+            push_unique(root.clone());
+        }
+        for sess in &self.snapshot.sessions {
+            if sess.server_id == server_id {
+                push_unique(sess.working_dir.clone());
+            }
+        }
+        push_unique("~".to_string());
+        dirs.truncate(6);
+        dirs
+    }
+
+    pub(crate) fn browse_local_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        let input = self.ns_cwd_input.clone();
+        cx.spawn_in(window, async move |_weak, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let path_str = dir.to_string_lossy().to_string();
+                let _ = cx.update(|window, cx| {
+                    input.update(cx, |state, cx| {
+                        state.set_value(path_str, window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn select_new_session_server(
@@ -1085,12 +1281,9 @@ impl TeammateApp {
         self.ns_runtime = RuntimeKind::LoginShell;
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();
-        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
-            && let Some(root) = srv.default_workspace_root.clone()
-        {
-            self.ns_cwd_input
-                .update(cx, |s, cx| s.set_value(root, window, cx));
-        }
+        let cwd = self.default_cwd_for_server(&server_id);
+        self.ns_cwd_input
+            .update(cx, |s, cx| s.set_value(cwd, window, cx));
         cx.notify();
     }
 
@@ -1314,30 +1507,60 @@ impl TeammateApp {
         let dir = self.active_working_dir();
         let target_server = self.switch_target_server.clone();
         let verify_cmd = self.verify_cmd_input.read(cx).value().trim().to_string();
+        let target_cwd = self.default_cwd_for_server(&target_server);
         let client = Arc::clone(&self.client);
 
         let res = self.runtime.block_on(async move {
             let ws = client.scan_workspace("local".into(), dir, None).await?;
-            match mode {
-                SwitchMode::Handoff => client.handoff_workspace(ws.id, target_server, None).await,
+            let ws_name = ws.name.clone();
+            let report = match mode {
+                SwitchMode::Handoff => {
+                    client
+                        .handoff_workspace(ws.id, target_server.clone(), None)
+                        .await?
+                }
                 SwitchMode::RemoteVerify => {
                     client
                         .remote_verify(
                             ws.id,
-                            target_server,
+                            target_server.clone(),
                             if verify_cmd.is_empty() {
                                 "cargo test".into()
                             } else {
                                 verify_cmd
                             },
                         )
-                        .await
+                        .await?
                 }
-            }
+            };
+            // On Handoff, also spawn a linked session on the target server sharing the same
+            // virtual workspace name so both servers appear grouped under Linked Workspaces.
+            let linked_session = if mode == SwitchMode::Handoff {
+                client
+                    .create_session(
+                        target_server,
+                        target_cwd,
+                        Some(ws_name.clone()),
+                        Some(ws_name),
+                        RuntimeKind::LoginShell,
+                        false,
+                        Vec::new(),
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            Ok::<_, teammate_client::ClientError>((report, linked_session))
         });
 
         match res {
-            Ok(report) => {
+            Ok((report, linked_session)) => {
+                if let Some(sess) = linked_session {
+                    self.open_session_tab(sess.id);
+                }
                 self.banner_message = Some(format!(
                     "Packaged {} patch(es) ({} bytes) -> {}",
                     report.patches_packaged, report.delta_bytes, report.to_server_id

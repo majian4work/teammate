@@ -3,8 +3,7 @@
 //! Strictly uses `cx.theme()` semantic tokens (`ActiveTheme`) with zero hardcoded hex/RGB values.
 
 use crate::{
-    ActiveModal, GroupMode, PreviewContent, RightInspectorTab, ServerSubTab, SwitchMode,
-    TeammateApp,
+    ActiveModal, PreviewContent, RightInspectorTab, ServerSubTab, SwitchMode, TeammateApp,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -47,72 +46,308 @@ impl TeammateApp {
                     .child(t(loc, TextKey::EmptyNoSessions)),
             );
         } else {
-            let mut groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
+            // Virtual Linked Workspaces: automatically surfaced at the top ONLY when a workspace
+            // spans 2+ distinct servers (e.g., after a cross-server Handoff).
+            let mut ws_groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
                 BTreeMap::new();
-            for (idx, sess) in active_sessions {
-                let key = match self.group_mode {
-                    GroupMode::ByWorkspace => sess.workspace_name.clone(),
-                    GroupMode::ByServer => sess.server_id.clone(),
-                };
-                groups.entry(key).or_default().push((idx, sess));
+            for &(idx, sess) in &active_sessions {
+                if !sess.workspace_name.trim().is_empty() {
+                    ws_groups
+                        .entry(sess.workspace_name.clone())
+                        .or_default()
+                        .push((idx, sess));
+                }
+            }
+            let mut linked_session_ids: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            let mut linked_workspaces: Vec<(
+                String,
+                Vec<(usize, &teammate_domain::SessionRecord)>,
+            )> = Vec::new();
+            for (ws_name, rows) in ws_groups {
+                let distinct_servers: std::collections::BTreeSet<&str> =
+                    rows.iter().map(|(_, s)| s.server_id.as_str()).collect();
+                if distinct_servers.len() >= 2 {
+                    for (_, s) in &rows {
+                        linked_session_ids.insert(s.id.as_str());
+                    }
+                    linked_workspaces.push((ws_name, rows));
+                }
             }
 
-            for (group_name, rows) in groups {
+            if !linked_workspaces.is_empty() {
                 session_list = session_list.child(
                     div()
                         .px_2()
-                        .pt_2()
-                        .pb_0p5()
+                        .pt_1()
                         .text_xs()
                         .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(group_name),
+                        .text_color(cx.theme().primary)
+                        .child(t(loc, TextKey::LinkedWorkspaces)),
                 );
+                for (ws_name, rows) in linked_workspaces {
+                    let servers_chain: Vec<&str> = {
+                        let mut seen = Vec::new();
+                        for (_, s) in &rows {
+                            if !seen.contains(&s.server_id.as_str()) {
+                                seen.push(s.server_id.as_str());
+                            }
+                        }
+                        seen
+                    };
+                    session_list = session_list.child(
+                        h_flex()
+                            .px_2()
+                            .pt_1p5()
+                            .pb_0p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(
+                                        Icon::new(gpui_kit::assets::IconName::Link2)
+                                            .size(px(13.0))
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div().text_xs().font_semibold().truncate().child(ws_name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(servers_chain.join(" ↔ ")),
+                            ),
+                    );
+                    for (idx, sess) in rows {
+                        let sid = sess.id.clone();
+                        let selected =
+                            self.selected_session_id.as_deref() == Some(sess.id.as_str());
+                        let icon_color = match sess.status {
+                            SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
+                                cx.theme().yellow
+                            }
+                            SessionStatus::Failed => cx.theme().red,
+                            _ if selected => cx.theme().foreground,
+                            _ => cx.theme().muted_foreground,
+                        };
+                        let srv_icon = if sess.server_id == "local" {
+                            gpui_kit::assets::IconName::Laptop
+                        } else {
+                            gpui_kit::assets::IconName::Server
+                        };
+                        session_list = session_list.child(
+                            div().pl_3().child(
+                                Button::new(("sess-linked-row", idx))
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .selected(selected)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        Icon::new(srv_icon)
+                                                            .size(px(12.0))
+                                                            .text_color(icon_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(sess.server_id.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .flex_shrink_0()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(crate::shorten_path_display(
+                                                        &self.session_display_cwd(sess),
+                                                    )),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_session(sid.clone(), cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    })),
+                            ),
+                        );
+                    }
+                }
+                session_list =
+                    session_list.child(div().my_1().h(px(1.0)).w_full().bg(cx.theme().border));
+            }
+
+            // Default grouping: by Server (matching herdr).
+            let mut server_groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
+                BTreeMap::new();
+            for &(idx, sess) in &active_sessions {
+                if !linked_session_ids.contains(sess.id.as_str()) {
+                    server_groups
+                        .entry(sess.server_id.clone())
+                        .or_default()
+                        .push((idx, sess));
+                }
+            }
+
+            for (srv_idx, (server_id, rows)) in server_groups.into_iter().enumerate() {
+                let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
+                let is_local =
+                    server_id == "local" || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let srv_online = srv_rec
+                    .map(|s| s.status == ServerStatus::Online)
+                    .unwrap_or(server_id == "local");
+                let srv_label = if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
+                    format!("{server_id} {}", t(loc, TextKey::ServerLocalAliasSuffix))
+                } else {
+                    server_id.clone()
+                };
+                let srv_icon = if is_local {
+                    gpui_kit::assets::IconName::Laptop
+                } else {
+                    gpui_kit::assets::IconName::Server
+                };
+                let add_server_id = server_id.clone();
+
+                session_list = session_list.child(
+                    h_flex()
+                        .px_2()
+                        .pt_2()
+                        .pb_0p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(
+                                    Icon::new(srv_icon)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .truncate()
+                                        .child(srv_label),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(("srv-group-add", srv_idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip(format!(
+                                            "{} ({server_id})",
+                                            t(loc, TextKey::NewSession)
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_new_session_modal(
+                                                Some(add_server_id.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                                    if srv_online {
+                                        cx.theme().green
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                )),
+                        ),
+                );
+
                 for (idx, sess) in rows {
                     let sid = sess.id.clone();
                     let selected = self.selected_session_id.as_deref() == Some(sess.id.as_str());
-                    let dot_color = match sess.status {
-                        SessionStatus::Running | SessionStatus::Starting => cx.theme().green,
+                    let term_icon_color = match sess.status {
                         SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
                             cx.theme().yellow
                         }
                         SessionStatus::Failed => cx.theme().red,
+                        _ if selected => cx.theme().foreground,
                         _ => cx.theme().muted_foreground,
                     };
                     session_list = session_list.child(
-                        Button::new(("sess-row", idx))
-                            .ghost()
-                            .small()
-                            .selected(selected)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .overflow_hidden()
-                                            .child(div().size_2().rounded_full().bg(dot_color))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .truncate()
-                                                    .child(sess.title.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(sess.server_id.clone()),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_session(sid.clone(), cx);
-                            })),
+                        div().pl_3().child(
+                            Button::new(("sess-row", idx))
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .selected(selected)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .overflow_hidden()
+                                                .child(
+                                                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                                                        .size(px(12.0))
+                                                        .text_color(term_icon_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .truncate()
+                                                        .child(self.session_display_title(sess)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(crate::shorten_path_display(
+                                                    &self.session_display_cwd(sess),
+                                                )),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_session(sid.clone(), cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                })),
+                        ),
                     );
                 }
             }
@@ -125,12 +360,13 @@ impl TeammateApp {
             .h_full()
             .overflow_hidden()
             .p_2()
-            .gap_2()
+            .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
+                    .px_1()
                     .justify_between()
                     .items_center()
                     .child(
@@ -142,38 +378,12 @@ impl TeammateApp {
                     )
                     .child(
                         Button::new("new-session-btn")
-                            .primary()
+                            .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .label(t(loc, TextKey::NewSession))
+                            .tooltip(t(loc, TextKey::NewSession))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_session_modal(window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("grp-ws")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.group_mode == GroupMode::ByWorkspace)
-                            .label(t(loc, TextKey::ByWorkspace))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.group_mode = GroupMode::ByWorkspace;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("grp-srv")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.group_mode == GroupMode::ByServer)
-                            .label(t(loc, TextKey::ByServer))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.group_mode = GroupMode::ByServer;
-                                cx.notify();
+                                this.open_new_session_modal(None, window, cx);
                             })),
                     ),
             )
@@ -287,22 +497,25 @@ impl TeammateApp {
             let is_active = self.selected_session_id.as_deref() == Some(tab_sid.as_str());
             let select_sid = tab_sid.clone();
             let close_sid = tab_sid.clone();
-            let dot_color = match sess.status {
-                SessionStatus::Running => cx.theme().success,
-                SessionStatus::Starting => cx.theme().warning,
+            let tab_icon_color = match sess.status {
+                SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
+                    cx.theme().warning
+                }
                 SessionStatus::Failed => cx.theme().danger,
+                _ if is_active => cx.theme().foreground,
                 _ => cx.theme().muted_foreground,
             };
+            let display_title = self.session_display_title(sess);
             let label = if sess.server_id == "local" {
-                sess.title.clone()
+                display_title
             } else {
-                format!("{} · {}", sess.title, sess.server_id)
+                format!("{display_title} · {}", sess.server_id)
             };
 
             let mut tab = h_flex()
                 .id(("term-tab", idx))
                 .flex_shrink_0()
-                .max_w(px(200.0))
+                .w(px(176.0))
                 .pl(px(10.0))
                 .pr(px(6.0))
                 .gap(px(6.0))
@@ -332,11 +545,9 @@ impl TeammateApp {
 
             tab = tab
                 .child(
-                    div()
-                        .size(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(dot_color),
+                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                        .size(px(12.0))
+                        .text_color(tab_icon_color),
                 )
                 .child(
                     div()

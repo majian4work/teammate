@@ -55,7 +55,14 @@ impl EventListener for EventSink {
         let mut state = self.0.borrow_mut();
         match event {
             Event::PtyWrite(s) => state.pty_writes.push(s.into_bytes()),
-            Event::Title(t) => state.title = Some(t),
+            Event::Title(t) => {
+                let trimmed = t.trim().to_string();
+                state.title = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
             Event::ResetTitle => state.title = None,
             Event::Bell => state.bell = true,
             Event::Exit | Event::ChildExit(_) => state.exited = true,
@@ -95,6 +102,7 @@ pub struct TermGrid {
     cols: usize,
     rows: usize,
     exited: bool,
+    live_cwd: Option<String>,
 }
 
 impl TermGrid {
@@ -118,6 +126,7 @@ impl TermGrid {
             cols,
             rows,
             exited: false,
+            live_cwd: None,
         }
     }
 
@@ -152,12 +161,25 @@ impl TermGrid {
     /// position reports, DA/DSR replies, OSC color queries, …) — the caller should forward
     /// these to `write_terminal` immediately.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        if let Some(cwd) = extract_last_osc7_path(bytes) {
+            self.live_cwd = Some(cwd);
+        }
         self.parser.advance(&mut self.term, bytes);
         let mut state = self.sink.0.borrow_mut();
         if state.exited {
             self.exited = true;
         }
         std::mem::take(&mut state.pty_writes)
+    }
+
+    /// Current dynamic window/tab title set by the shell or running app via OSC 0 / OSC 2.
+    pub fn title(&self) -> Option<String> {
+        self.sink.0.borrow().title.clone()
+    }
+
+    /// Current working directory reported by the shell via OSC 7 (`file://host/path`).
+    pub fn cwd(&self) -> Option<&str> {
+        self.live_cwd.as_deref()
     }
 
     pub fn take_title(&self) -> Option<String> {
@@ -219,15 +241,54 @@ impl TermGrid {
     pub fn snapshot_rows(&self) -> (Vec<RenderRow>, GridCursor) {
         let content = self.term.renderable_content();
         let mut rows: Vec<RenderRow> = (0..self.rows).map(|_| RenderRow::default()).collect();
+        let mut row_cols: Vec<usize> = vec![0; self.rows];
+        let default_fg = self.resolve(
+            Color::Named(alacritty_terminal::vte::ansi::NamedColor::Foreground),
+            false,
+        );
+        let default_bg = self.resolve(
+            Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background),
+            false,
+        );
 
-        let mut last_line: Option<i32> = None;
-        let mut row_idx: i32 = -1;
-        for indexed in content.display_iter {
-            if last_line != Some(indexed.point.line.0) {
-                last_line = Some(indexed.point.line.0);
-                row_idx += 1;
+        let push_styled = |row: &mut RenderRow,
+                           text: &str,
+                           fg: Rgb,
+                           bg: Rgb,
+                           bold: bool,
+                           italic: bool,
+                           underline: bool,
+                           strikethrough: bool| {
+            match row.runs.last_mut() {
+                Some(run)
+                    if run.fg == fg
+                        && run.bg == bg
+                        && run.bold == bold
+                        && run.italic == italic
+                        && run.underline == underline
+                        && run.strikethrough == strikethrough =>
+                {
+                    run.text.push_str(text);
+                }
+                _ => row.runs.push(RenderRun {
+                    text: text.to_string(),
+                    fg,
+                    bg,
+                    bold,
+                    italic,
+                    underline,
+                    strikethrough,
+                }),
             }
-            let Some(row) = rows.get_mut(row_idx as usize) else {
+        };
+
+        for indexed in content.display_iter {
+            let line = indexed.point.line.0 + content.display_offset as i32;
+            if line < 0 {
+                continue;
+            }
+            let r = line as usize;
+            let Some(row) = rows.get_mut(r) else {
                 continue;
             };
             let cell = indexed.cell;
@@ -239,6 +300,15 @@ impl TermGrid {
                     .contains(alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER)
             {
                 continue;
+            }
+
+            let col = indexed.point.column.0;
+            if col > row_cols[r] {
+                let gap = " ".repeat(col - row_cols[r]);
+                push_styled(
+                    row, &gap, default_fg, default_bg, false, false, false, false,
+                );
+                row_cols[r] = col;
             }
 
             let bold = cell
@@ -262,27 +332,18 @@ impl TermGrid {
                 .contains(alacritty_terminal::term::cell::Flags::STRIKEOUT);
 
             let ch = if cell.c == '\0' { ' ' } else { cell.c };
-            match row.runs.last_mut() {
-                Some(run)
-                    if run.fg == fg
-                        && run.bg == bg
-                        && run.bold == bold
-                        && run.italic == italic
-                        && run.underline == underline
-                        && run.strikethrough == strikethrough =>
-                {
-                    run.text.push(ch);
-                }
-                _ => row.runs.push(RenderRun {
-                    text: ch.to_string(),
-                    fg,
-                    bg,
-                    bold,
-                    italic,
-                    underline,
-                    strikethrough,
-                }),
-            }
+            let mut ch_buf = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut ch_buf);
+            push_styled(row, ch_str, fg, bg, bold, italic, underline, strikethrough);
+            let width = if cell
+                .flags
+                .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR)
+            {
+                2
+            } else {
+                1
+            };
+            row_cols[r] = col + width;
         }
 
         let cursor = GridCursor {
@@ -325,6 +386,77 @@ impl TermGrid {
     }
 }
 
+fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
+    let prefix = b"\x1b]7;";
+    let mut last = None;
+    let mut i = 0;
+    while i + prefix.len() <= bytes.len() {
+        if &bytes[i..i + prefix.len()] == prefix {
+            let start = i + prefix.len();
+            let mut end = start;
+            let mut terminated = false;
+            while end < bytes.len() {
+                if bytes[end] == 0x07 {
+                    terminated = true;
+                    break;
+                }
+                if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
+                    terminated = true;
+                    break;
+                }
+                end += 1;
+            }
+            if terminated
+                && let Ok(raw) = std::str::from_utf8(&bytes[start..end])
+                && let Some(rest) = raw.strip_prefix("file://")
+                && let Some(slash) = rest.find('/')
+            {
+                let decoded = percent_decode(&rest[slash..]);
+                let trimmed = if decoded.len() > 1 {
+                    decoded.trim_end_matches('/').to_string()
+                } else {
+                    decoded
+                };
+                if !trimmed.is_empty() {
+                    last = Some(trimmed);
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +486,42 @@ mod tests {
         grid.resize(82, 24);
         let (rows, _) = grid.snapshot_rows();
         assert!(rows[0].runs.iter().any(|r| r.text.contains("user@host")));
+    }
+
+    #[test]
+    fn osc_title_updates_dynamically_and_resets() {
+        let mut grid = TermGrid::new(80, 24);
+        assert_eq!(grid.title(), None);
+        grid.feed(b"\x1b]2;majian@desk:~/teammate\x07");
+        assert_eq!(grid.title().as_deref(), Some("majian@desk:~/teammate"));
+        grid.feed(b"\x1b]0;cargo test\x1b\\");
+        assert_eq!(grid.title().as_deref(), Some("cargo test"));
+        grid.feed(b"\x1b]2;\x07");
+        assert_eq!(grid.title(), None);
+    }
+
+    #[test]
+    fn osc7_tracks_live_cwd_with_percent_decoding() {
+        let mut grid = TermGrid::new(80, 24);
+        grid.feed(b"\x1b]7;file://majian-desk/home/majian/my%20repo/\x1b\\");
+        assert_eq!(grid.cwd(), Some("/home/majian/my repo"));
+    }
+
+    #[test]
+    fn snapshot_rows_preserves_blank_lines_and_column_offsets() {
+        let mut grid = TermGrid::new(80, 10);
+        grid.feed(b"line0\r\n\r\n\x1b[10Gline2col9");
+        let (rows, cursor) = grid.snapshot_rows();
+        let row0: String = rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        let row1: String = rows[1].runs.iter().map(|r| r.text.as_str()).collect();
+        let row2: String = rows[2].runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(row0.starts_with("line0"));
+        assert!(row1.trim().is_empty(), "row 1 must stay blank: {row1:?}");
+        assert_eq!(
+            row2.find("line2col9"),
+            Some(9),
+            "row 2 must keep column offset 9: {row2:?}"
+        );
+        assert_eq!(cursor.row, 2);
     }
 }

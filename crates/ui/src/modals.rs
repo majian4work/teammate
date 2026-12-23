@@ -289,6 +289,45 @@ impl TeammateApp {
                 }
             }
 
+            let is_local_server = self.ns_server_id == "local"
+                || selected_srv.map(|s| s.is_local_alias).unwrap_or(false);
+            let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
+            let mut cwd_row = h_flex().gap_2().items_center().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.ns_cwd_input).small()),
+            );
+            if is_local_server {
+                cwd_row = cwd_row.child(
+                    Button::new("ns-browse-folder")
+                        .outline()
+                        .small()
+                        .icon(IconName::Folder)
+                        .label(t(loc, TextKey::BrowseFolder))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_local_folder(window, cx);
+                        })),
+                );
+            }
+
+            let mut recent_row = h_flex().flex_wrap().gap_1();
+            for (idx, dir) in recent_dirs.into_iter().enumerate() {
+                let pick = dir.clone();
+                let label = crate::shorten_path_display(&dir);
+                recent_row = recent_row.child(
+                    Button::new(("ns-recent-dir", idx))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ns_cwd_input
+                                .update(cx, |s, cx| s.set_value(pick.clone(), window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
+
             content = content
                 .child(
                     v_flex()
@@ -299,7 +338,19 @@ impl TeammateApp {
                                 .font_semibold()
                                 .child("2. Workspace / Working Directory on Target Server"),
                         )
-                        .child(Input::new(&self.ns_cwd_input).small())
+                        .child(cwd_row)
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{}:", t(loc, TextKey::RecentDirectories))),
+                                )
+                                .child(recent_row),
+                        )
                         .child(Input::new(&self.ns_title_input).small()),
                 )
                 .child(

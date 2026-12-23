@@ -72,6 +72,9 @@ pub enum TextKey {
     LanguageSetting,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
+    LinkedWorkspaces,
+    BrowseFolder,
+    RecentDirectories,
     ManualFallbackTitle,
     StatusOnline,
     StatusNotInitialized,
@@ -246,6 +249,15 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Adjust the embedded terminal font size (takes effect immediately)."
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
+
+        (Locale::En, TextKey::LinkedWorkspaces) => "Linked Workspaces",
+        (Locale::ZhCn, TextKey::LinkedWorkspaces) => "跨机关联工作区",
+
+        (Locale::En, TextKey::BrowseFolder) => "Browse…",
+        (Locale::ZhCn, TextKey::BrowseFolder) => "选择文件夹…",
+
+        (Locale::En, TextKey::RecentDirectories) => "Recent directories",
+        (Locale::ZhCn, TextKey::RecentDirectories) => "常用 / 最近目录",
 
         (Locale::En, TextKey::ManualFallbackTitle) => {
             "Automatic GitHub Releases download failed — Manual setup commands"

@@ -142,8 +142,9 @@ impl PtySessionHost {
         for arg in &spec.args {
             cmd.arg(arg);
         }
-        if spec.working_dir.exists() {
-            cmd.cwd(&spec.working_dir);
+        let resolved_dir = expand_tilde(&spec.working_dir);
+        if resolved_dir.exists() {
+            cmd.cwd(&resolved_dir);
         }
         for (k, v) in &spec.env {
             cmd.env(k, v);
@@ -315,6 +316,21 @@ impl PtySessionHost {
             }
         }
     }
+}
+
+fn expand_tilde(path: &std::path::Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if s == "~" || s.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home) = home {
+            return if s == "~" { home } else { home.join(&s[2..]) };
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Serve a single connected `teammated` control stream against a live `PtySessionHost`.
