@@ -28,10 +28,20 @@ jobs:
           - runner: ubuntu-latest
             os_label: linux
             arch: x86_64
+            deb_arch: amd64
             ext: tar.gz
           - runner: ubuntu-24.04-arm
             os_label: linux
             arch: aarch64
+            deb_arch: arm64
+            ext: tar.gz
+          - runner: macos-14
+            os_label: macos
+            arch: aarch64
+            ext: tar.gz
+          - runner: macos-15-intel
+            os_label: macos
+            arch: x86_64
             ext: tar.gz
           - runner: windows-latest
             os_label: windows
@@ -87,7 +97,65 @@ jobs:
             tmate-desktop tmated tmate-runner tmate-supervisor tmate-ctl
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
-      - name: Package Windows Server & Desktop bundles
+          # Debian/Ubuntu .deb package (full desktop bundle)
+          DEB_VER="${TAG#v}"
+          DEB_VER="${DEB_VER%%-*}"
+          if ! [[ "$DEB_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            DEB_VER="0.1.0"
+          fi
+          DEB_ROOT="deb-pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
+          install -m 755 \
+            target/release/tmate-desktop \
+            target/release/tmated \
+            target/release/tmate-runner \
+            target/release/tmate-supervisor \
+            target/release/tmate-ctl \
+            "${DEB_ROOT}/usr/bin/"
+          cat > "${DEB_ROOT}/usr/share/applications/tmate-desktop.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Name=Teammate
+          Comment=Lightweight native multi-machine coding-agent workbench
+          Exec=/usr/bin/tmate-desktop
+          Type=Application
+          Categories=Development;IDE;
+          Terminal=false
+          DESKTOP
+          cat > "${DEB_ROOT}/DEBIAN/control" <<CONTROL
+          Package: tmate-desktop
+          Version: ${DEB_VER}
+          Section: devel
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: Teammate Contributors <noreply@github.com>
+          Description: Lightweight native Rust multi-machine coding-agent workbench
+          CONTROL
+          DEB_OUT="tmate-desktop-${TAG}-linux-${{ matrix.arch }}.deb"
+          DEB_LAT="tmate-desktop-latest-linux-${{ matrix.arch }}.deb"
+          dpkg-deb --build "${DEB_ROOT}" "dist/${DEB_OUT}"
+          cp "dist/${DEB_OUT}" "dist/${DEB_LAT}"
+
+      - name: Package macOS Server & Desktop bundles
+        if: matrix.os_label == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist
+
+          SRV_VER="tmate-server-${TAG}-macos-${{ matrix.arch }}.tar.gz"
+          SRV_LAT="tmate-server-latest-macos-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${SRV_VER}" -C target/release \
+            tmated tmate-runner tmate-supervisor tmate-ctl
+          cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
+
+          DESK_VER="tmate-desktop-${TAG}-macos-${{ matrix.arch }}.tar.gz"
+          DESK_LAT="tmate-desktop-latest-macos-${{ matrix.arch }}.tar.gz"
+          tar -czf "dist/${DESK_VER}" -C target/release \
+            tmate-desktop tmated tmate-runner tmate-supervisor tmate-ctl
+          cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
+
+      - name: Package Windows Server, Desktop & MSI bundles
         if: matrix.os_label == 'windows'
         shell: pwsh
         run: |
@@ -116,6 +184,22 @@ jobs:
             -DestinationPath $DeskVer
           Copy-Item -Force $DeskVer $DeskLat
 
+          # Build per-user Windows .msi installer via WiX v4
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.*
+            $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          }
+          $MsiVer = ($TAG -replace '^v', '' -replace '-.*$', '')
+          if ($MsiVer -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $MsiVer = "0.1.0" }
+          $MsiOut = "dist/tmate-desktop-$TAG-windows-${{ matrix.arch }}.msi"
+          $MsiLat = "dist/tmate-desktop-latest-windows-${{ matrix.arch }}.msi"
+          wix build packaging/windows/tmate-desktop.wxs `
+            -arch x64 `
+            -d "ProductVersion=$MsiVer" `
+            -d "BinDir=target\release" `
+            -o $MsiOut
+          Copy-Item -Force $MsiOut $MsiLat
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os_label }}-${{ matrix.arch }}
@@ -135,15 +219,18 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: all-dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Copy install scripts & generate SHA256SUMS.txt
         run: |
+          cp scripts/install.sh scripts/install.ps1 all-dist/
           cd all-dist
-          sha256sum tmate-* > SHA256SUMS.txt
+          sha256sum tmate-* install.sh install.ps1 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

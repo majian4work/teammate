@@ -1,0 +1,69 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Teammate"
+    Manufacturer="Teammate Contributors"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="9f43e8a1-3b1d-4d7f-9b2a-7c8e5a1d2f44"
+    Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Teammate is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="TmateRootDir" Name="tmate">
+        <Directory Id="INSTALLFOLDER" Name="bin">
+          <Component Id="TmateBinaries" Guid="5c6a12d8-0b5c-4c88-a5a2-88d7c6a92f10">
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\Teammate"
+              Name="bin_installed"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+            <File Id="TmateDesktopExe" Source="$(var.BinDir)\tmate-desktop.exe" />
+            <File Id="TmatedExe" Source="$(var.BinDir)\tmated.exe" />
+            <File Id="TmateRunnerExe" Source="$(var.BinDir)\tmate-runner.exe" />
+            <File Id="TmateSupervisorExe" Source="$(var.BinDir)\tmate-supervisor.exe" />
+            <File Id="TmateCtlExe" Source="$(var.BinDir)\tmate-ctl.exe" />
+            <Environment
+              Id="TmateUserPath"
+              Name="PATH"
+              Value="[INSTALLFOLDER]"
+              Permanent="no"
+              Part="last"
+              Action="set"
+              System="no" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveRootFolder" Directory="TmateRootDir" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="TmateProgramsDir" Name="Teammate">
+        <Component Id="TmateStartMenuShortcut" Guid="2f9c7b1e-8e42-4b11-94c9-1a5e8f3b0d21">
+          <Shortcut
+            Id="TmateDesktopShortcut"
+            Name="Teammate"
+            Description="Lightweight native multi-machine coding-agent workbench"
+            Target="[INSTALLFOLDER]tmate-desktop.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveProgramsDir" On="uninstall" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\Teammate"
+            Name="installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Teammate Desktop &amp; Local Daemon" Level="1">
+      <ComponentRef Id="TmateBinaries" />
+      <ComponentRef Id="TmateStartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
