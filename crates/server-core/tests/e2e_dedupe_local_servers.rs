@@ -2,9 +2,9 @@
 //! localhost into the daemon's own `local` entry, flagging the surviving row `is_local_alias`.
 
 use std::time::Duration;
-use teammate_client::{ClientOptions, TeammateClient};
-use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
 use tempfile::tempdir;
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
 async fn ssh_alias_pointing_at_localhost_is_merged_into_local_entry() {
@@ -24,11 +24,11 @@ async fn ssh_alias_pointing_at_localhost_is_merged_into_local_entry() {
         repo_root_hint: None,
     };
 
-    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
     let daemon_task = tokio::spawn(run_daemon(engine.clone()));
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -61,7 +61,7 @@ async fn ssh_alias_pointing_at_localhost_is_merged_into_local_entry() {
         .find(|s| s.id == "bmg-dev")
         .expect("merged bmg-dev row should survive");
     assert!(merged.is_local_alias);
-    assert_eq!(merged.status, teammate_domain::ServerStatus::Online);
+    assert_eq!(merged.status, tmate_domain::ServerStatus::Online);
 
     daemon_task.abort();
 }
@@ -84,16 +84,16 @@ async fn self_joined_mesh_peer_with_matching_node_id_is_dropped_from_list() {
         repo_root_hint: None,
     };
 
-    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
 
     // Simulate this node having joined its own Mesh (e.g. `tmate join` accidentally targeting
     // itself): the resulting peer record carries this daemon's own `node_id`.
-    let self_join_ghost = teammate_domain::ServerRecord {
+    let self_join_ghost = tmate_domain::ServerRecord {
         id: "majian-desk".into(),
         node_id: Some(engine.node_id.clone()),
         display_name: "majian-desk".into(),
-        source: teammate_domain::ServerSource::MeshPeer,
-        status: teammate_domain::ServerStatus::Online,
+        source: tmate_domain::ServerSource::MeshPeer,
+        status: tmate_domain::ServerStatus::Online,
         ..Default::default()
     };
     engine.store.upsert_server(&self_join_ghost).unwrap();
@@ -101,7 +101,7 @@ async fn self_joined_mesh_peer_with_matching_node_id_is_dropped_from_list() {
     let daemon_task = tokio::spawn(run_daemon(engine.clone()));
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -137,9 +137,9 @@ async fn distinct_offline_peer_sharing_hostname_is_not_hidden() {
         repo_root_hint: None,
     };
 
-    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
 
-    // A genuinely different `teammated` identity (different node_id) that merely happens to run
+    // A genuinely different `tmated` identity (different node_id) that merely happens to run
     // on a host with the same OS hostname (common in dev/test fixtures, or containers) must stay
     // visible even while Offline — hostname alone must never cause it to be hidden.
     let local = engine
@@ -147,12 +147,12 @@ async fn distinct_offline_peer_sharing_hostname_is_not_hidden() {
         .get_server("local")
         .unwrap()
         .expect("local server record should exist");
-    let distinct_peer = teammate_domain::ServerRecord {
+    let distinct_peer = tmate_domain::ServerRecord {
         id: "majian-desk".into(),
         node_id: Some("node-genuinely-different".into()),
         display_name: "majian-desk".into(),
-        source: teammate_domain::ServerSource::MeshPeer,
-        status: teammate_domain::ServerStatus::Offline,
+        source: tmate_domain::ServerSource::MeshPeer,
+        status: tmate_domain::ServerStatus::Offline,
         capabilities: local.capabilities.clone(),
         ..Default::default()
     };
@@ -161,7 +161,7 @@ async fn distinct_offline_peer_sharing_hostname_is_not_hidden() {
     let daemon_task = tokio::spawn(run_daemon(engine.clone()));
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -196,13 +196,13 @@ async fn remove_server_explicitly_forgets_a_stale_record() {
         repo_root_hint: None,
     };
 
-    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
-    let stale = teammate_domain::ServerRecord {
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+    let stale = tmate_domain::ServerRecord {
         id: "majian-desk".into(),
         node_id: Some("node-stale-identity".into()),
         display_name: "majian-desk".into(),
-        source: teammate_domain::ServerSource::MeshPeer,
-        status: teammate_domain::ServerStatus::Offline,
+        source: tmate_domain::ServerSource::MeshPeer,
+        status: tmate_domain::ServerStatus::Offline,
         ..Default::default()
     };
     engine.store.upsert_server(&stale).unwrap();
@@ -210,7 +210,7 @@ async fn remove_server_explicitly_forgets_a_stale_record() {
     let daemon_task = tokio::spawn(run_daemon(engine.clone()));
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,

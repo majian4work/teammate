@@ -8,15 +8,14 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{Arc, RwLock};
-use teammate_domain::{
+use thiserror::Error;
+use tmate_domain::{
     ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
     ForwardingMode,
 };
-use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -81,12 +80,34 @@ pub fn detect_ssh_agent_available() -> bool {
 }
 
 pub fn detect_gh_cli_authenticated() -> bool {
-    // Only checks exit code of `gh auth status`; never reads or captures token material.
-    Command::new("gh")
-        .args(["auth", "status"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // Purely local metadata check (zero network calls, never reads token material)
+    // so `tmated` startup never blocks on firewalled/intranet servers.
+    if std::env::var_os("GH_TOKEN").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GITHUB_TOKEN").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("GH_CONFIG_DIR") {
+        candidates.push(PathBuf::from(dir).join("hosts.yml"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        candidates.push(PathBuf::from(xdg).join("gh").join("hosts.yml"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("gh")
+                .join("hosts.yml"),
+        );
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
+    }
+    candidates
+        .into_iter()
+        .any(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
 }
 
 /// Client-local secret vault (kept strictly on user client machines; never replicated to servers).
@@ -357,11 +378,11 @@ pub async fn execute_outbound_http_with_local_vault(
     })
 }
 
-/// Localhost-only HTTP forwarding proxy injected into agent sessions via `TEAMMATE_CRED_PROXY_URL`.
+/// Localhost-only HTTP forwarding proxy injected into agent sessions via `TMATE_CRED_PROXY_URL`.
 ///
 /// Agents send requests either as:
 /// - Standard HTTP proxy requests (`GET http://host/path HTTP/1.1`), OR
-/// - Gateway requests with an explicit `X-Teammate-Target: https://api.example.com/v1/...` header.
+/// - Gateway requests with an explicit `X-Tmate-Target: https://api.example.com/v1/...` header.
 ///
 /// The proxy checks every enabled `HttpProxyHeader` credential's `domain_allowlist`; only matching
 /// target domains receive the configured header (`Authorization: Bearer <secret>`), so plaintext
@@ -473,7 +494,7 @@ async fn handle_proxy_connection(
             let key_lc = key.to_ascii_lowercase();
             if key_lc == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0).min(4 * 1024 * 1024);
-            } else if key_lc == "x-teammate-target" {
+            } else if key_lc == "x-tmate-target" {
                 explicit_target = Some(val);
                 continue;
             } else if key_lc == "host" {
@@ -503,8 +524,7 @@ async fn handle_proxy_connection(
     } else if let Some(h) = host_header.as_deref() {
         format!("http://{h}{raw_target}")
     } else {
-        write_simple_http_error(&mut stream, 400, "Missing target URL or X-Teammate-Target")
-            .await?;
+        write_simple_http_error(&mut stream, 400, "Missing target URL or X-Tmate-Target").await?;
         return Ok(());
     };
 
@@ -682,7 +702,7 @@ mod tests {
         let ok_body = http
             .get(format!("{}/v1/models", proxy.proxy_url()))
             .header(
-                "X-Teammate-Target",
+                "X-Tmate-Target",
                 format!("http://{upstream_addr}/v1/models"),
             )
             .send()
@@ -704,7 +724,7 @@ mod tests {
         let blocked_body = http
             .get(format!("{}/v1/models", proxy.proxy_url()))
             .header(
-                "X-Teammate-Target",
+                "X-Tmate-Target",
                 format!("http://{upstream_addr}/v1/models"),
             )
             .send()

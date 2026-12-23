@@ -1,9 +1,11 @@
-//! Minimal persistent PTY/ConPTY session host (`teammate-runner`) core.
+//! Minimal persistent PTY/ConPTY session host (`tmate-runner`) core.
 //!
 //! Deliberately avoids SQLite, Mesh networking, and GUI dependencies.
 //! Keeps a bounded ring buffer with monotonic byte offsets and exposes a dedicated local IPC
-//! endpoint so `teammated` can upgrade online and re-attach without killing live processes or
+//! endpoint so `tmated` can upgrade online and re-attach without killing live processes or
 //! losing buffered terminal output.
+
+mod vt_snapshot;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -11,12 +13,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use teammate_protocol::{
+use thiserror::Error;
+use tmate_protocol::{
     PROTOCOL_VERSION, RunnerInfo, RunnerRequest, RunnerResponse, is_compatible_version, read_frame,
     write_frame,
 };
-use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
+use vt_snapshot::RunnerVtScreen;
 
 /// Default bounded output ring buffer per session (2 MiB) to keep memory footprint tiny.
 pub const DEFAULT_RING_CAPACITY: usize = 2 * 1024 * 1024;
@@ -28,13 +31,13 @@ pub enum RunnerError {
     #[error("pty error: {0}")]
     Pty(String),
     #[error("protocol error: {0}")]
-    Protocol(#[from] teammate_protocol::ProtocolError),
+    Protocol(#[from] tmate_protocol::ProtocolError),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
 }
 
-/// Metadata written to `<runners_dir>/<runner_id>.json` so a restarted or upgraded `teammated`
-/// can rediscover and re-attach every live `teammate-runner` seamlessly.
+/// Metadata written to `<runners_dir>/<runner_id>.json` so a restarted or upgraded `tmated`
+/// can rediscover and re-attach every live `tmate-runner` seamlessly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerDescriptor {
     pub runner_id: String,
@@ -82,7 +85,20 @@ impl OutputRingBuffer {
         if since_offset >= self.end_offset {
             return (Vec::new(), self.end_offset);
         }
-        let skip = since_offset.saturating_sub(self.start_offset) as usize;
+        let mut skip = since_offset.saturating_sub(self.start_offset) as usize;
+        // If earlier bytes were evicted from the ring buffer, avoid starting mid-UTF-8
+        // character or mid-ANSI CSI sequence (which would render orphaned escape fragments).
+        if since_offset < self.start_offset && skip == 0 {
+            let scan_limit = self.buf.len().min(128);
+            if let Some(pos) = self
+                .buf
+                .iter()
+                .take(scan_limit)
+                .position(|&b| b == b'\x1b' || b == b'\n')
+            {
+                skip = if self.buf[pos] == b'\n' { pos + 1 } else { pos };
+            }
+        }
         let data: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
         (data, self.end_offset)
     }
@@ -110,6 +126,7 @@ pub struct SpawnSpec {
 
 struct SharedPtyState {
     ring: OutputRingBuffer,
+    vt: RunnerVtScreen,
     running: bool,
     exit_code: Option<i32>,
 }
@@ -120,9 +137,11 @@ pub struct PtySessionHost {
     command_display: String,
     working_dir: String,
     child_pid: u32,
+    started_at: chrono::DateTime<chrono::Utc>,
     state: Arc<Mutex<SharedPtyState>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    last_size: Mutex<(u16, u16)>,
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
 }
 
@@ -166,13 +185,16 @@ impl PtySessionHost {
             .take_writer()
             .map_err(|e| RunnerError::Pty(e.to_string()))?;
 
+        let init_cols = spec.cols.max(20);
+        let init_rows = spec.rows.max(8);
         let state = Arc::new(Mutex::new(SharedPtyState {
             ring: OutputRingBuffer::new(DEFAULT_RING_CAPACITY),
+            vt: RunnerVtScreen::new(init_cols, init_rows),
             running: true,
             exit_code: None,
         }));
 
-        // Background PTY reader thread feeding the bounded ring buffer.
+        // Background PTY reader thread feeding both the ring buffer and the live VT screen.
         let reader_state = Arc::clone(&state);
         std::thread::Builder::new()
             .name(format!("pty-read-{}", spec.runner_id))
@@ -184,6 +206,7 @@ impl PtySessionHost {
                         Ok(n) => {
                             let mut st = reader_state.lock().expect("pty state lock");
                             st.ring.push(&buf[..n]);
+                            st.vt.feed(&buf[..n]);
                         }
                         Err(_) => break,
                     }
@@ -213,31 +236,57 @@ impl PtySessionHost {
             command_display,
             working_dir: spec.working_dir.to_string_lossy().to_string(),
             child_pid,
+            started_at: chrono::Utc::now(),
             state,
             writer: Arc::new(Mutex::new(writer)),
             master: Arc::new(Mutex::new(pair.master)),
+            last_size: Mutex::new((spec.cols.max(10), spec.rows.max(4))),
             killer: Arc::new(Mutex::new(Some(killer))),
         })
     }
 
     pub fn info(&self) -> RunnerInfo {
         let st = self.state.lock().expect("pty state lock");
+        let (live_cwd, detected_agent) = if st.running && self.child_pid > 0 {
+            (
+                live_process_cwd(self.child_pid).unwrap_or_else(|| self.working_dir.clone()),
+                detect_live_agent(self.child_pid),
+            )
+        } else {
+            (self.working_dir.clone(), None)
+        };
+        let (executable_path, build_mtime) = current_binary_metadata();
         RunnerInfo {
             runner_id: self.runner_id.clone(),
             session_id: self.session_id.clone(),
             pid: self.child_pid,
             command: self.command_display.clone(),
-            working_dir: self.working_dir.clone(),
+            working_dir: live_cwd,
             running: st.running,
             exit_code: st.exit_code,
             total_bytes_written: st.ring.end_offset(),
             ring_start_offset: st.ring.start_offset(),
+            detected_agent,
+            runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            executable_path,
+            build_mtime,
+            started_at: Some(self.started_at),
+            vt_snapshot_supported: true,
         }
     }
 
     pub fn read_output(&self, since_offset: u64) -> RunnerResponse {
         let st = self.state.lock().expect("pty state lock");
-        let (data, next_offset) = st.ring.read_since(since_offset);
+        let end = st.ring.end_offset();
+        let (data, next_offset) = if end == 0 {
+            (Vec::new(), 0)
+        } else if since_offset == 0 || since_offset < st.ring.start_offset() {
+            // Initial attach/reconnect or evicted offset: return a clean, self-contained ANSI
+            // snapshot of the live VT screen state (zero truncation, zero TUI scrambling).
+            (st.vt.serialize_ansi_snapshot(), end)
+        } else {
+            st.ring.read_since(since_offset)
+        };
         RunnerResponse::Output {
             next_offset,
             data,
@@ -254,15 +303,24 @@ impl PtySessionHost {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), RunnerError> {
+        let cols = cols.max(10);
+        let rows = rows.max(4);
         let master = self.master.lock().expect("pty master lock");
-        master
-            .resize(PtySize {
-                rows: rows.max(4),
-                cols: cols.max(10),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| RunnerError::Pty(e.to_string()))
+        let mut last = self.last_size.lock().expect("pty last_size lock");
+        if *last != (cols, rows) {
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| RunnerError::Pty(e.to_string()))?;
+            let mut st = self.state.lock().expect("pty state lock");
+            st.vt.resize(cols, rows);
+            *last = (cols, rows);
+        }
+        Ok(())
     }
 
     pub fn terminate(&self) {
@@ -318,6 +376,183 @@ impl PtySessionHost {
     }
 }
 
+fn live_process_cwd(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Inspect the descendant process tree of a PTY's root shell PID to detect whether a known
+/// coding agent CLI (`copilot`, `opencode`, `claude`, `codex`, `gemini`, `aider`, etc.) is
+/// currently running inside the shell.
+pub fn detect_live_agent(root_pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        queue.push_back((root_pid, 0u8));
+        visited.insert(root_pid);
+
+        while let Some((pid, depth)) = queue.pop_front() {
+            if visited.len() > 64 {
+                break;
+            }
+            if depth > 0 {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .unwrap_or_default()
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                if let Some(agent) = detect_agent_from_argv(&comm, &argv) {
+                    return Some(agent.to_string());
+                }
+            }
+            if depth >= 5 {
+                continue;
+            }
+            // Fast O(children) traversal via `/proc/<pid>/task/*/children`.
+            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+                for task in tasks.flatten() {
+                    let children_path = task.path().join("children");
+                    if let Ok(raw) = std::fs::read_to_string(children_path) {
+                        for tok in raw.split_whitespace() {
+                            if let Ok(child_pid) = tok.parse::<u32>()
+                                && visited.insert(child_pid)
+                            {
+                                queue.push_back((child_pid, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root_pid;
+        None
+    }
+}
+
+/// Match a process's `comm` and `argv` against known coding agent CLIs.
+pub fn detect_agent_from_argv(comm: &str, argv: &[String]) -> Option<&'static str> {
+    fn basename(s: &str) -> &str {
+        let s = s.trim();
+        let s = s.rsplit(['/', '\\']).next().unwrap_or(s);
+        s.strip_suffix(".exe").unwrap_or(s)
+    }
+
+    fn match_token(raw: &str) -> Option<&'static str> {
+        let lower = raw.to_ascii_lowercase();
+        let base = basename(&lower);
+        match base {
+            "copilot" | "github-copilot" | "copilot-cli" => return Some("Copilot"),
+            "opencode" | "opencode-cli" => return Some("OpenCode"),
+            "claude" | "claude-code" => return Some("Claude"),
+            "codex" | "codex-cli" => return Some("Codex"),
+            "gemini" | "gemini-cli" => return Some("Gemini"),
+            "aider" => return Some("Aider"),
+            "goose" => return Some("Goose"),
+            "amp" => return Some("Amp"),
+            "cursor-agent" => return Some("Cursor"),
+            "kiro-cli" | "kiro" => return Some("Kiro"),
+            "cline" => return Some("Cline"),
+            _ => {}
+        }
+        // Check scoped package paths (e.g. `.../node_modules/@github/copilot/...`).
+        if lower.contains("@github/copilot") || lower.contains("/copilot-cli/") {
+            return Some("Copilot");
+        }
+        if lower.contains("@anthropic-ai/claude-code") || lower.contains("/claude-code/") {
+            return Some("Claude");
+        }
+        if lower.contains("@openai/codex") || lower.contains("/openai-codex/") {
+            return Some("Codex");
+        }
+        if lower.contains("@google/gemini-cli") {
+            return Some("Gemini");
+        }
+        if lower.contains("/opencode/") || lower.contains("opencode-ai") {
+            return Some("OpenCode");
+        }
+        None
+    }
+
+    if let Some(hit) = match_token(comm) {
+        return Some(hit);
+    }
+    let first = argv.first()?;
+    if let Some(hit) = match_token(first) {
+        return Some(hit);
+    }
+
+    // Handle `gh copilot ...`
+    let first_base = basename(first).to_ascii_lowercase();
+    if first_base == "gh"
+        && argv
+            .get(1)
+            .is_some_and(|a| a.eq_ignore_ascii_case("copilot"))
+    {
+        return Some("Copilot");
+    }
+
+    // Handle runtime wrappers (`node`, `bun`, `deno`, `python`, `npx`, `uv`, `uvx`, `env`).
+    let is_wrapper = matches!(
+        first_base.as_str(),
+        "node"
+            | "nodejs"
+            | "bun"
+            | "deno"
+            | "python"
+            | "python3"
+            | "npx"
+            | "pnpx"
+            | "uv"
+            | "uvx"
+            | "env"
+    ) || first_base.starts_with("python3.");
+
+    if is_wrapper {
+        for arg in argv.iter().skip(1).take(4) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            if let Some(hit) = match_token(arg) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn current_binary_metadata() -> (Option<String>, Option<chrono::DateTime<chrono::Utc>>) {
+    std::env::current_exe()
+        .ok()
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(chrono::DateTime::<chrono::Utc>::from);
+            (Some(p.to_string_lossy().to_string()), mtime)
+        })
+        .unwrap_or((None, None))
+}
+
 fn expand_tilde(path: &std::path::Path) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path.to_path_buf();
@@ -333,7 +568,7 @@ fn expand_tilde(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Serve a single connected `teammated` control stream against a live `PtySessionHost`.
+/// Serve a single connected `tmated` control stream against a live `PtySessionHost`.
 pub async fn serve_runner_stream<S>(
     host: Arc<PtySessionHost>,
     mut stream: S,
@@ -353,7 +588,7 @@ pub async fn serve_runner_stream<S>(
     }
 }
 
-/// Serve `teammate-runner` on its dedicated local IPC endpoint (Unix socket on Unix, Named Pipe on Windows).
+/// Serve `tmate-runner` on its dedicated local IPC endpoint (Unix socket on Unix, Named Pipe on Windows).
 #[cfg(unix)]
 pub async fn run_runner_ipc_server(
     host: Arc<PtySessionHost>,
@@ -473,7 +708,7 @@ pub async fn run_runner_ipc_server(
     Ok(())
 }
 
-/// Client helper used by `teammated` to send a single request to a live `teammate-runner`
+/// Client helper used by `tmated` to send a single request to a live `tmate-runner`
 /// (works seamlessly both for newly spawned runners and re-attached runners after online upgrade!).
 pub async fn send_runner_request(
     endpoint: &str,
@@ -501,6 +736,53 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[test]
+    fn detect_agent_from_argv_matches_direct_and_wrapped_clis() {
+        assert_eq!(
+            detect_agent_from_argv("copilot", &["copilot".into()]),
+            Some("Copilot")
+        );
+        assert_eq!(
+            detect_agent_from_argv("opencode", &["/usr/local/bin/opencode".into()]),
+            Some("OpenCode")
+        );
+        assert_eq!(
+            detect_agent_from_argv(
+                "node",
+                &[
+                    "node".into(),
+                    "/home/u/.nvm/versions/node/v22/lib/node_modules/@github/copilot/index.js"
+                        .into()
+                ]
+            ),
+            Some("Copilot")
+        );
+        assert_eq!(
+            detect_agent_from_argv(
+                "node",
+                &[
+                    "node".into(),
+                    "/usr/local/bin/claude".into(),
+                    "--resume".into()
+                ]
+            ),
+            Some("Claude")
+        );
+        assert_eq!(
+            detect_agent_from_argv("gh", &["gh".into(), "copilot".into(), "suggest".into()]),
+            Some("Copilot")
+        );
+        assert_eq!(
+            detect_agent_from_argv("python3", &["python3".into(), "/venv/bin/aider".into()]),
+            Some("Aider")
+        );
+        assert_eq!(detect_agent_from_argv("zsh", &["-zsh".into()]), None);
+        assert_eq!(
+            detect_agent_from_argv("python3", &["python3".into(), "train.py".into()]),
+            None
+        );
+    }
 
     #[test]
     fn ring_buffer_tracks_monotonic_offsets_under_eviction() {

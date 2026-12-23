@@ -18,12 +18,12 @@ members = [
     "crates/runner-core",
     "crates/agent-adapters",
     "crates/server-core",
-    "crates/teammate-client",
+    "crates/tmate-client",
     "crates/ui",
-    "apps/teammated",
+    "apps/daemon",
     "apps/runner",
     "apps/supervisor",
-    "apps/tmate",
+    "apps/ctl",
     "apps/desktop",
 ]
 
@@ -35,25 +35,25 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
-teammate-domain = { path = "crates/domain" }
-teammate-protocol = { path = "crates/protocol" }
-teammate-i18n = { path = "crates/i18n" }
-teammate-storage = { path = "crates/storage" }
-teammate-ssh-bootstrap = { path = "crates/ssh-bootstrap" }
-teammate-workspace-sync = { path = "crates/workspace-sync" }
-teammate-credentials = { path = "crates/credentials" }
-teammate-devcontainer = { path = "crates/devcontainer" }
-teammate-mesh-transport = { path = "crates/mesh-transport" }
-teammate-mesh-sync = { path = "crates/mesh-sync" }
-teammate-memory = { path = "crates/memory" }
-teammate-forge = { path = "crates/forge" }
-teammate-automation = { path = "crates/automation" }
-teammate-self-evolve = { path = "crates/self-evolve" }
-teammate-runner-core = { path = "crates/runner-core" }
-teammate-agent-adapters = { path = "crates/agent-adapters" }
-teammate-server-core = { path = "crates/server-core" }
-teammate-client = { path = "crates/teammate-client" }
-teammate-ui = { path = "crates/ui" }
+tmate-domain = { path = "crates/domain" }
+tmate-protocol = { path = "crates/protocol" }
+tmate-i18n = { path = "crates/i18n" }
+tmate-storage = { path = "crates/storage" }
+tmate-ssh-bootstrap = { path = "crates/ssh-bootstrap" }
+tmate-workspace-sync = { path = "crates/workspace-sync" }
+tmate-credentials = { path = "crates/credentials" }
+tmate-devcontainer = { path = "crates/devcontainer" }
+tmate-mesh-transport = { path = "crates/mesh-transport" }
+tmate-mesh-sync = { path = "crates/mesh-sync" }
+tmate-memory = { path = "crates/memory" }
+tmate-forge = { path = "crates/forge" }
+tmate-automation = { path = "crates/automation" }
+tmate-self-evolve = { path = "crates/self-evolve" }
+tmate-runner-core = { path = "crates/runner-core" }
+tmate-agent-adapters = { path = "crates/agent-adapters" }
+tmate-server-core = { path = "crates/server-core" }
+tmate-client = { path = "crates/tmate-client" }
+tmate-ui = { path = "crates/ui" }
 
 # Core async & serialization
 tokio = { version = "1", features = ["full"] }

@@ -8,10 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use teammate_domain::{
-    LocalVenv, PathAlias, RepoMember, WorkspaceOwnership, WorkspaceRecord, new_id,
-};
 use thiserror::Error;
+use tmate_domain::{LocalVenv, PathAlias, RepoMember, WorkspaceOwnership, WorkspaceRecord, new_id};
 
 /// Default excluded directories when packaging a Workspace Delta for fast server switching.
 pub const EXCLUDED_DIRS: &[&str] = &[
@@ -384,12 +382,12 @@ pub fn apply_workspace_delta(
         }
 
         if !repo.uncommitted_diff.trim().is_empty() {
-            let patch_file = repo_dir.join(".teammate-handoff.patch");
+            let patch_file = repo_dir.join(".tmate-handoff.patch");
             std::fs::write(&patch_file, &repo.uncommitted_diff)?;
             if repo_dir.join(".git").exists() {
                 let status = Command::new("git")
                     .current_dir(&repo_dir)
-                    .args(["apply", "--3way", ".teammate-handoff.patch"])
+                    .args(["apply", "--3way", ".tmate-handoff.patch"])
                     .status();
                 if let Ok(s) = status
                     && s.success()

@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use teammate_client::{ClientOptions, TeammateClient, default_client_ipc_endpoint};
-use teammate_storage::Store;
+use tmate_client::{ClientOptions, TmateClient, default_client_ipc_endpoint};
+use tmate_storage::Store;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "teammate-supervisor",
+    name = "tmate-supervisor",
     about = "Atomic versioned switcher, online upgrade health-checker, and Self-Evolve trial supervisor"
 )]
 struct Cli {
@@ -39,8 +39,8 @@ enum Cmd {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Stage a candidate `teammated` binary into `versions/<version>/`, back up SQLite WAL,
-    /// verify IPC health (preserving live `teammate-runner` sessions), and automatically roll back
+    /// Stage a candidate `tmated` binary into `versions/<version>/`, back up SQLite WAL,
+    /// verify IPC health (preserving live `tmate-runner` sessions), and automatically roll back
     /// to the previous version on failure.
     OnlineUpgrade {
         #[arg(long)]
@@ -63,12 +63,12 @@ enum Cmd {
         #[arg(long, default_value_t = 15)]
         health_timeout_secs: u64,
     },
-    /// Launch a candidate `teammated` inside an isolated `--sandbox` temporary copy of the DB,
+    /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
     /// probe IPC health (`status`, `servers`, `sessions`), and capture crash stderr on failure.
     SandboxTrial {
         #[arg(long)]
         candidate_daemon: PathBuf,
-        /// Optional live `data_dir` whose `teammated.db` will be WAL-copied into the temp sandbox.
+        /// Optional live `data_dir` whose `tmated.db` will be WAL-copied into the temp sandbox.
         #[arg(long)]
         source_data_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 15)]
@@ -143,7 +143,7 @@ fn verify_file_against_manifest(manifest_path: &Path, file_path: &Path) -> anyho
 }
 
 fn backup_daemon_db(data_dir: &Path, label: &str) -> anyhow::Result<Option<PathBuf>> {
-    let db_path = data_dir.join("teammated.db");
+    let db_path = data_dir.join("tmated.db");
     if !db_path.is_file() {
         return Ok(None);
     }
@@ -151,7 +151,7 @@ fn backup_daemon_db(data_dir: &Path, label: &str) -> anyhow::Result<Option<PathB
     let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
     let backup_path = data_dir
         .join("backups")
-        .join(format!("teammated-{label}-{ts}.db"));
+        .join(format!("tmated-{label}-{ts}.db"));
     store.checkpoint_and_backup(&backup_path)?;
     Ok(Some(backup_path))
 }
@@ -175,9 +175,9 @@ fn bin_name(base: &str) -> String {
 }
 
 async fn wait_for_daemon_healthy(
-    client: &TeammateClient,
+    client: &TmateClient,
     timeout: Duration,
-) -> Result<teammate_protocol::DaemonStatus, String> {
+) -> Result<tmate_protocol::DaemonStatus, String> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("timed out waiting for daemon health");
     while Instant::now() < deadline {
@@ -224,7 +224,7 @@ async fn run_online_upgrade(
     let versions_dir = install_root.join("versions");
     let new_dir = versions_dir.join(&version);
     std::fs::create_dir_all(&new_dir)?;
-    let staged_bin = new_dir.join(bin_name("teammated"));
+    let staged_bin = new_dir.join(bin_name("tmated"));
     std::fs::copy(&candidate_bin, &staged_bin)?;
     #[cfg(unix)]
     {
@@ -238,8 +238,8 @@ async fn run_online_upgrade(
         .and_then(|s| serde_json::from_str::<CurrentPointer>(&s).ok())
         .map(|p| p.active_version);
 
-    // 3. Gracefully stop running `teammated` (detached `teammate-runner` PTYs remain alive!).
-    let old_client = TeammateClient::new(ClientOptions {
+    // 3. Gracefully stop running `tmated` (detached `tmate-runner` PTYs remain alive!).
+    let old_client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: false,
@@ -249,8 +249,8 @@ async fn run_online_upgrade(
     let _ = old_client.shutdown_daemon().await;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // 4. Launch candidate `teammated` and verify IPC health within timeout.
-    let new_client = TeammateClient::new(ClientOptions {
+    // 4. Launch candidate `tmated` and verify IPC health within timeout.
+    let new_client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: false,
@@ -283,15 +283,15 @@ async fn run_online_upgrade(
             if let Some(bkp) = &backup_path
                 && bkp.is_file()
             {
-                let live_db = data_dir.join("teammated.db");
-                let _ = std::fs::remove_file(data_dir.join("teammated.db-wal"));
-                let _ = std::fs::remove_file(data_dir.join("teammated.db-shm"));
+                let live_db = data_dir.join("tmated.db");
+                let _ = std::fs::remove_file(data_dir.join("tmated.db-wal"));
+                let _ = std::fs::remove_file(data_dir.join("tmated.db-shm"));
                 let _ = std::fs::copy(bkp, &live_db);
             }
             if let Some(prev_ver) = prev {
-                let prev_bin = versions_dir.join(&prev_ver).join(bin_name("teammated"));
+                let prev_bin = versions_dir.join(&prev_ver).join(bin_name("tmated"));
                 if prev_bin.is_file() {
-                    let rollback_client = TeammateClient::new(ClientOptions {
+                    let rollback_client = TmateClient::new(ClientOptions {
                         ipc_endpoint: ipc,
                         data_dir: Some(data_dir),
                         sandbox_mode: false,
@@ -320,10 +320,10 @@ async fn run_sandbox_trial(
 
     // Copy an atomic WAL snapshot of production DB into the isolated sandbox (never touches live DB).
     if let Some(src_dir) = source_data_dir {
-        let src_db = src_dir.join("teammated.db");
+        let src_db = src_dir.join("tmated.db");
         if src_db.is_file() {
             let store = Store::open(&src_db)?;
-            store.checkpoint_and_backup(sb_data.join("teammated.db"))?;
+            store.checkpoint_and_backup(sb_data.join("tmated.db"))?;
         }
     }
 
@@ -343,7 +343,7 @@ async fn run_sandbox_trial(
         .spawn()
         .with_context(|| format!("spawning sandbox candidate {}", candidate_daemon.display()))?;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: sb_ipc,
         data_dir: Some(sb_data),
         sandbox_mode: true,
@@ -462,16 +462,14 @@ mod tests {
     #[test]
     fn verifies_sha256sums_manifest_and_rejects_tampered_files() {
         let tmp = tempfile::tempdir().unwrap();
-        let artifact = tmp
-            .path()
-            .join("teammate-server-v0.1.0-linux-x86_64.tar.gz");
+        let artifact = tmp.path().join("tmate-server-v0.1.0-linux-x86_64.tar.gz");
         std::fs::write(&artifact, b"release-archive-bytes").unwrap();
         let digest = sha256_file(&artifact).unwrap();
 
         let manifest = tmp.path().join("SHA256SUMS.txt");
         std::fs::write(
             &manifest,
-            format!("{digest}  teammate-server-v0.1.0-linux-x86_64.tar.gz\n"),
+            format!("{digest}  tmate-server-v0.1.0-linux-x86_64.tar.gz\n"),
         )
         .unwrap();
 
@@ -488,7 +486,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let store = Store::open(data_dir.join("teammated.db")).unwrap();
+        let store = Store::open(data_dir.join("tmated.db")).unwrap();
         store.set_meta("version_marker", "v1").unwrap();
 
         let backup = backup_daemon_db(&data_dir, "pre-v2")
@@ -517,7 +515,7 @@ mod tests {
     async fn sandbox_trial_captures_crash_stderr_cleanly() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let bad_bin = tmp.path().join("bad-teammated");
+        let bad_bin = tmp.path().join("bad-tmated");
         std::fs::write(
             &bad_bin,
             "#!/bin/sh\necho 'simulated migration panic' >&2\nexit 1\n",

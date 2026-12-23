@@ -4,8 +4,8 @@
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use std::path::Path;
 use std::process::Command;
-use teammate_domain::{ApprovalItem, ApprovalStatus, BotRule, BotRun, BotRunStatus, new_id};
 use thiserror::Error;
+use tmate_domain::{ApprovalItem, ApprovalStatus, BotRule, BotRun, BotRunStatus, new_id};
 
 #[derive(Debug, Error)]
 pub enum AutomationError {

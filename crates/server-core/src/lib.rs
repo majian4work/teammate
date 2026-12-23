@@ -1,8 +1,8 @@
-//! Core engine for `teammated`:
+//! Core engine for `tmated`:
 //! - Local IPC gateway (Linux UDS / Windows Named Pipe)
 //! - Peer-to-peer Mesh listener & anti-entropy sync
 //! - Read-only `~/.ssh/config` discovery + `servers.toml` custom servers
-//! - Detached `teammate-runner` lifecycle & zero-loss re-attach across restarts/upgrades
+//! - Detached `tmate-runner` lifecycle & zero-loss re-attach across restarts/upgrades
 //! - Multi-Repo Workspaces, Server-Local Path Aliases/Venvs, on-demand Handoff & Remote Verify
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
@@ -12,28 +12,29 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use teammate_agent_adapters::resolve_launch_command;
-use teammate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
-use teammate_credentials::{
+use thiserror::Error;
+use tmate_agent_adapters::resolve_launch_command;
+use tmate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
+use tmate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, CredentialRemoteRelay, LocalSecretVault,
     RelayHttpRequest, RelayHttpResponse, detect_default_dynamic_credentials,
     execute_outbound_http_with_default_client,
 };
-use teammate_devcontainer::inspect_workspace_devcontainer;
-use teammate_domain::{
+use tmate_devcontainer::inspect_workspace_devcontainer;
+use tmate_domain::{
     ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger,
     CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind, PathAlias, ServerRecord,
     ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint, WorkspaceOwnership,
     new_id,
 };
-use teammate_forge::{
+use tmate_forge::{
     ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
     sync_repo_prs_via_gh,
 };
-use teammate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider};
-use teammate_mesh_sync::MeshSyncEngine;
-use teammate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
-use teammate_protocol::{
+use tmate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider};
+use tmate_mesh_sync::MeshSyncEngine;
+use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
+use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
     MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
@@ -41,20 +42,19 @@ use teammate_protocol::{
     TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
     write_frame,
 };
-use teammate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
-use teammate_self_evolve::{build_self_evolve_plan, materialize_worktree};
-use teammate_ssh_bootstrap::{
+use tmate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
+use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
+use tmate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
-    execute_remote_github_bootstrap, load_custom_servers, probe_local_capabilities,
-    probe_remote_ssh_host, save_custom_servers,
+    execute_remote_github_bootstrap, execute_remote_local_binary_bootstrap, load_custom_servers,
+    probe_local_capabilities, probe_remote_ssh_host, save_custom_servers,
 };
-use teammate_storage::Store;
-use teammate_workspace_sync::{
+use tmate_storage::Store;
+use tmate_workspace_sync::{
     InlineFile, WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
     list_workspace_files, package_workspace_delta, project_server_local_environment,
     read_workspace_file_safe, scan_workspace,
 };
-use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, watch};
 
@@ -65,15 +65,15 @@ pub enum ServerError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("storage error: {0}")]
-    Storage(#[from] teammate_storage::StorageError),
+    Storage(#[from] tmate_storage::StorageError),
     #[error("memory store error: {0}")]
-    Memory(#[from] teammate_memory::MemoryError),
+    Memory(#[from] tmate_memory::MemoryError),
     #[error("mesh transport error: {0}")]
-    MeshTransport(#[from] teammate_mesh_transport::MeshTransportError),
+    MeshTransport(#[from] tmate_mesh_transport::MeshTransportError),
     #[error("mesh sync error: {0}")]
-    MeshSync(#[from] teammate_mesh_sync::MeshSyncError),
+    MeshSync(#[from] tmate_mesh_sync::MeshSyncError),
     #[error("protocol error: {0}")]
-    Protocol(#[from] teammate_protocol::ProtocolError),
+    Protocol(#[from] tmate_protocol::ProtocolError),
 }
 
 #[derive(Debug, Clone)]
@@ -93,24 +93,24 @@ impl DaemonConfig {
         let base_data = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join(if sandbox_mode {
-                "teammate-sandbox"
+                "tmate-sandbox"
             } else {
-                "teammate"
+                "tmate"
             });
         let base_cfg =
             dirs::config_dir()
                 .unwrap_or_else(std::env::temp_dir)
                 .join(if sandbox_mode {
-                    "teammate-sandbox"
+                    "tmate-sandbox"
                 } else {
-                    "teammate"
+                    "tmate"
                 });
 
         let ipc_endpoint = default_ipc_endpoint(&base_data, sandbox_mode);
         let mesh_listen_addr = if sandbox_mode {
             "127.0.0.1:0".to_string()
         } else {
-            "127.0.0.1:47200".to_string()
+            "0.0.0.0:47200".to_string()
         };
 
         Self {
@@ -130,18 +130,15 @@ pub fn default_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
     #[cfg(unix)]
     {
         let _ = sandbox_mode;
-        data_dir
-            .join("teammated.sock")
-            .to_string_lossy()
-            .to_string()
+        data_dir.join("tmated.sock").to_string_lossy().to_string()
     }
     #[cfg(windows)]
     {
         if sandbox_mode {
-            r"\\.\pipe\teammated-sandbox".to_string()
+            r"\\.\pipe\tmated-sandbox".to_string()
         } else {
             let _ = data_dir;
-            r"\\.\pipe\teammated".to_string()
+            r"\\.\pipe\tmated".to_string()
         }
     }
 }
@@ -150,9 +147,9 @@ pub fn find_sibling_runner_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let name = if cfg!(windows) {
-        "teammate-runner.exe"
+        "tmate-runner.exe"
     } else {
-        "teammate-runner"
+        "tmate-runner"
     };
     let candidate = dir.join(name);
     if candidate.is_file() {
@@ -160,6 +157,170 @@ pub fn find_sibling_runner_binary() -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn find_local_server_binaries() -> Vec<PathBuf> {
+    let names = if cfg!(windows) {
+        ["tmated.exe", "tmate-runner.exe", "tmate-ctl.exe"]
+    } else {
+        ["tmated", "tmate-runner", "tmate-ctl"]
+    };
+    let mut search_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+    }
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join(".local").join("bin"));
+    }
+
+    let mut found = Vec::new();
+    for name in names {
+        for dir in &search_dirs {
+            let p = dir.join(name);
+            if p.is_file() {
+                found.push(p);
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
+    for target in ["10.255.255.255:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_loopback()
+            && !local.ip().is_unspecified()
+        {
+            return Some(local.ip());
+        }
+    }
+    None
+}
+
+fn extract_mesh_host(mesh_addr: &str) -> Option<String> {
+    let trimmed = mesh_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    trimmed
+        .rsplit_once(':')
+        .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
+        .filter(|h| !h.is_empty())
+}
+
+fn ssh_matches_peer(
+    ep: &tmate_domain::SshEndpoint,
+    peer_host: Option<&str>,
+    peer_hostname: &str,
+) -> bool {
+    let ssh_host = ep.hostname.trim();
+    if ssh_host.is_empty() {
+        return false;
+    }
+    if let Some(ph) = peer_host
+        && ssh_host.eq_ignore_ascii_case(ph)
+    {
+        return true;
+    }
+    if !peer_hostname.is_empty() {
+        if ssh_host.eq_ignore_ascii_case(peer_hostname) {
+            return true;
+        }
+        let ssh_short = ssh_host.split('.').next().unwrap_or(ssh_host);
+        let peer_short = peer_hostname.split('.').next().unwrap_or(peer_hostname);
+        if !ssh_short.is_empty() && ssh_short.eq_ignore_ascii_case(peer_short) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Link paired `MeshPeer` records with matching `~/.ssh/config` or custom SSH entries:
+/// - Prefer the SSH alias (e.g. `aifw02`) as `display_name` when an alias exists.
+/// - For direct `ssh user@ip` custom entries (where `host_alias == hostname`), default to the
+///   remote machine's `hostname` (e.g. `JFCRIx8SMCAIFW0`).
+/// - Hide duplicate non-online `SshConfig`/`Custom` rows already represented by the `MeshPeer`.
+fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
+    let candidates: Vec<(String, ServerSource, tmate_domain::SshEndpoint)> = servers
+        .iter()
+        .filter(|s| {
+            matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
+                && s.status != ServerStatus::Online
+        })
+        .filter_map(|s| s.ssh.clone().map(|ep| (s.id.clone(), s.source, ep)))
+        .collect();
+
+    if candidates.is_empty() {
+        return servers;
+    }
+
+    let mut hidden_ids = std::collections::HashSet::new();
+
+    for srv in &mut servers {
+        if srv.source != ServerSource::MeshPeer {
+            continue;
+        }
+        let peer_host = srv.mesh_addr.as_deref().and_then(extract_mesh_host);
+        let peer_hostname = if !srv.capabilities.hostname.trim().is_empty() {
+            srv.capabilities.hostname.trim().to_string()
+        } else {
+            srv.id.clone()
+        };
+
+        let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
+            .iter()
+            .filter(|(_, _, ep)| ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname))
+            .collect();
+
+        if matched.is_empty() {
+            continue;
+        }
+
+        // Prefer SshConfig aliases over Custom entries, then deterministic by id.
+        matched.sort_by(|a, b| {
+            let rank = |src: ServerSource| match src {
+                ServerSource::SshConfig => 0u8,
+                _ => 1u8,
+            };
+            rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
+        });
+
+        for (id, _, _) in &matched {
+            hidden_ids.insert(id.clone());
+        }
+
+        let (_, best_src, best_ep) = matched[0];
+        let has_explicit_alias = !best_ep.host_alias.trim().is_empty()
+            && (*best_src == ServerSource::SshConfig
+                || !best_ep.host_alias.eq_ignore_ascii_case(&best_ep.hostname));
+
+        if has_explicit_alias {
+            srv.display_name = best_ep.host_alias.clone();
+        } else {
+            srv.display_name = peer_hostname;
+        }
+        if srv.ssh.is_none() {
+            srv.ssh = Some(best_ep.clone());
+        }
+    }
+
+    if !hidden_ids.is_empty() {
+        servers.retain(|s| {
+            !(matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
+                && s.status != ServerStatus::Online
+                && hidden_ids.contains(&s.id))
+        });
+    }
+
+    servers
 }
 
 /// Relays domain-allowlisted HTTP requests from a remote server's loopback proxy to the
@@ -231,7 +392,7 @@ impl CredentialRemoteRelay for MeshCredentialRelay {
     }
 }
 
-pub struct TeammatedEngine {
+pub struct TmatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
     pub store: Store,
@@ -244,21 +405,21 @@ pub struct TeammatedEngine {
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
     event_seq: AtomicU64,
-    /// Fallback in-process PTY hosts used only when external `teammate-runner` binary is absent.
+    /// Fallback in-process PTY hosts used only when external `tmate-runner` binary is absent.
     inline_hosts: Arc<Mutex<BTreeMap<String, Arc<PtySessionHost>>>>,
     /// Active interactive approval waiters (e.g. Dynamic Credential `ConfirmEveryUse` gates).
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
-impl TeammatedEngine {
+impl TmatedEngine {
     pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, ServerError> {
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::create_dir_all(&config.config_dir)?;
         std::fs::create_dir_all(config.data_dir.join("runners"))?;
 
         let identity = NodeIdentity::load_or_generate(&config.data_dir.join("identity"))?;
-        let store = Store::open(config.data_dir.join("teammated.db"))?;
+        let store = Store::open(config.data_dir.join("tmated.db"))?;
         let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
 
@@ -381,7 +542,7 @@ impl TeammatedEngine {
 
     fn seed_local_and_discovered_servers(
         &self,
-        caps: teammate_domain::ServerCapabilities,
+        caps: tmate_domain::ServerCapabilities,
     ) -> Result<(), ServerError> {
         let existing_local = self.store.get_server("local")?;
         let local_server = ServerRecord {
@@ -391,7 +552,7 @@ impl TeammatedEngine {
             source: ServerSource::Local,
             status: ServerStatus::Online,
             ssh: None,
-            mesh_addr: self.mesh.mesh_addr(),
+            mesh_addr: self.mesh.advertised_mesh_addr(),
             daemon_version: Some(DAEMON_VERSION.to_string()),
             default_workspace_root: existing_local
                 .as_ref()
@@ -414,11 +575,7 @@ impl TeammatedEngine {
         self.store.upsert_server(&local_server)?;
 
         // Read-only discovery from ~/.ssh/config (never overwrites online Mesh peers).
-        for ssh_srv in discover_ssh_config_hosts() {
-            if self.store.get_server(&ssh_srv.id)?.is_none() {
-                self.store.upsert_server(&ssh_srv)?;
-            }
-        }
+        self.sync_ssh_config_servers()?;
 
         // Load Teammate-owned custom servers.toml
         let servers_toml = self.config.config_dir.join("servers.toml");
@@ -438,6 +595,52 @@ impl TeammatedEngine {
         Ok(())
     }
 
+    /// Re-sync read-only `~/.ssh/config` hosts into SQLite without touching Online, Local,
+    /// MeshPeer, or Custom server records. Newly added hosts are inserted, modified SSH
+    /// endpoints are refreshed, and removed non-online `SshConfig` entries are pruned.
+    fn sync_ssh_config_servers(&self) -> Result<(), ServerError> {
+        let discovered = discover_ssh_config_hosts();
+        self.reconcile_ssh_config_servers(discovered)
+    }
+
+    fn reconcile_ssh_config_servers(
+        &self,
+        discovered: Vec<ServerRecord>,
+    ) -> Result<(), ServerError> {
+        let mut live_ids = std::collections::HashSet::with_capacity(discovered.len());
+        for mut ssh_srv in discovered {
+            live_ids.insert(ssh_srv.id.clone());
+            match self.store.get_server(&ssh_srv.id)? {
+                None => {
+                    self.store.upsert_server(&ssh_srv)?;
+                }
+                Some(prev)
+                    if prev.source == ServerSource::SshConfig
+                        && prev.status != ServerStatus::Online =>
+                {
+                    ssh_srv.default_workspace_root = prev.default_workspace_root;
+                    ssh_srv.path_aliases = prev.path_aliases;
+                    ssh_srv.local_venvs = prev.local_venvs;
+                    ssh_srv.capabilities = prev.capabilities;
+                    ssh_srv.last_seen_at = prev.last_seen_at;
+                    ssh_srv.status = prev.status;
+                    self.store.upsert_server(&ssh_srv)?;
+                }
+                Some(_) => {}
+            }
+        }
+
+        for existing in self.store.list_servers()? {
+            if existing.source == ServerSource::SshConfig
+                && existing.status != ServerStatus::Online
+                && !live_ids.contains(&existing.id)
+            {
+                let _ = self.store.remove_server(&existing.id);
+            }
+        }
+        Ok(())
+    }
+
     fn seed_dynamic_credentials(&self) -> Result<(), ServerError> {
         let detected = detect_default_dynamic_credentials(&self.node_id);
         for mut dyn_cred in detected {
@@ -452,66 +655,102 @@ impl TeammatedEngine {
         Ok(())
     }
 
-    /// Re-attach every live detached `teammate-runner` discovered under `<data_dir>/runners/*.json`.
-    /// This guarantees zero-loss online `teammated` restarts & upgrades!
+    /// Re-attach every live detached `tmate-runner` discovered under `<data_dir>/runners/*.json`
+    /// and reconcile any orphaned local `Running` sessions that no longer have a live runner.
+    /// This guarantees zero-loss online `tmated` restarts & upgrades without leaving blank
+    /// zombie tabs behind!
     pub async fn reattach_existing_runners(&self) {
+        let mut live_session_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let runners_dir = self.config.data_dir.join("runners");
-        let Ok(entries) = std::fs::read_dir(&runners_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(desc) = serde_json::from_str::<RunnerDescriptor>(&raw) else {
-                continue;
-            };
+        if let Ok(entries) = std::fs::read_dir(&runners_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(desc) = serde_json::from_str::<RunnerDescriptor>(&raw) else {
+                    continue;
+                };
 
-            match send_runner_request(&desc.endpoint, &RunnerRequest::GetInfo).await {
-                Ok(RunnerResponse::Info(info)) => {
+                match send_runner_request(&desc.endpoint, &RunnerRequest::GetInfo).await {
+                    Ok(RunnerResponse::Info(info)) => {
+                        tracing::info!(
+                            runner_id = %desc.runner_id,
+                            session_id = %desc.session_id,
+                            running = info.running,
+                            bytes = info.total_bytes_written,
+                            "re-attached live tmate-runner after daemon startup/upgrade"
+                        );
+                        if info.running {
+                            live_session_ids.insert(desc.session_id.clone());
+                        }
+                        if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id) {
+                            session.status = if info.running {
+                                SessionStatus::Running
+                            } else if info.exit_code == Some(0) {
+                                SessionStatus::Completed
+                            } else {
+                                SessionStatus::Failed
+                            };
+                            session.runner_id = Some(desc.runner_id.clone());
+                            session.runner_socket = Some(desc.endpoint.clone());
+                            session.updated_at = Utc::now();
+                            let _ = self.store.upsert_session(&session);
+                        }
+                        self.emit_event(
+                            "runner.reattached",
+                            &desc.session_id,
+                            format!(
+                                "Re-attached live runner {} ({} bytes retained)",
+                                desc.runner_id, info.total_bytes_written
+                            ),
+                            serde_json::json!({ "runner_id": desc.runner_id, "bytes": info.total_bytes_written }),
+                        );
+                    }
+                    Err(_) => {
+                        // Stale descriptor from a dead process: clean up safely.
+                        let _ = std::fs::remove_file(&path);
+                        if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id)
+                            && session.status == SessionStatus::Running
+                        {
+                            session.status = SessionStatus::Completed;
+                            session.runner_socket = None;
+                            session.updated_at = Utc::now();
+                            let _ = self.store.upsert_session(&session);
+                        }
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+
+        // Reconcile orphaned local sessions (e.g. legacy in-process PTYs or sessions whose
+        // runner exited before a reboot without leaving a descriptor) so they never linger as
+        // blank, unresponsive "Running" tabs.
+        if let Ok(sessions) = self.store.list_sessions() {
+            let in_proc = self.inline_hosts.lock().expect("inline_hosts lock");
+            for mut sess in sessions {
+                if sess.server_id == "local"
+                    && matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::Starting
+                    )
+                    && !live_session_ids.contains(&sess.id)
+                    && !in_proc.contains_key(&sess.id)
+                {
                     tracing::info!(
-                        runner_id = %desc.runner_id,
-                        session_id = %desc.session_id,
-                        running = info.running,
-                        bytes = info.total_bytes_written,
-                        "re-attached live teammate-runner after daemon startup/upgrade"
+                        session_id = %sess.id,
+                        "marking orphaned local session without a live runner as completed"
                     );
-                    if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id) {
-                        session.status = if info.running {
-                            SessionStatus::Running
-                        } else if info.exit_code == Some(0) {
-                            SessionStatus::Completed
-                        } else {
-                            SessionStatus::Failed
-                        };
-                        session.runner_id = Some(desc.runner_id.clone());
-                        session.runner_socket = Some(desc.endpoint.clone());
-                        session.updated_at = Utc::now();
-                        let _ = self.store.upsert_session(&session);
-                    }
-                    self.emit_event(
-                        "runner.reattached",
-                        &desc.session_id,
-                        format!("Re-attached live runner {} ({} bytes retained)", desc.runner_id, info.total_bytes_written),
-                        serde_json::json!({ "runner_id": desc.runner_id, "bytes": info.total_bytes_written }),
-                    );
+                    sess.status = SessionStatus::Completed;
+                    sess.runner_socket = None;
+                    sess.updated_at = Utc::now();
+                    let _ = self.store.upsert_session(&sess);
                 }
-                Err(_) => {
-                    // Stale descriptor from a dead process: clean up safely.
-                    let _ = std::fs::remove_file(&path);
-                    if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id)
-                        && session.status == SessionStatus::Running
-                    {
-                        session.status = SessionStatus::Completed;
-                        session.updated_at = Utc::now();
-                        let _ = self.store.upsert_session(&session);
-                    }
-                }
-                Ok(_) => {}
             }
         }
     }
@@ -521,7 +760,7 @@ impl TeammatedEngine {
     /// - **Ghost self-records**: a Mesh peer whose `node_id` equals this daemon's own identity
     ///   (i.e. this node joined its own Mesh). This is the only fully unambiguous signal — it
     ///   carries no information beyond what `local` already shows, so it is dropped entirely.
-    ///   (Hostname alone is deliberately NOT used to detect ghosts: multiple distinct `teammated`
+    ///   (Hostname alone is deliberately NOT used to detect ghosts: multiple distinct `tmated`
     ///   instances — e.g. two dev/test peers on the same box — can legitimately share an OS
     ///   hostname while still being different machines/identities worth keeping visible, even
     ///   while Offline. Use `RemoveServer` to explicitly forget a genuinely stale record.)
@@ -587,7 +826,7 @@ impl TeammatedEngine {
         }
 
         if alias_dups.is_empty() {
-            return rest;
+            return link_mesh_peer_aliases(rest);
         }
 
         // Deterministic pick when multiple aliases all resolve to this machine.
@@ -609,7 +848,7 @@ impl TeammatedEngine {
         // now represents this physical machine.
         rest.retain(|s| s.source != ServerSource::Local);
         rest.push(survivor);
-        rest
+        link_mesh_peer_aliases(rest)
     }
 
     /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
@@ -910,10 +1149,13 @@ impl TeammatedEngine {
                     daemon_version: DAEMON_VERSION.to_string(),
                 },
                 ClientRequest::GetStatus => self.handle_get_status(),
-                ClientRequest::ListServers => match self.store.list_servers() {
-                    Ok(servers) => ClientResponse::Servers(self.dedupe_local_servers(servers)),
-                    Err(e) => err_resp("storage", e),
-                },
+                ClientRequest::ListServers => {
+                    let _ = self.sync_ssh_config_servers();
+                    match self.store.list_servers() {
+                        Ok(servers) => ClientResponse::Servers(self.dedupe_local_servers(servers)),
+                        Err(e) => err_resp("storage", e),
+                    }
+                }
                 ClientRequest::RemoveServer { server_id } => self.handle_remove_server(server_id),
                 ClientRequest::AddCustomServer {
                     id,
@@ -962,6 +1204,9 @@ impl TeammatedEngine {
                         release_tag,
                     )
                     .await
+                }
+                ClientRequest::PushLocalBootstrap { server_id } => {
+                    self.handle_push_local_bootstrap(server_id).await
                 }
                 ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
                     Ok(ws) => ClientResponse::Workspaces(ws),
@@ -1144,7 +1389,57 @@ impl TeammatedEngine {
                     }
                 }
                 ClientRequest::ListSessions => match self.store.list_sessions() {
-                    Ok(sessions) => ClientResponse::Sessions(sessions),
+                    Ok(mut sessions) => {
+                        for sess in &mut sessions {
+                            if sess.status != SessionStatus::Running || sess.server_id != "local" {
+                                continue;
+                            }
+                            let live_info = if let Some(host) = self
+                                .inline_hosts
+                                .lock()
+                                .expect("inline_hosts lock")
+                                .get(&sess.id)
+                                .cloned()
+                            {
+                                Some(host.info())
+                            } else if let Some(sock) = sess.runner_socket.clone() {
+                                match send_runner_request(&sock, &RunnerRequest::GetInfo).await {
+                                    Ok(RunnerResponse::Info(info)) => Some(info),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(info) = live_info {
+                                let mut dirty = false;
+                                if !info.working_dir.is_empty()
+                                    && info.working_dir != sess.working_dir
+                                {
+                                    sess.working_dir = info.working_dir;
+                                    dirty = true;
+                                }
+                                let live_agent = info.detected_agent.or_else(|| {
+                                    (info.pid > 0)
+                                        .then(|| tmate_runner_core::detect_live_agent(info.pid))
+                                        .flatten()
+                                });
+                                if live_agent != sess.detected_agent {
+                                    sess.detected_agent = live_agent;
+                                    dirty = true;
+                                }
+                                // Populate transient runner diagnostics for the Self-Improve & Debug panel.
+                                sess.runner_version = info.runner_version;
+                                sess.runner_pid = (info.pid > 0).then_some(info.pid);
+                                sess.runner_vt_snapshot = Some(info.vt_snapshot_supported);
+                                sess.runner_started_at = info.started_at;
+                                sess.runner_build_mtime = info.build_mtime;
+                                if dirty {
+                                    let _ = self.store.upsert_session(sess);
+                                }
+                            }
+                        }
+                        ClientResponse::Sessions(sessions)
+                    }
                     Err(e) => err_resp("storage", e),
                 },
                 ClientRequest::CreateSession {
@@ -1157,6 +1452,7 @@ impl TeammatedEngine {
                     aliases,
                     venv,
                     extra_args,
+                    session_group_id,
                 } => {
                     self.handle_create_session(
                         server_id,
@@ -1168,6 +1464,7 @@ impl TeammatedEngine {
                         aliases,
                         venv,
                         extra_args,
+                        session_group_id,
                         is_forwarded,
                     )
                     .await
@@ -1415,8 +1712,9 @@ impl TeammatedEngine {
                     idea,
                     agent,
                     target_server_id,
+                    agent_profile,
                 } => {
-                    self.handle_launch_self_evolve(idea, agent, target_server_id)
+                    self.handle_launch_self_evolve(idea, agent, target_server_id, agent_profile)
                         .await
                 }
                 ClientRequest::RememberNote {
@@ -1444,10 +1742,7 @@ impl TeammatedEngine {
                 },
                 ClientRequest::CreateJoinToken => {
                     let token = self.mesh.create_join_token();
-                    let mesh_addr = self
-                        .mesh
-                        .mesh_addr()
-                        .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+                    let mesh_addr = self.advertise_mesh_addr();
                     self.record_audit(
                         "client",
                         "mesh.join_token",
@@ -1495,7 +1790,7 @@ impl TeammatedEngine {
                     }
                     let _ = self.shutdown_tx.send(true);
                     ClientResponse::Ok {
-                        message: "teammated shutting down cleanly (detached runners remain alive)"
+                        message: "tmated shutting down cleanly (detached runners remain alive)"
                             .into(),
                     }
                 }
@@ -1527,6 +1822,17 @@ impl TeammatedEngine {
             .filter(|a| a.status == ApprovalStatus::Pending)
             .count();
 
+        let (executable_path, build_mtime) = std::env::current_exe()
+            .ok()
+            .map(|p| {
+                let mtime = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(DateTime::<Utc>::from);
+                (Some(p.to_string_lossy().to_string()), mtime)
+            })
+            .unwrap_or((None, None));
+
         ClientResponse::Status(DaemonStatus {
             node_id: self.node_id.clone(),
             daemon_version: DAEMON_VERSION.to_string(),
@@ -1542,6 +1848,8 @@ impl TeammatedEngine {
             active_sessions,
             pending_approvals,
             started_at: self.started_at,
+            executable_path,
+            build_mtime,
         })
     }
 
@@ -1758,12 +2066,110 @@ impl TeammatedEngine {
                     detected_os: p.detected_os,
                     detected_arch: p.detected_arch,
                     hostname: p.hostname,
-                    teammated_installed: p.teammated_installed,
+                    tmated_installed: p.tmated_installed,
                     tmate_installed: p.tmate_installed,
                     detail: p.detail,
                 })
             }
             Err(e) => err_resp("ssh_probe_join", e),
+        }
+    }
+
+    /// Return a peer-reachable `ip:port` for this daemon's Mesh listener.
+    /// When bound to `0.0.0.0` (or loopback outside sandbox), probes the host's primary outbound
+    /// LAN IPv4 via a non-sending UDP socket so remote servers can connect back.
+    fn advertise_mesh_addr(&self) -> String {
+        let raw = self
+            .mesh
+            .mesh_addr()
+            .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+        if self.config.sandbox_mode {
+            return raw;
+        }
+        if let Ok(sock_addr) = raw.parse::<std::net::SocketAddr>()
+            && (sock_addr.ip().is_unspecified() || sock_addr.ip().is_loopback())
+            && let Some(lan_ip) = detect_primary_lan_ipv4()
+        {
+            return format!("{lan_ip}:{}", sock_addr.port());
+        }
+        raw
+    }
+
+    async fn handle_push_local_bootstrap(&self, server_id: String) -> ClientResponse {
+        let ssh = self
+            .store
+            .get_server(&server_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.ssh);
+        let token = self.mesh.create_join_token();
+        let peer_addr = self.advertise_mesh_addr();
+        let plan = build_github_release_plan(
+            &server_id,
+            ssh.as_ref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            "local-dev",
+            &peer_addr,
+            &token,
+        );
+
+        let local_bins = find_local_server_binaries();
+        if local_bins.is_empty() {
+            return err_resp(
+                "missing_binaries",
+                "Could not locate local tmated / tmate-runner / tmate-ctl binaries to push.",
+            );
+        }
+
+        let peer_addr_clone = peer_addr.clone();
+        let token_clone = token.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            execute_remote_local_binary_bootstrap(
+                ssh.as_ref(),
+                plan,
+                &local_bins,
+                &peer_addr_clone,
+                &token_clone,
+                15,
+            )
+        })
+        .await;
+
+        match res {
+            Ok(outcome) => {
+                if outcome.succeeded {
+                    let _ = self.sync_mesh_and_refresh_caches().await;
+                }
+                self.record_audit(
+                    "client",
+                    "server.bootstrap_local_scp",
+                    &outcome.plan.server_id,
+                    if outcome.succeeded {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    },
+                );
+                ClientResponse::BootstrapOutcome(RemoteBootstrapOutcome {
+                    succeeded: outcome.succeeded,
+                    fallback_required: outcome.fallback_required,
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                    plan: BootstrapPlanSummary {
+                        server_id: outcome.plan.server_id,
+                        target_os: outcome.plan.target_os,
+                        target_arch: outcome.plan.target_arch,
+                        release_tag: outcome.plan.release_tag,
+                        archive_url: outcome.plan.archive_url,
+                        checksums_url: outcome.plan.checksums_url,
+                        auto_ssh_command: outcome.plan.auto_ssh_command,
+                        manual_desktop_scp_commands: outcome.plan.manual_desktop_scp_commands,
+                        manual_direct_commands: outcome.plan.manual_direct_commands,
+                    },
+                })
+            }
+            Err(e) => err_resp("bootstrap_join", e),
         }
     }
 
@@ -1781,31 +2187,72 @@ impl TeammatedEngine {
             .flatten()
             .and_then(|s| s.ssh);
         let token = self.mesh.create_join_token();
-        let peer_addr = self
-            .mesh
-            .mesh_addr()
-            .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+        let peer_addr = self.advertise_mesh_addr();
         let tag = release_tag.unwrap_or_else(|| "latest".to_string());
-        let plan = build_github_release_plan(
-            &server_id,
-            ssh.as_ref(),
-            &target_os,
-            &target_arch,
-            &tag,
-            &peer_addr,
-            &token,
-        );
+        let local_bins = find_local_server_binaries();
 
+        let ssh_clone = ssh.clone();
+        let server_id_clone = server_id.clone();
+        let peer_addr_clone = peer_addr.clone();
+        let token_clone = token.clone();
         let res = tokio::task::spawn_blocking(move || {
-            execute_remote_github_bootstrap(ssh.as_ref(), plan, 10)
+            let probe = probe_remote_ssh_host(&server_id_clone, ssh_clone.as_ref(), 10);
+            let effective_os = probe
+                .detected_os
+                .clone()
+                .filter(|s| !s.is_empty() && s != "unknown")
+                .unwrap_or(target_os);
+            let effective_arch = probe
+                .detected_arch
+                .clone()
+                .filter(|s| !s.is_empty() && s != "unknown")
+                .unwrap_or(target_arch);
+            let same_arch =
+                effective_os == std::env::consts::OS && effective_arch == std::env::consts::ARCH;
+
+            if same_arch && !local_bins.is_empty() {
+                let plan = build_github_release_plan(
+                    &server_id_clone,
+                    ssh_clone.as_ref(),
+                    &effective_os,
+                    &effective_arch,
+                    "local-dev",
+                    &peer_addr_clone,
+                    &token_clone,
+                );
+                let out = execute_remote_local_binary_bootstrap(
+                    ssh_clone.as_ref(),
+                    plan,
+                    &local_bins,
+                    &peer_addr_clone,
+                    &token_clone,
+                    15,
+                );
+                ("server.bootstrap_local_scp", out)
+            } else {
+                let plan = build_github_release_plan(
+                    &server_id_clone,
+                    ssh_clone.as_ref(),
+                    &effective_os,
+                    &effective_arch,
+                    &tag,
+                    &peer_addr_clone,
+                    &token_clone,
+                );
+                let out = execute_remote_github_bootstrap(ssh_clone.as_ref(), plan, 15);
+                ("server.bootstrap_github", out)
+            }
         })
         .await;
 
         match res {
-            Ok(outcome) => {
+            Ok((audit_action, outcome)) => {
+                if outcome.succeeded {
+                    let _ = self.sync_mesh_and_refresh_caches().await;
+                }
                 self.record_audit(
                     "client",
-                    "server.bootstrap_github",
+                    audit_action,
                     &outcome.plan.server_id,
                     if outcome.succeeded {
                         "succeeded"
@@ -1817,13 +2264,10 @@ impl TeammatedEngine {
                     "server.bootstrap",
                     &outcome.plan.server_id,
                     if outcome.succeeded {
-                        format!(
-                            "Bootstrapped {} from GitHub Releases",
-                            outcome.plan.server_id
-                        )
+                        format!("Connected {} to Mesh", outcome.plan.server_id)
                     } else {
                         format!(
-                            "Auto-bootstrap failed for {} — manual fallback commands ready",
+                            "Auto-connect failed for {} — manual fallback commands ready",
                             outcome.plan.server_id
                         )
                     },
@@ -1864,10 +2308,7 @@ impl TeammatedEngine {
         let srv = self.store.get_server(&server_id).ok().flatten();
         let ssh = srv.as_ref().and_then(|s| s.ssh.as_ref());
         let token = self.mesh.create_join_token();
-        let peer_addr = self
-            .mesh
-            .mesh_addr()
-            .unwrap_or_else(|| self.config.mesh_listen_addr.clone());
+        let peer_addr = self.advertise_mesh_addr();
         let tag = release_tag.unwrap_or_else(|| "latest".to_string());
         let plan = build_github_release_plan(
             &server_id,
@@ -1948,11 +2389,12 @@ impl TeammatedEngine {
         working_dir: String,
         workspace_name: Option<String>,
         title: Option<String>,
-        runtime: teammate_domain::RuntimeKind,
+        runtime: tmate_domain::RuntimeKind,
         use_devcontainer: bool,
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
+        session_group_id: Option<String>,
         is_forwarded: bool,
     ) -> ClientResponse {
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
@@ -1969,6 +2411,7 @@ impl TeammatedEngine {
                         aliases,
                         venv,
                         extra_args,
+                        session_group_id,
                     },
                 )
                 .await;
@@ -2007,7 +2450,17 @@ impl TeammatedEngine {
             };
         }
 
-        let work_path = PathBuf::from(&working_dir);
+        let trimmed_dir = working_dir.trim();
+        let work_path = if trimmed_dir.is_empty() || trimmed_dir == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        } else if let Some(rest) = trimmed_dir.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed_dir))
+        } else {
+            PathBuf::from(trimmed_dir)
+        };
+        let resolved_working_dir = work_path.to_string_lossy().to_string();
         if !work_path.exists()
             && let Err(e) = std::fs::create_dir_all(&work_path)
         {
@@ -2052,7 +2505,7 @@ impl TeammatedEngine {
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
         if let Some(proxy) = &self.cred_proxy {
-            env_vars.insert("TEAMMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
+            env_vars.insert("TMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
         }
         {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
@@ -2079,7 +2532,7 @@ impl TeammatedEngine {
             .join("runners")
             .join(format!("{runner_id}.json"));
 
-        // Prefer spawning a detached `teammate-runner` binary so live PTYs survive `teammated` online upgrades!
+        // Prefer spawning a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades!
         let spawned_external = if let Some(runner_bin) = &self.config.runner_binary {
             match spawn_detached_runner(
                 runner_bin,
@@ -2095,7 +2548,7 @@ impl TeammatedEngine {
                 Ok(()) => wait_for_runner_ready(&runner_endpoint).await,
                 Err(e) => {
                     tracing::warn!(
-                        "failed to spawn detached teammate-runner ({e}); falling back to inline host"
+                        "failed to spawn detached tmate-runner ({e}); falling back to inline host"
                     );
                     false
                 }
@@ -2133,13 +2586,16 @@ impl TeammatedEngine {
         let session_title =
             title.unwrap_or_else(|| format!("{} · {}", launch.agent_label, ws_name));
         let now = Utc::now();
+        let group_id = session_group_id
+            .filter(|g| !g.trim().is_empty())
+            .unwrap_or_else(|| session_id.clone());
         let session = SessionRecord {
             id: session_id.clone(),
             title: session_title,
             workspace_id: None,
             workspace_name: ws_name,
             server_id,
-            working_dir,
+            working_dir: resolved_working_dir,
             task_folder_path: None,
             runtime,
             agent_label: launch.agent_label,
@@ -2156,6 +2612,13 @@ impl TeammatedEngine {
             created_at: now,
             updated_at: now,
             version: 1,
+            session_group_id: Some(group_id),
+            detected_agent: None,
+            runner_version: None,
+            runner_pid: None,
+            runner_vt_snapshot: None,
+            runner_started_at: None,
+            runner_build_mtime: None,
         };
 
         if let Err(e) = self.store.upsert_session(&session) {
@@ -2528,7 +2991,7 @@ impl TeammatedEngine {
             .list_dynamic_credentials()
             .unwrap_or_default()
             .into_iter()
-            .find(|c| c.kind == teammate_domain::DynamicCredentialKind::GithubCli)
+            .find(|c| c.kind == tmate_domain::DynamicCredentialKind::GithubCli)
             .map(|c| c.enabled)
             .unwrap_or(false);
 
@@ -2584,7 +3047,7 @@ impl TeammatedEngine {
             });
         }
 
-        let existing_by_id: BTreeMap<String, teammate_domain::PrRecord> =
+        let existing_by_id: BTreeMap<String, tmate_domain::PrRecord> =
             existing.into_iter().map(|p| (p.id.clone(), p)).collect();
 
         let repos_vec: Vec<String> = target_repos.into_iter().collect();
@@ -2647,7 +3110,7 @@ impl TeammatedEngine {
 
     fn credential_catalog_view(
         &self,
-    ) -> Result<CredentialCatalogView, teammate_storage::StorageError> {
+    ) -> Result<CredentialCatalogView, tmate_storage::StorageError> {
         let dynamic = self.store.list_dynamic_credentials()?;
         let custom = self.store.list_custom_credentials()?;
         let secret_stored_locally = {
@@ -2668,9 +3131,9 @@ impl TeammatedEngine {
 
     fn handle_toggle_dynamic_cred(
         &self,
-        kind: teammate_domain::DynamicCredentialKind,
+        kind: tmate_domain::DynamicCredentialKind,
         enabled: bool,
-        policy: Option<teammate_domain::ConfirmationPolicy>,
+        policy: Option<tmate_domain::ConfirmationPolicy>,
     ) -> ClientResponse {
         let Ok(mut list) = self.store.list_dynamic_credentials() else {
             return ClientResponse::Error {
@@ -2718,7 +3181,7 @@ impl TeammatedEngine {
         summary: String,
         timeout: std::time::Duration,
     ) -> Result<bool, String> {
-        let item = teammate_domain::ApprovalItem {
+        let item = tmate_domain::ApprovalItem {
             id: new_id("apr"),
             session_id: None,
             bot_run_id: None,
@@ -2767,7 +3230,7 @@ impl TeammatedEngine {
 
     async fn handle_request_dynamic_cred_use(
         &self,
-        kind: teammate_domain::DynamicCredentialKind,
+        kind: tmate_domain::DynamicCredentialKind,
         reason: String,
         target_host: Option<String>,
         timeout_secs: u64,
@@ -2802,7 +3265,7 @@ impl TeammatedEngine {
         }
 
         match cred.policy {
-            teammate_domain::ConfirmationPolicy::AllowForSession => {
+            tmate_domain::ConfirmationPolicy::AllowForSession => {
                 self.record_audit(
                     "client",
                     "credential.dynamic_use",
@@ -2813,7 +3276,7 @@ impl TeammatedEngine {
                     message: format!("Allowed {} (AllowForSession)", cred.display_name),
                 }
             }
-            teammate_domain::ConfirmationPolicy::ConfirmEveryUse => {
+            tmate_domain::ConfirmationPolicy::ConfirmEveryUse => {
                 let summary = format!(
                     "Allow {} for '{}' (target: {})?",
                     cred.display_name, reason, host_label
@@ -2875,7 +3338,7 @@ impl TeammatedEngine {
         &self,
         name: String,
         enabled: bool,
-        mode: teammate_domain::ForwardingMode,
+        mode: tmate_domain::ForwardingMode,
         domain_allowlist: Vec<String>,
         header_name: String,
         header_prefix: String,
@@ -3316,19 +3779,41 @@ impl TeammatedEngine {
         })
     }
 
+    fn resolve_self_evolve_repo_root(&self) -> PathBuf {
+        if let Some(hint) = &self.config.repo_root_hint
+            && hint.join("AGENTS.md").exists()
+        {
+            return hint.clone();
+        }
+        if let Some(compile_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            && compile_root.join("AGENTS.md").exists()
+        {
+            return compile_root.to_path_buf();
+        }
+        self.config
+            .repo_root_hint
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     async fn handle_launch_self_evolve(
         &self,
         idea: String,
-        agent: teammate_domain::RuntimeKind,
+        agent: tmate_domain::RuntimeKind,
         target_server_id: String,
+        agent_profile: Option<String>,
     ) -> ClientResponse {
-        let repo_root = self
-            .config
-            .repo_root_hint
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."));
+        let repo_root = self.resolve_self_evolve_repo_root();
         let worktrees_root = self.config.data_dir.join("self-evolve-worktrees");
-        let plan = build_self_evolve_plan(&repo_root, &idea, &worktrees_root);
+        let trimmed_idea = idea.trim();
+        let effective_idea = if trimmed_idea.is_empty() {
+            format!("interactive-{}", Utc::now().format("%H%M%S"))
+        } else {
+            trimmed_idea.to_string()
+        };
+        let plan = build_self_evolve_plan(&repo_root, &effective_idea, &worktrees_root);
 
         let plan_for_git = plan.clone();
         let repo_for_git = repo_root.clone();
@@ -3342,25 +3827,50 @@ impl TeammatedEngine {
             Err(e) => return err_resp("self_evolve_join", e),
         };
 
-        // Pick requested runtime if live-probed installed; otherwise cleanly fall back to LoginShell.
-        let effective_runtime = match self.store.get_server(&target_server_id).ok().flatten() {
-            Some(srv) => match agent {
-                teammate_domain::RuntimeKind::CopilotCli
-                    if !srv.capabilities.copilot_cli.installed =>
-                {
-                    teammate_domain::RuntimeKind::LoginShell
-                }
-                teammate_domain::RuntimeKind::OpenCode if !srv.capabilities.opencode.installed => {
-                    teammate_domain::RuntimeKind::LoginShell
-                }
-                other => other,
-            },
-            None => teammate_domain::RuntimeKind::LoginShell,
-        };
-
         let ws_name = format!("self-evolve-{}", plan.slug);
         let title = format!("Self-Evolve · {}", plan.slug);
         let worktree_str = prov.worktree_path.to_string_lossy().to_string();
+
+        // Build a concise interactive bootstrap prompt so any supported agent automatically
+        // loads AGENTS.md, .agents/skills/self-evolve/SKILL.md, and .tm/self-evolve-brief.md.
+        let bootstrap_prompt = if trimmed_idea.is_empty() {
+            format!(
+                "You are running inside an isolated Teammate Self-Improve git worktree on branch `{}` at `{}`. \
+                 Read `.tm/self-evolve-brief.md`, `AGENTS.md`, and `.agents/skills/self-evolve/SKILL.md`. \
+                 Greet the user in 2 short lines confirming the isolated branch/worktree is ready, \
+                 and ask what they want to improve in Teammate. Once they reply, implement the change \
+                 strictly inside this worktree, run cargo fmt/test/clippy, and trial safely without touching main.",
+                plan.branch, worktree_str
+            )
+        } else {
+            format!(
+                "You are running inside an isolated Teammate Self-Improve git worktree on branch `{}` at `{}`. \
+                 Read `.tm/self-evolve-brief.md`, `AGENTS.md`, and `.agents/skills/self-evolve/SKILL.md`, \
+                 then implement, verify (cargo fmt/test/clippy), and safely trial this improvement: {}",
+                plan.branch, worktree_str, trimmed_idea
+            )
+        };
+
+        let default_profile_id = match agent {
+            tmate_domain::RuntimeKind::CopilotCli => "copilot",
+            tmate_domain::RuntimeKind::OpenCode => "opencode",
+            _ => "shell",
+        };
+        let profile = agent_profile
+            .as_deref()
+            .and_then(tmate_agent_adapters::find_self_improve_agent)
+            .or_else(|| tmate_agent_adapters::find_self_improve_agent(default_profile_id))
+            .expect("built-in shell profile always exists");
+
+        let caps = self
+            .store
+            .get_server(&target_server_id)
+            .ok()
+            .flatten()
+            .map(|s| s.capabilities)
+            .unwrap_or_default();
+        let (effective_runtime, extra_args) =
+            tmate_agent_adapters::build_self_improve_launch_args(profile, &bootstrap_prompt, &caps);
 
         let sess_resp = self
             .handle_create_session(
@@ -3372,7 +3882,8 @@ impl TeammatedEngine {
                 false,
                 vec![],
                 None,
-                vec![],
+                extra_args,
+                None,
                 false,
             )
             .await;
@@ -3534,7 +4045,7 @@ fn runner_ipc_endpoint(data_dir: &Path, runner_id: &str) -> String {
     #[cfg(windows)]
     {
         let _ = data_dir;
-        format!(r"\\.\pipe\teammate-runner-{runner_id}")
+        format!(r"\\.\pipe\tmate-runner-{runner_id}")
     }
 }
 
@@ -3576,7 +4087,7 @@ fn spawn_detached_runner(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Detach into its own session so `teammated` stop/upgrade never sends SIGHUP/SIGTERM to runners.
+        // Detach into its own session so `tmated` stop/upgrade never sends SIGHUP/SIGTERM to runners.
         unsafe {
             cmd.pre_exec(|| {
                 if libc_setsid() == -1 {
@@ -3626,8 +4137,8 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
     false
 }
 
-/// Serve one Client <-> `teammated` local IPC connection (supports request/response + event streaming).
-pub async fn serve_client_stream<S>(engine: Arc<TeammatedEngine>, mut stream: S)
+/// Serve one Client <-> `tmated` local IPC connection (supports request/response + event streaming).
+pub async fn serve_client_stream<S>(engine: Arc<TmatedEngine>, mut stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -3675,7 +4186,7 @@ where
 }
 
 /// Run both the Local IPC server and the Mutual-TLS Peer-to-Peer Mesh listener until shutdown.
-pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError> {
+pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
     // 1. Start mTLS Peer Mesh listener (non-fatal fallback to ephemeral port if default port is busy).
     let mesh_bind =
         match bind_tls_mesh_listener(&engine.config.mesh_listen_addr, engine.mesh.identity()).await
@@ -3787,7 +4298,7 @@ pub async fn run_daemon(engine: Arc<TeammatedEngine>) -> Result<(), ServerError>
 }
 
 #[cfg(unix)]
-async fn run_local_ipc_server(engine: Arc<TeammatedEngine>) -> Result<(), ServerError> {
+async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
     let sock_path = PathBuf::from(&engine.config.ipc_endpoint);
     if let Some(parent) = sock_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -3806,7 +4317,7 @@ async fn run_local_ipc_server(engine: Arc<TeammatedEngine>) -> Result<(), Server
         node_id = %engine.node_id,
         ipc = %engine.config.ipc_endpoint,
         mesh = ?engine.mesh.mesh_addr(),
-        "teammated listening"
+        "tmated listening"
     );
 
     let mut shutdown_rx = engine.subscribe_shutdown();
@@ -3836,7 +4347,7 @@ async fn run_local_ipc_server(engine: Arc<TeammatedEngine>) -> Result<(), Server
 }
 
 #[cfg(windows)]
-async fn run_local_ipc_server(engine: Arc<TeammatedEngine>) -> Result<(), ServerError> {
+async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let endpoint = engine.config.ipc_endpoint.clone();
@@ -3848,7 +4359,7 @@ async fn run_local_ipc_server(engine: Arc<TeammatedEngine>) -> Result<(), Server
         node_id = %engine.node_id,
         ipc = %endpoint,
         mesh = ?engine.mesh.mesh_addr(),
-        "teammated listening on Windows Named Pipe"
+        "tmated listening on Windows Named Pipe"
     );
 
     let mut shutdown_rx = engine.subscribe_shutdown();

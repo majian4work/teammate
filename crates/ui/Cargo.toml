@@ -1,15 +1,16 @@
 [package]
-name = "teammate-ui"
+name = "tmate-ui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 gpui-kit.workspace = true
-teammate-client.workspace = true
-teammate-domain.workspace = true
-teammate-i18n.workspace = true
-teammate-protocol.workspace = true
+tmate-client.workspace = true
+tmate-domain.workspace = true
+tmate-i18n.workspace = true
+tmate-protocol.workspace = true
 tokio.workspace = true
 alacritty_terminal = "0.25"

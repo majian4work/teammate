@@ -43,7 +43,22 @@ pub enum TextKey {
     NavServers,
     NavCredentials,
     NavSettings,
+    NavSelfImproveDebug,
+    TabSelfImprove,
+    TabDebug,
+    StartSelfImproveAgent,
+    NewSelfImproveWorktree,
+    SelfImproveEmptyHint,
     ImproveTeammate,
+    SelfImproveDebugTitle,
+    SelfImproveDebugSubtitle,
+    DebugVersionsTitle,
+    DebugRunnersTitle,
+    DebugRunnersSubtitle,
+    DebugAuditTitle,
+    DebugLegacyRunner,
+    DebugVtSnapshotReady,
+    DebugActionOpenTab,
     NewSession,
     NewTerminal,
     ToggleInspector,
@@ -56,6 +71,12 @@ pub enum TextKey {
     SwitchServer,
     RemoteVerify,
     AddServer,
+    AddMachine,
+    SshCommandLabel,
+    AddAndSetup,
+    SaveOnly,
+    RescanSshConfig,
+    OfflineAndSshMachines,
     SetupServer,
     PathAliasesAndVenvs,
     DynamicCredentialsTitle,
@@ -74,6 +95,7 @@ pub enum TextKey {
     TerminalFontSizeNote,
     LinkedWorkspaces,
     BrowseFolder,
+    WorkingDirectory,
     RecentDirectories,
     ManualFallbackTitle,
     StatusOnline,
@@ -145,8 +167,65 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::NavSettings) => "Settings",
         (Locale::ZhCn, TextKey::NavSettings) => "设置",
 
+        (Locale::En, TextKey::NavSelfImproveDebug) => "Self-Improve & Debug",
+        (Locale::ZhCn, TextKey::NavSelfImproveDebug) => "自我进化与调试",
+
+        (Locale::En, TextKey::TabSelfImprove) => "Self-Improve",
+        (Locale::ZhCn, TextKey::TabSelfImprove) => "自我进化",
+
+        (Locale::En, TextKey::TabDebug) => "Debug",
+        (Locale::ZhCn, TextKey::TabDebug) => "调试",
+
+        (Locale::En, TextKey::StartSelfImproveAgent) => "Start Self-Improve Agent",
+        (Locale::ZhCn, TextKey::StartSelfImproveAgent) => "启动自我进化 Agent",
+
+        (Locale::En, TextKey::NewSelfImproveWorktree) => "New Worktree",
+        (Locale::ZhCn, TextKey::NewSelfImproveWorktree) => "新建隔离 Worktree",
+
+        (Locale::En, TextKey::SelfImproveEmptyHint) => {
+            "Starts a local agent inside an isolated self-evolve/<slug> git worktree with AGENTS.md & self-evolve/SKILL.md automatically injected. Describe what you want to improve directly in the terminal."
+        }
+        (Locale::ZhCn, TextKey::SelfImproveEmptyHint) => {
+            "在隔离的 self-evolve/<slug> git worktree 中启动本地 Agent，并自动注入 AGENTS.md 与 self-evolve/SKILL.md 上下文。直接在终端里描述改进需求即可自动修改与验证。"
+        }
+
         (Locale::En, TextKey::ImproveTeammate) => "Improve Teammate…",
         (Locale::ZhCn, TextKey::ImproveTeammate) => "改进 Teammate…",
+
+        (Locale::En, TextKey::SelfImproveDebugTitle) => "Self-Improve & Debug",
+        (Locale::ZhCn, TextKey::SelfImproveDebugTitle) => "自我进化与调试",
+
+        (Locale::En, TextKey::SelfImproveDebugSubtitle) => {
+            "In-app Self-Evolve workflow, live component versions, runner diagnostics, and recent events."
+        }
+        (Locale::ZhCn, TextKey::SelfImproveDebugSubtitle) => {
+            "应用内自我进化工作流、各组件实时版本与构建时间、Runner 诊断及最近事件。"
+        }
+
+        (Locale::En, TextKey::DebugVersionsTitle) => "Component Versions & Runtime",
+        (Locale::ZhCn, TextKey::DebugVersionsTitle) => "组件版本与运行状态",
+
+        (Locale::En, TextKey::DebugRunnersTitle) => "Live Runners & Tabs",
+        (Locale::ZhCn, TextKey::DebugRunnersTitle) => "运行中的 Runner 与 Tab",
+
+        (Locale::En, TextKey::DebugRunnersSubtitle) => {
+            "Each tab owns an independent tmate-runner process; legacy runners lack VT snapshots until reopened in a new tab."
+        }
+        (Locale::ZhCn, TextKey::DebugRunnersSubtitle) => {
+            "每个 Tab 对应独立 tmate-runner 进程；旧版 Runner 不支持 VT 屏幕快照，需新开 Tab 才会使用新版。"
+        }
+
+        (Locale::En, TextKey::DebugAuditTitle) => "Recent Events & Audit Log",
+        (Locale::ZhCn, TextKey::DebugAuditTitle) => "最近事件与审计日志",
+
+        (Locale::En, TextKey::DebugLegacyRunner) => "Legacy Runner (no VT snapshot)",
+        (Locale::ZhCn, TextKey::DebugLegacyRunner) => "旧版 Runner（无 VT 快照）",
+
+        (Locale::En, TextKey::DebugVtSnapshotReady) => "VT Snapshot Ready",
+        (Locale::ZhCn, TextKey::DebugVtSnapshotReady) => "已启用 VT 快照",
+
+        (Locale::En, TextKey::DebugActionOpenTab) => "Open",
+        (Locale::ZhCn, TextKey::DebugActionOpenTab) => "跳转",
 
         (Locale::En, TextKey::NewSession) => "New session",
         (Locale::ZhCn, TextKey::NewSession) => "新建会话",
@@ -183,6 +262,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::AddServer) => "Add server…",
         (Locale::ZhCn, TextKey::AddServer) => "添加服务器…",
+
+        (Locale::En, TextKey::AddMachine) => "Add machine…",
+        (Locale::ZhCn, TextKey::AddMachine) => "添加机器…",
+
+        (Locale::En, TextKey::SshCommandLabel) => "SSH command or target",
+        (Locale::ZhCn, TextKey::SshCommandLabel) => "SSH 指令或目标主机",
+
+        (Locale::En, TextKey::AddAndSetup) => "Add & Setup",
+        (Locale::ZhCn, TextKey::AddAndSetup) => "添加并初始化",
+
+        (Locale::En, TextKey::SaveOnly) => "Save only",
+        (Locale::ZhCn, TextKey::SaveOnly) => "仅保存",
+
+        (Locale::En, TextKey::RescanSshConfig) => "Rescan ~/.ssh/config",
+        (Locale::ZhCn, TextKey::RescanSshConfig) => "重扫 ~/.ssh/config",
+
+        (Locale::En, TextKey::OfflineAndSshMachines) => "Offline & ~/.ssh/config machines",
+        (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "未在线与 ~/.ssh/config 机器",
 
         (Locale::En, TextKey::SetupServer) => "Setup / Connect…",
         (Locale::ZhCn, TextKey::SetupServer) => "安装 / 连接…",
@@ -255,6 +352,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::BrowseFolder) => "Browse…",
         (Locale::ZhCn, TextKey::BrowseFolder) => "选择文件夹…",
+
+        (Locale::En, TextKey::WorkingDirectory) => "Working Directory",
+        (Locale::ZhCn, TextKey::WorkingDirectory) => "工作目录",
 
         (Locale::En, TextKey::RecentDirectories) => "Recent directories",
         (Locale::ZhCn, TextKey::RecentDirectories) => "常用 / 最近目录",

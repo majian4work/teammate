@@ -3,14 +3,14 @@ extern crate gpui_kit as gpui;
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use teammate_client::TeammateClient;
-use teammate_ui::TeammateApp;
+use tmate_client::TmateClient;
+use tmate_ui::TmateApp;
 
 icon_assets!(ExtraIcons, [Laptop, Server, Terminal, Link2]);
 
-struct TeammateAssets;
+struct TmateAssets;
 
-impl AssetSource for TeammateAssets {
+impl AssetSource for TmateAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if let Some(data) = ExtraIcons.load(path)? {
             return Ok(Some(data));
@@ -27,11 +27,11 @@ impl AssetSource for TeammateAssets {
 
 fn main() {
     gpui_kit::application()
-        .with_assets(TeammateAssets)
+        .with_assets(TmateAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            teammate_ui::theme::init_teammate_theme(cx);
-            cx.set_app_identity("dev.teammate.desktop", "Teammate");
+            tmate_ui::theme::init_tmate_theme(cx);
+            cx.set_app_identity("dev.tmate.desktop", "Teammate");
             cx.activate(true);
 
             let mut window_size = size(px(1360.0), px(860.0));
@@ -45,7 +45,7 @@ fn main() {
             titlebar.title = Some("Teammate".into());
 
             #[cfg(target_os = "linux")]
-            let linux_decorations = match std::env::var("TEAMMATE_DECORATIONS").ok().as_deref() {
+            let linux_decorations = match std::env::var("TMATE_DECORATIONS").ok().as_deref() {
                 Some("server") => WindowDecorations::Server,
                 _ => WindowDecorations::Client,
             };
@@ -70,7 +70,7 @@ fn main() {
 
             gpui_kit::open_window(opts, cx, |window, cx| {
                 window.set_window_title("Teammate");
-                cx.new(|cx| TeammateApp::new(TeammateClient::connect_default(), window, cx))
+                cx.new(|cx| TmateApp::new(TmateClient::connect_default(), window, cx))
             })
             .detach_and_log_err(cx);
         });

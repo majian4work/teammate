@@ -1,12 +1,12 @@
 [package]
-name = "teammate-supervisor"
+name = "tmate-supervisor"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "teammate-supervisor"
+name = "tmate-supervisor"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,8 +17,8 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-teammate-client.workspace = true
-teammate-protocol.workspace = true
-teammate-storage.workspace = true
+tmate-client.workspace = true
+tmate-protocol.workspace = true
+tmate-storage.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

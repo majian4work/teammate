@@ -1,5 +1,5 @@
 [package]
-name = "teammate-self-evolve"
+name = "tmate-self-evolve"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

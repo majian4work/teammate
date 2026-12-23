@@ -74,17 +74,17 @@ jobs:
           mkdir -p dist
 
           # Server bundle (matches `crates/ssh-bootstrap` extraction directly into ~/.local/bin)
-          SRV_VER="teammate-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"
-          SRV_LAT="teammate-server-latest-linux-${{ matrix.arch }}.tar.gz"
+          SRV_VER="tmate-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"
+          SRV_LAT="tmate-server-latest-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${SRV_VER}" -C target/release \
-            teammated teammate-runner teammate-supervisor tmate
+            tmated tmate-runner tmate-supervisor tmate-ctl
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
           # Desktop bundle (native GPUI desktop + local daemon/runner/CLI)
-          DESK_VER="teammate-desktop-${TAG}-linux-${{ matrix.arch }}.tar.gz"
-          DESK_LAT="teammate-desktop-latest-linux-${{ matrix.arch }}.tar.gz"
+          DESK_VER="tmate-desktop-${TAG}-linux-${{ matrix.arch }}.tar.gz"
+          DESK_LAT="tmate-desktop-latest-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${DESK_VER}" -C target/release \
-            teammate-desktop teammated teammate-runner teammate-supervisor tmate
+            tmate-desktop tmated tmate-runner tmate-supervisor tmate-ctl
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
       - name: Package Windows Server & Desktop bundles
@@ -95,24 +95,24 @@ jobs:
           $TAG = "${{ steps.meta.outputs.tag }}"
           New-Item -ItemType Directory -Force dist | Out-Null
 
-          $SrvVer = "dist/teammate-server-$TAG-windows-${{ matrix.arch }}.zip"
-          $SrvLat = "dist/teammate-server-latest-windows-${{ matrix.arch }}.zip"
+          $SrvVer = "dist/tmate-server-$TAG-windows-${{ matrix.arch }}.zip"
+          $SrvLat = "dist/tmate-server-latest-windows-${{ matrix.arch }}.zip"
           Compress-Archive -Force -Path `
-            target/release/teammated.exe, `
-            target/release/teammate-runner.exe, `
-            target/release/teammate-supervisor.exe, `
-            target/release/tmate.exe `
+            target/release/tmated.exe, `
+            target/release/tmate-runner.exe, `
+            target/release/tmate-supervisor.exe, `
+            target/release/tmate-ctl.exe `
             -DestinationPath $SrvVer
           Copy-Item -Force $SrvVer $SrvLat
 
-          $DeskVer = "dist/teammate-desktop-$TAG-windows-${{ matrix.arch }}.zip"
-          $DeskLat = "dist/teammate-desktop-latest-windows-${{ matrix.arch }}.zip"
+          $DeskVer = "dist/tmate-desktop-$TAG-windows-${{ matrix.arch }}.zip"
+          $DeskLat = "dist/tmate-desktop-latest-windows-${{ matrix.arch }}.zip"
           Compress-Archive -Force -Path `
-            target/release/teammate-desktop.exe, `
-            target/release/teammated.exe, `
-            target/release/teammate-runner.exe, `
-            target/release/teammate-supervisor.exe, `
-            target/release/tmate.exe `
+            target/release/tmate-desktop.exe, `
+            target/release/tmated.exe, `
+            target/release/tmate-runner.exe, `
+            target/release/tmate-supervisor.exe, `
+            target/release/tmate-ctl.exe `
             -DestinationPath $DeskVer
           Copy-Item -Force $DeskVer $DeskLat
 
@@ -143,7 +143,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd all-dist
-          sha256sum teammate-* > SHA256SUMS.txt
+          sha256sum tmate-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

@@ -1,5 +1,5 @@
 [package]
-name = "teammate-devcontainer"
+name = "tmate-devcontainer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-teammate-domain.workspace = true
+tmate-domain.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

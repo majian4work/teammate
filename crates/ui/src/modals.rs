@@ -5,9 +5,11 @@
 //! - `Switch server…` (Handoff) & `Remote verify…` (Read-Only Borrowed GPU Slot)
 //! - `Improve Teammate…` (Built-in Self-Evolve planner)
 
-use crate::{ActiveModal, SwitchMode, TeammateApp};
+use crate::{ActiveModal, SwitchMode, TmateApp};
+use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -16,12 +18,16 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use teammate_domain::{RuntimeKind, ServerStatus};
-use teammate_i18n::{TextKey, t};
+use tmate_domain::{ServerSource, ServerStatus};
+use tmate_i18n::{TextKey, t};
 
-impl TeammateApp {
+impl TmateApp {
     pub(crate) fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let modal = self.active_modal.clone()?;
+        let modal_width = match modal {
+            ActiveModal::NewSession => px(480.0),
+            _ => px(640.0),
+        };
         let body = match modal {
             ActiveModal::NewSession => self.render_new_session_modal(cx).into_any_element(),
             ActiveModal::AddServer => self.render_add_server_modal(cx).into_any_element(),
@@ -32,7 +38,6 @@ impl TeammateApp {
             ActiveModal::SwitchServer { mode } => {
                 self.render_switch_server_modal(mode, cx).into_any_element()
             }
-            ActiveModal::SelfEvolve => self.render_self_evolve_modal(cx).into_any_element(),
         };
 
         Some(
@@ -46,8 +51,9 @@ impl TeammateApp {
                 .bg(cx.theme().overlay)
                 .child(
                     v_flex()
-                        .w(px(640.0))
-                        .max_h(px(680.0))
+                        .w(modal_width)
+                        .max_h(px(620.0))
+                        .overflow_hidden()
                         .bg(cx.theme().popover)
                         .text_color(cx.theme().popover_foreground)
                         .border_1()
@@ -98,50 +104,54 @@ impl TeammateApp {
 
     fn render_new_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let selected_srv = self
+        let mut online_servers: Vec<tmate_domain::ServerRecord> = self
             .snapshot
             .servers
             .iter()
-            .find(|s| s.id == self.ns_server_id)
-            .or_else(|| self.snapshot.servers.first());
-
-        let is_online = selected_srv
-            .map(|s| s.status == ServerStatus::Online)
-            .unwrap_or(false);
-        let caps = selected_srv.map(|s| &s.capabilities);
-        let copilot_ok = caps.map(|c| c.copilot_cli.installed).unwrap_or(false);
-        let opencode_ok = caps.map(|c| c.opencode.installed).unwrap_or(false);
-        let container_ok = caps.map(|c| c.container_engine_ready()).unwrap_or(false);
-
-        let mut servers_sorted: Vec<teammate_domain::ServerRecord> = self.snapshot.servers.clone();
-        servers_sorted.sort_by(|a, b| {
-            let a_online = a.status == ServerStatus::Online;
-            let b_online = b.status == ServerStatus::Online;
-            b_online.cmp(&a_online).then_with(|| a.id.cmp(&b.id))
+            .filter(|s| s.status == ServerStatus::Online)
+            .cloned()
+            .collect();
+        online_servers.sort_by(|a, b| {
+            let a_local = a.id == "local" || a.is_local_alias;
+            let b_local = b.id == "local" || b.is_local_alias;
+            b_local
+                .cmp(&a_local)
+                .then_with(|| a.display_name.cmp(&b.display_name))
         });
 
-        fn server_label(loc: teammate_i18n::Locale, srv: &teammate_domain::ServerRecord) -> String {
-            let dot = if srv.status == ServerStatus::Online {
-                "●"
-            } else {
-                "○"
-            };
+        let selected_srv = online_servers
+            .iter()
+            .find(|s| s.id == self.ns_server_id)
+            .or_else(|| online_servers.first())
+            .cloned();
+
+        let is_online = selected_srv.is_some();
+        let container_ok = selected_srv
+            .as_ref()
+            .map(|s| s.capabilities.container_engine_ready())
+            .unwrap_or(false);
+
+        fn server_short_name(loc: tmate_i18n::Locale, srv: &tmate_domain::ServerRecord) -> String {
             if srv.is_local_alias {
-                format!(
-                    "{dot} {} {}",
-                    srv.id,
-                    t(loc, TextKey::ServerLocalAliasSuffix)
-                )
+                format!("{} {}", srv.id, t(loc, TextKey::ServerLocalAliasSuffix))
+            } else if srv.id == "local" {
+                "local".to_string()
             } else {
-                format!("{dot} {}", srv.id)
+                srv.display_name.clone()
             }
         }
 
-        let trigger_label = selected_srv
-            .map(|s| server_label(loc, s))
+        let selected_name = selected_srv
+            .as_ref()
+            .map(|s| server_short_name(loc, s))
             .unwrap_or_else(|| self.ns_server_id.clone());
+        let trigger_label = format!("● {selected_name}");
         let weak = cx.weak_entity();
-        let current_server_id = self.ns_server_id.clone();
+        let current_server_id = selected_srv
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| self.ns_server_id.clone());
+
         let server_picker = Button::new("ns-srv-picker")
             .outline()
             .small()
@@ -150,25 +160,11 @@ impl TeammateApp {
             .label(trigger_label)
             .icon(IconName::ChevronDown)
             .dropdown_menu(move |mut menu, _window, _cx| {
-                let mut last_was_online: Option<bool> = None;
-                for srv in &servers_sorted {
-                    let is_online = srv.status == ServerStatus::Online;
-                    if last_was_online != Some(is_online) {
-                        if last_was_online.is_some() {
-                            menu = menu.separator();
-                        }
-                        menu = menu.label(if is_online {
-                            t(loc, TextKey::ServerGroupOnline)
-                        } else {
-                            t(loc, TextKey::ServerGroupOther)
-                        });
-                    }
-                    last_was_online = Some(is_online);
-
+                for srv in &online_servers {
                     let sid = srv.id.clone();
                     let weak = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(server_label(loc, srv))
+                        PopupMenuItem::new(format!("● {}", server_short_name(loc, srv)))
                             .checked(sid == current_server_id)
                             .on_click(move |_, window, cx| {
                                 let sid = sid.clone();
@@ -178,139 +174,55 @@ impl TeammateApp {
                             }),
                     );
                 }
+                let weak_add = weak.clone();
+                menu = menu.separator().item(
+                    PopupMenuItem::new(format!("+ {}", t(loc, TextKey::AddMachine))).on_click(
+                        move |_, _, cx| {
+                            _ = weak_add.update(cx, |this, cx| {
+                                this.open_add_machine_modal(cx);
+                            });
+                        },
+                    ),
+                );
                 menu
             });
 
-        let mut content = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
+        let is_local_server = selected_srv
+            .as_ref()
+            .map(|s| s.id == "local" || s.is_local_alias)
+            .unwrap_or(self.ns_server_id == "local");
+        let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
+        let mut cwd_row = h_flex().gap_2().items_center().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&self.ns_cwd_input).small()),
+        );
+        if is_local_server {
+            cwd_row = cwd_row.child(
+                Button::new("ns-browse-folder")
+                    .outline()
+                    .small()
+                    .icon(IconName::Folder)
+                    .label(t(loc, TextKey::BrowseFolder))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.browse_local_folder(window, cx);
+                    })),
+            );
+        }
+
+        let mut dir_section = v_flex()
+            .gap_1p5()
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("1. Target Server (Local, ~/.ssh/config & Custom)"),
-                    )
-                    .child(server_picker),
-            );
-
-        if !is_online {
-            let target_id = self.ns_server_id.clone();
-            content = content.child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().yellow)
-                            .child(format!(
-                                "Server '{}' is not initialized with teammated yet.",
-                                target_id
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Bootstrap via GitHub Releases (with automatic manual SCP/curl fallback if blocked)."),
-                    )
-                    .child(
-                        Button::new("ns-open-setup")
-                            .primary()
-                            .small()
-                            .label(t(loc, TextKey::SetupServer))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_setup_server_modal(target_id.clone(), cx);
-                            })),
-                    ),
-            );
-        } else {
-            let copilot_label = if copilot_ok {
-                format!(
-                    "copilot-cli ({})",
-                    caps.and_then(|c| c.copilot_cli.version.as_deref())
-                        .unwrap_or("installed")
-                )
-            } else {
-                "copilot-cli (not installed)".to_string()
-            };
-            let opencode_label = if opencode_ok {
-                format!(
-                    "opencode ({})",
-                    caps.and_then(|c| c.opencode.version.as_deref())
-                        .unwrap_or("installed")
-                )
-            } else {
-                "opencode (not installed)".to_string()
-            };
-
-            let mut alias_row = h_flex().flex_wrap().gap_1();
-            if let Some(srv) = selected_srv {
-                if srv.path_aliases.is_empty() {
-                    alias_row = alias_row.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No server-local Path Aliases configured yet (add them under Servers -> Path Aliases & Local Venvs)."),
-                    );
-                } else {
-                    for (idx, alias) in srv.path_aliases.iter().enumerate() {
-                        let aname = alias.name.clone();
-                        let picked = self.ns_selected_aliases.contains(&aname);
-                        alias_row = alias_row.child(
-                            Button::new(("ns-alias", idx))
-                                .ghost()
-                                .xsmall()
-                                .selected(picked)
-                                .label(format!(".tm/{} -> {}", alias.name, alias.local_path))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(pos) =
-                                        this.ns_selected_aliases.iter().position(|x| x == &aname)
-                                    {
-                                        this.ns_selected_aliases.remove(pos);
-                                    } else {
-                                        this.ns_selected_aliases.push(aname.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-            }
-
-            let is_local_server = self.ns_server_id == "local"
-                || selected_srv.map(|s| s.is_local_alias).unwrap_or(false);
-            let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
-            let mut cwd_row = h_flex().gap_2().items_center().child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.ns_cwd_input).small()),
-            );
-            if is_local_server {
-                cwd_row = cwd_row.child(
-                    Button::new("ns-browse-folder")
-                        .outline()
-                        .small()
-                        .icon(IconName::Folder)
-                        .label(t(loc, TextKey::BrowseFolder))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.browse_local_folder(window, cx);
-                        })),
-                );
-            }
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::WorkingDirectory)),
+            )
+            .child(cwd_row);
 
+        if !recent_dirs.is_empty() {
             let mut recent_row = h_flex().flex_wrap().gap_1();
             for (idx, dir) in recent_dirs.into_iter().enumerate() {
                 let pick = dir.clone();
@@ -327,122 +239,120 @@ impl TeammateApp {
                         })),
                 );
             }
-
-            content = content
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child("2. Workspace / Working Directory on Target Server"),
-                        )
-                        .child(cwd_row)
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{}:", t(loc, TextKey::RecentDirectories))),
-                                )
-                                .child(recent_row),
-                        )
-                        .child(Input::new(&self.ns_title_input).small()),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child("3. Live-Probed Runtime (never silently installs third-party CLIs)"),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    Button::new("ns-rt-shell")
-                                        .ghost()
-                                        .xsmall()
-                                        .selected(self.ns_runtime == RuntimeKind::LoginShell)
-                                        .label("Login Shell (always ready)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ns_runtime = RuntimeKind::LoginShell;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("ns-rt-copilot")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(!copilot_ok)
-                                        .selected(self.ns_runtime == RuntimeKind::CopilotCli)
-                                        .label(copilot_label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ns_runtime = RuntimeKind::CopilotCli;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("ns-rt-opencode")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(!opencode_ok)
-                                        .selected(self.ns_runtime == RuntimeKind::OpenCode)
-                                        .label(opencode_label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ns_runtime = RuntimeKind::OpenCode;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .pt_1()
-                                .child(
-                                    Button::new("ns-devcontainer-toggle")
-                                        .ghost()
-                                        .xsmall()
-                                        .disabled(!container_ok)
-                                        .selected(self.ns_use_devcontainer)
-                                        .label(if container_ok {
-                                            "Isolate inside Dev Container (RW workspace + RO /tm/<alias>)"
-                                        } else {
-                                            "Dev Container unavailable (Docker/Podman daemon not running)"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ns_use_devcontainer = !this.ns_use_devcontainer;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child("4. Server-Local Path Aliases (optional · never synced)"),
-                        )
-                        .child(alias_row),
-                );
+            dir_section = dir_section.child(recent_row);
         }
 
+        let adv_expanded = self.ns_advanced_expanded;
+        let mut adv_body = v_flex().gap_2().pt_1().child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Session name (optional)"),
+                )
+                .child(Input::new(&self.ns_title_input).small()),
+        );
+
+        if container_ok {
+            adv_body = adv_body.child(
+                Button::new("ns-devcontainer-toggle")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.ns_use_devcontainer)
+                    .label("Isolate in Dev Container")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ns_use_devcontainer = !this.ns_use_devcontainer;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        if let Some(srv) = &selected_srv
+            && !srv.path_aliases.is_empty()
+        {
+            let mut alias_row = h_flex().flex_wrap().gap_1();
+            for (idx, alias) in srv.path_aliases.iter().enumerate() {
+                let aname = alias.name.clone();
+                let picked = self.ns_selected_aliases.contains(&aname);
+                alias_row = alias_row.child(
+                    Button::new(("ns-alias", idx))
+                        .ghost()
+                        .xsmall()
+                        .selected(picked)
+                        .label(format!(".tm/{} -> {}", alias.name, alias.local_path))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) =
+                                this.ns_selected_aliases.iter().position(|x| x == &aname)
+                            {
+                                this.ns_selected_aliases.remove(pos);
+                            } else {
+                                this.ns_selected_aliases.push(aname.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            adv_body = adv_body.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Server-local path aliases"),
+                    )
+                    .child(alias_row),
+            );
+        }
+
+        let content = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Machine"),
+                    )
+                    .child(server_picker),
+            )
+            .child(dir_section)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex().items_center().child(
+                            Button::new("ns-toggle-advanced")
+                                .ghost()
+                                .xsmall()
+                                .icon(if adv_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label("Advanced")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ns_advanced_expanded = !this.ns_advanced_expanded;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .when(adv_expanded, |this| this.child(adv_body)),
+            );
+
         v_flex()
-            .size_full()
+            .w_full()
+            .overflow_hidden()
             .child(self.render_modal_header(
                 t(loc, TextKey::NewSession),
-                "Causal flow: Server -> Folder -> Live-Probed Runtime -> Local Aliases",
+                "Start a persistent shell session on an online machine.",
                 cx,
             ))
             .child(content)
@@ -479,56 +389,255 @@ impl TeammateApp {
 
     fn render_add_server_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let raw_ssh = self.add_srv_ssh_cmd_input.read(cx).value().to_string();
+        let parsed_preview = crate::parse_ssh_command(&raw_ssh).map(|p| {
+            let mut parts = Vec::new();
+            if let Some(u) = &p.user {
+                parts.push(format!("{u}@{}", p.hostname));
+            } else {
+                parts.push(p.hostname.clone());
+            }
+            if let Some(port) = p.port {
+                parts.push(format!("port {port}"));
+            }
+            if let Some(key) = &p.identity_file {
+                parts.push(format!("key {key}"));
+            }
+            format!("→ {}", parts.join(" · "))
+        });
+
+        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> = self
+            .snapshot
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.status != ServerStatus::Online)
+            .collect();
+
+        let mut offline_list = v_flex().w_full().gap_1p5();
+
+        if offline_servers.is_empty() {
+            offline_list = offline_list.child(
+                div()
+                    .py_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No offline or ~/.ssh/config machines discovered."),
+            );
+        } else {
+            for (idx, srv) in &offline_servers {
+                let sid_setup = srv.id.clone();
+                let sid_rm = srv.id.clone();
+                let status_txt = match srv.status {
+                    ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
+                    ServerStatus::Offline => t(loc, TextKey::StatusOffline),
+                    _ => t(loc, TextKey::StatusOnline),
+                };
+                let dot_color = match srv.status {
+                    ServerStatus::NotInitialized => cx.theme().yellow,
+                    ServerStatus::Offline => cx.theme().red,
+                    _ => cx.theme().muted_foreground,
+                };
+                let ssh_detail = if let Some(ssh) = &srv.ssh {
+                    let user_prefix = ssh
+                        .user
+                        .as_deref()
+                        .map(|u| format!("{u}@"))
+                        .unwrap_or_default();
+                    let port_suffix = ssh.port.map(|p| format!(" -p {p}")).unwrap_or_default();
+                    format!("ssh {user_prefix}{}{port_suffix}", ssh.hostname)
+                } else {
+                    status_txt.to_string()
+                };
+
+                let mut actions = h_flex().items_center().gap_1().flex_shrink_0().child(
+                    Button::new(("add-m-setup", *idx))
+                        .ghost()
+                        .xsmall()
+                        .label(t(loc, TextKey::SetupServer))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_setup_server_modal(sid_setup.clone(), cx);
+                        })),
+                );
+                if srv.source == ServerSource::Custom {
+                    actions = actions.child(
+                        Button::new(("add-m-rm", *idx))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(t(loc, TextKey::ActionRemoveServer))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_server(sid_rm.clone(), cx);
+                            })),
+                    );
+                }
+
+                offline_list = offline_list.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Server)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .child(srv.display_name.clone()),
+                                                )
+                                                .child(
+                                                    div().size_1p5().rounded_full().bg(dot_color),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{ssh_detail} · {status_txt}")),
+                                        ),
+                                ),
+                        )
+                        .child(actions),
+                );
+            }
+        }
+
+        let offline_scroll = if offline_servers.is_empty() {
+            div().w_full().child(offline_list).into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h(px(260.0))
+                .overflow_y_scrollbar()
+                .child(offline_list)
+                .into_any_element()
+        };
+
         v_flex()
-            .size_full()
+            .w_full()
+            .overflow_hidden()
             .child(self.render_modal_header(
-                t(loc, TextKey::AddServer),
-                "Saved strictly to Teammate servers.toml — ~/.ssh/config is never modified.",
+                t(loc, TextKey::AddMachine),
+                "Paste an SSH command to add a custom machine (saved to servers.toml), or pick a host from ~/.ssh/config.",
                 cx,
             ))
             .child(
                 v_flex()
                     .p_4()
                     .gap_2()
-                    .child(div().text_xs().font_semibold().child("Server ID (alias)"))
-                    .child(Input::new(&self.add_srv_id_input).small())
-                    .child(div().text_xs().font_semibold().child("Hostname or IP"))
-                    .child(Input::new(&self.add_srv_host_input).small())
-                    .child(div().text_xs().font_semibold().child("SSH User (optional)"))
-                    .child(Input::new(&self.add_srv_user_input).small())
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
-                            .child("Default Workspace Root (optional)"),
+                            .child(t(loc, TextKey::SshCommandLabel)),
                     )
-                    .child(Input::new(&self.add_srv_root_input).small()),
+                    .child(Input::new(&self.add_srv_ssh_cmd_input).small())
+                    .children(parsed_preview.map(|preview| {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(preview)
+                    }))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("add-srv-save-only")
+                                    .ghost()
+                                    .small()
+                                    .label(t(loc, TextKey::SaveOnly))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_add_custom_server(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-srv-setup")
+                                    .primary()
+                                    .small()
+                                    .label(t(loc, TextKey::AddAndSetup))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_add_custom_server(true, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} ({})",
+                                        t(loc, TextKey::OfflineAndSshMachines),
+                                        offline_servers.len()
+                                    )),
+                            )
+                            .child(
+                                Button::new("add-m-rescan")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label(t(loc, TextKey::RescanSshConfig))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(offline_scroll),
             )
             .child(
                 h_flex()
                     .px_4()
-                    .py_3()
+                    .py_2p5()
                     .justify_end()
-                    .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new("add-srv-cancel")
+                        Button::new("add-srv-close")
                             .ghost()
                             .small()
-                            .label(t(loc, TextKey::ActionCancel))
+                            .label(t(loc, TextKey::ActionClose))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("add-srv-save")
-                            .primary()
-                            .small()
-                            .label("Save to servers.toml")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_add_custom_server(window, cx);
                             })),
                     ),
             )
@@ -544,95 +653,89 @@ impl TeammateApp {
         let sid_arm64 = server_id.to_string();
         let sid_win64 = server_id.to_string();
         let sid_probe = server_id.to_string();
+
         let sid_exec = server_id.to_string();
 
-        let mut body = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().text_xs().font_semibold().child("Target OS/Arch:"))
-                            .child(
-                                Button::new("setup-lin-x64")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(
-                                        self.bootstrap_os == "linux"
-                                            && self.bootstrap_arch == "x86_64",
-                                    )
-                                    .label("Linux x86_64")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bootstrap_os = "linux".into();
-                                        this.bootstrap_arch = "x86_64".into();
-                                        this.refresh_bootstrap_plan(&sid_lin64);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("setup-lin-arm64")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(
-                                        self.bootstrap_os == "linux"
-                                            && self.bootstrap_arch == "aarch64",
-                                    )
-                                    .label("Linux aarch64")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bootstrap_os = "linux".into();
-                                        this.bootstrap_arch = "aarch64".into();
-                                        this.refresh_bootstrap_plan(&sid_arm64);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("setup-win-x64")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.bootstrap_os == "windows")
-                                    .label("Windows x86_64")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bootstrap_os = "windows".into();
-                                        this.bootstrap_arch = "x86_64".into();
-                                        this.refresh_bootstrap_plan(&sid_win64);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("setup-ssh-probe")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label("Probe over SSH")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_remote_ssh_probe(sid_probe.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("setup-auto-exec")
-                                    .primary()
-                                    .xsmall()
-                                    .label("Auto-Install from GitHub Releases")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_remote_github_bootstrap(sid_exec.clone(), cx);
-                                    })),
-                            ),
-                    ),
-            );
+        let mut body = v_flex().w_full().p_4().gap_3().child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_xs().font_semibold().child("Target OS/Arch:"))
+                        .child(
+                            Button::new("setup-lin-x64")
+                                .ghost()
+                                .xsmall()
+                                .selected(
+                                    self.bootstrap_os == "linux" && self.bootstrap_arch == "x86_64",
+                                )
+                                .label("Linux x86_64")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bootstrap_os = "linux".into();
+                                    this.bootstrap_arch = "x86_64".into();
+                                    this.refresh_bootstrap_plan(&sid_lin64);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("setup-lin-arm64")
+                                .ghost()
+                                .xsmall()
+                                .selected(
+                                    self.bootstrap_os == "linux"
+                                        && self.bootstrap_arch == "aarch64",
+                                )
+                                .label("Linux aarch64")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bootstrap_os = "linux".into();
+                                    this.bootstrap_arch = "aarch64".into();
+                                    this.refresh_bootstrap_plan(&sid_arm64);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("setup-win-x64")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.bootstrap_os == "windows")
+                                .label("Windows x86_64")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bootstrap_os = "windows".into();
+                                    this.bootstrap_arch = "x86_64".into();
+                                    this.refresh_bootstrap_plan(&sid_win64);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("setup-ssh-probe")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label("Probe over SSH")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_remote_ssh_probe(sid_probe.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("setup-auto-exec")
+                                .primary()
+                                .xsmall()
+                                .label("Connect")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_remote_github_bootstrap(sid_exec.clone(), cx);
+                                })),
+                        ),
+                ),
+        );
 
         if let Some(probe) = &self.bootstrap_probe {
             let color = if probe.reachable {
@@ -681,6 +784,7 @@ impl TeammateApp {
         }
 
         if let Some(plan) = &self.bootstrap_plan {
+            let expanded = self.bootstrap_commands_expanded;
             let auto_cmd = plan.auto_ssh_command.clone();
             let scp_block = plan.manual_desktop_scp_commands.join("\n");
             let direct_block = plan.manual_direct_commands.join("\n");
@@ -688,6 +792,38 @@ impl TeammateApp {
             let direct_copy = direct_block.clone();
 
             body = body
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::ManualFallbackTitle)),
+                        )
+                        .child(
+                            Button::new("toggle-setup-commands")
+                                .ghost()
+                                .xsmall()
+                                .icon(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label(if expanded {
+                                    "Hide commands"
+                                } else {
+                                    "Show commands"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bootstrap_commands_expanded =
+                                        !this.bootstrap_commands_expanded;
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(
                     v_flex()
                         .gap_1()
@@ -722,20 +858,15 @@ impl TeammateApp {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(plan.auto_ssh_command.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().yellow)
-                        .child(t(loc, TextKey::ManualFallbackTitle)),
+                        .when(expanded, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(plan.auto_ssh_command.clone()),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -772,13 +903,15 @@ impl TeammateApp {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(scp_block),
-                        ),
+                        .when(expanded, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(scp_block),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -814,24 +947,33 @@ impl TeammateApp {
                                         })),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(direct_block),
-                        ),
+                        .when(expanded, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(direct_block),
+                            )
+                        }),
                 );
         }
 
         v_flex()
-            .size_full()
+            .w_full()
+            .overflow_hidden()
             .child(self.render_modal_header(
                 format!("Setup / Connect: {server_id}"),
-                "Downloads verified teammated, teammate-runner, supervisor & tmate from GitHub Releases.",
+                "Downloads verified tmated, tmate-runner, tmate-supervisor & tmate-ctl from GitHub Releases.",
                 cx,
             ))
-            .child(body)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(440.0))
+                    .overflow_y_scrollbar()
+                    .child(body),
+            )
             .child(
                 h_flex()
                     .px_4()
@@ -874,12 +1016,17 @@ impl TeammateApp {
         let mut target_row = h_flex().flex_wrap().gap_1();
         for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
             let sid = srv.id.clone();
+            let label = if srv.id == "local" {
+                "local".to_string()
+            } else {
+                srv.display_name.clone()
+            };
             target_row = target_row.child(
                 Button::new(("sw-target", idx))
                     .ghost()
                     .xsmall()
                     .selected(self.switch_target_server == srv.id)
-                    .label(srv.id.clone())
+                    .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_target_server = sid.clone();
                         cx.notify();
@@ -970,105 +1117,6 @@ impl TeammateApp {
                             this.execute_server_switch(mode, cx);
                         }),
                     )),
-            )
-    }
-
-    fn render_self_evolve_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loc = self.locale;
-        let mut body = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .child("Describe how you want to improve Teammate"),
-            )
-            .child(Input::new(&self.evolve_idea_input).small())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Loads AGENTS.md + .agents/skills/self-evolve/SKILL.md inside an isolated self-evolve/<slug> worktree. UI-only changes trial as a Preview Build; protocol/daemon changes trial inside an isolated --sandbox teammated."),
-            );
-
-        if let Some(plan) = &self.last_evolve_plan {
-            body = body.child(
-                v_flex()
-                    .p_3()
-                    .gap_1()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().green)
-                            .child(format!(
-                                "Branch: {} · Trial mode: {}",
-                                plan.branch, plan.trial_mode
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("Worktree: {}", plan.worktree_path)),
-                    ),
-            );
-        }
-
-        v_flex()
-            .size_full()
-            .child(self.render_modal_header(
-                t(loc, TextKey::ImproveTeammate),
-                "In-app Self-Evolve loop: clone/worktree -> compile -> safe trial -> PR (never auto-merges).",
-                cx,
-            ))
-            .child(body)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("evolve-cancel")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionClose))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("evolve-plan")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionGeneratePlan))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_self_evolve_plan(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("evolve-launch")
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label(t(loc, TextKey::ActionLaunchSelfEvolve))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.submit_launch_self_evolve(cx);
-                            })),
-                    ),
             )
     }
 

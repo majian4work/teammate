@@ -23,19 +23,19 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use teammate_protocol::{MeshFrame, read_frame, write_frame};
 use thiserror::Error;
+use tmate_protocol::{MeshFrame, read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream as ServerTlsStream};
 
-const MESH_TLS_SNI: &str = "teammate.mesh.local";
+const MESH_TLS_SNI: &str = "tmate.mesh.local";
 
 #[derive(Debug, Error)]
 pub enum MeshTransportError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]
-    Protocol(#[from] teammate_protocol::ProtocolError),
+    Protocol(#[from] tmate_protocol::ProtocolError),
     #[error("certificate error: {0}")]
     Cert(String),
     #[error("tls error: {0}")]
@@ -126,7 +126,7 @@ fn generate_node_cert_and_key() -> Result<(String, String), MeshTransportError> 
         .map_err(|e| MeshTransportError::Cert(e.to_string()))?;
     params
         .distinguished_name
-        .push(DnType::CommonName, "teammated-node");
+        .push(DnType::CommonName, "tmated-node");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.extended_key_usages = vec![
         ExtendedKeyUsagePurpose::ServerAuth,

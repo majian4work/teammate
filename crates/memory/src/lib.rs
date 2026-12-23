@@ -7,7 +7,7 @@
 //!   - Local SQLite FTS5 full-text memory store (`LocalMemoryStore`) scoped per Workspace.
 //! - **Layer 2 (Optional pluggable `MemoryProvider` — First-Class Hindsight MCP / HTTP integration)**:
 //!   - Connects to a user-hosted Docker `hindsight` instance or Hindsight Cloud without embedding
-//!     Python or PostgreSQL inside `teammated`.
+//!     Python or PostgreSQL inside `tmated`.
 //!   - Maps each Multi-Repo Workspace to an isolated `bank_id`, injects the per-bank MCP endpoint
 //!     (`{base_url}/mcp/{bank_id}/`) into launched agents/Dev Containers, and calls Hindsight REST
 //!     `retain` / `sync_retain` / `recall` APIs cleanly.
@@ -21,8 +21,8 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
-use teammate_domain::{HindsightConfig, MemoryEntry, MemoryKind, new_id};
 use thiserror::Error;
+use tmate_domain::{HindsightConfig, MemoryEntry, MemoryKind, new_id};
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -493,7 +493,7 @@ impl HindsightProvider {
         let mcp_url = self.mcp_endpoint(workspace_name);
         env.insert("HINDSIGHT_API_URL".to_string(), self.normalized_base_url());
         env.insert("HINDSIGHT_BANK_ID".to_string(), bank_id);
-        env.insert("TEAMMATE_MEMORY_MCP_URL".to_string(), mcp_url);
+        env.insert("TMATE_MEMORY_MCP_URL".to_string(), mcp_url);
         env
     }
 }

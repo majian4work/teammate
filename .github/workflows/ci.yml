@@ -22,11 +22,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy headless crates
-        run: cargo clippy --workspace --exclude teammate-ui --exclude teammate-desktop --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude tmate-ui --exclude tmate-desktop --all-targets -- -D warnings
       - name: Test headless crates & E2E Mesh workflows
-        run: cargo test --workspace --exclude teammate-ui --exclude teammate-desktop
+        run: cargo test --workspace --exclude tmate-ui --exclude tmate-desktop
       - name: Build server & CLI binaries
-        run: cargo build -p teammated -p teammate-runner -p teammate-supervisor -p tmate
+        run: cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
 
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)
@@ -52,7 +52,7 @@ jobs:
         run: cargo build --workspace --bins
       - name: Verify zero Electron / Chromium / WebView dynamic dependencies
         run: |
-          if ldd target/debug/teammate-desktop | grep -iE 'webkit|chromium|electron|cef'; then
+          if ldd target/debug/tmate-desktop | grep -iE 'webkit|chromium|electron|cef'; then
             echo "ERROR: unexpected WebView/Chromium dependency detected!"
             exit 1
           fi

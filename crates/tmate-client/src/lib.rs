@@ -1,26 +1,32 @@
-//! Shared Client Control Crate (`teammate-client`).
+//! Shared Client Control Crate (`tmate-client`).
 //!
 //! Reused by BOTH `apps/desktop` (GPUI) and `apps/tmate` (CLI) to talk strictly to the local
-//! `teammated` over Local IPC (Linux UDS / Windows Named Pipe), including automatic detached
+//! `tmated` over Local IPC (Linux UDS / Windows Named Pipe), including automatic detached
 //! daemon spawning and protocol version handshake.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
-use teammate_domain::{
+
+fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+use thiserror::Error;
+use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, ConfirmationPolicy,
     DynamicCredentialKind, ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind,
     PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, SessionId, SessionRecord,
     WorkspaceId, WorkspaceRecord,
 };
-use teammate_protocol::{
+use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView,
     MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
     RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
     WorkspaceFileEntry, read_frame, write_frame,
 };
-use thiserror::Error;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -28,12 +34,12 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]
-    Protocol(#[from] teammate_protocol::ProtocolError),
-    #[error("teammated returned error ({code}): {message}")]
+    Protocol(#[from] tmate_protocol::ProtocolError),
+    #[error("tmated returned error ({code}): {message}")]
     Remote { code: String, message: String },
-    #[error("could not connect to or auto-spawn local teammated at {endpoint}: {reason}")]
+    #[error("could not connect to or auto-spawn local tmated at {endpoint}: {reason}")]
     DaemonUnavailable { endpoint: String, reason: String },
-    #[error("unexpected response from teammated")]
+    #[error("unexpected response from tmated")]
     UnexpectedResponse,
 }
 
@@ -51,7 +57,7 @@ impl Default for ClientOptions {
         let sandbox_mode = false;
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("teammate");
+            .join("tmate");
         let ipc_endpoint = default_client_ipc_endpoint(&data_dir, sandbox_mode);
         Self {
             ipc_endpoint,
@@ -67,27 +73,24 @@ pub fn default_client_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> Strin
     #[cfg(unix)]
     {
         let _ = sandbox_mode;
-        data_dir
-            .join("teammated.sock")
-            .to_string_lossy()
-            .to_string()
+        data_dir.join("tmated.sock").to_string_lossy().to_string()
     }
     #[cfg(windows)]
     {
         if sandbox_mode {
-            r"\\.\pipe\teammated-sandbox".to_string()
+            r"\\.\pipe\tmated-sandbox".to_string()
         } else {
             let _ = data_dir;
-            r"\\.\pipe\teammated".to_string()
+            r"\\.\pipe\tmated".to_string()
         }
     }
 }
 
 pub fn find_daemon_binary() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
-        "teammated.exe"
+        "tmated.exe"
     } else {
-        "teammated"
+        "tmated"
     };
     if let Ok(curr) = std::env::current_exe()
         && let Some(dir) = curr.parent()
@@ -109,11 +112,11 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone)]
-pub struct TeammateClient {
+pub struct TmateClient {
     options: ClientOptions,
 }
 
-impl TeammateClient {
+impl TmateClient {
     pub fn new(options: ClientOptions) -> Self {
         Self { options }
     }
@@ -126,7 +129,7 @@ impl TeammateClient {
         &self.options.ipc_endpoint
     }
 
-    /// Ensure the local `teammated` is reachable, auto-spawning it detached if configured.
+    /// Ensure the local `tmated` is reachable, auto-spawning it detached if configured.
     pub async fn ensure_connected(&self) -> Result<(), ClientError> {
         if self.ping().await.is_ok() {
             return Ok(());
@@ -138,6 +141,13 @@ impl TeammateClient {
             });
         }
 
+        // Serialize concurrent startup callers (e.g. desktop initial refresh + event stream)
+        // so only one `tmated` process is ever spawned.
+        let _guard = spawn_lock().lock().await;
+        if self.ping().await.is_ok() {
+            return Ok(());
+        }
+
         let Some(bin) = self
             .options
             .daemon_binary
@@ -146,7 +156,7 @@ impl TeammateClient {
         else {
             return Err(ClientError::DaemonUnavailable {
                 endpoint: self.options.ipc_endpoint.clone(),
-                reason: "teammated binary not found alongside executable or in PATH".into(),
+                reason: "tmated binary not found alongside executable or in PATH".into(),
             });
         };
 
@@ -164,7 +174,7 @@ impl TeammateClient {
 
         Err(ClientError::DaemonUnavailable {
             endpoint: self.options.ipc_endpoint.clone(),
-            reason: "timed out waiting for auto-spawned teammated to accept IPC".into(),
+            reason: "timed out waiting for auto-spawned tmated to accept IPC".into(),
         })
     }
 
@@ -331,6 +341,20 @@ impl TeammateClient {
         }
     }
 
+    pub async fn push_local_bootstrap(
+        &self,
+        server_id: ServerId,
+    ) -> Result<RemoteBootstrapOutcome, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::PushLocalBootstrap { server_id })
+            .await?
+        {
+            ClientResponse::BootstrapOutcome(o) => Ok(o),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::ListWorkspaces).await? {
@@ -476,6 +500,35 @@ impl TeammateClient {
         venv: Option<String>,
         extra_args: Vec<String>,
     ) -> Result<SessionRecord, ClientError> {
+        self.create_session_in_group(
+            server_id,
+            working_dir,
+            workspace_name,
+            title,
+            runtime,
+            use_devcontainer,
+            aliases,
+            venv,
+            extra_args,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_in_group(
+        &self,
+        server_id: ServerId,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        extra_args: Vec<String>,
+        session_group_id: Option<String>,
+    ) -> Result<SessionRecord, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::CreateSession {
@@ -488,6 +541,7 @@ impl TeammateClient {
                 aliases,
                 venv,
                 extra_args,
+                session_group_id,
             })
             .await?
         {
@@ -815,12 +869,24 @@ impl TeammateClient {
         agent: RuntimeKind,
         target_server_id: ServerId,
     ) -> Result<SelfEvolveLaunchView, ClientError> {
+        self.launch_self_evolve_with_profile(idea, agent, target_server_id, None)
+            .await
+    }
+
+    pub async fn launch_self_evolve_with_profile(
+        &self,
+        idea: String,
+        agent: RuntimeKind,
+        target_server_id: ServerId,
+        agent_profile: Option<String>,
+    ) -> Result<SelfEvolveLaunchView, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::LaunchSelfEvolve {
                 idea,
                 agent,
                 target_server_id,
+                agent_profile,
             })
             .await?
         {

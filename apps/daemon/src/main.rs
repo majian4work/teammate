@@ -1,11 +1,11 @@
 use clap::Parser;
 use std::path::PathBuf;
-use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
+use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "teammated",
+    name = "tmated",
     about = "Teammate persistent daemon & peer-to-peer Mesh node"
 )]
 struct Args {
@@ -63,7 +63,28 @@ async fn main() -> anyhow::Result<()> {
         cfg.node_name = Some(name);
     }
 
-    let engine = TeammatedEngine::initialize(cfg).await?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let lock_path = cfg.data_dir.join("tmated.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            tracing::info!(
+                lock = %lock_path.display(),
+                "another tmated instance is already running for this data_dir; exiting"
+            );
+            return Ok(());
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+
+    let engine = TmatedEngine::initialize(cfg).await?;
     run_daemon(engine).await?;
+    drop(lock_file);
     Ok(())
 }

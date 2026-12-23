@@ -1,5 +1,5 @@
 //! Multi-node Peer-to-Peer Mesh integration test:
-//! Spins up TWO real `teammated` nodes (`server-a` and `server-b`), pairs them via join token,
+//! Spins up TWO real `tmated` nodes (`server-a` and `server-b`), pairs them via join token,
 //! and verifies that a client connected ONLY to `server-a` can:
 //! 1. See `server-b` online via Mesh gossip,
 //! 2. Launch a live PTY Login Shell session on `server-b`, write input, and read output over Mesh,
@@ -9,12 +9,12 @@
 
 use std::process::Command;
 use std::time::Duration;
-use teammate_client::{ClientOptions, TeammateClient};
-use teammate_domain::{
+use tempfile::tempdir;
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{
     BotRule, BotTrigger, ForwardingMode, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
 };
-use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
-use tempfile::tempdir;
+use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -31,7 +31,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     let cfg_b = tmp_b.path().join("config");
     let ipc_b = default_ipc_endpoint(&data_b, true);
 
-    let engine_a = TeammatedEngine::initialize(DaemonConfig {
+    let engine_a = TmatedEngine::initialize(DaemonConfig {
         data_dir: data_a.clone(),
         config_dir: cfg_a,
         ipc_endpoint: ipc_a.clone(),
@@ -44,7 +44,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     .await
     .unwrap();
 
-    let engine_b = TeammatedEngine::initialize(DaemonConfig {
+    let engine_b = TmatedEngine::initialize(DaemonConfig {
         data_dir: data_b.clone(),
         config_dir: cfg_b,
         ipc_endpoint: ipc_b.clone(),
@@ -61,14 +61,14 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     let task_b = tokio::spawn(run_daemon(engine_b.clone()));
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let client_a = TeammateClient::new(ClientOptions {
+    let client_a = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc_a,
         data_dir: Some(data_a),
         sandbox_mode: true,
         auto_spawn: false,
         daemon_binary: None,
     });
-    let client_b = TeammateClient::new(ClientOptions {
+    let client_b = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc_b,
         data_dir: Some(data_b.clone()),
         sandbox_mode: true,
@@ -86,21 +86,21 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         .unwrap();
 
     // Unpaired rogue mTLS client attempting ForwardRequest MUST be rejected!
-    let rogue_id = teammate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
-    let rogue_transport = teammate_mesh_transport::TlsMeshTransport::new(rogue_id.clone()).unwrap();
+    let rogue_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let rogue_transport = tmate_mesh_transport::TlsMeshTransport::new(rogue_id.clone()).unwrap();
     let (rogue_reply, _) = rogue_transport
         .send_and_recv_pinned(
             &mesh_addr_a,
             Some(&st_a.node_id),
-            &teammate_protocol::MeshFrame::ForwardRequest {
+            &tmate_protocol::MeshFrame::ForwardRequest {
                 origin_node_id: rogue_id.node_id,
-                request: Box::new(teammate_protocol::ClientRequest::ListSessions),
+                request: Box::new(tmate_protocol::ClientRequest::ListSessions),
             },
         )
         .await
         .unwrap();
     assert!(
-        matches!(rogue_reply, teammate_protocol::MeshFrame::Reject { .. }),
+        matches!(rogue_reply, tmate_protocol::MeshFrame::Reject { .. }),
         "expected unpaired mTLS node to be rejected, got: {rogue_reply:?}"
     );
 
@@ -383,7 +383,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     let proxy_host_port = proxy_url_b.strip_prefix("http://").unwrap();
     let mut proxy_sock = TcpStream::connect(proxy_host_port).await.unwrap();
     let http_req = format!(
-        "GET /v1/models HTTP/1.1\r\nHost: {proxy_host_port}\r\nX-Teammate-Target: http://{upstream_addr}/v1/models\r\nConnection: close\r\n\r\n"
+        "GET /v1/models HTTP/1.1\r\nHost: {proxy_host_port}\r\nX-Tmate-Target: http://{upstream_addr}/v1/models\r\nConnection: close\r\n\r\n"
     );
     proxy_sock.write_all(http_req.as_bytes()).await.unwrap();
     let mut raw_resp = Vec::new();

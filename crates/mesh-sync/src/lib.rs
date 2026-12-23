@@ -1,20 +1,20 @@
 //! Peer-to-peer Mesh membership gossip & Causal Event Log / Version Vector anti-entropy sync.
 //!
-//! When a new `teammated` joins any single online peer, gossip propagates membership and probed
+//! When a new `tmated` joins any single online peer, gossip propagates membership and probed
 //! capabilities across all peers so every server and every connected client sees an identical view.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
-use teammate_domain::{
+use thiserror::Error;
+use tmate_domain::{
     ApprovalItem, CausalEvent, ServerCapabilities, ServerRecord, ServerSource, ServerStatus,
     VersionVector,
 };
-use teammate_mesh_transport::{NodeIdentity, TlsMeshTransport};
-use teammate_protocol::{MeshFrame, PROTOCOL_VERSION, is_compatible_version};
-use teammate_storage::{StorageError, Store};
-use thiserror::Error;
+use tmate_mesh_transport::{NodeIdentity, TlsMeshTransport};
+use tmate_protocol::{MeshFrame, PROTOCOL_VERSION, is_compatible_version};
+use tmate_storage::{StorageError, Store};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +31,7 @@ pub enum MeshSyncError {
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("transport error: {0}")]
-    Transport(#[from] teammate_mesh_transport::MeshTransportError),
+    Transport(#[from] tmate_mesh_transport::MeshTransportError),
     #[error("peer rejected join: {0}")]
     Rejected(String),
 }
@@ -82,6 +82,14 @@ impl MeshSyncEngine {
 
     pub fn mesh_addr(&self) -> Option<String> {
         self.mesh_addr.lock().expect("mesh_addr lock").clone()
+    }
+
+    /// Return a peer-reachable Mesh address to advertise in `Hello` and `GossipPeers`.
+    /// When bound to a wildcard address (`0.0.0.0:<port>` or `[::]:<port>`), resolves the host's
+    /// primary outbound LAN IPv4 so remote peers never dial `0.0.0.0` (themselves).
+    pub fn advertised_mesh_addr(&self) -> Option<String> {
+        let raw = self.mesh_addr()?;
+        Some(resolve_advertisable_addr(&raw))
     }
 
     pub fn create_join_token(&self) -> String {
@@ -259,9 +267,7 @@ impl MeshSyncEngine {
                     srv.id = self.local_display_name.clone();
                     srv.display_name = self.local_display_name.clone();
                     srv.source = ServerSource::MeshPeer;
-                    if srv.mesh_addr.is_none() {
-                        srv.mesh_addr = self.mesh_addr();
-                    }
+                    srv.mesh_addr = self.advertised_mesh_addr();
                     out.push(srv);
                 }
                 ServerSource::MeshPeer => out.push(srv),
@@ -284,7 +290,7 @@ impl MeshSyncEngine {
             node_id: self.local_node_id.clone(),
             display_name: self.local_display_name.clone(),
             daemon_version: self.daemon_version.clone(),
-            mesh_addr: self.mesh_addr().unwrap_or_default(),
+            mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
             capabilities: Box::new(local_caps),
             join_token: Some(token.to_string()),
         };
@@ -307,7 +313,14 @@ impl MeshSyncEngine {
                         continue;
                     }
                     p.source = ServerSource::MeshPeer;
-                    if p.mesh_addr.is_none() {
+                    let is_direct_peer =
+                        p.node_id.as_deref() == Some(verified_peer_node_id.as_str());
+                    if p.mesh_addr.is_none()
+                        || (is_direct_peer
+                            && p.mesh_addr
+                                .as_deref()
+                                .is_some_and(|a| is_unroutable_for_remote(a, peer_addr)))
+                    {
                         p.mesh_addr = Some(peer_addr.to_string());
                     }
                     self.store.upsert_server(&p)?;
@@ -495,7 +508,7 @@ impl MeshSyncEngine {
                     }
                     "session" => {
                         if let Ok(mut sess) =
-                            serde_json::from_str::<teammate_domain::SessionRecord>(&ev.payload_json)
+                            serde_json::from_str::<tmate_domain::SessionRecord>(&ev.payload_json)
                         {
                             // Never treat a remote runner's local socket path as local on another node.
                             sess.runner_socket = None;
@@ -539,11 +552,63 @@ impl MeshSyncEngine {
     }
 }
 
+fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
+    for target in [
+        "8.8.8.8:80",
+        "1.1.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "192.168.0.1:80",
+    ] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_loopback()
+            && !local.ip().is_unspecified()
+        {
+            return Some(local.ip());
+        }
+    }
+    None
+}
+
+fn resolve_advertisable_addr(raw: &str) -> String {
+    if let Ok(sock) = raw.parse::<std::net::SocketAddr>()
+        && sock.ip().is_unspecified()
+        && let Some(lan_ip) = detect_primary_lan_ipv4()
+    {
+        return std::net::SocketAddr::new(lan_ip, sock.port()).to_string();
+    }
+    raw.to_string()
+}
+
+fn is_unroutable_for_remote(candidate: &str, connected_peer_addr: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(cand_sock) = trimmed.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if cand_sock.ip().is_unspecified() {
+        return true;
+    }
+    if cand_sock.ip().is_loopback() {
+        // Loopback is only valid when we also connected to the peer over loopback (e.g. sandbox tests).
+        let peer_is_loopback = connected_peer_addr
+            .parse::<std::net::SocketAddr>()
+            .map(|s| s.ip().is_loopback())
+            .unwrap_or(false);
+        return !peer_is_loopback;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teammate_mesh_transport::bind_tls_mesh_listener;
-    use teammate_protocol::{read_frame, write_frame};
+    use tmate_mesh_transport::bind_tls_mesh_listener;
+    use tmate_protocol::{read_frame, write_frame};
 
     #[tokio::test]
     async fn two_nodes_pair_and_sync_causal_state() {

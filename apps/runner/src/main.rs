@@ -2,13 +2,13 @@ use clap::Parser;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use teammate_runner_core::{PtySessionHost, SpawnSpec, run_runner_ipc_server};
+use tmate_runner_core::{PtySessionHost, SpawnSpec, run_runner_ipc_server};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "teammate-runner",
-    about = "Minimal detached PTY/ConPTY session host surviving teammated online upgrades"
+    name = "tmate-runner",
+    about = "Minimal detached PTY/ConPTY session host surviving tmated online upgrades"
 )]
 struct Args {
     #[arg(long)]

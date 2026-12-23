@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
-use teammate_domain::PathAlias;
 use thiserror::Error;
+use tmate_domain::PathAlias;
 
 pub const DEFAULT_DEVCONTAINER_IMAGE: &str = "mcr.microsoft.com/devcontainers/base:ubuntu";
 
@@ -172,7 +172,7 @@ pub fn find_running_workspace_container(engine: &str, workspace_root: &Path) -> 
         .args([
             "ps",
             "--filter",
-            &format!("label=teammate.workspace={label}"),
+            &format!("label=tmate.workspace={label}"),
             "--format",
             "{{.Names}}",
         ])
@@ -296,9 +296,9 @@ pub fn build_container_run_plan(
         "--name".to_string(),
         container_name.clone(),
         "--label".to_string(),
-        "teammate.managed=true".to_string(),
+        "tmate.managed=true".to_string(),
         "--label".to_string(),
-        format!("teammate.workspace={ws_label}"),
+        format!("tmate.workspace={ws_label}"),
         "-w".to_string(),
         container_ws,
         "-v".to_string(),
@@ -431,13 +431,13 @@ mod tests {
             "/workspace",
             Some("vscode"),
             &BTreeMap::from([(
-                "TEAMMATE_CRED_PROXY_URL".into(),
+                "TMATE_CRED_PROXY_URL".into(),
                 "http://127.0.0.1:9999".into(),
             )]),
             &["/bin/bash".into(), "-l".into()],
         );
         assert_eq!(exec[0], "exec");
         assert!(exec.contains(&"tm-existing".to_string()));
-        assert!(exec.contains(&"TEAMMATE_CRED_PROXY_URL=http://127.0.0.1:9999".to_string()));
+        assert!(exec.contains(&"TMATE_CRED_PROXY_URL=http://127.0.0.1:9999".to_string()));
     }
 }

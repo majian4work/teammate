@@ -80,7 +80,7 @@ impl HlcTimestamp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerSource {
-    /// Local auto-spawned `teammated`.
+    /// Local auto-spawned `tmated`.
     Local,
     /// Read-only auto-discovered entry from `~/.ssh/config`.
     SshConfig,
@@ -129,6 +129,9 @@ pub struct ServerCapabilities {
     pub gh: ToolProbe,
     pub copilot_cli: ToolProbe,
     pub opencode: ToolProbe,
+    /// Installed well-known coding agent profile IDs detected on this host
+    /// (e.g. `["copilot", "claude", "codex", "opencode", "gemini", "aider"]`).
+    pub detected_agents: Vec<String>,
     pub docker: ToolProbe,
     pub docker_daemon_running: bool,
     pub podman: ToolProbe,
@@ -353,6 +356,31 @@ pub struct SessionRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: u64,
+    /// Logical Session group ID shared by all shell tabs inside the same Session.
+    /// `None` (legacy `N-1` records) defaults to `self.id`.
+    #[serde(default)]
+    pub session_group_id: Option<String>,
+    /// Live coding agent CLI detected in this tab's process tree (e.g. `"Copilot"`, `"OpenCode"`).
+    #[serde(default)]
+    pub detected_agent: Option<String>,
+    /// Transient diagnostics populated live from `tmate-runner` on `ListSessions`.
+    #[serde(default)]
+    pub runner_version: Option<String>,
+    #[serde(default)]
+    pub runner_pid: Option<u32>,
+    #[serde(default)]
+    pub runner_vt_snapshot: Option<bool>,
+    #[serde(default)]
+    pub runner_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub runner_build_mtime: Option<DateTime<Utc>>,
+}
+
+impl SessionRecord {
+    /// Returns the logical Session group ID this shell tab belongs to.
+    pub fn group_id(&self) -> &str {
+        self.session_group_id.as_deref().unwrap_or(&self.id)
+    }
 }
 
 impl Default for SessionRecord {
@@ -377,6 +405,13 @@ impl Default for SessionRecord {
             created_at: now,
             updated_at: now,
             version: 1,
+            session_group_id: None,
+            detected_agent: None,
+            runner_version: None,
+            runner_pid: None,
+            runner_vt_snapshot: None,
+            runner_started_at: None,
+            runner_build_mtime: None,
         }
     }
 }

@@ -1,14 +1,14 @@
-//! End-to-end integration tests exercising `TeammatedEngine` + `TeammateClient` over real Local IPC.
+//! End-to-end integration tests exercising `TmatedEngine` + `TmateClient` over real Local IPC.
 
 use std::process::Command;
 use std::time::Duration;
-use teammate_client::{ClientOptions, TeammateClient};
-use teammate_domain::{
+use tempfile::tempdir;
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{
     BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, PathAlias,
     RuntimeKind, ServerStatus, WorkspaceOwnership,
 };
-use teammate_server_core::{DaemonConfig, TeammatedEngine, default_ipc_endpoint, run_daemon};
-use tempfile::tempdir;
+use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
 async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
@@ -50,11 +50,11 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         repo_root_hint: Some(self_repo.clone()),
     };
 
-    let engine = TeammatedEngine::initialize(cfg).await.unwrap();
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
     let daemon_task = tokio::spawn(run_daemon(engine.clone()));
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let client = TeammateClient::new(ClientOptions {
+    let client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -273,7 +273,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     );
 
     // 5a-1. ConfirmEveryUse suspends until user Approves in Needs You
-    let requester_ok = TeammateClient::new(ClientOptions {
+    let requester_ok = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -295,8 +295,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let pending = client.list_approvals().await.unwrap();
         if let Some(a) = pending.into_iter().find(|a| {
-            a.kind == "dynamic_credential_use"
-                && a.status == teammate_domain::ApprovalStatus::Pending
+            a.kind == "dynamic_credential_use" && a.status == tmate_domain::ApprovalStatus::Pending
         }) {
             found_id = Some(a.id);
             break;
@@ -308,7 +307,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     assert!(ok_msg.contains("Approved"));
 
     // 5a-2. ConfirmEveryUse rejects cleanly when user clicks Reject
-    let requester_no = TeammateClient::new(ClientOptions {
+    let requester_no = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
         sandbox_mode: true,
@@ -330,8 +329,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let pending = client.list_approvals().await.unwrap();
         if let Some(a) = pending.into_iter().find(|a| {
-            a.kind == "dynamic_credential_use"
-                && a.status == teammate_domain::ApprovalStatus::Pending
+            a.kind == "dynamic_credential_use" && a.status == tmate_domain::ApprovalStatus::Pending
         }) {
             found_no_id = Some(a.id);
             break;
@@ -381,7 +379,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     );
     assert!(data_dir.join("secrets.vault.json").is_file());
 
-    // 5b. Live PTY terminal redaction & `TEAMMATE_CRED_PROXY_URL` injection!
+    // 5b. Live PTY terminal redaction & `TMATE_CRED_PROXY_URL` injection!
     let sess = client
         .create_session(
             "local".into(),
@@ -399,7 +397,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     client
         .write_terminal(
             sess.id.clone(),
-            b"echo PROXY=$TEAMMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n".to_vec(),
+            b"echo PROXY=$TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n".to_vec(),
         )
         .await
         .unwrap();
@@ -419,7 +417,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     }
     assert!(
         captured.contains("PROXY=http://127.0.0.1:"),
-        "expected TEAMMATE_CRED_PROXY_URL in session env, got: {captured}"
+        "expected TMATE_CRED_PROXY_URL in session env, got: {captured}"
     );
     assert!(
         captured.contains("[REDACTED:HF_TOKEN]"),
@@ -484,7 +482,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     client.upsert_bot_rule(rule).await.unwrap();
     let bot_run = client.trigger_bot_now("bot-test".into()).await.unwrap();
     assert_eq!(bot_run.rule_id, "bot-test");
-    assert_eq!(bot_run.status, teammate_domain::BotRunStatus::NeedsApproval);
+    assert_eq!(bot_run.status, tmate_domain::BotRunStatus::NeedsApproval);
 
     // Triggering a Bot with `require_approval_before_push` creates a pending Needs You item!
     let approvals = client.list_approvals().await.unwrap();
@@ -498,7 +496,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .resolve_approval(apr.id.clone(), true, 1)
         .await
         .unwrap();
-    assert_eq!(resolved.status, teammate_domain::ApprovalStatus::Approved);
+    assert_eq!(resolved.status, tmate_domain::ApprovalStatus::Approved);
     assert_eq!(resolved.version, 2);
 
     // Stale CAS version MUST be rejected cleanly (single-winner across Mesh/clients).
@@ -508,7 +506,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     // Linked BotRun should now be promoted to Succeeded.
     let (_rules, runs) = client.list_bots().await.unwrap();
     let updated_run = runs.iter().find(|r| r.id == bot_run.id).unwrap();
-    assert_eq!(updated_run.status, teammate_domain::BotRunStatus::Succeeded);
+    assert_eq!(updated_run.status, tmate_domain::BotRunStatus::Succeeded);
 
     client.delete_bot_rule("bot-test".into()).await.unwrap();
     let (rules_after, _) = client.list_bots().await.unwrap();
@@ -527,7 +525,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     let daemon_plan = client
         .plan_self_evolve(
-            "Add new sqlite index to teammated protocol".into(),
+            "Add new sqlite index to tmated protocol".into(),
             RuntimeKind::CopilotCli,
             "local".into(),
         )

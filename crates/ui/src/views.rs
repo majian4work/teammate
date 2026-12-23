@@ -2,8 +2,10 @@
 //!
 //! Strictly uses `cx.theme()` semantic tokens (`ActiveTheme`) with zero hardcoded hex/RGB values.
 
+use crate::gpui::prelude::FluentBuilder as _;
 use crate::{
-    ActiveModal, PreviewContent, RightInspectorTab, ServerSubTab, SwitchMode, TeammateApp,
+    ActiveModal, PreviewContent, RightInspectorTab, SelfImproveSubTab, ServerSubTab, SwitchMode,
+    TmateApp,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -16,39 +18,74 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use std::collections::BTreeMap;
-use teammate_domain::{
+use std::collections::{BTreeMap, HashMap};
+use tmate_domain::{
     ApprovalStatus, CiStatus, ConfirmationPolicy, ForwardingMode, PrRecord, PrState, ServerStatus,
     SessionStatus,
 };
-use teammate_i18n::{TextKey, t};
+use tmate_i18n::{TextKey, t};
 
-impl TeammateApp {
+/// Pick a distinct semantic theme color for a detected coding agent tab.
+///
+/// The first instance of each known agent gets its signature accent color; if multiple tabs
+/// inside the same session run the same agent (e.g. two `Copilot` tabs), subsequent tabs rotate
+/// through the theme palette so each sidebar pill and top tab share a unique matching color.
+fn agent_tab_color(
+    agent: &str,
+    duplicate_index: usize,
+    theme: &gpui_kit::component::Theme,
+) -> Hsla {
+    let palette = [
+        theme.blue,
+        theme.green,
+        theme.yellow,
+        theme.cyan,
+        theme.magenta,
+        theme.primary,
+    ];
+    let base_idx = match agent {
+        "Copilot" => 0,
+        "OpenCode" => 1,
+        "Claude" => 2,
+        "Codex" => 3,
+        "Gemini" => 4,
+        "Aider" => 5,
+        "Goose" => 1,
+        "Amp" => 2,
+        "Cursor" => 3,
+        "Kiro" => 4,
+        "Cline" => 5,
+        _ => {
+            let hash = agent.bytes().fold(0usize, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as usize)
+            });
+            hash % palette.len()
+        }
+    };
+    palette[(base_idx + duplicate_index) % palette.len()]
+}
+
+impl TmateApp {
     pub(crate) fn render_sessions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
 
         // 1. Left Session Sidebar — shows active sessions aligned with the top terminal tabs.
-        let active_sessions: Vec<(usize, &teammate_domain::SessionRecord)> = self
+        let active_sessions: Vec<(usize, &tmate_domain::SessionRecord)> = self
             .snapshot
             .sessions
             .iter()
             .enumerate()
-            .filter(|(_, s)| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+            .filter(|(_, s)| {
+                !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                    && !s.workspace_name.starts_with("self-evolve-")
+            })
             .collect();
 
         let mut session_list = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
-        if active_sessions.is_empty() {
-            session_list = session_list.child(
-                div()
-                    .p_3()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoSessions)),
-            );
-        } else {
+        {
             // Virtual Linked Workspaces: automatically surfaced at the top ONLY when a workspace
             // spans 2+ distinct servers (e.g., after a cross-server Handoff).
-            let mut ws_groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
+            let mut ws_groups: BTreeMap<String, Vec<(usize, &tmate_domain::SessionRecord)>> =
                 BTreeMap::new();
             for &(idx, sess) in &active_sessions {
                 if !sess.workspace_name.trim().is_empty() {
@@ -60,10 +97,8 @@ impl TeammateApp {
             }
             let mut linked_session_ids: std::collections::BTreeSet<&str> =
                 std::collections::BTreeSet::new();
-            let mut linked_workspaces: Vec<(
-                String,
-                Vec<(usize, &teammate_domain::SessionRecord)>,
-            )> = Vec::new();
+            let mut linked_workspaces: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
+                Vec::new();
             for (ws_name, rows) in ws_groups {
                 let distinct_servers: std::collections::BTreeSet<&str> =
                     rows.iter().map(|(_, s)| s.server_id.as_str()).collect();
@@ -198,29 +233,57 @@ impl TeammateApp {
                     session_list.child(div().my_1().h(px(1.0)).w_full().bg(cx.theme().border));
             }
 
-            // Default grouping: by Server (matching herdr).
-            let mut server_groups: BTreeMap<String, Vec<(usize, &teammate_domain::SessionRecord)>> =
-                BTreeMap::new();
-            for &(idx, sess) in &active_sessions {
-                if !linked_session_ids.contains(sess.id.as_str()) {
-                    server_groups
-                        .entry(sess.server_id.clone())
-                        .or_default()
-                        .push((idx, sess));
+            // Layer 1: Servers (local pinned at top, all other online servers sorted by name).
+            let mut server_ids: Vec<String> = self
+                .snapshot
+                .servers
+                .iter()
+                .filter(|s| s.status == ServerStatus::Online)
+                .map(|s| s.id.clone())
+                .collect();
+            for &(_, sess) in &active_sessions {
+                if !linked_session_ids.contains(sess.id.as_str())
+                    && !server_ids.iter().any(|id| id == &sess.server_id)
+                {
+                    server_ids.push(sess.server_id.clone());
                 }
             }
+            server_ids.sort_by(|a, b| {
+                let a_rec = self.snapshot.servers.iter().find(|s| &s.id == a);
+                let b_rec = self.snapshot.servers.iter().find(|s| &s.id == b);
+                let a_local = a == "local" || a_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let b_local = b == "local" || b_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let a_name = a_rec
+                    .map(|s| s.display_name.to_lowercase())
+                    .unwrap_or_else(|| a.to_lowercase());
+                let b_name = b_rec
+                    .map(|s| s.display_name.to_lowercase())
+                    .unwrap_or_else(|| b.to_lowercase());
+                b_local
+                    .cmp(&a_local)
+                    .then_with(|| a_name.cmp(&b_name))
+                    .then_with(|| a.cmp(b))
+            });
 
-            for (srv_idx, (server_id, rows)) in server_groups.into_iter().enumerate() {
+            let active_group_id = self.active_session_group_id();
+
+            for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
                 let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
                 let is_local =
                     server_id == "local" || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
                 let srv_online = srv_rec
                     .map(|s| s.status == ServerStatus::Online)
                     .unwrap_or(server_id == "local");
-                let srv_label = if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
-                    format!("{server_id} {}", t(loc, TextKey::ServerLocalAliasSuffix))
+                let srv_label = if is_local {
+                    if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
+                        format!("{server_id} {}", t(loc, TextKey::ServerLocalAliasSuffix))
+                    } else {
+                        "local".to_string()
+                    }
                 } else {
-                    server_id.clone()
+                    srv_rec
+                        .map(|s| s.display_name.clone())
+                        .unwrap_or_else(|| server_id.clone())
                 };
                 let srv_icon = if is_local {
                     gpui_kit::assets::IconName::Laptop
@@ -255,7 +318,7 @@ impl TeammateApp {
                                         .font_semibold()
                                         .text_color(cx.theme().foreground)
                                         .truncate()
-                                        .child(srv_label),
+                                        .child(srv_label.clone()),
                                 ),
                         )
                         .child(
@@ -269,15 +332,15 @@ impl TeammateApp {
                                         .xsmall()
                                         .icon(IconName::Plus)
                                         .tooltip(format!(
-                                            "{} ({server_id})",
+                                            "{} ({srv_label})",
                                             t(loc, TextKey::NewSession)
                                         ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_new_session_modal(
-                                                Some(add_server_id.clone()),
-                                                window,
+                                            this.create_new_session_on_server(
+                                                add_server_id.clone(),
                                                 cx,
                                             );
+                                            window.focus(&this.term_focus_handle, cx);
                                         })),
                                 )
                                 .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
@@ -290,65 +353,178 @@ impl TeammateApp {
                         ),
                 );
 
-                for (idx, sess) in rows {
-                    let sid = sess.id.clone();
-                    let selected = self.selected_session_id.as_deref() == Some(sess.id.as_str());
-                    let term_icon_color = match sess.status {
-                        SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
-                            cx.theme().yellow
-                        }
-                        SessionStatus::Failed => cx.theme().red,
-                        _ if selected => cx.theme().foreground,
-                        _ => cx.theme().muted_foreground,
+                // Layer 2: Logical Sessions under this Server (grouped by `session_group_id`).
+                // Only one row per Session is rendered; extra shell tabs live in the top tab bar.
+                let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
+                    Vec::new();
+                for &(idx, sess) in &active_sessions {
+                    if sess.server_id != server_id || linked_session_ids.contains(sess.id.as_str())
+                    {
+                        continue;
+                    }
+                    let gid = sess.group_id().to_string();
+                    if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == &gid) {
+                        list.push((idx, sess));
+                    } else {
+                        grouped.push((gid, vec![(idx, sess)]));
+                    }
+                }
+                for (_, tabs) in &mut grouped {
+                    tabs.sort_by_key(|(_, s)| s.created_at);
+                }
+                // Order sessions chronologically (oldest first) so newly created sessions append at the bottom.
+                grouped.sort_by_key(|(_, tabs)| tabs[0].1.created_at);
+
+                for (gid, tabs) in grouped {
+                    let (first_idx, first_tab) = tabs[0];
+                    let tab_count = tabs.len();
+                    let selected = active_group_id.as_deref() == Some(gid.as_str());
+                    let target_sid = if selected {
+                        self.selected_session_id
+                            .clone()
+                            .unwrap_or_else(|| first_tab.id.clone())
+                    } else {
+                        first_tab.id.clone()
                     };
-                    session_list = session_list.child(
-                        div().pl_3().child(
-                            Button::new(("sess-row", idx))
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .selected(selected)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .overflow_hidden()
-                                                .child(
-                                                    Icon::new(gpui_kit::assets::IconName::Terminal)
-                                                        .size(px(12.0))
-                                                        .text_color(term_icon_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .truncate()
-                                                        .child(self.session_display_title(sess)),
-                                                ),
-                                        )
-                                        .child(
+                    // Collect every tab running a detected agent (unmerged) with its matched color.
+                    let mut seen_agents: HashMap<&str, usize> = HashMap::new();
+                    let mut agent_entries: Vec<(usize, String, String, Hsla, bool)> = Vec::new();
+                    for (tab_idx, s) in &tabs {
+                        if let Some(agent) = s.detected_agent.as_deref() {
+                            let dup_idx = {
+                                let count = seen_agents.entry(agent).or_insert(0);
+                                let current = *count;
+                                *count += 1;
+                                current
+                            };
+                            let color = agent_tab_color(agent, dup_idx, cx.theme());
+                            let is_tab_active =
+                                self.selected_session_id.as_deref() == Some(s.id.as_str());
+                            agent_entries.push((
+                                *tab_idx,
+                                s.id.clone(),
+                                agent.to_string(),
+                                color,
+                                is_tab_active,
+                            ));
+                        }
+                    }
+                    let has_agents = !agent_entries.is_empty();
+                    let term_icon_color = if tabs.iter().any(|(_, s)| {
+                        matches!(
+                            s.status,
+                            SessionStatus::NeedsApproval | SessionStatus::WaitingCredential
+                        )
+                    }) {
+                        cx.theme().yellow
+                    } else if tabs.iter().any(|(_, s)| s.status == SessionStatus::Failed) {
+                        cx.theme().red
+                    } else if has_agents {
+                        cx.theme().primary
+                    } else if selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    };
+                    let session_name = self.session_group_display_name(first_tab);
+
+                    let mut session_block = v_flex().pl_3().gap(px(2.0)).child(
+                        Button::new(("sess-row", first_idx))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .selected(selected)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .overflow_hidden()
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::Terminal)
+                                                    .size(px(12.0))
+                                                    .text_color(term_icon_color),
+                                            )
+                                            .child(div().text_xs().truncate().child(session_name)),
+                                    )
+                                    .when(tab_count > 1, |el| {
+                                        el.child(
                                             div()
-                                                .text_xs()
                                                 .flex_shrink_0()
+                                                .text_xs()
                                                 .text_color(cx.theme().muted_foreground)
-                                                .child(crate::shorten_path_display(
-                                                    &self.session_display_cwd(sess),
-                                                )),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_session(sid.clone(), cx);
-                                    window.focus(&this.term_focus_handle, cx);
-                                })),
-                        ),
+                                                .child(format!("{tab_count}")),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_session(target_sid.clone(), cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
                     );
+
+                    if !agent_entries.is_empty() {
+                        let mut agent_pills = h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .pl(px(18.0))
+                            .pr_1()
+                            .pb(px(3.0));
+                        for (tab_idx, agent_sid, agent_name, agent_color, is_tab_active) in
+                            agent_entries
+                        {
+                            let pill = h_flex()
+                                .id(("sess-agent-pill", tab_idx))
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(if is_tab_active {
+                                    agent_color
+                                } else {
+                                    cx.theme().border
+                                })
+                                .bg(if is_tab_active {
+                                    cx.theme().secondary
+                                } else {
+                                    cx.theme().sidebar
+                                })
+                                .text_size(px(10.0))
+                                .font_medium()
+                                .text_color(if is_tab_active {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .hover(|s| {
+                                    s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_session(agent_sid.clone(), cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Bot)
+                                        .size(px(11.0))
+                                        .text_color(agent_color),
+                                )
+                                .child(agent_name);
+                            agent_pills = agent_pills.child(pill);
+                        }
+                        session_block = session_block.child(agent_pills);
+                    }
+
+                    session_list = session_list.child(session_block);
                 }
             }
         }
@@ -374,23 +550,23 @@ impl TeammateApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::NavSessions)),
+                            .child(t(loc, TextKey::NavServers)),
                     )
                     .child(
-                        Button::new("new-session-btn")
+                        Button::new("sidebar-add-machine")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .tooltip(t(loc, TextKey::NewSession))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_session_modal(None, window, cx);
+                            .tooltip(t(loc, TextKey::AddMachine))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_add_machine_modal(cx);
                             })),
                     ),
             )
             .child(session_list);
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
-        let stream_placeholder = "No session selected.\n\nClick '+' to start a Login Shell terminal, or '+ New session' in the left rail for more options (copilot-cli, opencode, Dev Container…).";
+        let stream_placeholder = "No session selected.\n\nClick '+ New session' under a server in the left rail to start a Login Shell.";
 
         // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
         // colors/cursor and real-time keyboard capture — no separate bordered input box or
@@ -490,32 +666,58 @@ impl TeammateApp {
                 }
             }));
 
+        // Layer 3: Login Shell Tabs scoped strictly to the currently selected Session.
+        let active_group_id = self.active_session_group_id();
+        let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
         for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
             let Some(sess) = self.snapshot.sessions.iter().find(|s| &s.id == tab_sid) else {
                 continue;
             };
+            if let Some(ref cur_group) = active_group_id
+                && sess.group_id() != cur_group
+            {
+                continue;
+            }
             let is_active = self.selected_session_id.as_deref() == Some(tab_sid.as_str());
             let select_sid = tab_sid.clone();
             let close_sid = tab_sid.clone();
+            let tab_agent = sess.detected_agent.clone();
+            let agent_color = tab_agent.as_deref().map(|agent| {
+                let count = seen_tab_agents.entry(agent.to_string()).or_insert(0);
+                let dup_idx = *count;
+                *count += 1;
+                agent_tab_color(agent, dup_idx, cx.theme())
+            });
             let tab_icon_color = match sess.status {
                 SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
                     cx.theme().warning
                 }
                 SessionStatus::Failed => cx.theme().danger,
-                _ if is_active => cx.theme().foreground,
-                _ => cx.theme().muted_foreground,
+                _ => match agent_color {
+                    Some(c) => c,
+                    None if is_active => cx.theme().foreground,
+                    None => cx.theme().muted_foreground,
+                },
             };
-            let display_title = self.session_display_title(sess);
-            let label = if sess.server_id == "local" {
-                display_title
+            let tab_icon = if tab_agent.is_some() {
+                Icon::new(IconName::Bot)
+                    .size(px(13.0))
+                    .text_color(tab_icon_color)
             } else {
-                format!("{display_title} · {}", sess.server_id)
+                Icon::new(gpui_kit::assets::IconName::Terminal)
+                    .size(px(12.0))
+                    .text_color(tab_icon_color)
             };
+            let dir_label = self.session_display_title(sess);
 
             let mut tab = h_flex()
                 .id(("term-tab", idx))
                 .flex_shrink_0()
-                .w(px(176.0))
+                .w(if tab_agent.is_some() {
+                    px(210.0)
+                } else {
+                    px(176.0)
+                })
                 .pl(px(10.0))
                 .pr(px(6.0))
                 .gap(px(6.0))
@@ -543,41 +745,73 @@ impl TeammateApp {
                     .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
             };
 
-            tab = tab
-                .child(
-                    Icon::new(gpui_kit::assets::IconName::Terminal)
-                        .size(px(12.0))
-                        .text_color(tab_icon_color),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_medium()
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(("term-tab-close", idx))
-                        .size(px(18.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_terminal_tab(close_sid.clone(), cx);
-                        }))
-                        .child(Icon::new(IconName::Close).size(px(11.0))),
-                );
+            let title_el = if let Some(agent) = tab_agent {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(agent_color.unwrap_or(cx.theme().primary))
+                            .child(agent),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if is_active {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .truncate()
+                            .child(dir_label),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_medium()
+                    .truncate()
+                    .child(dir_label)
+                    .into_any_element()
+            };
+
+            tab = tab.child(tab_icon).child(title_el).child(
+                div()
+                    .id(("term-tab-close", idx))
+                    .size(px(18.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_terminal_tab(close_sid.clone(), cx);
+                    }))
+                    .child(Icon::new(IconName::Close).size(px(11.0))),
+            );
 
             terminal_tabs = terminal_tabs.child(tab);
         }
@@ -1748,11 +1982,11 @@ impl TeammateApp {
                 let rule_toggle = rule.clone();
                 let enabled = rule.enabled;
                 let trigger_label = match &rule.trigger {
-                    teammate_domain::BotTrigger::Schedule { cron } => format!("Schedule: {cron}"),
-                    teammate_domain::BotTrigger::Event { event_type } => {
+                    tmate_domain::BotTrigger::Schedule { cron } => format!("Schedule: {cron}"),
+                    tmate_domain::BotTrigger::Event { event_type } => {
                         format!("Event: {event_type}")
                     }
-                    teammate_domain::BotTrigger::Manual => "Manual".to_string(),
+                    tmate_domain::BotTrigger::Manual => "Manual".to_string(),
                 };
                 col = col.child(
                     h_flex()
@@ -1916,10 +2150,9 @@ impl TeammateApp {
                             .primary()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .label(t(loc, TextKey::AddServer))
+                            .label(t(loc, TextKey::AddMachine))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = Some(ActiveModal::AddServer);
-                                cx.notify();
+                                this.open_add_machine_modal(cx);
                             })),
                     ),
             );
@@ -1943,31 +2176,28 @@ impl TeammateApp {
                         .child("Read-only ~/.ssh/config auto-discovery + custom servers saved strictly to Teammate servers.toml."),
                 );
 
-                let mut online_idx: Vec<usize> = Vec::new();
-                let mut other_idx: Vec<usize> = Vec::new();
-                for (i, s) in self.snapshot.servers.iter().enumerate() {
-                    if s.status == ServerStatus::Online {
-                        online_idx.push(i);
-                    } else {
-                        other_idx.push(i);
-                    }
-                }
+                let online_idx: Vec<usize> = self
+                    .snapshot
+                    .servers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| (s.status == ServerStatus::Online).then_some(i))
+                    .collect();
+                let offline_count = self.snapshot.servers.len().saturating_sub(online_idx.len());
 
-                for (group_label, group_idx) in [
-                    (TextKey::ServerGroupOnline, &online_idx),
-                    (TextKey::ServerGroupOther, &other_idx),
-                ] {
-                    if group_idx.is_empty() {
-                        continue;
-                    }
+                if !online_idx.is_empty() {
                     col = col.child(
                         div()
                             .text_xs()
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} ({})", t(loc, group_label), group_idx.len())),
+                            .child(format!(
+                                "{} ({})",
+                                t(loc, TextKey::ServerGroupOnline),
+                                online_idx.len()
+                            )),
                     );
-                    for &idx in group_idx {
+                    for &idx in &online_idx {
                         let srv = &self.snapshot.servers[idx];
                         let status_txt = match srv.status {
                             ServerStatus::Online => t(loc, TextKey::StatusOnline),
@@ -2088,6 +2318,28 @@ impl TeammateApp {
                         );
                     }
                 }
+
+                let add_label = if offline_count > 0 {
+                    format!(
+                        "{} ({offline_count} {})",
+                        t(loc, TextKey::AddMachine),
+                        t(loc, TextKey::ServerGroupOther)
+                    )
+                } else {
+                    t(loc, TextKey::AddMachine).to_string()
+                };
+                col = col.child(
+                    div().pt_2().child(
+                        Button::new("srv-add-bottom")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(add_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_add_machine_modal(cx);
+                            })),
+                    ),
+                );
             }
             ServerSubTab::Aliases => {
                 col = col.child(
@@ -2099,12 +2351,17 @@ impl TeammateApp {
                 let mut srv_picker = h_flex().flex_wrap().gap_1();
                 for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
                     let sid = srv.id.clone();
+                    let label = if srv.id == "local" {
+                        "local".to_string()
+                    } else {
+                        srv.display_name.clone()
+                    };
                     srv_picker = srv_picker.child(
                         Button::new(("alias-srv", idx))
                             .ghost()
                             .xsmall()
                             .selected(self.alias_target_server == srv.id)
-                            .label(srv.id.clone())
+                            .label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.alias_target_server = sid.clone();
                                 cx.notify();
@@ -2650,7 +2907,7 @@ impl TeammateApp {
                         div()
                             .text_sm()
                             .font_semibold()
-                            .child("Local teammated Daemon"),
+                            .child("Local tmated Daemon"),
                     )
                     .child(
                         div()
@@ -2788,6 +3045,799 @@ impl TeammateApp {
                     )),
             );
         }
+
+        col
+    }
+
+    pub(crate) fn render_self_improve_debug_view(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let is_improve = self.self_improve_tab == SelfImproveSubTab::SelfImprove;
+        let is_debug = self.self_improve_tab == SelfImproveSubTab::Debug;
+
+        let mut header_actions = h_flex().gap_2().items_center();
+        if is_improve {
+            if self.active_self_evolve_session().is_some() {
+                header_actions = header_actions
+                    .child(
+                        Button::new("evolve-new-worktree")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::NewSelfImproveWorktree))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.launch_interactive_self_evolve(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("evolve-stop-session")
+                            .ghost()
+                            .xsmall()
+                            .label(t(loc, TextKey::ActionStop))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_self_evolve_session(cx);
+                            })),
+                    );
+            }
+        } else {
+            header_actions = header_actions
+                .child(
+                    Button::new("debug-sync-mesh")
+                        .ghost()
+                        .xsmall()
+                        .label(t(loc, TextKey::ActionSyncMesh))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_mesh_now(cx);
+                        })),
+                )
+                .child(
+                    Button::new("debug-refresh")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .label(t(loc, TextKey::ActionRefresh))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_sync();
+                            cx.notify();
+                        })),
+                );
+        }
+
+        let top_bar = h_flex()
+            .flex_shrink_0()
+            .h(px(38.0))
+            .px_3()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("subtab-self-improve")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Bot)
+                            .selected(is_improve)
+                            .label(t(loc, TextKey::TabSelfImprove))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                                this.maybe_auto_launch_self_evolve(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("subtab-debug")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Cpu)
+                            .selected(is_debug)
+                            .label(t(loc, TextKey::TabDebug))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.self_improve_tab = SelfImproveSubTab::Debug;
+                                this.refresh_sync();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(header_actions);
+
+        let body = if is_improve {
+            self.render_self_improve_tab(cx).into_any_element()
+        } else {
+            self.render_debug_tab(cx).into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(top_bar)
+            .child(body)
+    }
+
+    fn render_self_improve_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mono = cx.theme().mono_font_family.clone();
+
+        if let Some(sess) = self.active_self_evolve_session() {
+            let sid = sess.id.clone();
+            let branch_label = self
+                .last_evolve_plan
+                .as_ref()
+                .map(|p| p.branch.clone())
+                .unwrap_or_else(|| sess.title.clone());
+            let worktree_dir = crate::shorten_path_display(&sess.working_dir);
+            let agent_name = sess
+                .detected_agent
+                .as_deref()
+                .unwrap_or(sess.agent_label.as_str());
+
+            let status_strip = h_flex()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .bg(cx.theme().secondary)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().green)
+                                .child(format!("Isolated: {branch_label}")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(format!("{worktree_dir} · {agent_name}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Context: AGENTS.md + self-evolve/SKILL.md"),
+                );
+
+            let terminal_body = match self.terminal_buffers.get(&sid) {
+                Some(buf) => {
+                    let app_cursor = buf.grid.app_cursor_keys();
+                    let negotiated_size =
+                        (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
+                    let key_sid = sid.clone();
+                    let scroll_sid = sid.clone();
+                    let resize_sid = sid.clone();
+                    v_flex()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(crate::term::render_terminal(
+                            &buf.grid,
+                            self.terminal_font.clone(),
+                            px(self.terminal_font_size),
+                            cx.theme().background,
+                            negotiated_size,
+                            self.term_focus_handle.clone(),
+                            cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.modifiers.control
+                                    && ev.keystroke.modifiers.shift
+                                    && ev.keystroke.key.eq_ignore_ascii_case("v")
+                                {
+                                    this.paste_clipboard_to_terminal(&key_sid, cx);
+                                    return;
+                                }
+                                if let Some(bytes) =
+                                    crate::term::encode_keystroke(&ev.keystroke, app_cursor)
+                                {
+                                    this.send_terminal_bytes(&key_sid, bytes, cx);
+                                }
+                            }),
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.term_focus_handle, cx);
+                            }),
+                            cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                                let lines = match ev.delta {
+                                    ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
+                                    ScrollDelta::Pixels(p) => {
+                                        (f32::from(p.y) / 16.0).round() as i32
+                                    }
+                                };
+                                if lines != 0 {
+                                    this.scroll_terminal(&scroll_sid, lines, cx);
+                                }
+                            }),
+                            cx.processor(move |this, (cols, rows), _, cx| {
+                                this.handle_terminal_resize(&resize_sid, cols, rows, cx);
+                            }),
+                        ))
+                }
+                None => v_flex()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_4()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Starting isolated Self-Improve agent terminal…"),
+                    ),
+            };
+
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(status_strip)
+                .child(terminal_body);
+        }
+
+        // Empty state:
+        // - If multiple supported agents are detected locally, let the user pick their preferred one.
+        // - If 1 agent is detected (e.g., after the user clicked Stop), show a direct resume/start button.
+        // - If 0 coding agents are detected, offer a Login Shell in the isolated worktree.
+        let detected = self.detected_local_self_improve_agents();
+        let mut action_row = h_flex().gap_2().flex_wrap().justify_center();
+        if detected.len() > 1 {
+            for (idx, (id, label)) in detected.iter().enumerate() {
+                let id_str = (*id).to_string();
+                let btn = Button::new(("pick-self-improve-agent", idx))
+                    .small()
+                    .icon(IconName::Play)
+                    .label(*label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.launch_interactive_self_evolve_with_agent(id_str.clone(), window, cx);
+                    }));
+                action_row = action_row.child(if idx == 0 {
+                    btn.primary()
+                } else {
+                    btn.outline()
+                });
+            }
+        } else if let Some((id, label)) = detected.first() {
+            let id_str = (*id).to_string();
+            action_row = action_row.child(
+                Button::new("start-self-improve-agent")
+                    .primary()
+                    .small()
+                    .icon(IconName::Play)
+                    .label(format!(
+                        "{} ({label})",
+                        t(loc, TextKey::StartSelfImproveAgent)
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.launch_interactive_self_evolve_with_agent(id_str.clone(), window, cx);
+                    })),
+            );
+        } else {
+            action_row = action_row.child(
+                Button::new("start-self-improve-shell")
+                    .primary()
+                    .small()
+                    .icon(IconName::Play)
+                    .label("Start Isolated Shell")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.launch_interactive_self_evolve_with_agent(
+                            "shell".to_string(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .max_w(px(520.0))
+                    .p_5()
+                    .gap_3()
+                    .items_center()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        Icon::new(IconName::Bot)
+                            .size(px(28.0))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child(t(loc, TextKey::TabSelfImprove)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::SelfImproveEmptyHint)),
+                    )
+                    .child(action_row),
+            )
+    }
+
+    fn render_debug_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let mono = cx.theme().mono_font_family.clone();
+
+        // Gather live desktop binary metadata.
+        let (desktop_exe, desktop_mtime) = std::env::current_exe()
+            .ok()
+            .map(|p| {
+                let mtime = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|st| {
+                        chrono::DateTime::<chrono::Local>::from(st)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    });
+                (p.to_string_lossy().to_string(), mtime)
+            })
+            .unwrap_or_else(|| ("(unknown)".to_string(), None));
+
+        let viewport_str = self
+            .last_viewport_size
+            .map(|(c, r)| format!("{c}x{r}"))
+            .unwrap_or_else(|| "unmeasured".to_string());
+
+        let mut col = v_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .gap_4()
+            .overflow_y_scrollbar();
+
+        // 1. Component Versions & Runtime Health card.
+        let mut versions_card = v_flex()
+            .p_3()
+            .gap_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(t(loc, TextKey::DebugVersionsTitle)),
+            )
+            .child(
+                v_flex()
+                    .p_2p5()
+                    .gap_1()
+                    .bg(cx.theme().secondary)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_semibold().child("tmate-desktop (UI)"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(cx.theme().primary)
+                                    .child(format!(
+                                        "v{} · proto v{} · pid {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        tmate_protocol::PROTOCOL_VERSION,
+                                        std::process::id()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Build: {} · Viewport: {} · Buffers: {} · Open Tabs: {}",
+                                desktop_mtime.as_deref().unwrap_or("unknown"),
+                                viewport_str,
+                                self.terminal_buffers.len(),
+                                self.open_terminal_tabs.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(format!("Binary: {desktop_exe}")),
+                    ),
+            );
+
+        if let Some(st) = &self.snapshot.status {
+            let started_local = st
+                .started_at
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            let build_local = st
+                .build_mtime
+                .map(|m| {
+                    m.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "unknown (older tmated)".to_string());
+            let mesh_str = st
+                .mesh_listen_addr
+                .as_deref()
+                .map(|addr| {
+                    if st.mesh_tls {
+                        format!("{addr} (mTLS)")
+                    } else {
+                        addr.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "disabled".to_string());
+
+            versions_card = versions_card.child(
+                v_flex()
+                    .p_2p5()
+                    .gap_1()
+                    .bg(cx.theme().secondary)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_semibold().child(if st.sandbox_mode {
+                                "tmated (Local Daemon · SANDBOX)"
+                            } else {
+                                "tmated (Local Daemon)"
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(cx.theme().green)
+                                    .child(format!(
+                                        "v{} · proto v{} · pid {}",
+                                        st.daemon_version, st.protocol_version, st.pid
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Started: {started_local} · Build: {build_local} · Node: {}",
+                                st.node_id
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "IPC: {} · Mesh: {} · Servers: {}/{} online · Active Sessions: {}",
+                                st.ipc_endpoint,
+                                mesh_str,
+                                st.online_servers,
+                                st.total_servers,
+                                st.active_sessions
+                            )),
+                    )
+                    .when_some(st.executable_path.as_ref(), |el, path| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(format!("Binary: {path}")),
+                        )
+                    }),
+            );
+        } else {
+            versions_card = versions_card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().yellow)
+                    .child("tmated: not connected"),
+            );
+        }
+
+        // Mesh peer daemon versions summary (online/upgrading nodes only).
+        let remote_servers: Vec<&tmate_domain::ServerRecord> = self
+            .snapshot
+            .servers
+            .iter()
+            .filter(|s| {
+                s.id != "local"
+                    && !s.is_local_alias
+                    && matches!(s.status, ServerStatus::Online | ServerStatus::Upgrading)
+            })
+            .collect();
+        if !remote_servers.is_empty() {
+            let mut peer_list = v_flex().gap_1().pt_1();
+            for srv in remote_servers {
+                let status_color = match srv.status {
+                    ServerStatus::Online => cx.theme().green,
+                    ServerStatus::Upgrading => cx.theme().yellow,
+                    ServerStatus::NotInitialized | ServerStatus::Offline => {
+                        cx.theme().muted_foreground
+                    }
+                };
+                peer_list = peer_list.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child(format!("{} ({})", srv.display_name, srv.id)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(status_color)
+                                .child(format!(
+                                    "{:?} · daemon {} · mesh {}",
+                                    srv.status,
+                                    srv.daemon_version.as_deref().unwrap_or("-"),
+                                    srv.mesh_addr.as_deref().unwrap_or("-")
+                                )),
+                        ),
+                );
+            }
+            versions_card = versions_card.child(peer_list);
+        }
+        col = col.child(versions_card);
+
+        // 3. Live Runners & Tabs Inspector.
+        let active_sessions: Vec<&tmate_domain::SessionRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+            .collect();
+
+        let mut runners_card = v_flex()
+            .p_3()
+            .gap_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(div().text_sm().font_semibold().child(format!(
+                "{} ({})",
+                t(loc, TextKey::DebugRunnersTitle),
+                active_sessions.len()
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::DebugRunnersSubtitle)),
+            );
+
+        if active_sessions.is_empty() {
+            runners_card = runners_card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoSessions)),
+            );
+        } else {
+            for (idx, sess) in active_sessions.iter().enumerate() {
+                let sid_open = sess.id.clone();
+                let sid_stop = sess.id.clone();
+                let dir_short = crate::shorten_path_display(&sess.working_dir);
+                let agent_part = sess
+                    .detected_agent
+                    .as_deref()
+                    .map(|a| format!(" · Agent: {a}"))
+                    .unwrap_or_default();
+                let buf_info = self
+                    .terminal_buffers
+                    .get(&sess.id)
+                    .map(|b| {
+                        format!(
+                            "offset {} · grid {}x{}",
+                            b.next_offset, b.negotiated_cols, b.negotiated_rows
+                        )
+                    })
+                    .unwrap_or_else(|| "not attached".to_string());
+                let runner_ver = sess.runner_version.as_deref().unwrap_or("legacy/unknown");
+                let runner_pid = sess
+                    .runner_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                let build_str = sess
+                    .runner_build_mtime
+                    .map(|m| {
+                        m.with_timezone(&chrono::Local)
+                            .format("%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "-".to_string());
+                let (vt_label, vt_color) = match sess.runner_vt_snapshot {
+                    Some(true) => (t(loc, TextKey::DebugVtSnapshotReady), cx.theme().green),
+                    Some(false) => (t(loc, TextKey::DebugLegacyRunner), cx.theme().yellow),
+                    None => ("Remote / Unknown", cx.theme().muted_foreground),
+                };
+
+                runners_card = runners_card.child(
+                    h_flex()
+                        .p_2p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().text_xs().font_semibold().truncate().child(
+                                            format!(
+                                                "[{}] {}{}",
+                                                sess.server_id, dir_short, agent_part
+                                            ),
+                                        ))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(cx.theme().radius)
+                                                .border_1()
+                                                .border_color(vt_color)
+                                                .text_xs()
+                                                .text_color(vt_color)
+                                                .child(vt_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · runner {} (v{}, build {}, pid {}) · {}",
+                                            sess.id,
+                                            sess.runner_id.as_deref().unwrap_or("-"),
+                                            runner_ver,
+                                            build_str,
+                                            runner_pid,
+                                            buf_info
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(("debug-open-tab", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(loc, TextKey::DebugActionOpenTab))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.active_view = crate::ActiveView::Sessions;
+                                            this.select_session(sid_open.clone(), cx);
+                                            this.term_focus_handle.focus(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("debug-stop-tab", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(loc, TextKey::ActionStop))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_terminal_tab(sid_stop.clone(), cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+        col = col.child(runners_card);
+
+        // 4. Recent Events & Audit Log.
+        let mut audit_card = v_flex()
+            .p_3()
+            .gap_1p5()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(t(loc, TextKey::DebugAuditTitle)),
+            );
+
+        if self.snapshot.audit_log.is_empty() {
+            audit_card = audit_card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoAuditLog)),
+            );
+        } else {
+            for entry in self.snapshot.audit_log.iter().take(20) {
+                audit_card = audit_card.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .child(div().text_xs().truncate().child(format!(
+                            "[{}] {} ({}) — {}",
+                            entry.actor, entry.action, entry.target, entry.detail
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(entry.timestamp.format("%H:%M:%S").to_string()),
+                        ),
+                );
+            }
+        }
+        col = col.child(audit_card);
 
         col
     }

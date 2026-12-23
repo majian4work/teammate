@@ -1,5 +1,5 @@
 [package]
-name = "teammate-automation"
+name = "tmate-automation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,5 +8,5 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 serde.workspace = true
-teammate-domain.workspace = true
+tmate-domain.workspace = true
 thiserror.workspace = true

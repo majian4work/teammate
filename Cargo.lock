@@ -6950,306 +6950,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teammate-agent-adapters"
-version = "0.1.0"
-dependencies = [
- "teammate-devcontainer",
- "teammate-domain",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-automation"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "teammate-domain",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-client"
-version = "0.1.0"
-dependencies = [
- "dirs 6.0.0",
- "teammate-domain",
- "teammate-protocol",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "teammate-credentials"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "reqwest",
- "serde",
- "serde_json",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "teammate-desktop"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "teammate-client",
- "teammate-ui",
-]
-
-[[package]]
-name = "teammate-devcontainer"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-domain"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "uuid",
-]
-
-[[package]]
-name = "teammate-forge"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "regex",
- "serde",
- "serde_json",
- "teammate-domain",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-i18n"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "teammate-memory"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "teammate-mesh-sync"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "teammate-domain",
- "teammate-mesh-transport",
- "teammate-protocol",
- "teammate-storage",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "teammate-mesh-transport"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "hex",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "serde",
- "sha2 0.10.9",
- "teammate-protocol",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "teammate-protocol"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "teammate-domain",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "teammate-runner"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "teammate-runner-core",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "teammate-runner-core"
-version = "0.1.0"
-dependencies = [
- "portable-pty",
- "serde",
- "serde_json",
- "teammate-protocol",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "teammate-self-evolve"
-version = "0.1.0"
-dependencies = [
- "serde",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-server-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs 6.0.0",
- "serde",
- "serde_json",
- "teammate-agent-adapters",
- "teammate-automation",
- "teammate-client",
- "teammate-credentials",
- "teammate-devcontainer",
- "teammate-domain",
- "teammate-forge",
- "teammate-memory",
- "teammate-mesh-sync",
- "teammate-mesh-transport",
- "teammate-protocol",
- "teammate-runner-core",
- "teammate-self-evolve",
- "teammate-ssh-bootstrap",
- "teammate-storage",
- "teammate-workspace-sync",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "teammate-ssh-bootstrap"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs 6.0.0",
- "glob",
- "serde",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "teammate-storage"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammate-supervisor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "teammate-client",
- "teammate-protocol",
- "teammate-storage",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "teammate-ui"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "gpui-kit",
- "teammate-client",
- "teammate-domain",
- "teammate-i18n",
- "teammate-protocol",
- "tokio",
-]
-
-[[package]]
-name = "teammate-workspace-sync"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "teammate-domain",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "teammated"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "teammate-server-core",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7417,16 +7117,319 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
-name = "tmate"
+name = "tmate-agent-adapters"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tmate-devcontainer",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmate-automation"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "thiserror 2.0.21",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmate-client"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "tmate-protocol",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "tmate-credentials"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "tokio",
+]
+
+[[package]]
+name = "tmate-ctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "serde_json",
- "teammate-client",
- "teammate-domain",
- "teammate-protocol",
+ "tmate-client",
+ "tmate-domain",
+ "tmate-protocol",
  "tokio",
+]
+
+[[package]]
+name = "tmate-desktop"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "tmate-client",
+ "tmate-ui",
+]
+
+[[package]]
+name = "tmate-devcontainer"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmate-domain"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "uuid",
+]
+
+[[package]]
+name = "tmate-forge"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmate-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "tmate-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "tokio",
+]
+
+[[package]]
+name = "tmate-mesh-sync"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "tmate-mesh-transport",
+ "tmate-protocol",
+ "tmate-storage",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "tmate-mesh-transport"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-protocol",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "tmate-protocol"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "tokio",
+]
+
+[[package]]
+name = "tmate-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tmate-runner-core",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "tmate-runner-core"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "chrono",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-protocol",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tmate-self-evolve"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tmate-server-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs 6.0.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-agent-adapters",
+ "tmate-automation",
+ "tmate-client",
+ "tmate-credentials",
+ "tmate-devcontainer",
+ "tmate-domain",
+ "tmate-forge",
+ "tmate-memory",
+ "tmate-mesh-sync",
+ "tmate-mesh-transport",
+ "tmate-protocol",
+ "tmate-runner-core",
+ "tmate-self-evolve",
+ "tmate-ssh-bootstrap",
+ "tmate-storage",
+ "tmate-workspace-sync",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tmate-ssh-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs 6.0.0",
+ "glob",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "tmate-storage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmate-supervisor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tmate-client",
+ "tmate-protocol",
+ "tmate-storage",
+ "tokio",
+]
+
+[[package]]
+name = "tmate-ui"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "chrono",
+ "gpui-kit",
+ "tmate-client",
+ "tmate-domain",
+ "tmate-i18n",
+ "tmate-protocol",
+ "tokio",
+]
+
+[[package]]
+name = "tmate-workspace-sync"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-domain",
+]
+
+[[package]]
+name = "tmated"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "tmate-server-core",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

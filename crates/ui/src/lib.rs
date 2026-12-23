@@ -4,7 +4,7 @@
 //! - All colors, borders, and radii read from `cx.theme()` (zero raw hex/RGB literals).
 //! - Single session list ownership in the left sidebar (no duplicate top session tab bar).
 //! - Native Markdown / HTML / Diff / Code preview via `gpui-kit` (zero WebView/Chromium).
-//! - Communicates exclusively through `teammate-client` (zero dependency on `server-core`/`storage`).
+//! - Communicates exclusively through `tmate-client` (zero dependency on `server-core`/`storage`).
 
 extern crate gpui_kit as gpui;
 
@@ -15,7 +15,7 @@ pub mod theme;
 mod views;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
@@ -26,19 +26,19 @@ use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use teammate_client::TeammateClient;
-use teammate_domain::{
+use term::TermGrid;
+use tmate_client::TmateClient;
+use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, ConfirmationPolicy,
     DynamicCredentialKind, ForwardingMode, MemoryEntry, MemoryKind, PathAlias, PrRecord,
-    RuntimeKind, ServerRecord, ServerStatus, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
+    RuntimeKind, ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
 };
-use teammate_i18n::{Locale, TextKey, t};
-use teammate_protocol::{
+use tmate_i18n::{Locale, TextKey, t};
+use tmate_protocol::{
     BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView, HandoffReport,
     MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
     SelfEvolvePlanView, WorkspaceFileEntry,
 };
-use term::TermGrid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
@@ -49,6 +49,7 @@ pub enum ActiveView {
     Servers,
     Credentials,
     Settings,
+    SelfImproveDebug,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,12 @@ pub enum SwitchMode {
     RemoteVerify,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfImproveSubTab {
+    SelfImprove,
+    Debug,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     NewSession,
@@ -77,7 +84,6 @@ pub enum ActiveModal {
     SetupServer { server_id: String },
     PairMesh,
     SwitchServer { mode: SwitchMode },
-    SelfEvolve,
 }
 
 #[derive(Debug, Clone)]
@@ -112,17 +118,17 @@ fn ui_prefs_path() -> Option<std::path::PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Some(std::path::PathBuf::from(xdg).join("teammate/ui-prefs.conf"));
+        return Some(std::path::PathBuf::from(xdg).join("tmate/ui-prefs.conf"));
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        return Some(std::path::PathBuf::from(home).join(".config/teammate/ui-prefs.conf"));
+        return Some(std::path::PathBuf::from(home).join(".config/tmate/ui-prefs.conf"));
     }
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.is_empty()
     {
-        return Some(std::path::PathBuf::from(appdata).join("teammate/ui-prefs.conf"));
+        return Some(std::path::PathBuf::from(appdata).join("tmate/ui-prefs.conf"));
     }
     None
 }
@@ -231,8 +237,8 @@ pub struct WorkbenchSnapshot {
     pub last_error: Option<String>,
 }
 
-pub struct TeammateApp {
-    pub(crate) client: Arc<TeammateClient>,
+pub struct TmateApp {
+    pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) locale: Locale,
     pub(crate) active_view: ActiveView,
@@ -244,6 +250,7 @@ pub struct TeammateApp {
     pub(crate) open_terminal_tabs: Vec<String>,
     pub(crate) tabs_initialized: bool,
     pub(crate) terminal_buffers: BTreeMap<String, SessionTerminalBuffer>,
+    pub(crate) last_viewport_size: Option<(u16, u16)>,
     /// Shared keyboard focus target for the center-pane terminal canvas element (there's only
     /// ever one visible at a time, so a single handle is enough — click-to-focus via
     /// `on_mouse_down`, real-time key capture via `on_key_down`).
@@ -269,12 +276,11 @@ pub struct TeammateApp {
     pub(crate) ns_runtime: RuntimeKind,
     pub(crate) ns_use_devcontainer: bool,
     pub(crate) ns_selected_aliases: Vec<String>,
+    pub(crate) ns_advanced_expanded: bool,
 
     // Add Custom Server modal state
-    pub(crate) add_srv_id_input: Entity<InputState>,
-    pub(crate) add_srv_host_input: Entity<InputState>,
-    pub(crate) add_srv_user_input: Entity<InputState>,
-    pub(crate) add_srv_root_input: Entity<InputState>,
+    // Add machine modal input (accepts full `ssh ...` command or `user@host`)
+    pub(crate) add_srv_ssh_cmd_input: Entity<InputState>,
 
     // Setup Server (GitHub Releases + manual fallback) modal state
     pub(crate) bootstrap_os: String,
@@ -282,13 +288,18 @@ pub struct TeammateApp {
     pub(crate) bootstrap_plan: Option<BootstrapPlanSummary>,
     pub(crate) bootstrap_probe: Option<RemoteSshProbeResult>,
     pub(crate) bootstrap_outcome: Option<RemoteBootstrapOutcome>,
+    pub(crate) bootstrap_commands_expanded: bool,
 
     // Switch Server / Remote Verify modal state
     pub(crate) switch_target_server: String,
     pub(crate) verify_cmd_input: Entity<InputState>,
     pub(crate) last_handoff_report: Option<HandoffReport>,
 
-    // Self-Evolve modal state
+    // Self-Improve & Debug panel state
+    pub(crate) self_improve_tab: SelfImproveSubTab,
+    pub(crate) self_evolve_session_id: Option<String>,
+    pub(crate) self_evolve_agent_id: String,
+    #[allow(dead_code)]
     pub(crate) evolve_idea_input: Entity<InputState>,
     pub(crate) last_evolve_plan: Option<SelfEvolvePlanView>,
 
@@ -330,13 +341,13 @@ pub struct TeammateApp {
     _event_task: Task<()>,
 }
 
-impl TeammateApp {
-    pub fn new(client: TeammateClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl TmateApp {
+    pub fn new(client: TmateClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
-                .expect("tokio runtime for teammate-client"),
+                .expect("tokio runtime for tmate-client"),
         );
 
         // Enforce dark-first developer theme on launch.
@@ -360,12 +371,9 @@ impl TeammateApp {
                 .placeholder("Optional session title (auto-generated if empty)")
         });
 
-        let add_srv_id_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. gpu-lab"));
-        let add_srv_host_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 10.0.0.24 or gpu.lan"));
-        let add_srv_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. mlops"));
-        let add_srv_root_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. /srv/workspaces"));
+        let add_srv_ssh_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ssh -p 2222 user@10.0.0.24  or  user@gpu-lab")
+        });
 
         let verify_cmd_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -462,14 +470,27 @@ impl TeammateApp {
 
                 let maybe_reqs = weak
                     .read_with(cx, |this, _| {
+                        // Wait until the terminal canvas has been measured at least once so
+                        // initial ring-buffer replay feeds into the real viewport `(cols, rows)`
+                        // instead of an 80x24 default grid that mangles full-screen TUIs.
+                        let has_viewport = this.last_viewport_size.is_some();
                         let mut targets: Vec<(String, u64)> = Vec::new();
-                        if let Some(sid) = this.selected_session_id.clone() {
+                        let primary_sid = if this.active_view == ActiveView::SelfImproveDebug
+                            && this.self_improve_tab == SelfImproveSubTab::SelfImprove
+                        {
+                            this.active_self_evolve_session().map(|s| s.id.clone())
+                        } else {
+                            this.selected_session_id.clone()
+                        };
+                        if let Some(sid) = primary_sid {
                             let offset = this
                                 .terminal_buffers
                                 .get(&sid)
                                 .map(|b| b.next_offset)
                                 .unwrap_or(0);
-                            targets.push((sid, offset));
+                            if offset > 0 || has_viewport {
+                                targets.push((sid, offset));
+                            }
                         }
                         // Also round-robin poll one background open tab every 8 ticks so its
                         // dynamic OSC title/cwd stays fresh even when unfocused.
@@ -488,7 +509,9 @@ impl TeammateApp {
                                     .get(&bg_sid)
                                     .map(|b| b.next_offset)
                                     .unwrap_or(0);
-                                targets.push((bg_sid, bg_offset));
+                                if bg_offset > 0 || has_viewport {
+                                    targets.push((bg_sid, bg_offset));
+                                }
                             }
                         }
                         if targets.is_empty() {
@@ -556,14 +579,28 @@ impl TeammateApp {
                     active_ticks = 20;
                     let answerbacks = weak.update(cx, |this, cx| {
                         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
+                        let viewport_size = this.last_viewport_size;
                         for chunk in &chunks {
                             let buf = this
                                 .terminal_buffers
                                 .entry(chunk.session_id.clone())
                                 .or_insert_with(SessionTerminalBuffer::new);
+                            // Ensure background tabs also replay into the real viewport size
+                            // before feeding any buffered output.
+                            if buf.negotiated_cols == 0
+                                && let Some((cols, rows)) = viewport_size
+                            {
+                                buf.grid.resize(cols as usize, rows as usize);
+                            }
                             if chunk.next_offset > buf.next_offset {
-                                for bytes in buf.grid.feed(&chunk.data) {
-                                    all_answerbacks.push((chunk.session_id.clone(), bytes));
+                                let is_initial_replay = buf.next_offset == 0;
+                                let generated = buf.grid.feed(&chunk.data);
+                                // Never echo historical terminal query answerbacks (e.g. DSR/OSC)
+                                // back into a live PTY during initial ring-buffer replay.
+                                if !is_initial_replay {
+                                    for bytes in generated {
+                                        all_answerbacks.push((chunk.session_id.clone(), bytes));
+                                    }
                                 }
                                 buf.next_offset = chunk.next_offset;
                             }
@@ -600,9 +637,9 @@ impl TeammateApp {
             }
         });
 
-        // Live Mesh & daemon event stream (auto-reconnects cleanly across online `teammated`
+        // Live Mesh & daemon event stream (auto-reconnects cleanly across online `tmated`
         // upgrades and refreshes the workbench snapshot off the UI thread).
-        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<teammate_protocol::DaemonEvent>();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<tmate_protocol::DaemonEvent>();
         let ev_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let ev_client = Arc::clone(&client);
@@ -637,6 +674,7 @@ impl TeammateApp {
         }
 
         let event_task = cx.spawn(async move |weak, cx| {
+            let mut ticks_since_session_poll: u8 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(350))
@@ -663,8 +701,55 @@ impl TeammateApp {
                 }
 
                 if !got_events {
+                    ticks_since_session_poll = ticks_since_session_poll.saturating_add(1);
+                    // Lightweight ~2s poll for live `detected_agent` and `working_dir` changes
+                    // inside already-running PTY tabs (no daemon event is emitted when a user
+                    // runs `copilot` or `cd` inside a shell).
+                    if ticks_since_session_poll < 6 {
+                        continue;
+                    }
+                    ticks_since_session_poll = 0;
+
+                    let maybe_ctx = weak
+                        .read_with(cx, |this, _| {
+                            (Arc::clone(&this.client), Arc::clone(&this.runtime))
+                        })
+                        .ok();
+                    let Some((c, rt)) = maybe_ctx else {
+                        break;
+                    };
+
+                    let sessions_res = cx
+                        .background_executor()
+                        .spawn(async move { rt.block_on(c.list_sessions()) })
+                        .await;
+
+                    if let Ok(fresh_sessions) = sessions_res {
+                        let _ = weak.update(cx, |this, cx| {
+                            let changed = this.snapshot.sessions.len() != fresh_sessions.len()
+                                || this
+                                    .snapshot
+                                    .sessions
+                                    .iter()
+                                    .zip(fresh_sessions.iter())
+                                    .any(|(old, new)| {
+                                        old.id != new.id
+                                            || old.status != new.status
+                                            || old.detected_agent != new.detected_agent
+                                            || old.working_dir != new.working_dir
+                                    });
+                            if changed {
+                                this.snapshot.sessions = fresh_sessions;
+                                let snap_clone = this.snapshot.clone();
+                                this.sync_tabs_with_snapshot(&snap_clone);
+                                cx.notify();
+                            }
+                        });
+                    }
                     continue;
                 }
+
+                ticks_since_session_poll = 0;
 
                 let maybe_ctx = weak
                     .read_with(cx, |this, _| {
@@ -706,6 +791,7 @@ impl TeammateApp {
             open_terminal_tabs: Vec::new(),
             tabs_initialized: false,
             terminal_buffers: BTreeMap::new(),
+            last_viewport_size: None,
             term_focus_handle,
             terminal_font,
             terminal_font_size,
@@ -724,21 +810,23 @@ impl TeammateApp {
             ns_runtime: RuntimeKind::LoginShell,
             ns_use_devcontainer: false,
             ns_selected_aliases: Vec::new(),
-            add_srv_id_input,
-            add_srv_host_input,
-            add_srv_user_input,
-            add_srv_root_input,
+            ns_advanced_expanded: false,
+            add_srv_ssh_cmd_input,
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
             bootstrap_plan: None,
             bootstrap_probe: None,
             bootstrap_outcome: None,
+            bootstrap_commands_expanded: false,
             switch_target_server: "local".to_string(),
             verify_cmd_input,
             memory_note_input,
             hindsight_url_input,
             hindsight_prefix_input,
             last_handoff_report: None,
+            self_improve_tab: SelfImproveSubTab::SelfImprove,
+            self_evolve_session_id: None,
+            self_evolve_agent_id: "copilot".to_string(),
             evolve_idea_input,
             last_evolve_plan: None,
             alias_target_server: "local".to_string(),
@@ -775,7 +863,8 @@ impl TeammateApp {
     }
 
     /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
-    /// when available, falling back to the session's static title.
+    /// when available; otherwise prefer a custom session title, or fall back to the working
+    /// directory basename / shell name instead of generic `"Login Shell"`.
     pub(crate) fn session_display_title(&self, sess: &SessionRecord) -> String {
         if let Some(title) = self
             .terminal_buffers
@@ -784,7 +873,26 @@ impl TeammateApp {
         {
             return title;
         }
-        sess.title.clone()
+        let raw = sess.title.trim();
+        let is_generic_shell = raw.is_empty()
+            || raw.eq_ignore_ascii_case("login shell")
+            || raw.starts_with("Login Shell");
+        if !is_generic_shell {
+            return raw.to_string();
+        }
+        let cwd = self.session_display_cwd(sess);
+        let trimmed_cwd = cwd.trim().trim_end_matches('/');
+        if let Some(name) = trimmed_cwd.rsplit('/').next().filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        self.snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == sess.server_id)
+            .and_then(|s| s.capabilities.default_shell.rsplit('/').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell")
+            .to_string()
     }
 
     /// Prefer the live OSC 7 working directory reported by the shell when available.
@@ -896,17 +1004,56 @@ impl TeammateApp {
             }
         }
 
+        let closed_group_id = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.group_id().to_string());
+        let closed_server_id = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.server_id.clone());
+
         self.terminal_buffers.remove(&sid);
 
         if self.selected_session_id.as_deref() == Some(sid.as_str()) {
-            let next_sid = if self.open_terminal_tabs.is_empty() {
-                None
-            } else {
-                let next_idx = removed_idx
-                    .unwrap_or(0)
-                    .min(self.open_terminal_tabs.len() - 1);
-                self.open_terminal_tabs.get(next_idx).cloned()
-            };
+            let same_group_next = closed_group_id.as_deref().and_then(|gid| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.group_id() == gid)
+                    })
+                    .cloned()
+            });
+            let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.server_id == srv_id)
+                    })
+                    .cloned()
+            });
+            let next_sid = same_group_next.or(same_server_next).or_else(|| {
+                if self.open_terminal_tabs.is_empty() {
+                    None
+                } else {
+                    let next_idx = removed_idx
+                        .unwrap_or(0)
+                        .min(self.open_terminal_tabs.len() - 1);
+                    self.open_terminal_tabs.get(next_idx).cloned()
+                }
+            });
             self.selected_session_id = next_sid;
         }
 
@@ -917,6 +1064,32 @@ impl TeammateApp {
 
     pub(crate) fn active_server_id(&self) -> Option<String> {
         self.active_session().map(|s| s.server_id.clone())
+    }
+
+    pub(crate) fn active_session_group_id(&self) -> Option<String> {
+        self.active_session().map(|s| s.group_id().to_string())
+    }
+
+    pub(crate) fn session_group_display_name(&self, first_tab: &SessionRecord) -> String {
+        let cwd = self.session_display_cwd(first_tab);
+        let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "~" {
+            return "~".to_string();
+        }
+        if first_tab.server_id == "local"
+            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            let home_s = home.to_string_lossy();
+            if trimmed == home_s.trim_end_matches(['/', '\\']) {
+                return "~".to_string();
+            }
+        }
+        std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| trimmed.to_string())
     }
 
     pub(crate) fn refresh_workspace_inspector(&mut self) {
@@ -971,17 +1144,33 @@ impl TeammateApp {
     }
 
     pub(crate) fn cycle_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.open_terminal_tabs.len() <= 1 {
+        let active_group = self.active_session_group_id();
+        let visible_tabs: Vec<String> = self
+            .open_terminal_tabs
+            .iter()
+            .filter(|tid| {
+                let Some(ref gid) = active_group else {
+                    return true;
+                };
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == *tid)
+                    .is_some_and(|s| s.group_id() == gid)
+            })
+            .cloned()
+            .collect();
+        if visible_tabs.len() <= 1 {
             return;
         }
         let current = self
             .selected_session_id
             .as_deref()
-            .and_then(|sid| self.open_terminal_tabs.iter().position(|id| id == sid))
+            .and_then(|sid| visible_tabs.iter().position(|id| id == sid))
             .unwrap_or(0);
-        let len = self.open_terminal_tabs.len() as isize;
+        let len = visible_tabs.len() as isize;
         let next = ((current as isize + delta).rem_euclid(len)) as usize;
-        if let Some(sid) = self.open_terminal_tabs.get(next).cloned() {
+        if let Some(sid) = visible_tabs.get(next).cloned() {
             self.select_session(sid, cx);
         }
     }
@@ -1131,6 +1320,7 @@ impl TeammateApp {
     ) {
         let cols = cols.clamp(1, u16::MAX as usize) as u16;
         let rows = rows.clamp(1, u16::MAX as usize) as u16;
+        self.last_viewport_size = Some((cols, rows));
         let buf = self
             .terminal_buffers
             .entry(session_id.to_string())
@@ -1170,6 +1360,7 @@ impl TeammateApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_new_session_modal(
         &mut self,
         server_id: Option<String>,
@@ -1178,18 +1369,33 @@ impl TeammateApp {
     ) {
         if let Some(sid) = server_id {
             self.ns_server_id = sid;
-        } else if self.ns_server_id.is_empty()
-            || !self
-                .snapshot
-                .servers
-                .iter()
-                .any(|s| s.id == self.ns_server_id)
-        {
-            self.ns_server_id = "local".to_string();
+        } else {
+            let active_online = self.active_server_id().filter(|sid| {
+                self.snapshot
+                    .servers
+                    .iter()
+                    .any(|s| s.id == *sid && s.status == tmate_domain::ServerStatus::Online)
+            });
+            if let Some(active_sid) = active_online {
+                self.ns_server_id = active_sid;
+            } else if self.ns_server_id.is_empty()
+                || !self.snapshot.servers.iter().any(|s| {
+                    s.id == self.ns_server_id && s.status == tmate_domain::ServerStatus::Online
+                })
+            {
+                self.ns_server_id = self
+                    .snapshot
+                    .servers
+                    .iter()
+                    .find(|s| s.status == tmate_domain::ServerStatus::Online)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| "local".to_string());
+            }
         }
         self.ns_runtime = RuntimeKind::LoginShell;
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();
+        self.ns_advanced_expanded = false;
         let cwd = self.default_cwd_for_server(&self.ns_server_id);
         self.ns_cwd_input
             .update(cx, |s, cx| s.set_value(cwd, window, cx));
@@ -1249,26 +1455,89 @@ impl TeammateApp {
     }
 
     pub(crate) fn browse_local_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
+        let initial_dir = self.ns_cwd_input.read(cx).value().trim().to_string();
         let input = self.ns_cwd_input.clone();
-        cx.spawn_in(window, async move |_weak, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let path_str = dir.to_string_lossy().to_string();
-                let _ = cx.update(|window, cx| {
-                    input.update(cx, |state, cx| {
-                        state.set_value(path_str, window, cx);
+
+        #[cfg(target_os = "linux")]
+        {
+            let bg = cx.background_executor().clone();
+            cx.spawn_in(window, async move |_weak, cx| {
+                let picked: Option<String> = bg
+                    .spawn(async move {
+                        let start_dir = if initial_dir.is_empty() || initial_dir == "~" {
+                            std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+                        } else {
+                            initial_dir
+                        };
+                        let start_with_slash = if start_dir.ends_with('/') {
+                            start_dir.clone()
+                        } else {
+                            format!("{start_dir}/")
+                        };
+                        if let Ok(out) = std::process::Command::new("zenity")
+                            .args([
+                                "--file-selection",
+                                "--directory",
+                                "--title=Select Working Directory",
+                                &format!("--filename={start_with_slash}"),
+                            ])
+                            .output()
+                        {
+                            if out.status.success() {
+                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !p.is_empty() {
+                                    return Some(p);
+                                }
+                            }
+                            return None;
+                        }
+                        if let Ok(out) = std::process::Command::new("kdialog")
+                            .args(["--getexistingdirectory", &start_dir])
+                            .output()
+                            && out.status.success()
+                        {
+                            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !p.is_empty() {
+                                return Some(p);
+                            }
+                        }
+                        None
+                    })
+                    .await;
+                if let Some(path_str) = picked {
+                    let _ = cx.update(|window, cx| {
+                        input.update(cx, |state, cx| {
+                            state.set_value(path_str, window, cx);
+                        });
                     });
-                });
-            }
-        })
-        .detach();
+                }
+            })
+            .detach();
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = initial_dir;
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: None,
+            });
+            cx.spawn_in(window, async move |_weak, cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(dir) = paths.into_iter().next()
+                {
+                    let path_str = dir.to_string_lossy().to_string();
+                    let _ = cx.update(|window, cx| {
+                        input.update(cx, |state, cx| {
+                            state.set_value(path_str, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     pub(crate) fn select_new_session_server(
@@ -1323,7 +1592,7 @@ impl TeammateApp {
                 self.active_modal = None;
                 self.ns_title_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.banner_message = Some(format!("Started {} on {}", sess.title, sess.server_id));
+                self.banner_message = None;
                 self.refresh_sync();
                 self.refresh_workspace_inspector();
             }
@@ -1337,25 +1606,37 @@ impl TeammateApp {
     /// Fast path for the center pane's `+` button: start a new Login Shell terminal on the
     /// same server as the currently active session (or the last-picked new-session server,
     /// falling back to `local`) without going through the full New Session modal.
-    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
-        let server_id = self
-            .active_session()
-            .map(|s| s.server_id.clone())
-            .unwrap_or_else(|| {
-                if self.ns_server_id.is_empty() {
-                    "local".to_string()
-                } else {
-                    self.ns_server_id.clone()
-                }
-            });
-        let cwd = self.active_working_dir();
+    /// Create a brand-new logical Session (with its first Login Shell tab in `$HOME`) on `server_id`.
+    pub(crate) fn create_new_session_on_server(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_shell_tab(server_id, None, cx);
+    }
 
+    /// Create a new Login Shell tab inside the currently active Session (or a new Session on `local`
+    /// if none is active), defaulting to `$HOME`.
+    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
+        let (server_id, group_id) = match self.active_session() {
+            Some(s) => (s.server_id.clone(), Some(s.group_id().to_string())),
+            None => ("local".to_string(), None),
+        };
+        self.spawn_shell_tab(server_id, group_id, cx);
+    }
+
+    fn spawn_shell_tab(
+        &mut self,
+        server_id: String,
+        session_group_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let client = Arc::clone(&self.client);
         let res = self.runtime.block_on(async move {
             client
-                .create_session(
+                .create_session_in_group(
                     server_id,
-                    cwd,
+                    "~".to_string(),
                     None,
                     None,
                     RuntimeKind::LoginShell,
@@ -1363,6 +1644,7 @@ impl TeammateApp {
                     Vec::new(),
                     None,
                     Vec::new(),
+                    session_group_id,
                 )
                 .await
         });
@@ -1370,7 +1652,7 @@ impl TeammateApp {
         match res {
             Ok(sess) => {
                 self.open_session_tab(sess.id.clone());
-                self.banner_message = Some(format!("Started {} on {}", sess.title, sess.server_id));
+                self.banner_message = None;
                 self.refresh_sync();
                 self.refresh_workspace_inspector();
             }
@@ -1381,35 +1663,51 @@ impl TeammateApp {
         cx.notify();
     }
 
-    pub(crate) fn submit_add_custom_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.add_srv_id_input.read(cx).value().trim().to_string();
-        let host = self.add_srv_host_input.read(cx).value().trim().to_string();
-        let user_raw = self.add_srv_user_input.read(cx).value().trim().to_string();
-        let root_raw = self.add_srv_root_input.read(cx).value().trim().to_string();
-        if id.is_empty() || host.is_empty() {
-            self.banner_message = Some("Server ID and Hostname are required.".into());
+    pub(crate) fn open_add_machine_modal(&mut self, cx: &mut Context<Self>) {
+        // Trigger a fresh `ListServers` call so `tmated` rescans `~/.ssh/config` live.
+        self.refresh_sync();
+        self.active_modal = Some(ActiveModal::AddServer);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_add_custom_server(
+        &mut self,
+        open_setup: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.add_srv_ssh_cmd_input.read(cx).value().to_string();
+        let Some(parsed) = parse_ssh_command(&raw) else {
+            self.banner_message =
+                Some("Enter a valid SSH command or host (e.g. ssh -p 2222 user@host).".into());
             cx.notify();
             return;
-        }
-        let user = (!user_raw.is_empty()).then_some(user_raw);
-        let root = (!root_raw.is_empty()).then_some(root_raw);
+        };
         let client = Arc::clone(&self.client);
+        let id = parsed.id.clone();
+        let display_name = parsed.id.clone();
+        let host = parsed.hostname.clone();
+        let user = parsed.user.clone();
+        let port = parsed.port;
+        let identity = parsed.identity_file.clone();
         let res = self.runtime.block_on(async move {
             client
-                .add_custom_server(id.clone(), id, host, user, None, None, root)
+                .add_custom_server(id, display_name, host, user, port, identity, None)
                 .await
         });
         match res {
             Ok(srv) => {
-                self.active_modal = None;
-                self.add_srv_id_input
+                self.add_srv_ssh_cmd_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.add_srv_host_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.banner_message = Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
                 self.refresh_sync();
+                if open_setup {
+                    self.open_setup_server_modal(srv.id, cx);
+                    return;
+                }
+                self.active_modal = None;
+                self.banner_message = Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
             }
-            Err(e) => self.banner_message = Some(format!("Add server failed: {e}")),
+            Err(e) => self.banner_message = Some(format!("Add machine failed: {e}")),
         }
         cx.notify();
     }
@@ -1417,6 +1715,7 @@ impl TeammateApp {
     pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
+        self.bootstrap_commands_expanded = false;
         self.refresh_bootstrap_plan(&server_id);
         self.active_modal = Some(ActiveModal::SetupServer { server_id });
         cx.notify();
@@ -1553,7 +1852,7 @@ impl TeammateApp {
             } else {
                 None
             };
-            Ok::<_, teammate_client::ClientError>((report, linked_session))
+            Ok::<_, tmate_client::ClientError>((report, linked_session))
         });
 
         match res {
@@ -1573,6 +1872,144 @@ impl TeammateApp {
         cx.notify();
     }
 
+    pub(crate) fn active_self_evolve_session(&self) -> Option<&SessionRecord> {
+        if let Some(id) = self.self_evolve_session_id.as_deref()
+            && let Some(sess) = self.snapshot.sessions.iter().find(|s| {
+                s.id == id && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            })
+        {
+            return Some(sess);
+        }
+        // Re-attach to any already-running Self-Improve session after a desktop restart.
+        self.snapshot.sessions.iter().find(|s| {
+            s.workspace_name.starts_with("self-evolve-")
+                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+        })
+    }
+
+    /// Return the well-known coding agents currently detected as installed on `local`.
+    pub(crate) fn detected_local_self_improve_agents(&self) -> Vec<(&'static str, &'static str)> {
+        const KNOWN: &[(&str, &str)] = &[
+            ("copilot", "GitHub Copilot"),
+            ("claude", "Claude Code"),
+            ("codex", "Codex CLI"),
+            ("opencode", "OpenCode"),
+            ("gemini", "Gemini CLI"),
+            ("aider", "Aider"),
+        ];
+
+        let Some(local) = self.snapshot.servers.iter().find(|s| s.id == "local") else {
+            return Vec::new();
+        };
+        let caps = &local.capabilities;
+        if !caps.detected_agents.is_empty() {
+            return KNOWN
+                .iter()
+                .copied()
+                .filter(|(id, _)| caps.detected_agents.iter().any(|d| d == id))
+                .collect();
+        }
+        let mut fallback = Vec::new();
+        if caps.copilot_cli.installed {
+            fallback.push(("copilot", "GitHub Copilot"));
+        }
+        if caps.opencode.installed {
+            fallback.push(("opencode", "OpenCode"));
+        }
+        fallback
+    }
+
+    /// Enter the Self-Improve tab:
+    /// - If a live `tmate-runner` Self-Improve session already exists, resume & focus it.
+    /// - Otherwise, if exactly one coding agent is detected locally, auto-launch it immediately.
+    /// - If multiple agents are detected (or none), show the centered chooser card.
+    pub(crate) fn maybe_auto_launch_self_evolve(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_sync();
+        if self.active_self_evolve_session().is_some() {
+            window.focus(&self.term_focus_handle, cx);
+            return;
+        }
+        let detected = self.detected_local_self_improve_agents();
+        if detected.len() == 1 {
+            let agent_id = detected[0].0.to_string();
+            self.launch_interactive_self_evolve_with_agent(agent_id, window, cx);
+        }
+    }
+
+    pub(crate) fn launch_interactive_self_evolve_with_agent(
+        &mut self,
+        agent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.self_evolve_agent_id = agent_id;
+        self.launch_interactive_self_evolve(window, cx);
+    }
+
+    pub(crate) fn launch_interactive_self_evolve(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_id = self.self_evolve_agent_id.clone();
+        let fallback_runtime = match profile_id.as_str() {
+            "copilot" => RuntimeKind::CopilotCli,
+            "opencode" => RuntimeKind::OpenCode,
+            _ => RuntimeKind::LoginShell,
+        };
+        let client = Arc::clone(&self.client);
+        let res = self.runtime.block_on(async move {
+            client
+                .launch_self_evolve_with_profile(
+                    String::new(),
+                    fallback_runtime,
+                    "local".into(),
+                    Some(profile_id),
+                )
+                .await
+        });
+        match res {
+            Ok(launched) => {
+                self.banner_message = Some(format!(
+                    "Self-Improve worktree ready ({}) — agent started!",
+                    launched.plan.branch
+                ));
+                self.last_evolve_plan = Some(launched.plan);
+                self.self_evolve_session_id = Some(launched.session.id.clone());
+                self.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                self.active_view = ActiveView::SelfImproveDebug;
+                self.poll_boost
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.refresh_sync();
+                self.term_focus_handle.focus(window, cx);
+            }
+            Err(e) => self.banner_message = Some(format!("Self-Improve launch failed: {e}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn stop_self_evolve_session(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_self_evolve_session().map(|s| s.id.clone()) else {
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        let stop_id = sid.clone();
+        let _ = self
+            .runtime
+            .block_on(async move { client.stop_session(stop_id).await });
+        self.terminal_buffers.remove(&sid);
+        if self.self_evolve_session_id.as_deref() == Some(sid.as_str()) {
+            self.self_evolve_session_id = None;
+        }
+        self.refresh_sync();
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn submit_self_evolve_plan(&mut self, cx: &mut Context<Self>) {
         let idea = self.evolve_idea_input.read(cx).value().trim().to_string();
         if idea.is_empty() {
@@ -1599,6 +2036,7 @@ impl TeammateApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn submit_launch_self_evolve(&mut self, cx: &mut Context<Self>) {
         let idea = self.evolve_idea_input.read(cx).value().trim().to_string();
         if idea.is_empty() {
@@ -2123,75 +2561,6 @@ impl TeammateApp {
         cx.notify();
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loc = self.locale;
-        let mesh_label = self
-            .snapshot
-            .status
-            .as_ref()
-            .map(|s| {
-                format!(
-                    "Mesh {}/{} online{}",
-                    s.online_servers,
-                    s.total_servers,
-                    if s.mesh_tls { " · mTLS" } else { "" }
-                )
-            })
-            .unwrap_or_else(|| "Connecting to teammated…".to_string());
-
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(t(loc, TextKey::AppTitle)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(mesh_label),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("improve-teammate")
-                                .ghost()
-                                .xsmall()
-                                .label(t(loc, TextKey::ImproveTeammate))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_modal = Some(ActiveModal::SelfEvolve);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("refresh-all")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_sync();
-                                    this.refresh_workspace_inspector();
-                                    cx.notify();
-                                })),
-                        ),
-                ),
-        )
-    }
-
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let items = [
@@ -2220,11 +2589,6 @@ impl TeammateApp {
                 ActiveView::Credentials,
                 IconName::EyeOff,
                 t(loc, TextKey::NavCredentials),
-            ),
-            (
-                ActiveView::Settings,
-                IconName::Settings,
-                t(loc, TextKey::NavSettings),
             ),
         ];
 
@@ -2257,22 +2621,100 @@ impl TeammateApp {
             bar = bar.child(btn);
         }
 
+        // Pin Self-Improve & Debug and Settings at the bottom of the Activity Bar.
+        let debug_active = self.active_view == ActiveView::SelfImproveDebug;
+        let settings_active = self.active_view == ActiveView::Settings;
+        bar = bar
+            .child(div().flex_1())
+            .child(
+                Button::new("nav-self-improve-debug")
+                    .ghost()
+                    .w_8()
+                    .h_8()
+                    .flex_shrink_0()
+                    .icon(Icon::new(gpui_kit::assets::IconName::Cpu).small())
+                    .tooltip(t(loc, TextKey::NavSelfImproveDebug))
+                    .selected(debug_active)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_view = ActiveView::SelfImproveDebug;
+                        if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
+                            this.maybe_auto_launch_self_evolve(window, cx);
+                        } else {
+                            this.refresh_sync();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("nav-settings")
+                    .ghost()
+                    .w_8()
+                    .h_8()
+                    .flex_shrink_0()
+                    .icon(Icon::new(IconName::Settings).small())
+                    .tooltip(t(loc, TextKey::NavSettings))
+                    .selected(settings_active)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_view = ActiveView::Settings;
+                        cx.notify();
+                    })),
+            );
+
         bar
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let right = self
-            .banner_message
+        let left = if self.snapshot.status.is_none() {
+            "Connecting…"
+        } else {
+            ""
+        };
+        let notice = self
+            .snapshot
+            .last_error
             .as_deref()
-            .or(self.snapshot.last_error.as_deref())
-            .unwrap_or("Detached teammated · Local IPC active");
+            .or(self.banner_message.as_deref());
+        let is_error = self.snapshot.last_error.is_some();
+
+        let mut right = h_flex().items_center().gap_2();
+        if let Some(msg) = notice {
+            right = right.child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(if is_error {
+                        cx.theme().red
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(msg.to_string()),
+            );
+        }
+        right = right.child(
+            div()
+                .id("window-resize-grip")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_5()
+                .h_5()
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .text_color(cx.theme().muted_foreground)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(ResizeEdge::BottomRight);
+                })
+                .child(Icon::new(IconName::ResizeCorner).xsmall()),
+        );
+
         h_flex()
-            .h_6()
+            .h_7()
             .flex_shrink_0()
             .pl_3()
             .pr_1()
             .items_center()
             .justify_between()
+            .gap_3()
             .bg(cx.theme().sidebar)
             .border_t_1()
             .border_color(cx.theme().border)
@@ -2281,51 +2723,13 @@ impl TeammateApp {
                     .text_xs()
                     .truncate()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Sessions: {} · Servers: {}/{} · PRs: {} · Bots: {}",
-                        self.snapshot.sessions.len(),
-                        self.snapshot
-                            .servers
-                            .iter()
-                            .filter(|s| s.status == ServerStatus::Online)
-                            .count(),
-                        self.snapshot.servers.len(),
-                        self.snapshot.prs.len(),
-                        self.snapshot.bot_rules.len()
-                    )),
+                    .child(left),
             )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(right.to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("window-resize-grip")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w_5()
-                            .h_5()
-                            .cursor(CursorStyle::ResizeUpLeftDownRight)
-                            .text_color(cx.theme().muted_foreground)
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                cx.stop_propagation();
-                                window.start_window_resize(ResizeEdge::BottomRight);
-                            })
-                            .child(Icon::new(IconName::ResizeCorner).xsmall()),
-                    ),
-            )
+            .child(right)
     }
 }
 
-impl Render for TeammateApp {
+impl Render for TmateApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
@@ -2335,6 +2739,9 @@ impl Render for TeammateApp {
             ActiveView::Servers => self.render_servers_view(cx).into_any_element(),
             ActiveView::Credentials => self.render_credentials_view(cx).into_any_element(),
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
+            ActiveView::SelfImproveDebug => {
+                self.render_self_improve_debug_view(cx).into_any_element()
+            }
         };
 
         let modal = self.render_active_modal(cx);
@@ -2354,7 +2761,6 @@ impl Render for TeammateApp {
                     .overflow_hidden()
                     .bg(cx.theme().background)
                     .text_color(cx.theme().foreground)
-                    .child(self.render_title_bar(cx))
                     .child(
                         h_flex()
                             .flex_1()
@@ -2381,8 +2787,8 @@ impl Render for TeammateApp {
 }
 
 async fn fetch_snapshot(
-    client: Arc<TeammateClient>,
-) -> Result<WorkbenchSnapshot, teammate_client::ClientError> {
+    client: Arc<TmateClient>,
+) -> Result<WorkbenchSnapshot, tmate_client::ClientError> {
     let status = client.status().await?;
     let servers = client.list_servers().await.unwrap_or_default();
     let workspaces = client.list_workspaces().await.unwrap_or_default();
@@ -2414,16 +2820,156 @@ async fn fetch_snapshot(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSshTarget {
+    pub id: String,
+    pub hostname: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+}
+
+/// Parses a direct SSH command or target string into a `ParsedSshTarget`.
+/// Supports forms like:
+/// - `ssh -p 2222 -i ~/.ssh/id_ed25519 user@10.0.0.24`
+/// - `ssh -l alice gpu-lab.internal`
+/// - `user@host:2222`
+/// - `gpu-01`
+pub(crate) fn parse_ssh_command(raw: &str) -> Option<ParsedSshTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut idx = 0;
+    if tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("ssh"))
+    {
+        idx = 1;
+    }
+
+    let mut user: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut identity_file: Option<String> = None;
+    let mut destination: Option<String> = None;
+
+    // Flags in OpenSSH that consume a separate argument token.
+    const VALUE_FLAGS: &[char] = &[
+        'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R',
+        'S', 'W', 'w',
+    ];
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "--" {
+            idx += 1;
+            if idx < tokens.len() && destination.is_none() {
+                destination = Some(tokens[idx].to_string());
+            }
+            break;
+        }
+        if tok.starts_with('-') && tok.len() >= 2 {
+            let flag = tok.chars().nth(1).unwrap();
+            let attached = if tok.len() > 2 { Some(&tok[2..]) } else { None };
+            match flag {
+                'p' => {
+                    let val = attached.or_else(|| {
+                        idx += 1;
+                        tokens.get(idx).copied()
+                    });
+                    if let Some(p) = val.and_then(|v| v.parse::<u16>().ok()) {
+                        port = Some(p);
+                    }
+                }
+                'i' => {
+                    let val = attached.or_else(|| {
+                        idx += 1;
+                        tokens.get(idx).copied()
+                    });
+                    if let Some(v) = val.filter(|s| !s.is_empty()) {
+                        identity_file = Some(v.to_string());
+                    }
+                }
+                'l' => {
+                    let val = attached.or_else(|| {
+                        idx += 1;
+                        tokens.get(idx).copied()
+                    });
+                    if let Some(v) = val.filter(|s| !s.is_empty()) {
+                        user = Some(v.to_string());
+                    }
+                }
+                c if VALUE_FLAGS.contains(&c) && attached.is_none() => {
+                    idx += 1;
+                }
+                _ => {}
+            }
+            idx += 1;
+            continue;
+        }
+
+        if destination.is_none() {
+            destination = Some(tok.to_string());
+            break;
+        }
+        idx += 1;
+    }
+
+    let mut dest = destination?;
+    if let Some(stripped) = dest.strip_prefix("ssh://") {
+        dest = stripped.to_string();
+    }
+    if let Some((u, rest)) = dest.rsplit_once('@') {
+        if !u.is_empty() {
+            user = Some(u.to_string());
+        }
+        dest = rest.to_string();
+    }
+    if let Some((h, p_str)) = dest.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        port = Some(p);
+        dest = h.to_string();
+    }
+
+    let hostname = dest.trim_matches(|c| c == '[' || c == ']').to_string();
+    if hostname.is_empty() || hostname.eq_ignore_ascii_case("local") {
+        return None;
+    }
+
+    let id: String = hostname
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+
+    Some(ParsedSshTarget {
+        id,
+        hostname,
+        user,
+        port,
+        identity_file,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::WorkbenchSnapshot;
-    use teammate_domain::{
+    use super::{ParsedSshTarget, WorkbenchSnapshot, parse_ssh_command};
+    use tmate_domain::{
         CiStatus, ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind,
         DynamicCredentialState, ForwardingMode, PrRecord, PrState, ReviewDecision, RuntimeKind,
         ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
     };
-    use teammate_i18n::{Locale, TextKey, t};
-    use teammate_protocol::CredentialCatalogView;
+    use tmate_i18n::{Locale, TextKey, t};
+    use tmate_protocol::CredentialCatalogView;
 
     #[test]
     fn workbench_snapshot_models_two_zone_creds_and_repo_prs() {
@@ -2506,5 +3052,41 @@ mod tests {
         assert_eq!(snap.credentials.as_ref().unwrap().custom.len(), 1);
         assert_eq!(t(Locale::En, TextKey::NavSessions), "Sessions");
         assert_eq!(t(Locale::ZhCn, TextKey::NavSessions), "会话");
+    }
+
+    #[test]
+    fn parse_ssh_command_extracts_user_host_port_and_identity() {
+        assert_eq!(
+            parse_ssh_command("ssh -p 2222 -i ~/.ssh/id_ed25519 mlops@10.0.0.24"),
+            Some(ParsedSshTarget {
+                id: "10.0.0.24".into(),
+                hostname: "10.0.0.24".into(),
+                user: Some("mlops".into()),
+                port: Some(2222),
+                identity_file: Some("~/.ssh/id_ed25519".into()),
+            })
+        );
+        assert_eq!(
+            parse_ssh_command("ssh -A -J bastion -p2200 -l alice gpu-lab.lan"),
+            Some(ParsedSshTarget {
+                id: "gpu-lab.lan".into(),
+                hostname: "gpu-lab.lan".into(),
+                user: Some("alice".into()),
+                port: Some(2200),
+                identity_file: None,
+            })
+        );
+        assert_eq!(
+            parse_ssh_command("root@devbox:2222"),
+            Some(ParsedSshTarget {
+                id: "devbox".into(),
+                hostname: "devbox".into(),
+                user: Some("root".into()),
+                port: Some(2222),
+                identity_file: None,
+            })
+        );
+        assert_eq!(parse_ssh_command("   "), None);
+        assert_eq!(parse_ssh_command("ssh"), None);
     }
 }

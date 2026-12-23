@@ -23,9 +23,9 @@
 use gpui_kit::App;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 
-const TEAMMATE_DARK_THEME_NAME: &str = "Teammate Dark";
+const TMATE_DARK_THEME_NAME: &str = "Teammate Dark";
 
-const TEAMMATE_THEME_JSON: &str = r##"{
+const TMATE_THEME_JSON: &str = r##"{
   "name": "Teammate",
   "themes": [
     {
@@ -70,14 +70,14 @@ const TEAMMATE_THEME_JSON: &str = r##"{
 /// Call once, right after `gpui_kit::init(cx)`. Only overrides a handful of
 /// color tokens — every other token (success/danger/warning/charts/etc.)
 /// still comes from `gpui-component`'s own sensible dark defaults.
-pub fn init_teammate_theme(cx: &mut App) {
+pub fn init_tmate_theme(cx: &mut App) {
     ThemeRegistry::global_mut(cx)
-        .load_themes_from_str(TEAMMATE_THEME_JSON)
+        .load_themes_from_str(TMATE_THEME_JSON)
         .expect("Teammate's built-in theme JSON must always parse");
 
     if let Some(theme) = ThemeRegistry::global(cx)
         .themes()
-        .get(TEAMMATE_DARK_THEME_NAME)
+        .get(TMATE_DARK_THEME_NAME)
         .cloned()
     {
         Theme::global_mut(cx).dark_theme = theme;

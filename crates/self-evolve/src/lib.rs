@@ -2,7 +2,7 @@
 //!
 //! Creates isolated `self-evolve/<slug>` worktree plans, loads root `AGENTS.md` +
 //! `.agents/skills/self-evolve/SKILL.md`, classifies whether a change can trial safely
-//! as a UI Preview Build or requires an Isolated Sandbox `teammated`, and packages crash feedback.
+//! as a UI Preview Build or requires an Isolated Sandbox `tmated`, and packages crash feedback.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ pub struct WorktreeProvisionResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrialMode {
-    /// UI / CLI-only change: candidate desktop binary connects to the live local `teammated`.
+    /// UI / CLI-only change: candidate desktop binary connects to the live local `tmated`.
     PreviewBuild,
     /// Protocol / daemon / storage change: candidate runs against an isolated `--sandbox` daemon.
     IsolatedSandboxDaemon,
@@ -85,7 +85,7 @@ pub fn classify_trial_mode(changed_paths: &[&str]) -> TrialMode {
         let is_ui_or_cli = norm.starts_with("crates/ui/")
             || norm.starts_with("apps/desktop/")
             || norm.starts_with("crates/i18n/")
-            || norm.starts_with("apps/tmate/")
+            || norm.starts_with("apps/ctl/")
             || norm.starts_with("docs/");
         if !is_ui_or_cli {
             return TrialMode::IsolatedSandboxDaemon;
@@ -101,7 +101,7 @@ pub fn build_self_evolve_plan(
 ) -> SelfEvolvePlan {
     let slug = slugify_idea(idea);
     let branch = format!("self-evolve/{slug}");
-    let worktree_path = worktrees_root.join(format!("teammate--{slug}"));
+    let worktree_path = worktrees_root.join(format!("tmate--{slug}"));
 
     let agents_md = std::fs::read_to_string(repo_root.join("AGENTS.md"))
         .unwrap_or_else(|_| "(AGENTS.md not found in workspace root)".to_string());
@@ -111,7 +111,7 @@ pub fn build_self_evolve_plan(
     // Heuristic initial trial mode before diff exists: mention of protocol/daemon/storage triggers sandbox.
     let lower = idea.to_ascii_lowercase();
     let trial_mode = if lower.contains("protocol")
-        || lower.contains("teammated")
+        || lower.contains("tmated")
         || lower.contains("daemon")
         || lower.contains("sqlite")
         || lower.contains("mesh")

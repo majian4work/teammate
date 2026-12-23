@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
-use teammate_domain::{CiStatus, PrRecord, PrState, ReviewDecision};
 use thiserror::Error;
+use tmate_domain::{CiStatus, PrRecord, PrState, ReviewDecision};
 
 #[derive(Debug, Error)]
 pub enum ForgeError {

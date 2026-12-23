@@ -1,17 +1,17 @@
-//! Standalone `tmate` CLI — shares `crates/teammate-client` with the GPUI desktop app
-//! and talks strictly to the local auto-spawned `teammated`.
+//! Standalone `tmate` CLI — shares `crates/tmate-client` with the GPUI desktop app
+//! and talks strictly to the local auto-spawned `tmated`.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use teammate_client::{ClientOptions, TeammateClient, default_client_ipc_endpoint};
-use teammate_domain::{
+use tmate_client::{ClientOptions, TmateClient, default_client_ipc_endpoint};
+use tmate_domain::{
     BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, LocalVenv,
     MemoryKind, PathAlias, RuntimeKind, new_id,
 };
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "tmate",
+    name = "tmate-ctl",
     version,
     about = "Teammate CLI — lightweight multi-machine coding-agent workbench"
 )]
@@ -57,7 +57,7 @@ impl From<RuntimeArg> for RuntimeKind {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Show local `teammated` and Mesh status (auto-spawns local `teammated` if stopped).
+    /// Show local `tmated` and Mesh status (auto-spawns local `tmated` if stopped).
     Status,
     /// Manage servers (auto-discovered read-only from ~/.ssh/config + Teammate custom servers.toml).
     Servers {
@@ -166,7 +166,7 @@ enum Commands {
     },
     /// Generate a short-lived pairing token so another server can join this Mesh.
     Token,
-    /// Join an existing peer `teammated` Mesh node.
+    /// Join an existing peer `tmated` Mesh node.
     Join {
         peer_addr: String,
         #[arg(long)]
@@ -181,7 +181,7 @@ enum Commands {
         #[arg(long)]
         filter: Option<String>,
     },
-    /// Control local `teammated` lifecycle.
+    /// Control local `tmated` lifecycle.
     Daemon {
         #[command(subcommand)]
         action: DaemonCmd,
@@ -434,7 +434,7 @@ enum DaemonCmd {
     Stop,
 }
 
-fn build_client(cli: &Cli) -> TeammateClient {
+fn build_client(cli: &Cli) -> TmateClient {
     let mut opts = ClientOptions {
         sandbox_mode: cli.sandbox,
         ..Default::default()
@@ -446,15 +446,15 @@ fn build_client(cli: &Cli) -> TeammateClient {
         let dir = opts
             .data_dir
             .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("teammate-sandbox")))
-            .unwrap_or_else(|| PathBuf::from("teammate-sandbox"));
+            .and_then(|d| d.parent().map(|p| p.join("tmate-sandbox")))
+            .unwrap_or_else(|| PathBuf::from("tmate-sandbox"));
         opts.ipc_endpoint = default_client_ipc_endpoint(&dir, true);
         opts.data_dir = Some(dir);
     }
     if let Some(ipc) = &cli.ipc {
         opts.ipc_endpoint = ipc.clone();
     }
-    TeammateClient::new(opts)
+    TmateClient::new(opts)
 }
 
 #[tokio::main]
@@ -469,7 +469,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 println!(
-                    "teammated v{} (protocol v{})",
+                    "tmated v{} (protocol v{})",
                     st.daemon_version, st.protocol_version
                 );
                 println!("  node_id:           {}", st.node_id);
@@ -671,8 +671,8 @@ async fn main() -> anyhow::Result<()> {
                     );
                     println!("  hostname:  {:?}", res.hostname);
                     println!(
-                        "  binaries:  teammated={} tmate={}",
-                        res.teammated_installed, res.tmate_installed
+                        "  binaries:  tmated={} tmate-ctl={}",
+                        res.tmated_installed, res.tmate_installed
                     );
                     println!("  detail:    {}", res.detail);
                 }
@@ -1115,7 +1115,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             } else {
                 println!("Join command for another server:");
-                println!("  tmate join {mesh_addr} --token {token}");
+                println!("  tmate-ctl join {mesh_addr} --token {token}");
             }
         }
         Commands::Join { peer_addr, token } => {

@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use teammate_devcontainer::{
+use thiserror::Error;
+use tmate_devcontainer::{
     build_container_exec_args, build_container_run_plan, find_running_workspace_container,
     load_devcontainer_config,
 };
-use teammate_domain::{PathAlias, RuntimeKind, ServerCapabilities};
-use thiserror::Error;
+use tmate_domain::{PathAlias, RuntimeKind, ServerCapabilities};
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -21,7 +21,7 @@ pub enum AdapterError {
     #[error("no running Docker or Podman daemon was probed on this server")]
     ContainerEngineUnavailable,
     #[error("devcontainer error: {0}")]
-    DevContainer(#[from] teammate_devcontainer::DevContainerError),
+    DevContainer(#[from] tmate_devcontainer::DevContainerError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,10 +250,154 @@ pub fn resolve_launch_command(
     }
 }
 
+/// How an extensible coding-agent CLI accepts an initial interactive bootstrap prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptInjectionMode {
+    /// Pass `<flag> <prompt>` (e.g. `copilot -i "<prompt>"`, `gemini -i "<prompt>"`).
+    Flag(&'static str),
+    /// Pass `<prompt>` as a positional argument (e.g. `claude "<prompt>"`, `codex "<prompt>"`).
+    Positional,
+    /// Rely on workspace context files (`AGENTS.md`, `CLAUDE.md`, `.tm/self-evolve-brief.md`)
+    /// without passing CLI prompt flags.
+    ContextFileOnly,
+}
+
+/// Extensible profile describing a well-known coding agent CLI for Self-Improve sessions.
+/// Adding support for a new agent requires only appending an entry to [`SELF_IMPROVE_AGENT_PROFILES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfImproveAgentProfile {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub binary: &'static str,
+    pub runtime_kind: RuntimeKind,
+    pub prompt_injection: PromptInjectionMode,
+}
+
+pub const SELF_IMPROVE_AGENT_PROFILES: &[SelfImproveAgentProfile] = &[
+    SelfImproveAgentProfile {
+        id: "copilot",
+        label: "Copilot",
+        binary: "copilot",
+        runtime_kind: RuntimeKind::CopilotCli,
+        prompt_injection: PromptInjectionMode::Flag("-i"),
+    },
+    SelfImproveAgentProfile {
+        id: "claude",
+        label: "Claude",
+        binary: "claude",
+        runtime_kind: RuntimeKind::LoginShell,
+        prompt_injection: PromptInjectionMode::Positional,
+    },
+    SelfImproveAgentProfile {
+        id: "codex",
+        label: "Codex",
+        binary: "codex",
+        runtime_kind: RuntimeKind::LoginShell,
+        prompt_injection: PromptInjectionMode::Positional,
+    },
+    SelfImproveAgentProfile {
+        id: "opencode",
+        label: "OpenCode",
+        binary: "opencode",
+        runtime_kind: RuntimeKind::OpenCode,
+        prompt_injection: PromptInjectionMode::ContextFileOnly,
+    },
+    SelfImproveAgentProfile {
+        id: "gemini",
+        label: "Gemini",
+        binary: "gemini",
+        runtime_kind: RuntimeKind::LoginShell,
+        prompt_injection: PromptInjectionMode::Flag("-i"),
+    },
+    SelfImproveAgentProfile {
+        id: "aider",
+        label: "Aider",
+        binary: "aider",
+        runtime_kind: RuntimeKind::LoginShell,
+        prompt_injection: PromptInjectionMode::Flag("--message"),
+    },
+    SelfImproveAgentProfile {
+        id: "shell",
+        label: "Shell",
+        binary: "",
+        runtime_kind: RuntimeKind::LoginShell,
+        prompt_injection: PromptInjectionMode::ContextFileOnly,
+    },
+];
+
+pub fn find_self_improve_agent(profile_id: &str) -> Option<&'static SelfImproveAgentProfile> {
+    let needle = profile_id.trim().to_ascii_lowercase();
+    SELF_IMPROVE_AGENT_PROFILES.iter().find(|p| p.id == needle)
+}
+
+/// Build `(RuntimeKind, extra_args)` for launching an extensible Self-Improve agent profile.
+///
+/// For built-in adapters (`copilot`, `opencode`), uses their native `RuntimeKind`. For other
+/// well-known agents (`claude`, `codex`, `gemini`, `aider`), launches inside the user's Login
+/// Shell (`-l -c 'exec <binary> ...'`) so PATH managers (`nvm`, `volta`, `~/.local/bin`, etc.)
+/// are loaded automatically; if the binary is missing, drops cleanly into an interactive shell
+/// with a one-line notice.
+pub fn build_self_improve_launch_args(
+    profile: &SelfImproveAgentProfile,
+    bootstrap_prompt: &str,
+    caps: &ServerCapabilities,
+) -> (RuntimeKind, Vec<String>) {
+    if profile.binary.is_empty() {
+        return (RuntimeKind::LoginShell, Vec::new());
+    }
+
+    let mut cli_args = Vec::new();
+    match profile.prompt_injection {
+        PromptInjectionMode::Flag(flag) => {
+            cli_args.push(flag.to_string());
+            cli_args.push(bootstrap_prompt.to_string());
+        }
+        PromptInjectionMode::Positional => {
+            cli_args.push(bootstrap_prompt.to_string());
+        }
+        PromptInjectionMode::ContextFileOnly => {}
+    }
+
+    match profile.runtime_kind {
+        RuntimeKind::CopilotCli if caps.copilot_cli.installed => {
+            (RuntimeKind::CopilotCli, cli_args)
+        }
+        RuntimeKind::OpenCode if caps.opencode.installed => (RuntimeKind::OpenCode, cli_args),
+        _ => {
+            // Run via interactive login shell so user PATH (nvm/cargo/local bin) is active,
+            // and fall back gracefully to a shell if the requested CLI is not installed.
+            let quoted_args = cli_args
+                .iter()
+                .map(|a| shell_single_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cmd = if quoted_args.is_empty() {
+                format!(
+                    "if command -v {bin} >/dev/null 2>&1; then exec {bin}; else echo '[Teammate] {label} ({bin}) not found in PATH — context is ready in .tm/self-evolve-brief.md'; exec $SHELL -l; fi",
+                    bin = profile.binary,
+                    label = profile.label,
+                )
+            } else {
+                format!(
+                    "if command -v {bin} >/dev/null 2>&1; then exec {bin} {args}; else echo '[Teammate] {label} ({bin}) not found in PATH — context is ready in .tm/self-evolve-brief.md'; exec $SHELL -l; fi",
+                    bin = profile.binary,
+                    label = profile.label,
+                    args = quoted_args,
+                )
+            };
+            (RuntimeKind::LoginShell, vec!["-l".into(), "-c".into(), cmd])
+        }
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teammate_domain::ToolProbe;
+    use tmate_domain::ToolProbe;
 
     #[test]
     fn refuses_uninstalled_opencode_and_allows_installed_copilot() {
@@ -294,5 +438,40 @@ mod tests {
             err,
             AdapterError::ToolNotInstalled { tool: "opencode" }
         ));
+    }
+
+    #[test]
+    fn self_improve_agent_profiles_build_native_and_shell_launch_args() {
+        let caps = ServerCapabilities {
+            default_shell: "/bin/bash".into(),
+            copilot_cli: ToolProbe {
+                installed: true,
+                version: Some("1.0.80".into()),
+                path: Some("/usr/local/bin/copilot".into()),
+            },
+            ..Default::default()
+        };
+
+        // Native probed Copilot CLI uses `-i <prompt>` directly.
+        let copilot = find_self_improve_agent("copilot").unwrap();
+        let (rt, args) = build_self_improve_launch_args(copilot, "improve debug", &caps);
+        assert_eq!(rt, RuntimeKind::CopilotCli);
+        assert_eq!(args, vec!["-i", "improve debug"]);
+
+        // External well-known CLI (e.g. Claude Code) launches via LoginShell with graceful fallback.
+        let claude = find_self_improve_agent("claude").unwrap();
+        let (rt, args) = build_self_improve_launch_args(claude, "fix 'quote'", &caps);
+        assert_eq!(rt, RuntimeKind::LoginShell);
+        assert_eq!(args[0], "-l");
+        assert_eq!(args[1], "-c");
+        assert!(args[2].contains("command -v claude"));
+        assert!(args[2].contains("exec claude"));
+        assert!(args[2].contains("fix '\\''quote'\\''"));
+
+        // Shell profile needs no wrapper args.
+        let shell = find_self_improve_agent("shell").unwrap();
+        let (rt, args) = build_self_improve_launch_args(shell, "ignored", &caps);
+        assert_eq!(rt, RuntimeKind::LoginShell);
+        assert!(args.is_empty());
     }
 }

@@ -89,7 +89,7 @@ struct TerminalSnapshot {
 /// callbacks.
 ///
 /// `on_key_down`/`on_mouse_down` should typically be built with `cx.listener(...)` by the
-/// caller so they can mutate `TeammateApp` state (e.g. to encode + send bytes to the PTY, or to
+/// caller so they can mutate `TmateApp` state (e.g. to encode + send bytes to the PTY, or to
 /// request keyboard focus). `on_measured` is invoked on every paint with the just-computed
 /// `(cols, rows, cell_width, cell_height)` so the caller can detect size changes and trigger a
 /// debounced `resize_terminal` request — this function itself does not track previous size.

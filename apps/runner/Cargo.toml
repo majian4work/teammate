@@ -1,17 +1,17 @@
 [package]
-name = "teammate-runner"
+name = "tmate-runner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "teammate-runner"
+name = "tmate-runner"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-teammate-runner-core.workspace = true
+tmate-runner-core.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

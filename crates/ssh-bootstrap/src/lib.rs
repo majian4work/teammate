@@ -7,11 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use teammate_domain::{
+use thiserror::Error;
+use tmate_domain::{
     GpuInfo, LocalVenv, PathAlias, ServerCapabilities, ServerRecord, ServerSource, ServerStatus,
     SshEndpoint, ToolProbe,
 };
-use thiserror::Error;
 
 pub const DEFAULT_GITHUB_REPO: &str = "majian4work/teammate";
 
@@ -264,17 +264,37 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
     let hostname = hostname_best_effort();
     let default_shell = default_shell_best_effort();
 
+    let extras = extra_user_bin_dirs();
     let git = probe_tool("git", &["--version"], &[]);
     let gh = probe_tool("gh", &["--version"], &[]);
-    let copilot_cli = probe_tool("copilot", &["--version"], &extra_user_bin_dirs());
-    let opencode = probe_tool("opencode", &["--version"], &extra_user_bin_dirs());
+    let copilot_cli = probe_tool("copilot", &["--version"], &extras);
+    let opencode = probe_tool("opencode", &["--version"], &extras);
+    let mut detected_agents = Vec::new();
+    if copilot_cli.installed {
+        detected_agents.push("copilot".to_string());
+    }
+    if find_in_path_or_extras("claude", &extras).is_some() {
+        detected_agents.push("claude".to_string());
+    }
+    if find_in_path_or_extras("codex", &extras).is_some() {
+        detected_agents.push("codex".to_string());
+    }
+    if opencode.installed {
+        detected_agents.push("opencode".to_string());
+    }
+    if find_in_path_or_extras("gemini", &extras).is_some() {
+        detected_agents.push("gemini".to_string());
+    }
+    if find_in_path_or_extras("aider", &extras).is_some() {
+        detected_agents.push("aider".to_string());
+    }
     let docker = probe_tool("docker", &["--version"], &[]);
     let docker_daemon_running =
         docker.installed && command_succeeds(docker.path.as_deref().unwrap_or("docker"), &["info"]);
     let podman = probe_tool("podman", &["--version"], &[]);
     let podman_daemon_running =
         podman.installed && command_succeeds(podman.path.as_deref().unwrap_or("podman"), &["info"]);
-    let cargo = probe_tool("cargo", &["--version"], &extra_user_bin_dirs());
+    let cargo = probe_tool("cargo", &["--version"], &extras);
     let gpus = probe_nvidia_gpus();
 
     ServerCapabilities {
@@ -286,6 +306,7 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
         gh,
         copilot_cli,
         opencode,
+        detected_agents,
         docker,
         docker_daemon_running,
         podman,
@@ -303,6 +324,8 @@ fn extra_user_bin_dirs() -> Vec<PathBuf> {
         dirs_list.push(home.join(".cargo/bin"));
         dirs_list.push(home.join(".npm-global/bin"));
         dirs_list.push(home.join(".opencode/bin"));
+        dirs_list.push(home.join(".volta/bin"));
+        dirs_list.push(home.join(".bun/bin"));
     }
     dirs_list
 }
@@ -481,7 +504,7 @@ pub fn build_github_release_plan(
     } else {
         "tar.gz"
     };
-    let archive_filename = format!("teammate-server-{release_tag}-{norm_os}-{norm_arch}.{ext}");
+    let archive_filename = format!("tmate-server-{release_tag}-{norm_os}-{norm_arch}.{ext}");
     let base_url = if release_tag == "latest" {
         format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download")
     } else {
@@ -503,7 +526,7 @@ pub fn build_github_release_plan(
         == "windows"
     {
         let remote_ps = format!(
-            "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\teammate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\teammate\\bin; & $env:LOCALAPPDATA\\teammate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\""
+            "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\tmate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe join {join_peer_addr} --token {join_token}\""
         );
         (
                 format!("ssh {ssh_target} {remote_ps}"),
@@ -512,18 +535,18 @@ pub fn build_github_release_plan(
                     format!("curl -fL \"{archive_url}\" -o \"{archive_filename}\""),
                     format!("curl -fL \"{checksums_url}\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt"),
                     format!("scp \"{archive_filename}\" {ssh_target}:~/{archive_filename}"),
-                    format!("ssh {ssh_target} \"powershell -NoProfile -Command \\\"Expand-Archive -Force ~/{archive_filename} $env:LOCALAPPDATA\\teammate\\bin; & $env:LOCALAPPDATA\\teammate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\\\"\""),
+                    format!("ssh {ssh_target} \"powershell -NoProfile -Command \\\"Expand-Archive -Force ~/{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe join {join_peer_addr} --token {join_token}\\\"\""),
                 ],
                 vec![
                     format!("# Option B (run directly on {server_id} PowerShell)"),
                     format!("Invoke-WebRequest \"{archive_url}\" -OutFile \"$env:TEMP\\{archive_filename}\""),
-                    format!("Expand-Archive -Force \"$env:TEMP\\{archive_filename}\" \"$env:LOCALAPPDATA\\teammate\\bin\""),
-                    format!("& \"$env:LOCALAPPDATA\\teammate\\bin\\tmate.exe\" join {join_peer_addr} --token {join_token}"),
+                    format!("Expand-Archive -Force \"$env:TEMP\\{archive_filename}\" \"$env:LOCALAPPDATA\\tmate\\bin\""),
+                    format!("& \"$env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe\" join {join_peer_addr} --token {join_token}"),
                 ],
             )
     } else {
         let remote_sh = format!(
-            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"
+            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'"
         );
         (
             format!(
@@ -540,7 +563,7 @@ pub fn build_github_release_plan(
                 ),
                 format!("scp \"{archive_filename}\" {ssh_target}:/tmp/{archive_filename}"),
                 format!(
-                    "ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'\""
+                    "ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'\""
                 ),
             ],
             vec![
@@ -551,7 +574,7 @@ pub fn build_github_release_plan(
                     "curl -fL \"{checksums_url}\" -o /tmp/SHA256SUMS.txt && (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS.txt)"
                 ),
                 format!("tar -xzf /tmp/{archive_filename} -C ~/.local/bin"),
-                format!("~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"),
+                format!("~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'"),
             ],
         )
     };
@@ -580,7 +603,7 @@ pub struct RemoteSshProbe {
     pub detected_os: Option<String>,
     pub detected_arch: Option<String>,
     pub hostname: Option<String>,
-    pub teammated_installed: bool,
+    pub tmated_installed: bool,
     pub tmate_installed: bool,
     pub detail: String,
 }
@@ -659,7 +682,7 @@ pub fn parse_remote_probe_output(
     let mut os = None;
     let mut arch = None;
     let mut hostname = None;
-    let mut teammated_installed = false;
+    let mut tmated_installed = false;
     let mut tmate_installed = false;
 
     for line in stdout.lines() {
@@ -691,18 +714,18 @@ pub fn parse_remote_probe_output(
                 hostname = Some(val.trim().to_string());
             }
         } else if let Some(val) = trimmed.strip_prefix("TM_DAEMON=") {
-            teammated_installed = !val.trim().is_empty();
+            tmated_installed = !val.trim().is_empty();
         } else if let Some(val) = trimmed.strip_prefix("TM_CLI=") {
             tmate_installed = !val.trim().is_empty();
         }
     }
 
     let detail = format!(
-        "SSH reachable: os={} arch={} host={} teammated={} tmate={}",
+        "SSH reachable: os={} arch={} host={} tmated={} tmate-ctl={}",
         os.as_deref().unwrap_or("unknown"),
         arch.as_deref().unwrap_or("unknown"),
         hostname.as_deref().unwrap_or(ssh_target),
-        teammated_installed,
+        tmated_installed,
         tmate_installed
     );
 
@@ -713,7 +736,7 @@ pub fn parse_remote_probe_output(
         detected_os: os,
         detected_arch: arch,
         hostname,
-        teammated_installed,
+        tmated_installed,
         tmate_installed,
         detail,
     }
@@ -730,8 +753,8 @@ pub fn probe_remote_ssh_host(
         \"$(uname -s 2>/dev/null || echo unknown)\" \
         \"$(uname -m 2>/dev/null || echo unknown)\" \
         \"$(hostname 2>/dev/null || echo unknown)\" \
-        \"$(command -v teammated || ls ~/.local/bin/teammated 2>/dev/null || true)\" \
-        \"$(command -v tmate || ls ~/.local/bin/tmate 2>/dev/null || true)\"";
+        \"$(command -v tmated || ls ~/.local/bin/tmated 2>/dev/null || true)\" \
+        \"$(command -v tmate-ctl || ls ~/.local/bin/tmate-ctl 2>/dev/null || true)\"";
     args.push(remote_probe.to_string());
 
     match Command::new("ssh").args(&args).output() {
@@ -748,7 +771,7 @@ pub fn probe_remote_ssh_host(
                 detected_os: None,
                 detected_arch: None,
                 hostname: None,
-                teammated_installed: false,
+                tmated_installed: false,
                 tmate_installed: false,
                 detail: if stderr.is_empty() {
                     format!("ssh exited with status {:?}", out.status.code())
@@ -764,7 +787,7 @@ pub fn probe_remote_ssh_host(
             detected_os: None,
             detected_arch: None,
             hostname: None,
-            teammated_installed: false,
+            tmated_installed: false,
             tmate_installed: false,
             detail: format!("failed to invoke local ssh client: {e}"),
         },
@@ -818,6 +841,186 @@ pub fn execute_remote_github_bootstrap(
             fallback_required: true,
             stdout: String::new(),
             stderr: format!("failed to execute ssh bootstrap: {e}"),
+            plan,
+        },
+    }
+}
+
+fn build_scp_base_args(
+    server_id: &str,
+    ssh: Option<&SshEndpoint>,
+    connect_timeout_secs: u64,
+) -> (String, Vec<String>) {
+    let mut args = vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={}", connect_timeout_secs.clamp(2, 30)),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ];
+
+    let target = match ssh {
+        Some(ep) => {
+            if let Some(port) = ep.port {
+                args.push("-P".to_string());
+                args.push(port.to_string());
+            }
+            if let Some(id_file) = ep.identity_file.as_deref()
+                && !id_file.trim().is_empty()
+            {
+                args.push("-i".to_string());
+                args.push(id_file.to_string());
+            }
+            if let Some(jump) = ep.proxy_jump.as_deref()
+                && !jump.trim().is_empty()
+            {
+                args.push("-J".to_string());
+                args.push(jump.to_string());
+            }
+            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
+                ep.host_alias.clone()
+            } else if let Some(u) = ep.user.as_deref()
+                && !u.trim().is_empty()
+            {
+                format!("{u}@{}", ep.hostname)
+            } else if !ep.hostname.is_empty() {
+                ep.hostname.clone()
+            } else {
+                ep.host_alias.clone()
+            }
+        }
+        None => server_id.to_string(),
+    };
+
+    (target, args)
+}
+
+/// Push local compiled binaries (`tmated`, `tmate-runner`, `tmate`) to a remote Linux host
+/// over `scp`, start/restart `tmated` detached, and join it to `peer_mesh_addr`.
+pub fn execute_remote_local_binary_bootstrap(
+    ssh: Option<&SshEndpoint>,
+    plan: ReleaseBootstrapPlan,
+    local_binaries: &[PathBuf],
+    peer_mesh_addr: &str,
+    join_token: &str,
+    timeout_secs: u64,
+) -> RemoteBootstrapExecution {
+    if local_binaries.is_empty() {
+        return RemoteBootstrapExecution {
+            succeeded: false,
+            fallback_required: true,
+            stdout: String::new(),
+            stderr: "no local binaries found to push".to_string(),
+            plan,
+        };
+    }
+
+    // 1. Ensure remote directories exist and stop any running tmated so scp doesn't hit ETXTBSY.
+    let (_, mut prep_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
+    prep_args.push(
+        "mkdir -p ~/.local/bin ~/.local/share/tmate && pkill -x tmated 2>/dev/null || true"
+            .to_string(),
+    );
+    match Command::new("ssh").args(&prep_args).output() {
+        Ok(out) if !out.status.success() => {
+            return RemoteBootstrapExecution {
+                succeeded: false,
+                fallback_required: true,
+                stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                stderr: format!(
+                    "ssh mkdir failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                plan,
+            };
+        }
+        Err(e) => {
+            return RemoteBootstrapExecution {
+                succeeded: false,
+                fallback_required: true,
+                stdout: String::new(),
+                stderr: format!("failed to run ssh prep: {e}"),
+                plan,
+            };
+        }
+        _ => {}
+    }
+
+    // 2. SCP local binaries to remote ~/.local/bin/
+    let (target, mut scp_args) = build_scp_base_args(&plan.server_id, ssh, timeout_secs);
+    for bin in local_binaries {
+        scp_args.push(bin.to_string_lossy().to_string());
+    }
+    scp_args.push(format!("{target}:~/.local/bin/"));
+
+    match Command::new("scp").args(&scp_args).output() {
+        Ok(out) if !out.status.success() => {
+            return RemoteBootstrapExecution {
+                succeeded: false,
+                fallback_required: true,
+                stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                stderr: format!(
+                    "scp failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                plan,
+            };
+        }
+        Err(e) => {
+            return RemoteBootstrapExecution {
+                succeeded: false,
+                fallback_required: true,
+                stdout: String::new(),
+                stderr: format!("failed to run scp: {e}"),
+                plan,
+            };
+        }
+        _ => {}
+    }
+
+    // 3. chmod +x, launch detached remote tmated, wait for IPC socket, and join Mesh.
+    let (_, mut start_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
+    let remote_start = format!(
+        "set -euo pipefail; \
+         chmod +x ~/.local/bin/tmated ~/.local/bin/tmate-runner ~/.local/bin/tmate-ctl 2>/dev/null || true; \
+         rm -f ~/.local/share/tmate/tmated.sock; \
+         if command -v setsid >/dev/null 2>&1; then \
+           setsid -f ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+             </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
+         else \
+           nohup ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+             </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
+         fi; \
+         for i in $(seq 1 75); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
+         if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
+           echo 'tmated socket did not become ready within 15s:' >&2; \
+           tail -n 20 ~/.local/share/tmate/tmated.log >&2 || true; \
+           exit 1; \
+         fi; \
+         ~/.local/bin/tmate-ctl join '{}' --token '{}'",
+        peer_mesh_addr, join_token
+    );
+    start_args.push(remote_start);
+
+    match Command::new("ssh").args(&start_args).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let ok = out.status.success();
+            RemoteBootstrapExecution {
+                succeeded: ok,
+                fallback_required: !ok,
+                stdout,
+                stderr,
+                plan,
+            }
+        }
+        Err(e) => RemoteBootstrapExecution {
+            succeeded: false,
+            fallback_required: true,
+            stdout: String::new(),
+            stderr: format!("failed to start remote tmated: {e}"),
             plan,
         },
     }
@@ -910,7 +1113,7 @@ Host gpu-02 gpu-03 *.internal
         );
         assert!(
             plan.archive_url
-                .contains("teammate-server-v0.1.0-linux-x86_64.tar.gz")
+                .contains("tmate-server-v0.1.0-linux-x86_64.tar.gz")
         );
         assert!(
             plan.manual_desktop_scp_commands
@@ -920,7 +1123,7 @@ Host gpu-02 gpu-03 *.internal
         assert!(
             plan.manual_direct_commands
                 .iter()
-                .any(|l| l.contains("tmate join"))
+                .any(|l| l.contains("tmate-ctl join"))
         );
     }
 
@@ -937,13 +1140,13 @@ Host gpu-02 gpu-03 *.internal
         let parsed = parse_remote_probe_output(
             "gpu-03",
             "gpu-03",
-            "TM_OS=Linux\nTM_ARCH=x86_64\nTM_HOST=gpu-node-03\nTM_DAEMON=/home/ml/.local/bin/teammated\nTM_CLI=\n",
+            "TM_OS=Linux\nTM_ARCH=x86_64\nTM_HOST=gpu-node-03\nTM_DAEMON=/home/ml/.local/bin/tmated\nTM_CLI=\n",
         );
         assert!(parsed.reachable);
         assert_eq!(parsed.detected_os.as_deref(), Some("linux"));
         assert_eq!(parsed.detected_arch.as_deref(), Some("x86_64"));
         assert_eq!(parsed.hostname.as_deref(), Some("gpu-node-03"));
-        assert!(parsed.teammated_installed);
+        assert!(parsed.tmated_installed);
         assert!(!parsed.tmate_installed);
 
         let ep = SshEndpoint {

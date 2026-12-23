@@ -1,16 +1,16 @@
-//! SQLite storage engine for `teammated` using WAL mode, Expand-Contract migrations,
+//! SQLite storage engine for `tmated` using WAL mode, Expand-Contract migrations,
 //! causal event log replication, and online-upgrade WAL checkpoint + snapshot backup.
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use teammate_domain::{
+use thiserror::Error;
+use tmate_domain::{
     ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent,
     CustomCredentialMetadata, DynamicCredentialState, HlcTimestamp, PrRecord, ServerRecord,
     SessionRecord, VersionVector, WorkspaceRecord,
 };
-use thiserror::Error;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -183,7 +183,7 @@ impl Store {
         Ok(())
     }
 
-    /// Checkpoint WAL and copy an atomic backup snapshot prior to online `teammated` upgrade.
+    /// Checkpoint WAL and copy an atomic backup snapshot prior to online `tmated` upgrade.
     pub fn checkpoint_and_backup(
         &self,
         backup_dest: impl AsRef<Path>,
@@ -701,8 +701,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teammate_domain::new_id;
     use tempfile::tempdir;
+    use tmate_domain::new_id;
 
     #[test]
     fn causal_events_and_version_vector_reconcile() {
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn wal_checkpoint_and_backup_produces_valid_sqlite() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("teammated.db");
+        let db_path = dir.path().join("tmated.db");
         let backup_path = dir.path().join("backups/pre-upgrade.db");
 
         let store = Store::open(&db_path).unwrap();

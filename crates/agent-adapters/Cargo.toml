@@ -1,11 +1,11 @@
 [package]
-name = "teammate-agent-adapters"
+name = "tmate-agent-adapters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-teammate-devcontainer.workspace = true
-teammate-domain.workspace = true
+tmate-devcontainer.workspace = true
+tmate-domain.workspace = true
 thiserror.workspace = true

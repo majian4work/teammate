@@ -1,18 +1,18 @@
 //! Versioned wire protocols for Teammate:
-//! 1. Client (`apps/desktop`, `apps/tmate`) <-> Local `teammated`
-//! 2. Peer-to-peer `teammated` <-> `teammated` Mesh
-//! 3. `teammated` <-> `teammate-runner` (zero-loss online upgrade re-attach)
+//! 1. Client (`apps/desktop`, `apps/tmate`) <-> Local `tmated`
+//! 2. Peer-to-peer `tmated` <-> `tmated` Mesh
+//! 3. `tmated` <-> `tmate-runner` (zero-loss online upgrade re-attach)
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use teammate_domain::{
+use thiserror::Error;
+use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
     ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
     ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, NodeId, PathAlias,
     PrRecord, RuntimeKind, ServerCapabilities, ServerId, ServerRecord, SessionId, SessionRecord,
     VersionVector, WorkspaceId, WorkspaceRecord,
 };
-use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -79,7 +79,7 @@ where
 }
 
 // ============================================================================
-// 1. Client <-> Local `teammated` IPC Protocol
+// 1. Client <-> Local `tmated` IPC Protocol
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +130,11 @@ pub enum ClientRequest {
         target_arch: String,
         release_tag: Option<String>,
     },
+    /// Push local compiled binaries (`tmated`, `tmate-runner`, `tmate`) over SCP,
+    /// start remote `tmated`, and join it to this Mesh (for dev/air-gapped workflows).
+    PushLocalBootstrap {
+        server_id: ServerId,
+    },
     ListWorkspaces,
     ScanWorkspace {
         server_id: ServerId,
@@ -177,6 +182,8 @@ pub enum ClientRequest {
         venv: Option<String>,
         #[serde(default)]
         extra_args: Vec<String>,
+        #[serde(default)]
+        session_group_id: Option<String>,
     },
     StopSession {
         session_id: SessionId,
@@ -272,6 +279,10 @@ pub enum ClientRequest {
         idea: String,
         agent: RuntimeKind,
         target_server_id: ServerId,
+        /// Optional extensible agent profile ID (e.g. `"copilot"`, `"claude"`, `"codex"`,
+        /// `"opencode"`, `"gemini"`, `"aider"`, `"shell"`). Falls back to `agent` when `None`.
+        #[serde(default)]
+        agent_profile: Option<String>,
     },
     RememberNote {
         workspace_name: String,
@@ -324,6 +335,10 @@ pub struct DaemonStatus {
     pub active_sessions: usize,
     pub pending_approvals: usize,
     pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub build_mtime: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,7 +362,7 @@ pub struct RemoteSshProbeResult {
     pub detected_os: Option<String>,
     pub detected_arch: Option<String>,
     pub hostname: Option<String>,
-    pub teammated_installed: bool,
+    pub tmated_installed: bool,
     pub tmate_installed: bool,
     pub detail: String,
 }
@@ -611,7 +626,7 @@ pub enum MeshFrame {
 }
 
 // ============================================================================
-// 3. `teammated` <-> `teammate-runner` Protocol (Zero-Loss Re-Attach)
+// 3. `tmated` <-> `tmate-runner` Protocol (Zero-Loss Re-Attach)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,6 +651,22 @@ pub struct RunnerInfo {
     pub exit_code: Option<i32>,
     pub total_bytes_written: u64,
     pub ring_start_offset: u64,
+    /// Coding agent CLI currently detected in this PTY's descendant process tree
+    /// (e.g. `"Copilot"`, `"OpenCode"`, `"Claude"`).
+    #[serde(default)]
+    pub detected_agent: Option<String>,
+    #[serde(default)]
+    pub runner_version: Option<String>,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub build_mtime: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    /// `true` when this runner maintains a live `alacritty_terminal` VT screen snapshot for
+    /// zero-scrambling reconnects; defaults to `false` for older `N-1` runners.
+    #[serde(default)]
+    pub vt_snapshot_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

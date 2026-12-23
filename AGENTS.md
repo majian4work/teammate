@@ -5,11 +5,11 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 ## 1. Architecture & Strict Dependency Boundaries
 
 - **Single Cargo Workspace**: all daemons, binaries, shared libraries, and UI live under `apps/*` and `crates/*`.
-- **Shared Client Control Crate (`crates/teammate-client`)**:
-  - `apps/desktop` and `apps/tmate` MUST communicate with the local `teammated` exclusively through `crates/teammate-client`.
-  - Neither `apps/desktop`, `crates/ui`, nor `apps/tmate` may depend on `teammate-server-core`, `teammate-storage`, or `teammate-mesh-sync`.
+- **Shared Client Control Crate (`crates/tmate-client`)**:
+  - `apps/desktop` (`tmate-desktop`) and `apps/ctl` (`tmate-ctl`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/tmate-client`.
+  - Neither `apps/desktop`, `crates/ui`, nor `apps/ctl` may depend on `tmate-server-core`, `tmate-storage`, or `tmate-mesh-sync`.
 - **Minimal Session Host (`apps/runner` / `crates/runner-core`)**:
-  - `teammate-runner` directly holds PTY/ConPTY, Login Shells, agent subprocesses, and Dev Container `exec` sessions so `teammated` can upgrade online with zero disruption.
+  - `tmate-runner` directly holds PTY/ConPTY, Login Shells, agent subprocesses, and Dev Container `exec` sessions so `tmated` can upgrade online with zero disruption.
   - `apps/runner` MUST NOT depend on SQLite, Mesh networking, or GUI crates.
 - **No Electron / Chromium / WebView**:
   - All previews (Diff, Code, Markdown, static HTML reports) render natively via `gpui-kit`. Never add Electron, CEF, or WebView dependencies.
@@ -42,8 +42,8 @@ Headless server / CI (no GUI dev headers required):
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --exclude teammate-ui --exclude teammate-desktop
-cargo clippy --workspace --exclude teammate-ui --exclude teammate-desktop --all-targets
+cargo test --workspace --exclude tmate-ui --exclude tmate-desktop
+cargo clippy --workspace --exclude tmate-ui --exclude tmate-desktop --all-targets
 ```
 
 Full desktop build (Windows MSVC or Linux with `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`):
@@ -56,6 +56,6 @@ cargo test --workspace
 ## 5. Self-Evolve Safety Rules
 
 - Always work in an isolated worktree on branch `self-evolve/<slug>`.
-- UI-only changes (`crates/ui`, `apps/desktop`, `crates/i18n`, `apps/tmate`) trial via a Preview Build binary connecting to the live local `teammated` when protocol-compatible.
-- Protocol / `teammated` / `storage` changes MUST trial inside an isolated `--sandbox` `teammated` instance (dedicated IPC socket & temporary SQLite copy) before promotion.
+- UI-only changes (`crates/ui`, `apps/desktop`, `crates/i18n`, `apps/ctl`) trial via a Preview Build binary connecting to the live local `tmated` when protocol-compatible.
+- Protocol / `tmated` / `storage` changes MUST trial inside an isolated `--sandbox` `tmated` instance (dedicated IPC socket & temporary SQLite copy) before promotion.
 - Never auto-push or auto-merge PRs without explicit user confirmation.

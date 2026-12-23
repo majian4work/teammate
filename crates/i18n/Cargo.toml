@@ -1,5 +1,5 @@
 [package]
-name = "teammate-i18n"
+name = "tmate-i18n"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
