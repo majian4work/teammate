@@ -7118,7 +7118,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tmate-agent-adapters"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tmate-devcontainer",
@@ -7127,7 +7127,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-automation"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7137,7 +7137,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-client"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "thiserror 2.0.21",
@@ -7149,7 +7149,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-credentials"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7162,7 +7162,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-ctl"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7175,7 +7175,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-desktop"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "tmate-client",
@@ -7184,7 +7184,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-devcontainer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7195,7 +7195,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-domain"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7204,7 +7204,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-forge"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
@@ -7216,14 +7216,14 @@ dependencies = [
 
 [[package]]
 name = "tmate-i18n"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "tmate-memory"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
@@ -7239,7 +7239,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-mesh-sync"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7255,7 +7255,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-mesh-transport"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -7273,7 +7273,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-protocol"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7285,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-runner"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -7297,7 +7297,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-runner-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -7314,7 +7314,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-self-evolve"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -7323,7 +7323,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-server-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -7355,7 +7355,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-ssh-bootstrap"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -7369,7 +7369,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-storage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -7382,7 +7382,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-supervisor"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7401,7 +7401,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-ui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "chrono",
@@ -7415,7 +7415,7 @@ dependencies = [
 
 [[package]]
 name = "tmate-workspace-sync"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7426,7 +7426,7 @@ dependencies = [
 
 [[package]]
 name = "tmated"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
