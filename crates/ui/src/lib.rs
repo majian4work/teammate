@@ -52,6 +52,7 @@ pub enum ActiveView {
     PullRequests,
     Bots,
     Servers,
+    Sync,
     Settings,
     SelfImproveDebug,
 }
@@ -5396,6 +5397,11 @@ impl TmateApp {
                 IconName::Network,
                 t(loc, TextKey::NavServers),
             ),
+            (
+                ActiveView::Sync,
+                IconName::RefreshCw,
+                t(loc, TextKey::NavSync),
+            ),
         ];
 
         let mut bar = v_flex()
@@ -5973,6 +5979,7 @@ impl Render for TmateApp {
             ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
             ActiveView::Bots => self.render_bots_view(cx).into_any_element(),
             ActiveView::Servers => self.render_servers_view(cx).into_any_element(),
+            ActiveView::Sync => self.render_sync_view(cx).into_any_element(),
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
                 self.render_self_improve_debug_view(cx).into_any_element()

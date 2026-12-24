@@ -493,6 +493,7 @@ impl TmateApp {
                 ActiveView::PullRequests => t(loc, TextKey::NavPullRequests),
                 ActiveView::Bots => t(loc, TextKey::NavBots),
                 ActiveView::Servers => t(loc, TextKey::NavServers),
+                ActiveView::Sync => t(loc, TextKey::NavSync),
                 ActiveView::Settings => t(loc, TextKey::NavSettings),
                 ActiveView::SelfImproveDebug => t(loc, TextKey::NavSelfImproveDebug),
             };
@@ -4173,7 +4174,7 @@ impl TmateApp {
 
     pub(crate) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let mut col = v_flex()
+        v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
@@ -4313,8 +4314,11 @@ impl TmateApp {
                                     ),
                             ),
                     )
-            });
+            })
+    }
 
+    pub(crate) fn render_sync_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
         let (hs_enabled, local_mem_count) = self
             .snapshot
             .memory_config
@@ -4322,20 +4326,37 @@ impl TmateApp {
             .map(|c| (c.hindsight.enabled, c.local_entries_count))
             .unwrap_or((false, 0));
 
-        col = col
+        let mut col = v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .bg(cx.theme().background)
+            .overflow_y_scrollbar()
             .child(
-                div()
-                    .pt_2()
-                    .text_sm()
-                    .font_semibold()
-                    .child(t(loc, TextKey::MemorySettingTitle)),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child(t(loc, TextKey::NavSync)),
+                    )
+                    .child(
+                        Button::new("sync-view-mesh-now")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label(t(loc, TextKey::ActionSyncMesh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_mesh_now(cx);
+                            })),
+                    ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::MemorySettingNote)),
-            )
+            // 1. Cross-Machine Agent Memory
             .child(
                 v_flex()
                     .p_3()
@@ -4343,6 +4364,18 @@ impl TmateApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t(loc, TextKey::MemorySettingTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::MemorySettingNote)),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -4362,7 +4395,7 @@ impl TmateApp {
                                     .child(t(loc, TextKey::HindsightSettingTitle)),
                             )
                             .child(
-                                Switch::new("settings-hindsight-sw")
+                                Switch::new("sync-hindsight-sw")
                                     .checked(hs_enabled)
                                     .on_click(cx.listener(|this, next: &bool, _, cx| {
                                         this.toggle_hindsight_enabled(*next, cx);
@@ -4385,7 +4418,7 @@ impl TmateApp {
                                     .child(Input::new(&self.hindsight_prefix_input).xsmall()),
                             )
                             .child(
-                                Button::new("settings-hindsight-save")
+                                Button::new("sync-hindsight-save")
                                     .ghost()
                                     .xsmall()
                                     .label(t(loc, TextKey::ActionSave))
@@ -4394,10 +4427,17 @@ impl TmateApp {
                                     })),
                             ),
                     ),
-            )
+            );
+
+        // 2. Background Auto-Checkpointing (per-workspace, OFF by default)
+        let mut auto_cp_card = v_flex()
+            .p_3()
+            .gap_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
             .child(
                 div()
-                    .pt_2()
                     .text_sm()
                     .font_semibold()
                     .child(t(loc, TextKey::AutoCheckpointSetting)),
@@ -4409,30 +4449,39 @@ impl TmateApp {
                     .child(t(loc, TextKey::AutoCheckpointOffNote)),
             );
 
-        for (idx, ws) in self.snapshot.workspaces.iter().enumerate() {
-            let wid = ws.id.clone();
-            let enabled = ws.auto_checkpoint_enabled;
-            col = col.child(
-                h_flex()
-                    .p_2p5()
-                    .justify_between()
-                    .items_center()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("{} ({})", ws.name, ws.root_path)),
-                    )
-                    .child(Switch::new(("ws-auto-cp", idx)).checked(enabled).on_click(
-                        cx.listener(move |this, next: &bool, _, cx| {
-                            this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
-                        }),
-                    )),
+        if self.snapshot.workspaces.is_empty() {
+            auto_cp_card = auto_cp_card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::EmptyNoWorkspaces)),
             );
+        } else {
+            for (idx, ws) in self.snapshot.workspaces.iter().enumerate() {
+                let wid = ws.id.clone();
+                let enabled = ws.auto_checkpoint_enabled;
+                auto_cp_card = auto_cp_card.child(
+                    h_flex()
+                        .p_2p5()
+                        .justify_between()
+                        .items_center()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{} ({})", ws.name, ws.root_path)),
+                        )
+                        .child(Switch::new(("ws-auto-cp", idx)).checked(enabled).on_click(
+                            cx.listener(move |this, next: &bool, _, cx| {
+                                this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
+                            }),
+                        )),
+                );
+            }
         }
 
+        col = col.child(auto_cp_card);
         col
     }
 

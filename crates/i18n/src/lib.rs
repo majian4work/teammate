@@ -41,6 +41,7 @@ pub enum TextKey {
     NavPullRequests,
     NavBots,
     NavServers,
+    NavSync,
     NavCredentials,
     NavSettings,
     NavSelfImproveDebug,
@@ -178,6 +179,7 @@ pub enum TextKey {
     TabServerNodes,
     TabServerUpdates,
     EmptyNoSessions,
+    EmptyNoWorkspaces,
     EmptyNoFiles,
     EmptyNoChanges,
     EmptyNoApprovals,
@@ -217,6 +219,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NavServers) => "Servers",
         (Locale::ZhCn, TextKey::NavServers) => "服务器",
+
+        (Locale::En, TextKey::NavSync) => "Sync & Memory",
+        (Locale::ZhCn, TextKey::NavSync) => "跨机同步",
 
         (Locale::En, TextKey::NavCredentials) => "Credentials",
         (Locale::ZhCn, TextKey::NavCredentials) => "凭据管理",
@@ -673,6 +678,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::EmptyNoSessions) => {
             "暂无会话。点击「新建会话」启动持久化 Login Shell 或已探测到的 Agent。"
+        }
+
+        (Locale::En, TextKey::EmptyNoWorkspaces) => {
+            "No workspaces registered yet. Start a session to register a workspace."
+        }
+        (Locale::ZhCn, TextKey::EmptyNoWorkspaces) => {
+            "暂无已注册工作区，新建会话后会自动记录工作区。"
         }
 
         (Locale::En, TextKey::EmptyNoFiles) => "No workspace files listed yet.",
