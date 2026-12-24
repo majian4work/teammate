@@ -219,13 +219,13 @@ impl PtySessionHost {
                             // snapshot rather than raw bytes, answer DSR queries directly so
                             // headless/unattached ConPTY sessions never stall.
                             #[cfg(windows)]
-                            if !pty_writes.is_empty() {
-                                if let Ok(mut w) = reader_writer.lock() {
-                                    for reply in pty_writes {
-                                        if reply.starts_with(b"\x1b[") && reply.ends_with(b"R") {
-                                            let _ = w.write_all(&reply);
-                                            let _ = w.flush();
-                                        }
+                            if !pty_writes.is_empty()
+                                && let Ok(mut w) = reader_writer.lock()
+                            {
+                                for reply in pty_writes {
+                                    if reply.starts_with(b"\x1b[") && reply.ends_with(b"R") {
+                                        let _ = w.write_all(&reply);
+                                        let _ = w.flush();
                                     }
                                 }
                             }
