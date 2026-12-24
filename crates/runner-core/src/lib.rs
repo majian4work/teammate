@@ -180,10 +180,11 @@ impl PtySessionHost {
             .master
             .try_clone_reader()
             .map_err(|e| RunnerError::Pty(e.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| RunnerError::Pty(e.to_string()))?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .map_err(|e| RunnerError::Pty(e.to_string()))?,
+        ));
 
         let init_cols = spec.cols.max(20);
         let init_rows = spec.rows.max(8);
@@ -196,6 +197,8 @@ impl PtySessionHost {
 
         // Background PTY reader thread feeding both the ring buffer and the live VT screen.
         let reader_state = Arc::clone(&state);
+        #[cfg(windows)]
+        let reader_writer = Arc::clone(&writer);
         std::thread::Builder::new()
             .name(format!("pty-read-{}", spec.runner_id))
             .spawn(move || {
@@ -204,9 +207,30 @@ impl PtySessionHost {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let mut st = reader_state.lock().expect("pty state lock");
-                            st.ring.push(&buf[..n]);
-                            st.vt.feed(&buf[..n]);
+                            let pty_writes = {
+                                let mut st = reader_state.lock().expect("pty state lock");
+                                st.ring.push(&buf[..n]);
+                                st.vt.feed(&buf[..n]);
+                                st.vt.take_pty_writes()
+                            };
+                            // On Windows ConPTY, the host emits a DSR cursor-position query
+                            // (`\x1b[6n`) on startup and blocks all shell output until it
+                            // receives `\x1b[row;colR`. Since `read_output(0)` returns a VT
+                            // snapshot rather than raw bytes, answer DSR queries directly so
+                            // headless/unattached ConPTY sessions never stall.
+                            #[cfg(windows)]
+                            if !pty_writes.is_empty() {
+                                if let Ok(mut w) = reader_writer.lock() {
+                                    for reply in pty_writes {
+                                        if reply.starts_with(b"\x1b[") && reply.ends_with(b"R") {
+                                            let _ = w.write_all(&reply);
+                                            let _ = w.flush();
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = pty_writes;
                         }
                         Err(_) => break,
                     }
@@ -238,7 +262,7 @@ impl PtySessionHost {
             child_pid,
             started_at: chrono::Utc::now(),
             state,
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             master: Arc::new(Mutex::new(pair.master)),
             last_size: Mutex::new((spec.cols.max(10), spec.rows.max(4))),
             killer: Arc::new(Mutex::new(Some(killer))),

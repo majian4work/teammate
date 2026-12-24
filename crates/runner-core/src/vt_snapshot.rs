@@ -21,6 +21,7 @@ const MAX_SNAPSHOT_HISTORY_LINES: usize = 300;
 #[derive(Clone, Default)]
 struct RunnerEventSink {
     title: Arc<Mutex<Option<String>>>,
+    pty_writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl EventListener for RunnerEventSink {
@@ -39,6 +40,11 @@ impl EventListener for RunnerEventSink {
             Event::ResetTitle => {
                 if let Ok(mut guard) = self.title.lock() {
                     *guard = None;
+                }
+            }
+            Event::PtyWrite(reply) => {
+                if let Ok(mut guard) = self.pty_writes.lock() {
+                    guard.push(reply.into_bytes());
                 }
             }
             _ => {}
@@ -119,6 +125,14 @@ impl RunnerVtScreen {
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
+    }
+
+    pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
+        self.sink
+            .pty_writes
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -405,5 +419,18 @@ mod tests {
         let row1: String = (0..11).map(|c| grid[Line(1)][Column(c)].c).collect();
         assert_eq!(row0, "hello world");
         assert_eq!(row1, "second line");
+    }
+
+    #[test]
+    fn dsr_cursor_position_query_emits_pty_write_reply() {
+        let mut vt = RunnerVtScreen::new(80, 24);
+        vt.feed(b"\x1b[6n");
+        let replies = vt.take_pty_writes();
+        assert_eq!(replies, vec![b"\x1b[1;1R".to_vec()]);
+        assert!(vt.take_pty_writes().is_empty());
+
+        vt.feed(b"\x1b[3;5H\x1b[6n");
+        let replies = vt.take_pty_writes();
+        assert_eq!(replies, vec![b"\x1b[3;5R".to_vec()]);
     }
 }

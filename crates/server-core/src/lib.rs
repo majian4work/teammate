@@ -244,6 +244,14 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(windows)]
+    {
+        if dst.exists() {
+            let old = parent.join(format!(".{file_name}.old"));
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(dst, &old);
+        }
+    }
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
