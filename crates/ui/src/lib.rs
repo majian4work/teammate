@@ -67,6 +67,7 @@ pub enum RightInspectorTab {
 pub enum ServerSubTab {
     Nodes,
     Environment,
+    Updates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

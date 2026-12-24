@@ -133,6 +133,8 @@ pub enum TextKey {
     UpdateStatusUpdating,
     UpdateStatusDone,
     UpdateStatusFailed,
+    UpdateBadgeUpToDate,
+    UpdateBadgeOutdated,
     RestartingDesktopNotice,
     LinkedWorkspaces,
     BrowseFolder,
@@ -174,6 +176,7 @@ pub enum TextKey {
     AuditLogNote,
     EmptyNoAuditLog,
     TabServerNodes,
+    TabServerUpdates,
     EmptyNoSessions,
     EmptyNoFiles,
     EmptyNoChanges,
@@ -525,6 +528,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::UpdateStatusFailed) => "Failed",
         (Locale::ZhCn, TextKey::UpdateStatusFailed) => "失败",
 
+        (Locale::En, TextKey::UpdateBadgeUpToDate) => "Up to date",
+        (Locale::ZhCn, TextKey::UpdateBadgeUpToDate) => "已是最新",
+
+        (Locale::En, TextKey::UpdateBadgeOutdated) => "Update available",
+        (Locale::ZhCn, TextKey::UpdateBadgeOutdated) => "有更新",
+
         (Locale::En, TextKey::RestartingDesktopNotice) => "Restarting Teammate Desktop…",
         (Locale::ZhCn, TextKey::RestartingDesktopNotice) => "正在重启 Teammate Desktop…",
 
@@ -655,6 +664,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TabServerNodes) => "Nodes",
         (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",
+
+        (Locale::En, TextKey::TabServerUpdates) => "Versions & Updates",
+        (Locale::ZhCn, TextKey::TabServerUpdates) => "版本与更新",
 
         (Locale::En, TextKey::EmptyNoSessions) => {
             "No sessions yet. Click New session to launch a persistent Login Shell or live-probed Agent."

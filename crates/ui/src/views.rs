@@ -3007,6 +3007,23 @@ impl TmateApp {
         let loc = self.locale;
         let is_nodes = self.server_sub_tab == ServerSubTab::Nodes;
         let is_env = self.server_sub_tab == ServerSubTab::Environment;
+        let is_updates = self.server_sub_tab == ServerSubTab::Updates;
+
+        let local_daemon_ver = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.daemon_version.as_str())
+            .unwrap_or(tmate_domain::BUILD_VERSION);
+        let has_outdated_node = local_daemon_ver != tmate_domain::BUILD_VERSION
+            || self.snapshot.servers.iter().any(|srv| {
+                srv.id != "local"
+                    && !srv.is_local_alias
+                    && srv
+                        .daemon_version
+                        .as_deref()
+                        .is_some_and(|v| v != local_daemon_ver)
+            });
 
         let tab_bar = h_flex()
             .flex_shrink_0()
@@ -3083,6 +3100,40 @@ impl TmateApp {
                                 }),
                             )
                             .child(t(loc, TextKey::TabEnvironment)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("srv-tab-updates")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_updates, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_updates, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.server_sub_tab = ServerSubTab::Updates;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(loc, TextKey::TabServerUpdates))
+                            .when(has_outdated_node, |el| {
+                                el.child(div().size(px(6.)).rounded_full().bg(cx.theme().yellow))
+                            }),
                     ),
             )
             .child(
@@ -3141,6 +3192,18 @@ impl TmateApp {
                 .child(self.render_credentials_view(cx));
         }
 
+        if is_updates {
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .child(tab_bar)
+                .child(self.render_server_updates_view(cx));
+        }
+
         let mut col = v_flex()
             .flex_1()
             .w_full()
@@ -3151,7 +3214,7 @@ impl TmateApp {
             .overflow_y_scrollbar();
 
         match self.server_sub_tab {
-            ServerSubTab::Environment => {}
+            ServerSubTab::Environment | ServerSubTab::Updates => {}
             ServerSubTab::Nodes => {
                 let online_idx: Vec<usize> = self
                     .snapshot
@@ -3188,8 +3251,13 @@ impl TmateApp {
                             ServerStatus::Upgrading => cx.theme().accent_foreground,
                         };
                         let detail = if srv.status == ServerStatus::Online {
+                            let ver_prefix = srv
+                                .daemon_version
+                                .as_deref()
+                                .map(|v| format!("v{v} · "))
+                                .unwrap_or_default();
                             format!(
-                                "{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
+                                "{ver_prefix}{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
                                 srv.capabilities.os,
                                 srv.capabilities.arch,
                                 if srv.capabilities.copilot_cli.installed {
@@ -3424,6 +3492,307 @@ impl TmateApp {
             .bg(cx.theme().background)
             .child(tab_bar)
             .child(col)
+    }
+
+    pub(crate) fn render_server_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let update_source = self.update_source;
+        let busy = self.update_in_progress;
+
+        let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
+        let local_daemon_ver = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.daemon_version.clone())
+            .unwrap_or_else(|| desktop_ver.clone());
+        let ref_ver = local_daemon_ver.clone();
+        let local_outdated = local_daemon_ver != desktop_ver;
+
+        let mut col = v_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar();
+
+        // 1. Local Build & Daemon Version Info
+        let mut info_card = v_flex()
+            .p_3()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child("Local Build & tmated Daemon"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Desktop UI: v{} · protocol v{} · pid={}",
+                        tmate_domain::FULL_VERSION,
+                        tmate_protocol::PROTOCOL_VERSION,
+                        std::process::id(),
+                    )),
+            );
+
+        if let Some(st) = &self.snapshot.status {
+            info_card = info_card.child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Local tmated: v{} (protocol v{}) · node={} · pid={} · mesh={} (mTLS={}) · proxy={}",
+                        st.daemon_version,
+                        st.protocol_version,
+                        st.node_id,
+                        st.pid,
+                        st.mesh_listen_addr.as_deref().unwrap_or("disabled"),
+                        if st.mesh_tls { "on" } else { "off" },
+                        st.cred_proxy_url.as_deref().unwrap_or("off")
+                    )),
+            );
+        }
+        col = col.child(info_card);
+
+        // 2. One-Click Component Updates (Local + All Initialized/Mesh Remote Nodes)
+        let mut nodes_list = v_flex().gap_1p5();
+        let mut all_nodes: Vec<(String, String, String, Option<bool>, String)> = vec![(
+            "local".to_string(),
+            format!(
+                "Local ({}/{})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+            if local_outdated {
+                format!("tmated v{local_daemon_ver} · UI v{desktop_ver}")
+            } else {
+                format!("v{local_daemon_ver}")
+            },
+            Some(!local_outdated),
+            "local".to_string(),
+        )];
+        for srv in &self.snapshot.servers {
+            if srv.id == "local"
+                || srv.is_local_alias
+                || (srv.mesh_addr.is_none()
+                    && srv.daemon_version.is_none()
+                    && srv.status == tmate_domain::ServerStatus::NotInitialized)
+            {
+                continue;
+            }
+            let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
+                format!("{}/{}", srv.capabilities.os, srv.capabilities.arch)
+            } else {
+                "ssh".to_string()
+            };
+            let (ver_text, up_to_date) = match &srv.daemon_version {
+                Some(v) => (format!("v{v}"), Some(v == &ref_ver)),
+                None => ("not initialized".to_string(), None),
+            };
+            all_nodes.push((
+                srv.id.clone(),
+                format!("{} ({plat})", srv.display_name),
+                ver_text,
+                up_to_date,
+                srv.id.clone(),
+            ));
+        }
+
+        for (row_idx, (sid, label, ver, up_to_date, target_id)) in all_nodes.into_iter().enumerate()
+        {
+            let version_badge: Option<AnyElement> = up_to_date.map(|same| {
+                let (text, color) = if same {
+                    (t(loc, TextKey::UpdateBadgeUpToDate), cx.theme().success)
+                } else {
+                    (t(loc, TextKey::UpdateBadgeOutdated), cx.theme().yellow)
+                };
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color)
+                    .text_size(px(10.))
+                    .text_color(color)
+                    .child(text)
+                    .into_any_element()
+            });
+
+            let status_el: Option<AnyElement> = match self.node_update_status.get(&sid) {
+                Some(crate::NodeUpdateUiStatus::Updating) => Some(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(gpui_kit::component::spinner::Spinner::new().xsmall())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::UpdateStatusUpdating)),
+                        )
+                        .into_any_element(),
+                ),
+                Some(crate::NodeUpdateUiStatus::Done(detail)) => Some(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().success)
+                        .child(format!("{} · {detail}", t(loc, TextKey::UpdateStatusDone)))
+                        .into_any_element(),
+                ),
+                Some(crate::NodeUpdateUiStatus::Failed(err)) => Some(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .max_w(px(320.))
+                        .truncate()
+                        .child(format!("{}: {err}", t(loc, TextKey::UpdateStatusFailed)))
+                        .into_any_element(),
+                ),
+                None => None,
+            };
+
+            let mut version_row = h_flex().gap_1p5().items_center().child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(ver),
+            );
+            if let Some(badge) = version_badge {
+                version_row = version_row.child(badge);
+            }
+
+            let mut right_row = h_flex().gap_2().items_center();
+            if let Some(st_el) = status_el {
+                right_row = right_row.child(st_el);
+            }
+            right_row = right_row.child(
+                Button::new(("srv-update-node", row_idx))
+                    .ghost()
+                    .xsmall()
+                    .disabled(busy)
+                    .label(t(loc, TextKey::UpdateNodeAction))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.trigger_upgrade_node(target_id.clone(), cx);
+                    })),
+            );
+
+            nodes_list = nodes_list.child(
+                h_flex()
+                    .px_2p5()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(label),
+                            )
+                            .child(version_row),
+                    )
+                    .child(right_row),
+            );
+        }
+
+        let source_pills = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("srv-update-src-auto")
+                    .ghost()
+                    .xsmall()
+                    .selected(update_source == tmate_protocol::UpdateSource::Auto)
+                    .label(t(loc, TextKey::UpdateSourceAuto))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_source = tmate_protocol::UpdateSource::Auto;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("srv-update-src-local")
+                    .ghost()
+                    .xsmall()
+                    .selected(update_source == tmate_protocol::UpdateSource::LocalCopy)
+                    .label(t(loc, TextKey::UpdateSourceLocal))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_source = tmate_protocol::UpdateSource::LocalCopy;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("srv-update-src-gh")
+                    .ghost()
+                    .xsmall()
+                    .selected(update_source == tmate_protocol::UpdateSource::GithubRelease)
+                    .label(t(loc, TextKey::UpdateSourceGithub))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_source = tmate_protocol::UpdateSource::GithubRelease;
+                        cx.notify();
+                    })),
+            );
+
+        col = col.child(
+            v_flex()
+                .p_3()
+                .gap_2()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::UpdatesTitle)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::UpdatesNote)),
+                                ),
+                        )
+                        .child(
+                            Button::new("srv-update-all-btn")
+                                .primary()
+                                .small()
+                                .disabled(busy)
+                                .label(t(loc, TextKey::UpdateAllAction))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_upgrade_all(cx);
+                                })),
+                        ),
+                )
+                .child(source_pills)
+                .child(nodes_list),
+        );
+
+        col
     }
 
     pub(crate) fn render_credentials_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3945,232 +4314,6 @@ impl TmateApp {
                             ),
                     )
             });
-
-        if let Some(st) = &self.snapshot.status {
-            col = col.child(
-                v_flex()
-                    .p_3()
-                    .gap_1()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child("Local tmated Daemon"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "v{} (protocol v{}) · node={} · pid={} · mesh={} (mTLS={}) · proxy={}",
-                                st.daemon_version,
-                                st.protocol_version,
-                                st.node_id,
-                                st.pid,
-                                st.mesh_listen_addr.as_deref().unwrap_or("disabled"),
-                                if st.mesh_tls { "on" } else { "off" },
-                                st.cred_proxy_url.as_deref().unwrap_or("off")
-                            )),
-                    ),
-            );
-        }
-
-        // One-Click Component Updates (Local + All Remote Mesh Nodes)
-        {
-            let update_source = self.update_source;
-            let busy = self.update_in_progress;
-            let mut nodes_list = v_flex().gap_1p5();
-
-            let local_ver = self
-                .snapshot
-                .status
-                .as_ref()
-                .map(|s| s.daemon_version.clone())
-                .unwrap_or_else(|| tmate_domain::BUILD_VERSION.to_string());
-            let mut all_nodes: Vec<(String, String, String, String)> = vec![(
-                "local".to_string(),
-                format!(
-                    "Local ({}/{})",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                ),
-                local_ver,
-                "local".to_string(),
-            )];
-            for srv in &self.snapshot.servers {
-                if srv.id == "local"
-                    || srv.is_local_alias
-                    || (srv.mesh_addr.is_none()
-                        && srv.daemon_version.is_none()
-                        && srv.status == tmate_domain::ServerStatus::NotInitialized)
-                {
-                    continue;
-                }
-                let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
-                    format!("{}/{}", srv.capabilities.os, srv.capabilities.arch)
-                } else {
-                    "ssh".to_string()
-                };
-                let ver = srv
-                    .daemon_version
-                    .clone()
-                    .unwrap_or_else(|| "not initialized".to_string());
-                all_nodes.push((
-                    srv.id.clone(),
-                    format!("{} ({plat})", srv.display_name),
-                    ver,
-                    srv.id.clone(),
-                ));
-            }
-
-            for (row_idx, (sid, label, ver, target_id)) in all_nodes.into_iter().enumerate() {
-                let status_el: AnyElement = match self.node_update_status.get(&sid) {
-                    Some(crate::NodeUpdateUiStatus::Updating) => h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(gpui_kit::component::spinner::Spinner::new().xsmall())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t(loc, TextKey::UpdateStatusUpdating)),
-                        )
-                        .into_any_element(),
-                    Some(crate::NodeUpdateUiStatus::Done(detail)) => div()
-                        .text_xs()
-                        .text_color(cx.theme().success)
-                        .child(format!("{} · {detail}", t(loc, TextKey::UpdateStatusDone)))
-                        .into_any_element(),
-                    Some(crate::NodeUpdateUiStatus::Failed(err)) => div()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .max_w(px(320.))
-                        .truncate()
-                        .child(format!("{}: {err}", t(loc, TextKey::UpdateStatusFailed)))
-                        .into_any_element(),
-                    None => div()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(ver)
-                        .into_any_element(),
-                };
-
-                nodes_list = nodes_list.child(
-                    h_flex()
-                        .px_2p5()
-                        .py_1p5()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(label),
-                        )
-                        .child(
-                            h_flex().gap_2().items_center().child(status_el).child(
-                                Button::new(("settings-update-node", row_idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(busy)
-                                    .label(t(loc, TextKey::UpdateNodeAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.trigger_upgrade_node(target_id.clone(), cx);
-                                    })),
-                            ),
-                        ),
-                );
-            }
-
-            let source_pills = h_flex()
-                .gap_1()
-                .items_center()
-                .child(
-                    Button::new("settings-update-src-auto")
-                        .ghost()
-                        .xsmall()
-                        .selected(update_source == tmate_protocol::UpdateSource::Auto)
-                        .label(t(loc, TextKey::UpdateSourceAuto))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_source = tmate_protocol::UpdateSource::Auto;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("settings-update-src-local")
-                        .ghost()
-                        .xsmall()
-                        .selected(update_source == tmate_protocol::UpdateSource::LocalCopy)
-                        .label(t(loc, TextKey::UpdateSourceLocal))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_source = tmate_protocol::UpdateSource::LocalCopy;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("settings-update-src-gh")
-                        .ghost()
-                        .xsmall()
-                        .selected(update_source == tmate_protocol::UpdateSource::GithubRelease)
-                        .label(t(loc, TextKey::UpdateSourceGithub))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_source = tmate_protocol::UpdateSource::GithubRelease;
-                            cx.notify();
-                        })),
-                );
-
-            col = col.child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(t(loc, TextKey::UpdatesTitle)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::UpdatesNote)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("settings-update-all-btn")
-                                    .primary()
-                                    .small()
-                                    .disabled(busy)
-                                    .label(t(loc, TextKey::UpdateAllAction))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_upgrade_all(cx);
-                                    })),
-                            ),
-                    )
-                    .child(source_pills)
-                    .child(nodes_list),
-            );
-        }
 
         let (hs_enabled, local_mem_count) = self
             .snapshot
