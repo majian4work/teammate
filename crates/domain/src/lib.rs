@@ -801,9 +801,233 @@ pub struct CausalEvent {
     pub payload_json: String,
 }
 
+/// Global dotenv environment configuration injected into Login Shells with live refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DotenvConfig {
+    /// Master switch to enable or disable dotenv injection across all machines.
+    #[serde(default = "default_dotenv_enabled")]
+    pub enabled: bool,
+    /// Server IDs (e.g. `"local"`, `"gpu-lab"`) where dotenv injection & shell hooks are disabled.
+    #[serde(default)]
+    pub disabled_servers: Vec<String>,
+    /// Raw `.env` text (`KEY=VALUE`, `# comments`, optional `export KEY=VALUE`, single/double quotes).
+    #[serde(default)]
+    pub raw_dotenv: String,
+    /// Per-server `.env` overrides layered on top of `raw_dotenv` (keyed by server_id).
+    #[serde(default)]
+    pub server_overrides: BTreeMap<String, String>,
+    /// Per-server disabled variable keys (keyed by server_id -> sorted env var keys).
+    #[serde(default)]
+    pub server_disabled_keys: BTreeMap<String, Vec<String>>,
+    /// Monotonically increasing generation bumped on every save so running shells detect updates.
+    #[serde(default)]
+    pub generation: u64,
+}
+
+fn default_dotenv_enabled() -> bool {
+    true
+}
+
+impl Default for DotenvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled_servers: Vec::new(),
+            raw_dotenv: String::new(),
+            server_overrides: BTreeMap::new(),
+            server_disabled_keys: BTreeMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl DotenvConfig {
+    pub fn is_enabled_for_server(&self, server_id: &str) -> bool {
+        self.enabled && !self.disabled_servers.iter().any(|s| s == server_id)
+    }
+
+    pub fn parsed_vars(&self) -> BTreeMap<String, String> {
+        parse_dotenv(&self.raw_dotenv)
+    }
+
+    /// Compute the effective merged env vars for a specific server:
+    /// global `raw_dotenv` overridden by `server_overrides[server_id]`,
+    /// minus any keys in `server_disabled_keys[server_id]`.
+    /// Returns empty when dotenv is disabled globally or for `server_id`.
+    pub fn effective_vars_for(&self, server_id: &str) -> BTreeMap<String, String> {
+        if !self.is_enabled_for_server(server_id) {
+            return BTreeMap::new();
+        }
+        let mut merged = parse_dotenv(&self.raw_dotenv);
+        if let Some(override_raw) = self.server_overrides.get(server_id) {
+            merged.extend(parse_dotenv(override_raw));
+        }
+        if let Some(disabled) = self.server_disabled_keys.get(server_id) {
+            for key in disabled {
+                merged.remove(key);
+            }
+        }
+        merged
+    }
+}
+
+/// Format key-value pairs into valid `.env` lines that round-trip through [`parse_dotenv`].
+pub fn format_dotenv(vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for (k, v) in vars {
+        if !is_valid_env_key(k) {
+            continue;
+        }
+        out.push_str(k);
+        out.push('=');
+        let needs_quote = v.is_empty()
+            || v.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#' | '\\' | '\n' | '\r'));
+        if needs_quote {
+            out.push('"');
+            for ch in v.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push(other),
+                }
+            }
+            out.push('"');
+        } else {
+            out.push_str(v);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Parse `.env` text into validated POSIX environment variable key-value pairs.
+/// Supports `#` comments, blank lines, optional `export ` prefix, and single/double-quoted values.
+pub fn parse_dotenv(raw: &str) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("export\t"))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        let Some((key_raw, val_raw)) = body.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        if !is_valid_env_key(key) {
+            continue;
+        }
+        let val_trimmed = val_raw.trim();
+        let value =
+            if val_trimmed.len() >= 2 && val_trimmed.starts_with('"') && val_trimmed.ends_with('"')
+            {
+                unescape_double_quoted(&val_trimmed[1..val_trimmed.len() - 1])
+            } else if val_trimmed.len() >= 2
+                && val_trimmed.starts_with('\'')
+                && val_trimmed.ends_with('\'')
+            {
+                val_trimmed[1..val_trimmed.len() - 1].to_string()
+            } else {
+                // Strip inline `# comment` preceded by whitespace on unquoted values.
+                match val_trimmed.find(" #") {
+                    Some(idx) => val_trimmed[..idx].trim_end().to_string(),
+                    None => val_trimmed.to_string(),
+                }
+            };
+        vars.insert(key.to_string(), value);
+    }
+    vars
+}
+
+pub fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Safely single-quote a string for POSIX shells (`sh`/`bash`/`zsh`).
+pub fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_dotenv_handles_comments_export_and_quotes() {
+        let raw = r#"
+# Proxy settings
+HTTP_PROXY=http://127.0.0.1:7890 # inline comment
+export OPENAI_BASE_URL="https://api.example.com/v1"
+SINGLE='raw $VALUE with spaces'
+INVALID-KEY=ignored
+EMPTY=
+"#;
+        let parsed = parse_dotenv(raw);
+        assert_eq!(
+            parsed.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parsed.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            parsed.get("SINGLE").map(String::as_str),
+            Some("raw $VALUE with spaces")
+        );
+        assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+        assert!(!parsed.contains_key("INVALID-KEY"));
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
 
     #[test]
     fn path_alias_env_var_name_normalizes_symbols() {
@@ -836,5 +1060,48 @@ mod tests {
     fn workspace_auto_checkpoint_defaults_off() {
         let ws = WorkspaceRecord::default();
         assert!(!ws.auto_checkpoint_enabled);
+    }
+
+    #[test]
+    fn dotenv_effective_vars_layers_server_overrides_and_respects_disable() {
+        let mut cfg = DotenvConfig {
+            enabled: true,
+            disabled_servers: vec!["gpu-off".into()],
+            raw_dotenv: "HTTP_PROXY=http://127.0.0.1:7890\nSHARED=1\nTOKEN=abc\n".into(),
+            server_overrides: BTreeMap::from([(
+                "bmg-dev".into(),
+                "HTTP_PROXY=http://10.0.0.2:7890\nCUDA_VISIBLE_DEVICES=0\n".into(),
+            )]),
+            server_disabled_keys: BTreeMap::from([("bmg-dev".into(), vec!["TOKEN".into()])]),
+            generation: 1,
+        };
+        let local_vars = cfg.effective_vars_for("local");
+        assert_eq!(
+            local_vars.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(local_vars.get("SHARED").map(String::as_str), Some("1"));
+        assert_eq!(local_vars.get("TOKEN").map(String::as_str), Some("abc"));
+        assert!(!local_vars.contains_key("CUDA_VISIBLE_DEVICES"));
+
+        let bmg_vars = cfg.effective_vars_for("bmg-dev");
+        assert_eq!(
+            bmg_vars.get("HTTP_PROXY").map(String::as_str),
+            Some("http://10.0.0.2:7890")
+        );
+        assert_eq!(bmg_vars.get("SHARED").map(String::as_str), Some("1"));
+        assert!(!bmg_vars.contains_key("TOKEN"));
+        assert_eq!(
+            bmg_vars.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("0")
+        );
+
+        assert!(cfg.effective_vars_for("gpu-off").is_empty());
+
+        let formatted = format_dotenv(&bmg_vars);
+        assert_eq!(parse_dotenv(&formatted), bmg_vars);
+
+        cfg.enabled = false;
+        assert!(cfg.effective_vars_for("bmg-dev").is_empty());
     }
 }

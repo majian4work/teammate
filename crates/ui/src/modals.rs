@@ -15,6 +15,7 @@ use gpui_kit::component::{
     input::Input,
     menu::{DropdownMenu as _, PopupMenuItem},
     scroll::ScrollableElement as _,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::*;
@@ -27,6 +28,7 @@ impl TmateApp {
         let modal_width = match modal {
             ActiveModal::NewSession => px(480.0),
             ActiveModal::RenameSession { .. } => px(400.0),
+            ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
         let body = match modal {
@@ -42,6 +44,12 @@ impl TmateApp {
             ActiveModal::RenameSession { .. } => {
                 self.render_rename_session_modal(cx).into_any_element()
             }
+            ActiveModal::ServerEnv {
+                server_id,
+                display_name,
+            } => self
+                .render_server_env_modal(&server_id, &display_name, cx)
+                .into_any_element(),
         };
 
         Some(
@@ -996,6 +1004,248 @@ impl TmateApp {
                                 this.active_modal = None;
                                 cx.notify();
                             })),
+                    ),
+            )
+    }
+
+    fn render_server_env_modal(
+        &self,
+        server_id: &str,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let title = format!("{display_name} — {}", t(loc, TextKey::ServerCustomEnvTitle));
+
+        let dotenv = &self.snapshot.dotenv_config;
+        let global_vars = tmate_domain::parse_dotenv(&dotenv.raw_dotenv);
+        let override_vars = dotenv
+            .server_overrides
+            .get(server_id)
+            .map(|r| tmate_domain::parse_dotenv(r))
+            .unwrap_or_default();
+        let disabled_set: std::collections::BTreeSet<&str> = dotenv
+            .server_disabled_keys
+            .get(server_id)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        let mut all_keys = std::collections::BTreeSet::new();
+        for k in global_vars.keys() {
+            all_keys.insert(k.clone());
+        }
+        for k in override_vars.keys() {
+            all_keys.insert(k.clone());
+        }
+
+        let mut active_count = 0usize;
+        let mut disabled_count = 0usize;
+        let mut list = v_flex().w_full().gap_1p5();
+
+        for (idx, key) in all_keys.iter().enumerate() {
+            let in_global = global_vars.contains_key(key);
+            let in_override = override_vars.contains_key(key);
+            let value = override_vars
+                .get(key)
+                .or_else(|| global_vars.get(key))
+                .cloned()
+                .unwrap_or_default();
+            let is_disabled = disabled_set.contains(key.as_str());
+            if is_disabled {
+                disabled_count += 1;
+            } else {
+                active_count += 1;
+            }
+
+            let (source_label, source_color) = match (in_global, in_override) {
+                (true, true) => (t(loc, TextKey::EnvSourceOverride), cx.theme().primary),
+                (false, true) => (t(loc, TextKey::EnvSourceCustom), cx.theme().green),
+                _ => (
+                    t(loc, TextKey::EnvSourceGlobal),
+                    cx.theme().muted_foreground,
+                ),
+            };
+
+            let sid_toggle = server_id.to_string();
+            let key_toggle = key.clone();
+            let key_edit = key.clone();
+            let val_edit = value.clone();
+            let sid_rm = server_id.to_string();
+            let key_rm = key.clone();
+
+            let mut actions = h_flex().flex_shrink_0().items_center().gap_1().child(
+                Button::new(("srv-env-row-edit", idx))
+                    .ghost()
+                    .xsmall()
+                    .label(t(loc, TextKey::ActionEdit))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.prefill_server_env_edit(
+                            key_edit.clone(),
+                            val_edit.clone(),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+            if in_override {
+                actions = actions.child(
+                    Button::new(("srv-env-row-rm", idx))
+                        .ghost()
+                        .xsmall()
+                        .when(in_global, |b| b.label(t(loc, TextKey::ActionReset)))
+                        .when(!in_global, |b| b.icon(IconName::Close))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_server_env_override(sid_rm.clone(), key_rm.clone(), cx);
+                        })),
+                );
+            }
+
+            list = list.child(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .when(is_disabled, |el| el.bg(cx.theme().secondary))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Switch::new(("srv-env-row-sw", idx))
+                                    .xsmall()
+                                    .checked(!is_disabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_server_env_key_enabled(
+                                            sid_toggle.clone(),
+                                            key_toggle.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(if is_disabled {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .child(key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(value),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(source_color)
+                                    .child(source_label),
+                            ),
+                    )
+                    .child(actions),
+            );
+        }
+
+        if all_keys.is_empty() {
+            list = list.child(
+                div()
+                    .py_6()
+                    .text_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("—"),
+            );
+        }
+
+        let sid_upsert = server_id.to_string();
+        let summary = if disabled_count > 0 {
+            format!("{active_count} active · {disabled_count} disabled")
+        } else {
+            format!("{active_count} active")
+        };
+
+        v_flex()
+            .w_full()
+            .child(self.render_modal_header(&title, cx))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(180.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.server_env_key_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.server_env_val_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("srv-env-upsert")
+                                    .primary()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionSave))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.upsert_server_env_var(sid_upsert.clone(), window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(340.0))
+                            .overflow_y_scrollbar()
+                            .child(list),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary),
+                            )
+                            .child(
+                                Button::new("srv-env-close")
+                                    .ghost()
+                                    .small()
+                                    .label(t(loc, TextKey::ActionClose))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }

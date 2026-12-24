@@ -8,10 +8,11 @@ use crate::{
     SwitchMode, TmateApp,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
+    input::{Input, Textarea},
     scroll::ScrollableElement as _,
     switch::Switch,
     text::TextView,
@@ -467,7 +468,6 @@ impl TmateApp {
                 ActiveView::PullRequests => t(loc, TextKey::NavPullRequests),
                 ActiveView::Bots => t(loc, TextKey::NavBots),
                 ActiveView::Servers => t(loc, TextKey::NavServers),
-                ActiveView::Credentials => t(loc, TextKey::NavCredentials),
                 ActiveView::Settings => t(loc, TextKey::NavSettings),
                 ActiveView::SelfImproveDebug => t(loc, TextKey::NavSelfImproveDebug),
             };
@@ -1993,6 +1993,9 @@ impl TmateApp {
             .iter()
             .filter(|a| a.status == ApprovalStatus::Pending)
             .count();
+        let has_error = self.snapshot.last_error.is_some();
+        let has_banner = self.banner_message.is_some();
+        let total_badge = pending_count + usize::from(has_error);
 
         let mut list = v_flex()
             .flex_1()
@@ -2002,7 +2005,69 @@ impl TmateApp {
             .gap_2()
             .overflow_y_scrollbar();
 
-        if self.snapshot.approvals.is_empty() {
+        if let Some(err) = &self.snapshot.last_error {
+            list = list.child(
+                h_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_start()
+                    .border_1()
+                    .border_color(cx.theme().red)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().red)
+                            .child(err.clone()),
+                    )
+                    .child(
+                        Button::new("notif-clear-err")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.snapshot.last_error = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if let Some(msg) = &self.banner_message {
+            list = list.child(
+                h_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_start()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(msg.clone()),
+                    )
+                    .child(
+                        Button::new("notif-clear-banner")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.banner_message = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        if self.snapshot.approvals.is_empty() && !has_error && !has_banner {
             list = list.child(
                 div()
                     .py_6()
@@ -2095,16 +2160,20 @@ impl TmateApp {
                             .font_semibold()
                             .child(t(loc, TextKey::NavNeedsYou)),
                     )
-                    .when(pending_count > 0, |el| {
+                    .when(total_badge > 0, |el| {
                         el.child(
                             div()
                                 .px_1p5()
                                 .py(px(1.0))
                                 .rounded_full()
-                                .bg(cx.theme().primary)
+                                .bg(if has_error {
+                                    cx.theme().red
+                                } else {
+                                    cx.theme().primary
+                                })
                                 .text_color(cx.theme().primary_foreground)
                                 .text_xs()
-                                .child(format!("{pending_count}")),
+                                .child(format!("{total_badge}")),
                         )
                     }),
             )
@@ -2138,7 +2207,7 @@ impl TmateApp {
                         .bottom(px(34.0))
                         .right(px(12.0))
                         .w(px(380.0))
-                        .max_h(px(420.0))
+                        .h(px(320.0))
                         .bg(cx.theme().popover)
                         .text_color(cx.theme().popover_foreground)
                         .border_1()
@@ -2486,40 +2555,84 @@ impl TmateApp {
 
     pub(crate) fn render_servers_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let header = h_flex()
+        let is_nodes = self.server_sub_tab == ServerSubTab::Nodes;
+        let is_env = self.server_sub_tab == ServerSubTab::Environment;
+
+        let tab_bar = h_flex()
+            .flex_shrink_0()
+            .h(px(38.0))
+            .pr_3()
             .justify_between()
             .items_center()
+            .gap_3()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_2()
+                    .h_full()
                     .items_center()
                     .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child(t(loc, TextKey::NavServers)),
+                        h_flex()
+                            .id("srv-tab-nodes")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_nodes, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_nodes, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.server_sub_tab = ServerSubTab::Nodes;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(loc, TextKey::TabServerNodes)),
                     )
                     .child(
-                        Button::new("srv-tab-nodes")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.server_sub_tab == ServerSubTab::Nodes)
-                            .label(t(loc, TextKey::TabServerNodes))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.server_sub_tab = ServerSubTab::Nodes;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("srv-tab-aliases")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.server_sub_tab == ServerSubTab::Aliases)
-                            .label(t(loc, TextKey::PathAliasesAndVenvs))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.server_sub_tab = ServerSubTab::Aliases;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .id("srv-tab-env")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_env, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_env, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.server_sub_tab = ServerSubTab::Environment;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(loc, TextKey::TabEnvironment)),
                     ),
             )
             .child(
@@ -2566,6 +2679,18 @@ impl TmateApp {
                     ),
             );
 
+        if is_env {
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .child(tab_bar)
+                .child(self.render_credentials_view(cx));
+        }
+
         let mut col = v_flex()
             .flex_1()
             .w_full()
@@ -2573,18 +2698,11 @@ impl TmateApp {
             .min_h_0()
             .p_4()
             .gap_3()
-            .overflow_y_scrollbar()
-            .child(header);
+            .overflow_y_scrollbar();
 
         match self.server_sub_tab {
+            ServerSubTab::Environment => {}
             ServerSubTab::Nodes => {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Read-only ~/.ssh/config auto-discovery + custom servers saved strictly to Teammate servers.toml."),
-                );
-
                 let online_idx: Vec<usize> = self
                     .snapshot
                     .servers
@@ -2592,7 +2710,6 @@ impl TmateApp {
                     .enumerate()
                     .filter_map(|(i, s)| (s.status == ServerStatus::Online).then_some(i))
                     .collect();
-                let offline_count = self.snapshot.servers.len().saturating_sub(online_idx.len());
 
                 if !online_idx.is_empty() {
                     col = col.child(
@@ -2657,12 +2774,77 @@ impl TmateApp {
 
                         let sid = srv.id.clone();
                         let sid_rm = srv.id.clone();
-                        let mut right = h_flex().gap_2().items_center().child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{:?} · {status_txt}", srv.source)),
-                        );
+                        let sid_env = srv.id.clone();
+                        let sid_custom = srv.id.clone();
+                        let srv_label = if srv.id == "local" {
+                            "Local".to_string()
+                        } else {
+                            srv.display_name.clone()
+                        };
+                        let dotenv_global_on = self.snapshot.dotenv_config.enabled;
+                        let env_hook_on = dotenv_global_on
+                            && !self
+                                .snapshot
+                                .dotenv_config
+                                .disabled_servers
+                                .iter()
+                                .any(|d| d == &srv.id);
+                        let effective_count = self
+                            .snapshot
+                            .dotenv_config
+                            .effective_vars_for(&srv.id)
+                            .len();
+                        let has_custom = self
+                            .snapshot
+                            .dotenv_config
+                            .server_overrides
+                            .get(&srv.id)
+                            .is_some_and(|raw| !tmate_domain::parse_dotenv(raw).is_empty())
+                            || self
+                                .snapshot
+                                .dotenv_config
+                                .server_disabled_keys
+                                .get(&srv.id)
+                                .is_some_and(|keys| !keys.is_empty());
+                        let env_btn_label = if effective_count > 0 {
+                            format!("Env ({effective_count})")
+                        } else {
+                            "Env".to_string()
+                        };
+                        let mut right = h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Switch::new(("srv-env-hook", idx))
+                                    .xsmall()
+                                    .checked(env_hook_on)
+                                    .disabled(!dotenv_global_on)
+                                    .label(t(loc, TextKey::DotenvHookLabel))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_dotenv_server(sid_env.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("srv-env-edit", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(has_custom)
+                                    .label(env_btn_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_server_env_modal(
+                                            sid_custom.clone(),
+                                            srv_label.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{:?} · {status_txt}", srv.source)),
+                            );
 
                         let is_connecting = matches!(
                             &self.connect_notice,
@@ -2752,133 +2934,94 @@ impl TmateApp {
                     }
                 }
 
-                let add_label = if offline_count > 0 {
-                    format!(
-                        "{} ({offline_count} {})",
-                        t(loc, TextKey::AddMachine),
-                        t(loc, TextKey::ServerGroupOther)
-                    )
-                } else {
-                    t(loc, TextKey::AddMachine).to_string()
-                };
                 col = col.child(
                     div().pt_2().child(
                         Button::new("srv-add-bottom")
                             .ghost()
                             .small()
                             .icon(IconName::Plus)
-                            .label(add_label)
+                            .label(t(loc, TextKey::AddMachine))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_machine_modal(cx);
                             })),
                     ),
                 );
             }
-            ServerSubTab::Aliases => {
-                col = col.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Model weights & Python venvs stay strictly on each server's own local disk (never synced). Projected into sessions as .tm/<alias>, $TM_<ALIAS>, and container /tm/<alias>:ro."),
-                );
-                let mut srv_picker = h_flex().flex_wrap().gap_1();
-                for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
-                    let sid = srv.id.clone();
-                    let label = if srv.id == "local" {
-                        "Local".to_string()
-                    } else {
-                        srv.display_name.clone()
-                    };
-                    srv_picker = srv_picker.child(
-                        Button::new(("alias-srv", idx))
-                            .ghost()
-                            .xsmall()
-                            .selected(self.alias_target_server == srv.id)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.alias_target_server = sid.clone();
-                                cx.notify();
-                            })),
-                    );
-                }
-                col = col.child(srv_picker).child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .p_2()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            div()
-                                .w_32()
-                                .child(Input::new(&self.alias_name_input).xsmall()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.alias_path_input).xsmall()),
-                        )
-                        .child(
-                            Button::new("alias-add-btn")
-                                .primary()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .label("Add Path Alias")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_add_path_alias(window, cx);
-                                })),
-                        ),
-                );
-
-                if let Some(srv) = self
-                    .snapshot
-                    .servers
-                    .iter()
-                    .find(|s| s.id == self.alias_target_server)
-                {
-                    for (idx, alias) in srv.path_aliases.iter().enumerate() {
-                        let aname = alias.name.clone();
-                        col = col.child(
-                            h_flex()
-                                .p_2p5()
-                                .justify_between()
-                                .items_center()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .rounded(cx.theme().radius)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .child(format!(
-                                            ".tm/{}  (${})  ->  {}",
-                                            alias.name,
-                                            alias.env_var_name(),
-                                            alias.local_path
-                                        )),
-                                )
-                                .child(
-                                    Button::new(("alias-rm", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(t(loc, TextKey::ActionDelete))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_path_alias(&aname, cx);
-                                        })),
-                                ),
-                        );
-                    }
-                }
-            }
         }
 
-        col
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(tab_bar)
+            .child(col)
     }
 
     pub(crate) fn render_credentials_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let dotenv = &self.snapshot.dotenv_config;
+        let parsed_count = tmate_domain::parse_dotenv(&dotenv.raw_dotenv).len();
+        let dotenv_enabled = dotenv.enabled;
+
+        let dotenv_card = v_flex()
+            .p_3()
+            .gap_2p5()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::DotenvTitle)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "v{} · {} vars",
+                                        dotenv.generation, parsed_count
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Switch::new("dotenv-global-toggle")
+                            .checked(dotenv_enabled)
+                            .label(if dotenv_enabled {
+                                t(loc, TextKey::DotenvEnabledAll)
+                            } else {
+                                t(loc, TextKey::DotenvDisabledAll)
+                            })
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                this.toggle_dotenv_global(*checked, cx);
+                            })),
+                    ),
+            )
+            .child(Textarea::new(&self.dotenv_input).small())
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("dotenv-save")
+                        .small()
+                        .primary()
+                        .label(t(loc, TextKey::DotenvSaveAndRefresh))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_dotenv_config(cx);
+                        })),
+                ),
+            );
+
         let mut col = v_flex()
             .flex_1()
             .w_full()
@@ -2887,17 +3030,12 @@ impl TmateApp {
             .p_4()
             .gap_3()
             .overflow_y_scrollbar()
+            .child(dotenv_card)
             .child(
                 div()
-                    .text_base()
+                    .text_sm()
                     .font_semibold()
                     .child(t(loc, TextKey::DynamicCredentialsTitle)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::DynamicCredentialsNote)),
             );
 
         if let Some(catalog) = &self.snapshot.credentials {
@@ -2919,13 +3057,18 @@ impl TmateApp {
                         .child(
                             v_flex()
                                 .gap_0p5()
-                                .child(div().text_sm().font_semibold().child(dyn_cred.display_name.clone()))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(dyn_cred.display_name.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "Detected locally: {} · Policy: {:?} (content never read/stored)",
+                                            "Detected: {} · Policy: {:?}",
                                             dyn_cred.detected_locally, dyn_cred.policy
                                         )),
                                 ),
@@ -2940,15 +3083,20 @@ impl TmateApp {
                                         .xsmall()
                                         .label(format!("{:?}", dyn_cred.policy))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_dynamic_cred(kind, checked, Some(next_policy), cx);
+                                            this.toggle_dynamic_cred(
+                                                kind,
+                                                checked,
+                                                Some(next_policy),
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
-                                    Switch::new(("dyn-cred-sw", idx))
-                                        .checked(checked)
-                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                    Switch::new(("dyn-cred-sw", idx)).checked(checked).on_click(
+                                        cx.listener(move |this, next: &bool, _, cx| {
                                             this.toggle_dynamic_cred(kind, *next, None, cx);
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         ),
                 );
@@ -2956,21 +3104,25 @@ impl TmateApp {
 
             col = col
                 .child(
-                    div()
+                    h_flex()
                         .pt_2()
-                        .text_base()
-                        .font_semibold()
-                        .child(t(loc, TextKey::CustomCredentialsTitle)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{} · Loopback HTTP Proxy: {}",
-                            t(loc, TextKey::CustomCredentialsNote),
-                            catalog.proxy_url.as_deref().unwrap_or("disabled")
-                        )),
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .child(t(loc, TextKey::CustomCredentialsTitle)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Proxy: {}",
+                                    catalog.proxy_url.as_deref().unwrap_or("off")
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -3541,7 +3693,7 @@ impl TmateApp {
         let top_bar = h_flex()
             .flex_shrink_0()
             .h(px(38.0))
-            .px_3()
+            .pr_3()
             .justify_between()
             .items_center()
             .gap_3()
@@ -3550,33 +3702,73 @@ impl TmateApp {
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_1()
+                    .h_full()
                     .items_center()
                     .child(
-                        Button::new("subtab-self-improve")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Bot)
-                            .selected(is_improve)
-                            .label(t(loc, TextKey::TabSelfImprove))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                                this.maybe_auto_launch_self_evolve(window, cx);
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .id("subtab-self-improve")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_improve, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_improve, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                                    this.maybe_auto_launch_self_evolve(window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(Icon::new(IconName::Bot).xsmall())
+                            .child(t(loc, TextKey::TabSelfImprove)),
                     )
                     .child(
-                        Button::new("subtab-debug")
-                            .ghost()
-                            .xsmall()
-                            .icon(gpui_kit::assets::IconName::Cpu)
-                            .selected(is_debug)
-                            .label(t(loc, TextKey::TabDebug))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.self_improve_tab = SelfImproveSubTab::Debug;
-                                this.refresh_sync();
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .id("subtab-debug")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_debug, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_debug, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.self_improve_tab = SelfImproveSubTab::Debug;
+                                    this.refresh_sync();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(Icon::new(gpui_kit::assets::IconName::Cpu).xsmall())
+                            .child(t(loc, TextKey::TabDebug)),
                     ),
             )
             .child(header_actions);
@@ -3645,13 +3837,6 @@ impl TmateApp {
                                 .truncate()
                                 .child(format!("{worktree_dir} · {agent_name}")),
                         ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Context: AGENTS.md + self-evolve/SKILL.md"),
                 );
 
             let terminal_body = match self.terminal_buffers.get(&sid) {
@@ -3763,12 +3948,6 @@ impl TmateApp {
                             .text_base()
                             .font_semibold()
                             .child(t(loc, TextKey::TabSelfImprove)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::SelfImproveEmptyHint)),
                     )
                     .child(action_row),
             )
@@ -3911,14 +4090,29 @@ impl TmateApp {
                                 "tmated (Local Daemon)"
                             }))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(mono.clone())
-                                    .text_color(cx.theme().green)
-                                    .child(format!(
-                                        "v{} · proto v{} · pid {}",
-                                        st.daemon_version, st.protocol_version, st.pid
-                                    )),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(cx.theme().green)
+                                            .child(format!(
+                                                "v{} · proto v{} · pid {}",
+                                                st.daemon_version, st.protocol_version, st.pid
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("debug-restart-tmated")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .label(t(loc, TextKey::RestartLocalDaemon))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restart_local_daemon(cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
@@ -3958,10 +4152,25 @@ impl TmateApp {
             );
         } else {
             versions_card = versions_card.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().yellow)
-                    .child("tmated: not connected"),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().yellow)
+                            .child("tmated: not connected"),
+                    )
+                    .child(
+                        Button::new("debug-start-tmated")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label(t(loc, TextKey::RestartLocalDaemon))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.restart_local_daemon(cx);
+                            })),
+                    ),
             );
         }
 

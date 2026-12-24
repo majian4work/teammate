@@ -5,7 +5,7 @@
 //! 2. Custom Forwarded Credentials (`HF_TOKEN`, `JIRA_TOKEN`, `WIKI_TOKEN`, ...):
 //!    Full Add/Edit/Delete on trusted clients, with domain-allowlist header injection & live redaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -273,10 +273,71 @@ pub fn domain_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
 // ============================================================================
 
 /// Shared runtime state backing the loopback `CredentialForwardingProxy`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CredentialProxyStore {
     pub vault: LocalSecretVault,
     pub metadata: Vec<CustomCredentialMetadata>,
+    /// Live in-memory dotenv variables active for Login Shells on this daemon.
+    pub dotenv_enabled: bool,
+    pub dotenv_vars: BTreeMap<String, String>,
+    /// Union of all keys ever managed by dotenv during this daemon's lifetime so removed keys
+    /// or toggled-off config cleanly `unset` in already-running shells.
+    pub dotenv_known_keys: BTreeSet<String>,
+    pub dotenv_generation: u64,
+    /// Per-daemon ephemeral bearer token guarding `GET /_tmate/env.sh` on loopback.
+    pub dotenv_token: String,
+}
+
+impl Default for CredentialProxyStore {
+    fn default() -> Self {
+        Self {
+            vault: LocalSecretVault::default(),
+            metadata: Vec::new(),
+            dotenv_enabled: true,
+            dotenv_vars: BTreeMap::new(),
+            dotenv_known_keys: BTreeSet::new(),
+            dotenv_generation: 0,
+            dotenv_token: tmate_domain::new_id("tmenv"),
+        }
+    }
+}
+
+impl CredentialProxyStore {
+    /// Update the live in-memory dotenv map for this daemon and record all known keys so
+    /// removed/disabled keys emit `unset KEY` on the next shell prompt refresh.
+    pub fn set_dotenv_vars(&mut self, vars: BTreeMap<String, String>, generation: u64) {
+        for k in self.dotenv_vars.keys() {
+            self.dotenv_known_keys.insert(k.clone());
+        }
+        for k in vars.keys() {
+            self.dotenv_known_keys.insert(k.clone());
+        }
+        self.dotenv_vars = vars;
+        self.dotenv_generation = generation;
+    }
+
+    /// Render a POSIX `sh`/`bash`/`zsh`-compatible script that applies current dotenv variables
+    /// and unsets any previously managed keys that were removed or disabled.
+    pub fn render_dotenv_shell_script(&self) -> String {
+        let mut out = String::new();
+        for key in &self.dotenv_known_keys {
+            if !self.dotenv_vars.contains_key(key) && tmate_domain::is_valid_env_key(key) {
+                out.push_str("unset ");
+                out.push_str(key);
+                out.push('\n');
+            }
+        }
+        for (key, val) in &self.dotenv_vars {
+            if tmate_domain::is_valid_env_key(key) {
+                out.push_str("export ");
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&tmate_domain::shell_single_quote(val));
+                out.push('\n');
+            }
+        }
+        out
+    }
 }
 
 /// Portable outbound HTTP request passed to a remote trusted credential-provider peer.
@@ -514,6 +575,36 @@ async fn handle_proxy_connection(
         }
         buf.extend_from_slice(&tmp[..n]);
     }
+
+    // Internal loopback endpoint for live Login Shell dotenv refresh (`GET /_tmate/env.sh`).
+    // Authenticated by the per-daemon ephemeral `TMATE_ENV_TOKEN`; secrets never touch disk.
+    if method_str.eq_ignore_ascii_case("GET") && raw_target == "/_tmate/env.sh" {
+        let auth_hdr = req_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        let script_opt = {
+            let guard = state.read().expect("credential proxy state poisoned");
+            let expected = format!("Bearer {}", guard.dotenv_token);
+            if auth_hdr == Some(expected.as_str()) {
+                Some(guard.render_dotenv_shell_script())
+            } else {
+                None
+            }
+        };
+        if let Some(script) = script_opt {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                script.len(),
+                script
+            );
+            stream.write_all(resp.as_bytes()).await?;
+        } else {
+            write_simple_http_error(&mut stream, 401, "Unauthorized").await?;
+        }
+        return Ok(());
+    }
+
     let body = buf[body_start..(body_start + content_length).min(buf.len())].to_vec();
 
     // Resolve final target URL.
@@ -737,5 +828,80 @@ mod tests {
 
         proxy.shutdown();
         upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_serves_authenticated_dotenv_shell_script_and_unsets_removed_keys() {
+        let mut store = CredentialProxyStore::default();
+        let token = store.dotenv_token.clone();
+        store.set_dotenv_vars(
+            BTreeMap::from([
+                ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("GREETING".into(), "it's live".into()),
+            ]),
+            1,
+        );
+        let shared = Arc::new(RwLock::new(store));
+        let proxy = CredentialForwardingProxy::start(Arc::clone(&shared))
+            .await
+            .unwrap();
+        let http = reqwest::Client::new();
+        let url = format!("{}/_tmate/env.sh", proxy.proxy_url());
+
+        // Missing/wrong token must be rejected with 401.
+        let unauth = http.get(&url).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid Bearer token returns properly escaped export script.
+        let body = http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains("export HTTP_PROXY='http://127.0.0.1:7890'"));
+        assert!(body.contains("export GREETING='it'\\''s live'"));
+
+        // Removing GREETING emits `unset GREETING` while keeping HTTP_PROXY.
+        {
+            let mut guard = shared.write().unwrap();
+            guard.set_dotenv_vars(
+                BTreeMap::from([("HTTP_PROXY".into(), "http://127.0.0.1:7890".into())]),
+                2,
+            );
+        }
+        let body2 = http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body2.contains("unset GREETING"));
+        assert!(body2.contains("export HTTP_PROXY='http://127.0.0.1:7890'"));
+
+        // Disabling globally emits unset for all previously managed keys.
+        {
+            let mut guard = shared.write().unwrap();
+            guard.set_dotenv_vars(BTreeMap::new(), 3);
+        }
+        let body3 = http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body3.contains("unset HTTP_PROXY"));
+        assert!(body3.contains("unset GREETING"));
+
+        proxy.shutdown();
     }
 }

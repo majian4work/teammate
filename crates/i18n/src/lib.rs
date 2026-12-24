@@ -93,6 +93,20 @@ pub enum TextKey {
     PathAliasesAndVenvs,
     DynamicCredentialsTitle,
     DynamicCredentialsNote,
+    DotenvTitle,
+    DotenvSaveAndRefresh,
+    DotenvEnabledAll,
+    DotenvDisabledAll,
+    DotenvPerServerLabel,
+    DotenvHookLabel,
+    TabEnvironment,
+    ServerCustomEnvTitle,
+    EnvSourceGlobal,
+    EnvSourceOverride,
+    EnvSourceCustom,
+    ActionEdit,
+    ActionReset,
+    RestartLocalDaemon,
     CustomCredentialsTitle,
     CustomCredentialsNote,
     AutoCheckpointSetting,
@@ -344,6 +358,48 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::DynamicCredentialsNote) => {
             "仅管理转发开关与确认策略，不读取、不展示、不存储凭据内容。"
         }
+
+        (Locale::En, TextKey::DotenvTitle) => "Shell Environment (.env)",
+        (Locale::ZhCn, TextKey::DotenvTitle) => "Shell 环境变量 (.env)",
+
+        (Locale::En, TextKey::DotenvSaveAndRefresh) => "Save & Refresh Shells",
+        (Locale::ZhCn, TextKey::DotenvSaveAndRefresh) => "保存并刷新所有 Shell",
+
+        (Locale::En, TextKey::DotenvEnabledAll) => "Enabled",
+        (Locale::ZhCn, TextKey::DotenvEnabledAll) => "已启用",
+
+        (Locale::En, TextKey::DotenvDisabledAll) => "Disabled (All)",
+        (Locale::ZhCn, TextKey::DotenvDisabledAll) => "已全部关闭",
+
+        (Locale::En, TextKey::DotenvPerServerLabel) => "Machines:",
+        (Locale::ZhCn, TextKey::DotenvPerServerLabel) => "生效机器：",
+
+        (Locale::En, TextKey::DotenvHookLabel) => "Env Hook",
+        (Locale::ZhCn, TextKey::DotenvHookLabel) => "Env 注入",
+
+        (Locale::En, TextKey::TabEnvironment) => "Environment",
+        (Locale::ZhCn, TextKey::TabEnvironment) => "环境与凭据",
+
+        (Locale::En, TextKey::ServerCustomEnvTitle) => "Environment",
+        (Locale::ZhCn, TextKey::ServerCustomEnvTitle) => "环境变量",
+
+        (Locale::En, TextKey::EnvSourceGlobal) => "Global",
+        (Locale::ZhCn, TextKey::EnvSourceGlobal) => "全局",
+
+        (Locale::En, TextKey::EnvSourceOverride) => "Override",
+        (Locale::ZhCn, TextKey::EnvSourceOverride) => "已覆盖",
+
+        (Locale::En, TextKey::EnvSourceCustom) => "Custom",
+        (Locale::ZhCn, TextKey::EnvSourceCustom) => "自定义",
+
+        (Locale::En, TextKey::ActionEdit) => "Edit",
+        (Locale::ZhCn, TextKey::ActionEdit) => "编辑",
+
+        (Locale::En, TextKey::ActionReset) => "Reset",
+        (Locale::ZhCn, TextKey::ActionReset) => "还原",
+
+        (Locale::En, TextKey::RestartLocalDaemon) => "Restart Daemon",
+        (Locale::ZhCn, TextKey::RestartLocalDaemon) => "重启守护进程",
 
         (Locale::En, TextKey::CustomCredentialsTitle) => "Custom Forwarded Credentials",
         (Locale::ZhCn, TextKey::CustomCredentialsTitle) => "自定义转发凭据",

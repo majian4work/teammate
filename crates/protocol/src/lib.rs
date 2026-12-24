@@ -306,6 +306,18 @@ pub enum ClientRequest {
     SetMemoryConfig {
         config: HindsightConfig,
     },
+    GetDotenvConfig,
+    SaveDotenvConfig {
+        config: tmate_domain::DotenvConfig,
+    },
+    /// Mesh-forwarded in-memory dotenv sync (never persisted to remote disk).
+    SyncRemoteDotenv {
+        enabled: bool,
+        #[serde(default)]
+        vars: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        generation: u64,
+    },
     ListAuditLog {
         limit: usize,
     },
@@ -537,6 +549,7 @@ pub enum ClientResponse {
     MemoryEntry(MemoryEntry),
     MemoryEntries(Vec<MemoryEntry>),
     MemoryConfig(MemoryConfigView),
+    DotenvConfig(tmate_domain::DotenvConfig),
     AuditLog(Vec<AuditEntry>),
     JoinToken {
         token: String,

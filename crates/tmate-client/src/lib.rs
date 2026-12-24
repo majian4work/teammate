@@ -991,6 +991,28 @@ impl TmateClient {
         }
     }
 
+    pub async fn get_dotenv_config(&self) -> Result<tmate_domain::DotenvConfig, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::GetDotenvConfig).await? {
+            ClientResponse::DotenvConfig(cfg) => Ok(cfg),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn save_dotenv_config(
+        &self,
+        config: tmate_domain::DotenvConfig,
+    ) -> Result<tmate_domain::DotenvConfig, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SaveDotenvConfig { config })
+            .await?
+        {
+            ClientResponse::DotenvConfig(cfg) => Ok(cfg),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn create_join_token(&self) -> Result<(String, String), ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::CreateJoinToken).await? {
@@ -1031,6 +1053,22 @@ impl TmateClient {
             ClientResponse::Ok { message } => Ok(message),
             _ => Err(ClientError::UnexpectedResponse),
         }
+    }
+
+    /// Gracefully shut down the currently running local `tmated` (leaving detached
+    /// `tmate-runner` sessions untouched) and immediately auto-spawn the latest binary.
+    pub async fn restart_local_daemon(&self) -> Result<DaemonStatus, ClientError> {
+        if self.ping().await.is_ok() {
+            let _ = self.shutdown_daemon().await;
+            for _ in 0..60 {
+                if self.ping().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.ensure_connected().await?;
+        self.status().await
     }
 
     /// Stream live Mesh/daemon events (`tmate events --json` & desktop live view updates).

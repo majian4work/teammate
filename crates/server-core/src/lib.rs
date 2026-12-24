@@ -441,10 +441,27 @@ impl TmatedEngine {
         let vault_path = config.data_dir.join("secrets.vault.json");
         let vault = LocalSecretVault::load_file(&vault_path).unwrap_or_default();
         let initial_custom_creds = store.list_custom_credentials().unwrap_or_default();
-        let cred_proxy_state = Arc::new(RwLock::new(CredentialProxyStore {
+        let initial_dotenv: tmate_domain::DotenvConfig = store
+            .get_meta("dotenv_config")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut initial_proxy_store = CredentialProxyStore {
             vault,
             metadata: initial_custom_creds,
-        }));
+            dotenv_enabled: initial_dotenv.is_enabled_for_server("local"),
+            ..CredentialProxyStore::default()
+        };
+        if initial_proxy_store.dotenv_enabled {
+            initial_proxy_store.set_dotenv_vars(
+                initial_dotenv.effective_vars_for("local"),
+                initial_dotenv.generation,
+            );
+        }
+        let _ = write_dotenv_gen_file(&config.data_dir, initial_dotenv.generation);
+        let _ = ensure_shell_env_hooks(&config.data_dir);
+        let cred_proxy_state = Arc::new(RwLock::new(initial_proxy_store));
         let remote_relay: Arc<dyn CredentialRemoteRelay> = Arc::new(MeshCredentialRelay {
             local_node_id: identity.node_id.clone(),
             store: store.clone(),
@@ -1740,6 +1757,15 @@ impl TmatedEngine {
                 }
                 ClientRequest::GetMemoryConfig => self.handle_get_memory_config(),
                 ClientRequest::SetMemoryConfig { config } => self.handle_set_memory_config(config),
+                ClientRequest::GetDotenvConfig => self.handle_get_dotenv_config(),
+                ClientRequest::SaveDotenvConfig { config } => {
+                    self.handle_save_dotenv_config(config).await
+                }
+                ClientRequest::SyncRemoteDotenv {
+                    enabled,
+                    vars,
+                    generation,
+                } => self.handle_sync_remote_dotenv(enabled, vars, generation),
                 ClientRequest::ListAuditLog { limit } => match self.store.list_audit(limit) {
                     Ok(entries) => ClientResponse::AuditLog(entries),
                     Err(e) => err_resp("storage", e),
@@ -2510,14 +2536,62 @@ impl TmatedEngine {
             Err(e) => return err_resp("alias_projection", e),
         };
 
+        let mut launch_args = launch.args.clone();
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
         if let Some(proxy) = &self.cred_proxy {
             env_vars.insert("TMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
         }
-        {
+        let (dotenv_active_here, dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
             env_vars.extend(guard.vault.ephemeral_env_vars(&guard.metadata));
+            let active = guard.dotenv_enabled;
+            if active {
+                env_vars.extend(guard.dotenv_vars.clone());
+            }
+            (active, guard.dotenv_generation, guard.dotenv_token.clone())
+        };
+        // Attach zero-fork dynamic dotenv shell hook for plain Login Shells when enabled.
+        if dotenv_active_here
+            && runtime == tmate_domain::RuntimeKind::LoginShell
+            && extra_args.is_empty()
+            && let Some(proxy) = &self.cred_proxy
+            && let Ok(hooks) = ensure_shell_env_hooks(&self.config.data_dir)
+        {
+            let gen_file = dotenv_gen_file_path(&self.config.data_dir);
+            let _ = write_dotenv_gen_file(&self.config.data_dir, dotenv_gen);
+            env_vars.insert(
+                "TMATE_ENV_GEN_FILE".to_string(),
+                gen_file.to_string_lossy().to_string(),
+            );
+            env_vars.insert("TMATE_ENV_GEN".to_string(), dotenv_gen.to_string());
+            env_vars.insert(
+                "TMATE_ENV_URL".to_string(),
+                format!("{}/_tmate/env.sh", proxy.proxy_url()),
+            );
+            env_vars.insert("TMATE_ENV_TOKEN".to_string(), dotenv_token);
+
+            let prog_name = Path::new(&launch.program)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if prog_name == "zsh" {
+                if let Ok(orig) = std::env::var("ZDOTDIR")
+                    && !orig.is_empty()
+                {
+                    env_vars.insert("TMATE_ORIG_ZDOTDIR".to_string(), orig);
+                }
+                env_vars.insert(
+                    "ZDOTDIR".to_string(),
+                    hooks.zsh_dir.to_string_lossy().to_string(),
+                );
+            } else if prog_name == "bash" && launch_args == vec!["-l".to_string()] {
+                launch_args = vec![
+                    "--rcfile".to_string(),
+                    hooks.bash_init.to_string_lossy().to_string(),
+                    "-i".to_string(),
+                ];
+            }
         }
         let hs_cfg = self.load_hindsight_config();
         if hs_cfg.enabled {
@@ -2553,7 +2627,7 @@ impl TmatedEngine {
                 &descriptor_path,
                 &work_path,
                 &launch.program,
-                &launch.args,
+                &launch_args,
                 &env_vars,
                 initial_cols,
                 initial_rows,
@@ -2575,7 +2649,7 @@ impl TmatedEngine {
                 runner_id: runner_id.clone(),
                 session_id: session_id.clone(),
                 program: launch.program.clone(),
-                args: launch.args.clone(),
+                args: launch_args,
                 working_dir: work_path.clone(),
                 env: env_vars,
                 cols: initial_cols,
@@ -3946,6 +4020,115 @@ impl TmatedEngine {
             .unwrap_or_default()
     }
 
+    fn load_dotenv_config(&self) -> tmate_domain::DotenvConfig {
+        self.store
+            .get_meta("dotenv_config")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<tmate_domain::DotenvConfig>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn handle_get_dotenv_config(&self) -> ClientResponse {
+        ClientResponse::DotenvConfig(self.load_dotenv_config())
+    }
+
+    async fn handle_save_dotenv_config(
+        &self,
+        mut config: tmate_domain::DotenvConfig,
+    ) -> ClientResponse {
+        let prev = self.load_dotenv_config();
+        config.generation = prev.generation.saturating_add(1).max(1);
+        let json = match serde_json::to_string(&config) {
+            Ok(j) => j,
+            Err(e) => return err_resp("serialize", e),
+        };
+        if let Err(e) = self.store.set_meta("dotenv_config", &json) {
+            return err_resp("storage", e);
+        }
+
+        let parsed_vars = config.parsed_vars();
+        let local_enabled = config.is_enabled_for_server("local");
+        let local_vars = config.effective_vars_for("local");
+        {
+            let mut guard = self
+                .cred_proxy_state
+                .write()
+                .expect("cred proxy state lock");
+            guard.dotenv_enabled = local_enabled;
+            guard.set_dotenv_vars(local_vars, config.generation);
+        }
+        let _ = write_dotenv_gen_file(&self.config.data_dir, config.generation);
+
+        // Push in-memory dotenv updates to all online Mesh peers (never persisted to remote disk).
+        if let Ok(servers) = self.store.list_servers() {
+            for srv in servers {
+                if srv.id == "local" || srv.status != ServerStatus::Online {
+                    continue;
+                }
+                if let Some(peer_addr) = self.peer_mesh_addr(&srv.id) {
+                    let enabled_for_peer = config.is_enabled_for_server(&srv.id);
+                    let peer_vars = config.effective_vars_for(&srv.id);
+                    let _ = self
+                        .forward_request_to_peer(
+                            &peer_addr,
+                            ClientRequest::SyncRemoteDotenv {
+                                enabled: enabled_for_peer,
+                                vars: peer_vars,
+                                generation: config.generation,
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+
+        self.emit_event(
+            "env.dotenv_updated",
+            "dotenv",
+            format!(
+                "Dotenv v{} saved ({} vars, {})",
+                config.generation,
+                parsed_vars.len(),
+                if config.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ),
+            serde_json::json!({
+                "generation": config.generation,
+                "enabled": config.enabled,
+                "var_count": parsed_vars.len(),
+                "disabled_servers": config.disabled_servers,
+            }),
+        );
+        ClientResponse::DotenvConfig(config)
+    }
+
+    fn handle_sync_remote_dotenv(
+        &self,
+        enabled: bool,
+        vars: BTreeMap<String, String>,
+        generation: u64,
+    ) -> ClientResponse {
+        let next_gen = {
+            let mut guard = self
+                .cred_proxy_state
+                .write()
+                .expect("cred proxy state lock");
+            guard.dotenv_enabled = enabled;
+            let effective_gen = generation.max(guard.dotenv_generation.saturating_add(1));
+            let active_vars = if enabled { vars } else { BTreeMap::new() };
+            guard.set_dotenv_vars(active_vars, effective_gen);
+            effective_gen
+        };
+        let _ = write_dotenv_gen_file(&self.config.data_dir, next_gen);
+        ClientResponse::Ok {
+            message: format!("synced dotenv v{next_gen}"),
+        }
+    }
+
     fn handle_get_memory_config(&self) -> ClientResponse {
         let hindsight = self.load_hindsight_config();
         let local_entries_count = self.memory.count().unwrap_or(0);
@@ -4062,6 +4245,91 @@ fn runner_ipc_endpoint(data_dir: &Path, runner_id: &str) -> String {
         let _ = data_dir;
         format!(r"\\.\pipe\tmate-runner-{runner_id}")
     }
+}
+
+struct ShellEnvHookPaths {
+    zsh_dir: PathBuf,
+    bash_init: PathBuf,
+}
+
+fn dotenv_gen_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("env-sync").join("gen")
+}
+
+fn write_dotenv_gen_file(data_dir: &Path, generation: u64) -> std::io::Result<()> {
+    let path = dotenv_gen_file_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{generation}\n"))
+}
+
+/// Materialize lightweight, non-destructive Zsh (`ZDOTDIR` proxy) and Bash (`--rcfile`) hooks
+/// under `<data_dir>/env-sync/`.
+/// - Hot path (no dotenv change): pure shell built-in `read` (< 0.05ms, zero fork).
+/// - Cold path (dotenv edited): single loopback `curl` to `/_tmate/env.sh` + `eval`.
+/// - Preserves every existing user hook (`precmd_functions` / `PROMPT_COMMAND`).
+fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths> {
+    let base = data_dir.join("env-sync");
+    let zsh_dir = base.join("zsh");
+    let bash_dir = base.join("bash");
+    std::fs::create_dir_all(&zsh_dir)?;
+    std::fs::create_dir_all(&bash_dir)?;
+
+    let sync_fn = r#"__tmate_env_sync() {
+  local __g=""
+  [ -r "${TMATE_ENV_GEN_FILE:-}" ] && read -r __g < "$TMATE_ENV_GEN_FILE" 2>/dev/null || return 0
+  [ -n "$__g" ] && [ "$__g" != "${TMATE_ENV_GEN:-}" ] || return 0
+  local __s
+  __s="$(curl -fsS --max-time 0.5 -H "Authorization: Bearer ${TMATE_ENV_TOKEN:-}" "${TMATE_ENV_URL:-}" 2>/dev/null)" || return 0
+  eval "$__s"
+  TMATE_ENV_GEN="$__g"
+}
+"#;
+
+    std::fs::write(
+        zsh_dir.join(".zshenv"),
+        "__tmate_orig=\"${TMATE_ORIG_ZDOTDIR:-$HOME}\"\n[ -r \"$__tmate_orig/.zshenv\" ] && source \"$__tmate_orig/.zshenv\"\n",
+    )?;
+    std::fs::write(
+        zsh_dir.join(".zprofile"),
+        "__tmate_orig=\"${TMATE_ORIG_ZDOTDIR:-$HOME}\"\n[ -r \"$__tmate_orig/.zprofile\" ] && source \"$__tmate_orig/.zprofile\"\n",
+    )?;
+    std::fs::write(
+        zsh_dir.join(".zshrc"),
+        format!(
+            "__tmate_orig=\"${{TMATE_ORIG_ZDOTDIR:-$HOME}}\"\n\
+if [ -n \"${{TMATE_ORIG_ZDOTDIR:-}}\" ]; then\n  export ZDOTDIR=\"$TMATE_ORIG_ZDOTDIR\"\nelse\n  unset ZDOTDIR\nfi\n\
+[ -r \"$__tmate_orig/.zshrc\" ] && source \"$__tmate_orig/.zshrc\"\n\
+{sync_fn}\
+autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __tmate_env_sync\n\
+unset __tmate_orig\n"
+        ),
+    )?;
+    std::fs::write(
+        zsh_dir.join(".zlogin"),
+        "__tmate_orig=\"${TMATE_ORIG_ZDOTDIR:-$HOME}\"\n[ -r \"$__tmate_orig/.zlogin\" ] && source \"$__tmate_orig/.zlogin\"\n",
+    )?;
+
+    let bash_init = bash_dir.join("init.sh");
+    std::fs::write(
+        &bash_init,
+        format!(
+            "[ -r /etc/profile ] && source /etc/profile\n\
+if [ -r \"$HOME/.bash_profile\" ]; then\n  source \"$HOME/.bash_profile\"\n\
+elif [ -r \"$HOME/.bash_login\" ]; then\n  source \"$HOME/.bash_login\"\n\
+elif [ -r \"$HOME/.profile\" ]; then\n  source \"$HOME/.profile\"\n\
+elif [ -r \"$HOME/.bashrc\" ]; then\n  source \"$HOME/.bashrc\"\n\
+fi\n\
+{sync_fn}\
+if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n  PROMPT_COMMAND+=(__tmate_env_sync)\n\
+elif [ -n \"${{PROMPT_COMMAND:-}}\" ]; then\n  PROMPT_COMMAND=\"__tmate_env_sync; ${{PROMPT_COMMAND}}\"\n\
+else\n  PROMPT_COMMAND=\"__tmate_env_sync\"\n\
+fi\n"
+        ),
+    )?;
+
+    Ok(ShellEnvHookPaths { zsh_dir, bash_init })
 }
 
 #[allow(clippy::too_many_arguments)]
