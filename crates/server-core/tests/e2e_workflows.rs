@@ -561,6 +561,16 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     let _ = client.stop_session(launched.session.id).await;
 
     // 8. Launch a real Login Shell session with local alias projected into `.tm/models`
+    let alias_shell_args: Vec<String> = if cfg!(windows) {
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Write-Output SHELL_ALIAS_OK; Get-ChildItem .tm\\models".into(),
+        ]
+    } else {
+        vec!["-c".into(), "echo SHELL_ALIAS_OK && ls .tm/models".into()]
+    };
     let sess = client
         .create_session(
             "local".into(),
@@ -571,14 +581,21 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             false,
             vec!["models".into()],
             None,
-            vec!["-c".into(), "echo SHELL_ALIAS_OK && ls .tm/models".into()],
+            alias_shell_args,
         )
         .await
         .unwrap();
     assert!(ws_root.join(".tm/models/model.bin").exists());
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let chunk = client.read_terminal(sess.id.clone(), 0).await.unwrap();
-    let output = String::from_utf8_lossy(&chunk.data);
+    let mut output = String::new();
+    let max_alias_polls = if cfg!(windows) { 100 } else { 30 };
+    for _ in 0..max_alias_polls {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let chunk = client.read_terminal(sess.id.clone(), 0).await.unwrap();
+        output = String::from_utf8_lossy(&chunk.data).into_owned();
+        if output.contains("SHELL_ALIAS_OK") && output.contains("model.bin") {
+            break;
+        }
+    }
     assert!(
         output.contains("SHELL_ALIAS_OK"),
         "unexpected terminal output: {output:?}"

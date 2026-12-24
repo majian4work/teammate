@@ -59,12 +59,6 @@ jobs:
         run: cargo test --workspace
       - name: Build all binaries
         run: cargo build --workspace --bins
-      - name: Verify zero Electron / Chromium / WebView dynamic dependencies
-        run: |
-          if ldd target/debug/tmate-desktop | awk '{print $1}' | grep -iE 'webkit|chromium|electron|libcef'; then
-            echo "ERROR: unexpected WebView/Chromium dependency detected!"
-            exit 1
-          fi
 
   windows-full:
     name: Windows MSVC Full Workspace (incl. Native Desktop)

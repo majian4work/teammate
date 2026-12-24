@@ -122,6 +122,16 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     std::fs::create_dir_all(remote_dir.join("docs")).unwrap();
     std::fs::write(remote_dir.join("docs/README.md"), "# Hello from Server B\n").unwrap();
 
+    let shell_args: Vec<String> = if cfg!(windows) {
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Write-Output MESH_REMOTE_PTY_VERIFIED; $line = Read-Host; Write-Output $line".into(),
+        ]
+    } else {
+        vec!["-c".into(), "echo MESH_REMOTE_PTY_VERIFIED && cat".into()]
+    };
     let remote_sess = client_a
         .create_session(
             "server-b".into(),
@@ -132,28 +142,52 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
             false,
             vec![],
             None,
-            vec!["-c".into(), "echo MESH_REMOTE_PTY_VERIFIED && cat".into()],
+            shell_args,
         )
         .await
         .unwrap();
     assert_eq!(remote_sess.server_id, "server-b");
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    client_a
-        .write_terminal(remote_sess.id.clone(), b"ECHO_THROUGH_MESH\n".to_vec())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
-    let chunk = client_a
-        .read_terminal(remote_sess.id.clone(), 0)
-        .await
-        .unwrap();
-    let out = String::from_utf8_lossy(&chunk.data);
+    let mut out = String::new();
+    let max_banner_polls = if cfg!(windows) { 100 } else { 30 };
+    for _ in 0..max_banner_polls {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let chunk = client_a
+            .read_terminal(remote_sess.id.clone(), 0)
+            .await
+            .unwrap();
+        out = String::from_utf8_lossy(&chunk.data).into_owned();
+        if out.contains("MESH_REMOTE_PTY_VERIFIED") {
+            break;
+        }
+    }
     assert!(
         out.contains("MESH_REMOTE_PTY_VERIFIED"),
         "expected remote PTY banner over Mesh, got: {out:?}"
     );
+
+    let input_line: &[u8] = if cfg!(windows) {
+        b"ECHO_THROUGH_MESH\r\n"
+    } else {
+        b"ECHO_THROUGH_MESH\n"
+    };
+    client_a
+        .write_terminal(remote_sess.id.clone(), input_line.to_vec())
+        .await
+        .unwrap();
+
+    let max_echo_polls = if cfg!(windows) { 60 } else { 25 };
+    for _ in 0..max_echo_polls {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let chunk = client_a
+            .read_terminal(remote_sess.id.clone(), 0)
+            .await
+            .unwrap();
+        out = String::from_utf8_lossy(&chunk.data).into_owned();
+        if out.contains("ECHO_THROUGH_MESH") {
+            break;
+        }
+    }
     assert!(
         out.contains("ECHO_THROUGH_MESH"),
         "expected remote PTY input echo over Mesh, got: {out:?}"
