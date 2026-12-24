@@ -44,11 +44,6 @@ jobs:
             os_label: macos
             arch: aarch64
             ext: tar.gz
-          - runner: macos-15
-            os_label: macos
-            arch: x86_64
-            rust_target: x86_64-apple-darwin
-            ext: tar.gz
           - runner: windows-latest
             os_label: windows
             arch: x86_64
@@ -76,18 +71,10 @@ jobs:
             libzstd-dev libvulkan1 libvulkan-dev
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
-        shell: bash
-        run: |
-          if [ -n "${{ matrix.rust_target }}" ]; then
-            cargo build --release --workspace --bins --target "${{ matrix.rust_target }}"
-          else
-            cargo build --release --workspace --bins
-          fi
+        run: cargo build --release --workspace --bins
 
       - name: Package Linux Server & Desktop bundles
         if: matrix.os_label == 'linux'
@@ -155,21 +142,17 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
-          BIN_DIR="target/release"
-          if [ -n "${{ matrix.rust_target }}" ]; then
-            BIN_DIR="target/${{ matrix.rust_target }}/release"
-          fi
           mkdir -p dist
 
           SRV_VER="tmate-server-${TAG}-macos-${{ matrix.arch }}.tar.gz"
           SRV_LAT="tmate-server-latest-macos-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${SRV_VER}" -C "${BIN_DIR}" \
+          tar -czf "dist/${SRV_VER}" -C target/release \
             tmated tmate-runner tmate-supervisor tmate-ctl
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
           DESK_VER="tmate-desktop-${TAG}-macos-${{ matrix.arch }}.tar.gz"
           DESK_LAT="tmate-desktop-latest-macos-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${DESK_VER}" -C "${BIN_DIR}" \
+          tar -czf "dist/${DESK_VER}" -C target/release \
             tmate-desktop tmated tmate-runner tmate-supervisor tmate-ctl
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
