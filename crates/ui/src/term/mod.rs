@@ -9,6 +9,12 @@ mod grid;
 mod keys;
 mod palette;
 
-pub use element::{render_terminal, resolve_terminal_font};
-pub use grid::{GridCursor, RenderRow, RenderRun, TermGrid};
+pub use element::{
+    TerminalCallbacks, TerminalLayout, TerminalRenderOptions, render_terminal,
+    resolve_terminal_font,
+};
+pub use grid::{
+    GridCursor, GridPoint, HoveredLink, MouseButtonCode, MouseReportingMode, RenderRow, RenderRun,
+    SearchMatch, SelectionRange, TermCursorShape, TermGrid, UnderlineKind, encode_mouse_event,
+};
 pub use keys::encode_keystroke;

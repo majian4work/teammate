@@ -6,10 +6,189 @@ use std::rc::Rc;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor, Rgb};
 
 use super::palette::apply_default_palette;
+
+/// Underline decoration style for a terminal text run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderlineKind {
+    #[default]
+    None,
+    Single,
+    Double,
+    Wavy,
+}
+
+/// Cursor geometry reported by the VT100 state (`DECSCUSR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TermCursorShape {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+    HollowBlock,
+    Hidden,
+}
+
+/// Absolute grid coordinate where `line >= 0` is the live bottom screen and `line < 0` is
+/// scrollback history (matching `alacritty_terminal::index::Line`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct GridPoint {
+    pub line: i32,
+    pub col: usize,
+}
+
+/// Inclusive cell range in absolute grid coordinates (`start <= end` when normalized).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub start: GridPoint,
+    pub end: GridPoint,
+}
+
+impl SelectionRange {
+    pub fn normalized(a: GridPoint, b: GridPoint) -> Self {
+        if a <= b {
+            Self { start: a, end: b }
+        } else {
+            Self { start: b, end: a }
+        }
+    }
+
+    /// Returns the inclusive `(start_col, end_col)` selected on `line`, if any.
+    pub fn cols_for_line(&self, line: i32, max_cols: usize) -> Option<(usize, usize)> {
+        if line < self.start.line || line > self.end.line || max_cols == 0 {
+            return None;
+        }
+        let c0 = if line == self.start.line {
+            self.start.col
+        } else {
+            0
+        };
+        let c1 = if line == self.end.line {
+            self.end.col.min(max_cols - 1)
+        } else {
+            max_cols - 1
+        };
+        (c0 <= c1).then_some((c0, c1))
+    }
+}
+
+/// Clickable hyperlink (from OSC 8 or HTTP(S) URL detection) at a visible viewport row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoveredLink {
+    pub url: String,
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// A search hit in absolute grid coordinates (`end_col` exclusive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub line: i32,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// Active PTY mouse-reporting flags negotiated by full-screen TUIs (`vim`, `tmux`, `htop`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MouseReportingMode {
+    pub click: bool,
+    pub drag: bool,
+    pub motion: bool,
+    pub sgr: bool,
+}
+
+impl MouseReportingMode {
+    pub fn is_active(&self) -> bool {
+        self.click || self.drag || self.motion
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButtonCode {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+/// Encode a mouse event for PTY reporting (SGR 1006 or legacy X10/normal).
+/// `col` and `row` are 0-based viewport cell coordinates.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse_event(
+    button: MouseButtonCode,
+    col: usize,
+    row: usize,
+    pressed: bool,
+    is_motion: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let mut cb: u8 = match button {
+        MouseButtonCode::Left => 0,
+        MouseButtonCode::Middle => 1,
+        MouseButtonCode::Right => 2,
+        MouseButtonCode::WheelUp => 64,
+        MouseButtonCode::WheelDown => 65,
+    };
+    if is_motion {
+        cb |= 32;
+    }
+    if shift {
+        cb |= 4;
+    }
+    if alt {
+        cb |= 8;
+    }
+    if ctrl {
+        cb |= 16;
+    }
+    let cx = col + 1;
+    let cy = row + 1;
+    if sgr {
+        let suffix = if pressed
+            || matches!(
+                button,
+                MouseButtonCode::WheelUp | MouseButtonCode::WheelDown
+            ) {
+            'M'
+        } else {
+            'm'
+        };
+        Some(format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes())
+    } else {
+        // Legacy X10/normal encoding caps coordinates at 223 (223 + 32 = 255).
+        if cx > 223 || cy > 223 {
+            return None;
+        }
+        let code = if !pressed
+            && !is_motion
+            && !matches!(
+                button,
+                MouseButtonCode::WheelUp | MouseButtonCode::WheelDown
+            ) {
+            (cb & !0b11) | 3
+        } else {
+            cb
+        };
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            code + 32,
+            cx as u8 + 32,
+            cy as u8 + 32,
+        ])
+    }
+}
 
 /// A row of the terminal, already decomposed into maximal runs of cells sharing identical
 /// paint attributes (so the renderer can shape/paint one `TextRun` per run instead of per-cell).
@@ -24,8 +203,9 @@ pub struct RenderRun {
     pub fg: Rgb,
     pub bg: Rgb,
     pub bold: bool,
+    pub dim: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: UnderlineKind,
     pub strikethrough: bool,
 }
 
@@ -34,6 +214,7 @@ pub struct GridCursor {
     pub row: usize,
     pub col: usize,
     pub visible: bool,
+    pub shape: TermCursorShape,
 }
 
 /// Collects terminal-generated side-effect events (answerback writes, title changes, bell,
@@ -156,6 +337,326 @@ impl TermGrid {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    pub fn mouse_mode(&self) -> MouseReportingMode {
+        let mode = self.term.mode();
+        MouseReportingMode {
+            click: mode.contains(TermMode::MOUSE_REPORT_CLICK),
+            drag: mode.contains(TermMode::MOUSE_DRAG),
+            motion: mode.contains(TermMode::MOUSE_MOTION),
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+        }
+    }
+
+    /// Convert a 0-based visible viewport `(row, col)` into an absolute `GridPoint`.
+    pub fn viewport_to_grid_point(&self, row: usize, col: usize) -> GridPoint {
+        let offset = self.term.grid().display_offset() as i32;
+        let line = row.min(self.rows.saturating_sub(1)) as i32 - offset;
+        let col = col.min(self.cols.saturating_sub(1));
+        GridPoint { line, col }
+    }
+
+    fn grid_line_bounds(&self) -> (i32, i32) {
+        let g = self.term.grid();
+        let min_line = -(g.history_size() as i32);
+        let max_line = (g.screen_lines() as i32) - 1;
+        (min_line, max_line)
+    }
+
+    fn row_chars(&self, line: i32) -> Vec<(usize, char)> {
+        let (min_line, max_line) = self.grid_line_bounds();
+        if line < min_line || line > max_line {
+            return Vec::new();
+        }
+        let g = self.term.grid();
+        let row = &g[Line(line)];
+        let cols = g.columns();
+        let mut out = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            out.push((c, ch));
+        }
+        out
+    }
+
+    /// Double-click word selection bounds on `point.line`.
+    pub fn word_bounds_at(&self, point: GridPoint) -> SelectionRange {
+        let is_word_char = |ch: char| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | ',' | ';'
+                )
+        };
+        let chars = self.row_chars(point.line);
+        if chars.is_empty() {
+            return SelectionRange {
+                start: point,
+                end: point,
+            };
+        }
+        let idx = chars
+            .iter()
+            .position(|(c, _)| *c >= point.col)
+            .unwrap_or(chars.len() - 1);
+        let target_is_word = is_word_char(chars[idx].1);
+        let mut start_idx = idx;
+        while start_idx > 0 && is_word_char(chars[start_idx - 1].1) == target_is_word {
+            start_idx -= 1;
+        }
+        let mut end_idx = idx;
+        while end_idx + 1 < chars.len() && is_word_char(chars[end_idx + 1].1) == target_is_word {
+            end_idx += 1;
+        }
+        SelectionRange {
+            start: GridPoint {
+                line: point.line,
+                col: chars[start_idx].0,
+            },
+            end: GridPoint {
+                line: point.line,
+                col: chars[end_idx].0,
+            },
+        }
+    }
+
+    /// Triple-click full-line selection bounds on `point.line`.
+    pub fn line_bounds_at(&self, point: GridPoint) -> SelectionRange {
+        SelectionRange {
+            start: GridPoint {
+                line: point.line,
+                col: 0,
+            },
+            end: GridPoint {
+                line: point.line,
+                col: self.cols.saturating_sub(1),
+            },
+        }
+    }
+
+    /// Extract plain text for a normalized `SelectionRange`, preserving wrapped lines and trimming
+    /// trailing blank cells on non-wrapped lines.
+    pub fn extract_text(&self, range: SelectionRange) -> String {
+        let (min_line, max_line) = self.grid_line_bounds();
+        let start_line = range.start.line.max(min_line);
+        let end_line = range.end.line.min(max_line);
+        if start_line > end_line {
+            return String::new();
+        }
+        let g = self.term.grid();
+        let cols = g.columns();
+        let mut out = String::new();
+        for line in start_line..=end_line {
+            let row = &g[Line(line)];
+            let c0 = if line == range.start.line {
+                range.start.col.min(cols.saturating_sub(1))
+            } else {
+                0
+            };
+            let c1 = if line == range.end.line {
+                range.end.col.min(cols.saturating_sub(1))
+            } else {
+                cols.saturating_sub(1)
+            };
+            let mut line_buf = String::new();
+            for c in c0..=c1 {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                line_buf.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            let wrapped =
+                c1 + 1 == cols && row[Column(cols - 1)].flags.contains(CellFlags::WRAPLINE);
+            if !wrapped {
+                let trimmed_len = line_buf.trim_end_matches(' ').len();
+                line_buf.truncate(trimmed_len);
+            }
+            out.push_str(&line_buf);
+            if line < end_line && !wrapped {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Detect an OSC 8 hyperlink or plain HTTP(S) URL under viewport cell `(row, col)`.
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<HoveredLink> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let gp = self.viewport_to_grid_point(row, col);
+        let (min_line, max_line) = self.grid_line_bounds();
+        if gp.line < min_line || gp.line > max_line {
+            return None;
+        }
+        let g = self.term.grid();
+        let grid_row = &g[Line(gp.line)];
+        let cols = g.columns();
+
+        // 1. Native OSC 8 hyperlink on the cell.
+        if let Some(link) = grid_row[Column(col)].hyperlink() {
+            let uri = link.uri().to_string();
+            let mut start_col = col;
+            while start_col > 0
+                && grid_row[Column(start_col - 1)]
+                    .hyperlink()
+                    .is_some_and(|l| l.uri() == uri)
+            {
+                start_col -= 1;
+            }
+            let mut end_col = col;
+            while end_col + 1 < cols
+                && grid_row[Column(end_col + 1)]
+                    .hyperlink()
+                    .is_some_and(|l| l.uri() == uri)
+            {
+                end_col += 1;
+            }
+            return Some(HoveredLink {
+                url: uri,
+                row,
+                start_col,
+                end_col,
+            });
+        }
+
+        // 2. Fallback: HTTP(S) URL regex-free scan on the row text.
+        let mut row_str = String::with_capacity(cols);
+        let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &grid_row[Column(c)];
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let start_b = row_str.len();
+            row_str.push(ch);
+            for _ in start_b..row_str.len() {
+                byte_to_col.push(c);
+            }
+        }
+
+        let mut scan = 0;
+        while scan < row_str.len() {
+            let next_http = row_str[scan..].find("http://").map(|i| scan + i);
+            let next_https = row_str[scan..].find("https://").map(|i| scan + i);
+            let Some(start_b) = (match (next_http, next_https) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }) else {
+                break;
+            };
+            let mut end_b = start_b;
+            for (rel, ch) in row_str[start_b..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end_b = start_b + rel + ch.len_utf8();
+            }
+            // Trim trailing sentence punctuation.
+            while end_b > start_b {
+                let last = row_str[start_b..end_b].chars().next_back().unwrap();
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                    end_b -= last.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end_b > start_b {
+                let start_col = byte_to_col[start_b];
+                let end_col = byte_to_col[end_b - 1];
+                if col >= start_col && col <= end_col {
+                    return Some(HoveredLink {
+                        url: row_str[start_b..end_b].to_string(),
+                        row,
+                        start_col,
+                        end_col,
+                    });
+                }
+            }
+            scan = end_b.max(start_b + 1);
+        }
+        None
+    }
+
+    /// Case-insensitive substring search across the full scrollback + visible screen.
+    pub fn search_text(&self, query: &str) -> Vec<SearchMatch> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let (min_line, max_line) = self.grid_line_bounds();
+        let g = self.term.grid();
+        let cols = g.columns();
+        let mut matches = Vec::new();
+        for line in min_line..=max_line {
+            let row = &g[Line(line)];
+            let mut text = String::with_capacity(cols);
+            let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let lower_ch = ch.to_ascii_lowercase();
+                let start_b = text.len();
+                text.push(lower_ch);
+                for _ in start_b..text.len() {
+                    byte_to_col.push(c);
+                }
+            }
+            let mut pos = 0;
+            while let Some(found) = text[pos..].find(&needle) {
+                let start_b = pos + found;
+                let end_b = start_b + needle.len();
+                let start_col = byte_to_col[start_b];
+                let end_col = byte_to_col[end_b - 1] + 1;
+                matches.push(SearchMatch {
+                    line,
+                    start_col,
+                    end_col,
+                });
+                pos = end_b.max(start_b + 1);
+            }
+        }
+        matches
+    }
+
+    /// Scroll the viewport so `line` (absolute `alacritty_terminal::index::Line`) is visible.
+    pub fn scroll_to_line(&mut self, line: i32) {
+        let current_offset = self.term.grid().display_offset() as i32;
+        let visible_top = -current_offset;
+        let visible_bottom = self.rows as i32 - 1 - current_offset;
+        if line >= visible_top && line <= visible_bottom {
+            return;
+        }
+        let target_offset =
+            ((self.rows as i32 / 2) - line).clamp(0, self.term.grid().history_size() as i32);
+        let delta = target_offset - current_offset;
+        if delta != 0 {
+            self.scroll_display(delta);
+        }
+    }
+
     /// Feed a chunk of raw PTY output bytes through the VT100 parser, mutating the grid.
     /// Returns any answerback bytes the terminal itself wants written back to the PTY (cursor
     /// position reports, DA/DSR replies, OSC color queries, …) — the caller should forward
@@ -256,14 +757,16 @@ impl TermGrid {
                            fg: Rgb,
                            bg: Rgb,
                            bold: bool,
+                           dim: bool,
                            italic: bool,
-                           underline: bool,
+                           underline: UnderlineKind,
                            strikethrough: bool| {
             match row.runs.last_mut() {
                 Some(run)
                     if run.fg == fg
                         && run.bg == bg
                         && run.bold == bold
+                        && run.dim == dim
                         && run.italic == italic
                         && run.underline == underline
                         && run.strikethrough == strikethrough =>
@@ -275,6 +778,7 @@ impl TermGrid {
                     fg,
                     bg,
                     bold,
+                    dim,
                     italic,
                     underline,
                     strikethrough,
@@ -292,12 +796,8 @@ impl TermGrid {
                 continue;
             };
             let cell = indexed.cell;
-            if cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
-                || cell
-                    .flags
-                    .contains(alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER)
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
             {
                 continue;
             }
@@ -306,39 +806,53 @@ impl TermGrid {
             if col > row_cols[r] {
                 let gap = " ".repeat(col - row_cols[r]);
                 push_styled(
-                    row, &gap, default_fg, default_bg, false, false, false, false,
+                    row,
+                    &gap,
+                    default_fg,
+                    default_bg,
+                    false,
+                    false,
+                    false,
+                    UnderlineKind::None,
+                    false,
                 );
                 row_cols[r] = col;
             }
 
-            let bold = cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::BOLD);
-            let inverse = cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::INVERSE);
+            let bold = cell.flags.contains(CellFlags::BOLD);
+            let dim = cell.flags.contains(CellFlags::DIM);
+            let inverse = cell.flags.contains(CellFlags::INVERSE);
             let (mut fg, mut bg) = (self.resolve(cell.fg, bold), self.resolve(cell.bg, false));
             if inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            let italic = cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::ITALIC);
-            let underline = cell
-                .flags
-                .intersects(alacritty_terminal::term::cell::Flags::ALL_UNDERLINES);
-            let strikethrough = cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::STRIKEOUT);
+            let italic = cell.flags.contains(CellFlags::ITALIC);
+            let underline = if cell.flags.contains(CellFlags::UNDERCURL) {
+                UnderlineKind::Wavy
+            } else if cell.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
+                UnderlineKind::Double
+            } else if cell.flags.intersects(CellFlags::ALL_UNDERLINES) {
+                UnderlineKind::Single
+            } else {
+                UnderlineKind::None
+            };
+            let strikethrough = cell.flags.contains(CellFlags::STRIKEOUT);
 
             let ch = if cell.c == '\0' { ' ' } else { cell.c };
             let mut ch_buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut ch_buf);
-            push_styled(row, ch_str, fg, bg, bold, italic, underline, strikethrough);
-            let width = if cell
-                .flags
-                .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR)
-            {
+            push_styled(
+                row,
+                ch_str,
+                fg,
+                bg,
+                bold,
+                dim,
+                italic,
+                underline,
+                strikethrough,
+            );
+            let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
                 2
             } else {
                 1
@@ -346,10 +860,18 @@ impl TermGrid {
             row_cols[r] = col + width;
         }
 
+        let shape = match content.cursor.shape {
+            CursorShape::Block => TermCursorShape::Block,
+            CursorShape::Beam => TermCursorShape::Beam,
+            CursorShape::Underline => TermCursorShape::Underline,
+            CursorShape::HollowBlock => TermCursorShape::HollowBlock,
+            CursorShape::Hidden => TermCursorShape::Hidden,
+        };
         let cursor = GridCursor {
             row: (content.cursor.point.line.0 + content.display_offset as i32).max(0) as usize,
             col: content.cursor.point.column.0,
-            visible: content.cursor.shape != alacritty_terminal::vte::ansi::CursorShape::Hidden,
+            visible: shape != TermCursorShape::Hidden,
+            shape,
         };
         (rows, cursor)
     }
@@ -523,5 +1045,123 @@ mod tests {
             "row 2 must keep column offset 9: {row2:?}"
         );
         assert_eq!(cursor.row, 2);
+    }
+
+    #[test]
+    fn tracks_styles_and_cursor_shapes() {
+        let mut grid = TermGrid::new(80, 10);
+        // Dim, italic, curly underline, double underline, strikethrough, and beam cursor (DECSCUSR 6).
+        grid.feed(b"\x1b[2;3;4:3;9mstyled\x1b[0m \x1b[4:2mdbl\x1b[0m\x1b[6 q");
+        let (rows, cursor) = grid.snapshot_rows();
+        let styled = rows[0].runs.iter().find(|r| r.text == "styled").unwrap();
+        assert!(styled.dim);
+        assert!(styled.italic);
+        assert_eq!(styled.underline, UnderlineKind::Wavy);
+        assert!(styled.strikethrough);
+        let dbl = rows[0].runs.iter().find(|r| r.text == "dbl").unwrap();
+        assert_eq!(dbl.underline, UnderlineKind::Double);
+        assert_eq!(cursor.shape, TermCursorShape::Beam);
+    }
+
+    #[test]
+    fn selection_word_line_and_extract_text() {
+        let mut grid = TermGrid::new(40, 10);
+        grid.feed(b"hello world_foo (bar)\r\nsecond line\r\n");
+        let word = grid.word_bounds_at(GridPoint { line: 0, col: 8 });
+        assert_eq!(grid.extract_text(word), "world_foo");
+
+        let line = grid.line_bounds_at(GridPoint { line: 1, col: 2 });
+        assert_eq!(grid.extract_text(line), "second line");
+
+        let multi = SelectionRange::normalized(
+            GridPoint { line: 0, col: 6 },
+            GridPoint { line: 1, col: 5 },
+        );
+        assert_eq!(grid.extract_text(multi), "world_foo (bar)\nsecond");
+    }
+
+    #[test]
+    fn detects_osc8_and_plain_http_hyperlinks() {
+        let mut grid = TermGrid::new(80, 10);
+        grid.feed(
+            b"\x1b]8;;https://github.com/majian4work/teammate\x1b\\Teammate\x1b]8;;\x1b\\\r\n",
+        );
+        grid.feed(b"See https://example.com/docs?a=1. Done\r\n");
+
+        let osc8 = grid.hyperlink_at(0, 3).expect("OSC 8 link");
+        assert_eq!(osc8.url, "https://github.com/majian4work/teammate");
+        assert_eq!((osc8.start_col, osc8.end_col), (0, 7));
+
+        let plain = grid.hyperlink_at(1, 10).expect("plain https link");
+        assert_eq!(plain.url, "https://example.com/docs?a=1");
+        assert_eq!(grid.hyperlink_at(1, 0), None);
+    }
+
+    #[test]
+    fn search_text_finds_matches_across_scrollback() {
+        let mut grid = TermGrid::new(40, 4);
+        for i in 0..8 {
+            grid.feed(format!("item {i} needle\r\n").as_bytes());
+        }
+        let matches = grid.search_text("NEEDLE");
+        assert_eq!(matches.len(), 8);
+        assert!(matches[0].line < 0, "oldest match should be in scrollback");
+        grid.scroll_to_line(matches[0].line);
+        assert!(grid.display_offset() > 0);
+    }
+
+    #[test]
+    fn encodes_sgr_and_legacy_mouse_events() {
+        let sgr_press = encode_mouse_event(
+            MouseButtonCode::Left,
+            4,
+            2,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(sgr_press, Some(b"\x1b[<0;5;3M".to_vec()));
+
+        let sgr_release = encode_mouse_event(
+            MouseButtonCode::Left,
+            4,
+            2,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(sgr_release, Some(b"\x1b[<0;5;3m".to_vec()));
+
+        let sgr_wheel = encode_mouse_event(
+            MouseButtonCode::WheelUp,
+            1,
+            1,
+            true,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(sgr_wheel, Some(b"\x1b[<64;2;2M".to_vec()));
+
+        let x10 = encode_mouse_event(
+            MouseButtonCode::Left,
+            0,
+            0,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(x10, Some(vec![0x1b, b'[', b'M', 32, 33, 33]));
     }
 }

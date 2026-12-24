@@ -2,14 +2,79 @@
 //! shapes/paints each visible row as colored text runs plus a cursor overlay, and wires up
 //! real-time (per-keystroke) keyboard input instead of the old line-buffered `Input` + "Send"
 //! composer.
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    App, Bounds, FocusHandle, Font, FontFallbacks, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Rgba, ScrollEvent,
-    SharedString, Styled, TextAlign, TextRun, Window, fill, point, px, size,
+    App, Bounds, CursorStyle, FocusHandle, Font, FontFallbacks, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Rgba, ScrollEvent, SharedString, Styled, TextAlign, TextRun,
+    Window, fill, point, px, size,
 };
 
 use super::glyphs::{is_geometric_cell_glyph, paint_geometric_cell_glyph};
-use super::grid::{GridCursor, RenderRow, TermGrid};
+use super::grid::{
+    GridCursor, HoveredLink, RenderRow, SearchMatch, SelectionRange, TermCursorShape, TermGrid,
+    UnderlineKind,
+};
+
+/// Last painted cell geometry for a terminal pane, used to convert mouse pixel positions into
+/// exact `(row, col)` viewport cells.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TerminalLayout {
+    pub origin_x: Pixels,
+    pub origin_y: Pixels,
+    pub cell_width: Pixels,
+    pub line_height: Pixels,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl TerminalLayout {
+    pub fn point_to_cell(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        if self.cell_width <= px(0.0)
+            || self.line_height <= px(0.0)
+            || self.cols == 0
+            || self.rows == 0
+        {
+            return None;
+        }
+        let col = (((pos.x - self.origin_x) / self.cell_width).floor() as isize)
+            .clamp(0, self.cols.saturating_sub(1) as isize) as usize;
+        let row = (((pos.y - self.origin_y) / self.line_height).floor() as isize)
+            .clamp(0, self.rows.saturating_sub(1) as isize) as usize;
+        Some((row, col))
+    }
+}
+
+/// Visual overlays and style options passed into [`render_terminal`].
+pub struct TerminalRenderOptions {
+    pub font: Font,
+    pub font_size: Pixels,
+    pub bg: Hsla,
+    pub accent: Hsla,
+    pub negotiated_size: (usize, usize),
+    pub layout: Rc<Cell<TerminalLayout>>,
+    pub selection: Option<SelectionRange>,
+    pub search_matches: Vec<SearchMatch>,
+    pub active_search_match: Option<usize>,
+    pub hovered_link: Option<HoveredLink>,
+}
+
+/// Event callback signature used by [`TerminalCallbacks`].
+pub type EventCallback<E> = Box<dyn Fn(&E, &mut Window, &mut App)>;
+pub type MeasuredCallback = Box<dyn Fn((usize, usize), &mut Window, &mut App)>;
+type SharedMeasuredCallback = Rc<dyn Fn((usize, usize), &mut Window, &mut App)>;
+
+/// Event callbacks wired to the terminal container.
+pub struct TerminalCallbacks {
+    pub on_key_down: EventCallback<KeyDownEvent>,
+    pub on_mouse_down: EventCallback<MouseDownEvent>,
+    pub on_mouse_up: EventCallback<MouseUpEvent>,
+    pub on_mouse_move: EventCallback<MouseMoveEvent>,
+    pub on_scroll: EventCallback<ScrollEvent>,
+    pub on_measured: MeasuredCallback,
+}
 
 /// Pick the best monospace terminal font from the system's installed fonts.
 ///
@@ -80,58 +145,94 @@ fn rgb_to_hsla(rgb: alacritty_terminal::vte::ansi::Rgb) -> Hsla {
 struct TerminalSnapshot {
     rows: Vec<RenderRow>,
     cursor: GridCursor,
+    display_offset: usize,
+    cols: usize,
     font: Font,
     font_size: Pixels,
     bg: Hsla,
+    accent: Hsla,
     negotiated_size: (usize, usize),
+    focus_handle: FocusHandle,
+    layout: Rc<Cell<TerminalLayout>>,
+    selection: Option<SelectionRange>,
+    search_matches: Vec<SearchMatch>,
+    active_search_match: Option<usize>,
+    hovered_link: Option<HoveredLink>,
 }
 
 /// Render a live [`TermGrid`] as a colored terminal viewport, and wire up keyboard/mouse/resize
 /// callbacks.
-///
-/// `on_key_down`/`on_mouse_down` should typically be built with `cx.listener(...)` by the
-/// caller so they can mutate `TmateApp` state (e.g. to encode + send bytes to the PTY, or to
-/// request keyboard focus). `on_measured` is invoked on every paint with the just-computed
-/// `(cols, rows, cell_width, cell_height)` so the caller can detect size changes and trigger a
-/// debounced `resize_terminal` request — this function itself does not track previous size.
-#[allow(clippy::too_many_arguments)]
 pub fn render_terminal(
     grid: &TermGrid,
-    font: Font,
-    font_size: Pixels,
-    bg: Hsla,
-    negotiated_size: (usize, usize),
+    opts: TerminalRenderOptions,
     focus_handle: FocusHandle,
-    on_key_down: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
-    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    on_scroll_wheel: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
-    on_measured: impl Fn((usize, usize), &mut Window, &mut App) + 'static,
+    callbacks: TerminalCallbacks,
 ) -> impl IntoElement {
     let (rows, cursor) = grid.snapshot_rows();
+    let pointer_cursor = opts.hovered_link.is_some();
     let snapshot = TerminalSnapshot {
         rows,
         cursor,
-        font,
-        font_size,
-        bg,
-        negotiated_size,
+        display_offset: grid.display_offset(),
+        cols: grid.cols(),
+        font: opts.font,
+        font_size: opts.font_size,
+        bg: opts.bg,
+        accent: opts.accent,
+        negotiated_size: opts.negotiated_size,
+        focus_handle: focus_handle.clone(),
+        layout: opts.layout,
+        selection: opts.selection,
+        search_matches: opts.search_matches,
+        active_search_match: opts.active_search_match,
+        hovered_link: opts.hovered_link,
     };
+
+    type SharedEventCb<E> = Rc<dyn Fn(&E, &mut Window, &mut App)>;
+    let on_mouse_down: SharedEventCb<MouseDownEvent> = Rc::from(callbacks.on_mouse_down);
+    let on_mouse_down_mid = Rc::clone(&on_mouse_down);
+    let on_mouse_down_right = Rc::clone(&on_mouse_down);
+
+    let on_mouse_up: SharedEventCb<MouseUpEvent> = Rc::from(callbacks.on_mouse_up);
+    let on_mouse_up_mid = Rc::clone(&on_mouse_up);
+    let on_mouse_up_right = Rc::clone(&on_mouse_up);
+
+    let on_measured: SharedMeasuredCallback = Rc::from(callbacks.on_measured);
 
     gpui::div()
         .flex_1()
         .size_full()
         .min_w_0()
         .min_h_0()
+        .cursor(if pointer_cursor {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        })
         .track_focus(&focus_handle)
         .overflow_hidden()
-        .on_key_down(on_key_down)
-        .on_mouse_down(MouseButton::Left, on_mouse_down)
-        .on_scroll(on_scroll_wheel)
+        .on_key_down(move |ev, w, cx| (callbacks.on_key_down)(ev, w, cx))
+        .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_mouse_down(ev, w, cx))
+        .on_mouse_down(MouseButton::Middle, move |ev, w, cx| {
+            on_mouse_down_mid(ev, w, cx)
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+            on_mouse_down_right(ev, w, cx)
+        })
+        .on_mouse_up(MouseButton::Left, move |ev, w, cx| on_mouse_up(ev, w, cx))
+        .on_mouse_up(MouseButton::Middle, move |ev, w, cx| {
+            on_mouse_up_mid(ev, w, cx)
+        })
+        .on_mouse_up(MouseButton::Right, move |ev, w, cx| {
+            on_mouse_up_right(ev, w, cx)
+        })
+        .on_mouse_move(move |ev, w, cx| (callbacks.on_mouse_move)(ev, w, cx))
+        .on_scroll(move |ev, w, cx| (callbacks.on_scroll)(ev, w, cx))
         .child(
             gpui::canvas(
                 move |_bounds, _window, _cx| (),
                 move |bounds, _state, window, cx| {
-                    paint_terminal(&snapshot, bounds, window, cx, on_measured);
+                    paint_terminal(&snapshot, bounds, window, cx, &on_measured);
                 },
             )
             .size_full(),
@@ -143,7 +244,7 @@ fn paint_terminal(
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-    on_measured: impl Fn((usize, usize), &mut Window, &mut App) + 'static,
+    on_measured: &SharedMeasuredCallback,
 ) {
     if bounds.size.width <= px(1.0) || bounds.size.height <= px(1.0) {
         return;
@@ -153,8 +254,6 @@ fn paint_terminal(
     let palette_default_bg = rgb_to_hsla(super::palette::DEFAULT_BG);
     let default_bg = snapshot.bg;
 
-    // Measure a representative monospace cell by shaping a run of "M"s and dividing — avoids
-    // needing a direct `FontId`/advance-width lookup API.
     let probe_run = TextRun {
         len: 10,
         font: snapshot.font.clone(),
@@ -186,14 +285,60 @@ fn paint_terminal(
 
     let cols = ((inner_width / cell_width).floor() as isize).max(1) as usize;
     let visible_rows = ((inner_height / line_height).floor() as isize).max(1) as usize;
-    // Only schedule a deferred resize callback when the measured cell grid actually changed —
-    // avoiding unnecessary entity updates on every hover/cursor/output paint frame.
+
+    snapshot.layout.set(TerminalLayout {
+        origin_x,
+        origin_y,
+        cell_width,
+        line_height,
+        cols: snapshot.cols.min(cols).max(1),
+        rows: snapshot.rows.len().min(visible_rows).max(1),
+    });
+
     if (cols, visible_rows) != snapshot.negotiated_size {
+        let cb = Rc::clone(on_measured);
         window.defer(cx, move |window, cx| {
-            on_measured((cols, visible_rows), window, cx);
+            cb((cols, visible_rows), window, cx);
         });
     }
 
+    // 1. Paint search match highlights (under text so text remains crisp).
+    let match_bg = Hsla {
+        h: 0.12,
+        s: 0.85,
+        l: 0.52,
+        a: 0.28,
+    };
+    let active_match_bg = Hsla {
+        h: 0.08,
+        s: 0.92,
+        l: 0.55,
+        a: 0.55,
+    };
+    let display_offset = snapshot.display_offset as i32;
+    for (idx, m) in snapshot.search_matches.iter().enumerate() {
+        let vr = m.line + display_offset;
+        if vr < 0 || vr as usize >= snapshot.rows.len() {
+            continue;
+        }
+        let y = origin_y + line_height * vr as f32;
+        let x0 = origin_x + cell_width * m.start_col as f32;
+        let w = cell_width * m.end_col.saturating_sub(m.start_col).max(1) as f32;
+        let color = if snapshot.active_search_match == Some(idx) {
+            active_match_bg
+        } else {
+            match_bg
+        };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(x0, y),
+                size: size(w, line_height),
+            },
+            color,
+        ));
+    }
+
+    // 2. Paint text runs + geometric glyphs + double underlines.
     for (row_idx, row) in snapshot.rows.iter().enumerate() {
         if row.runs.is_empty() {
             continue;
@@ -205,9 +350,13 @@ fn paint_terminal(
 
         let mut text = String::new();
         let mut runs = Vec::with_capacity(row.runs.len());
-        let mut powerline_glyphs: Vec<(usize, char, Hsla)> = Vec::new();
+        let mut geometric_glyphs: Vec<(usize, char, Hsla)> = Vec::new();
+        let mut double_underlines: Vec<(usize, usize, Hsla)> = Vec::new();
         for run in &row.runs {
-            let fg = rgb_to_hsla(run.fg);
+            let mut fg = rgb_to_hsla(run.fg);
+            if run.dim {
+                fg = fg.opacity(0.62);
+            }
             let bg = rgb_to_hsla(run.bg);
             let background_color = if bg == palette_default_bg || bg == default_bg {
                 None
@@ -221,11 +370,19 @@ fn paint_terminal(
             if run.italic {
                 font.style = gpui::FontStyle::Italic;
             }
-            let underline = run.underline.then_some(gpui::UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(fg),
-                wavy: false,
-            });
+            let underline = match run.underline {
+                UnderlineKind::None => None,
+                UnderlineKind::Single | UnderlineKind::Double => Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                    wavy: false,
+                }),
+                UnderlineKind::Wavy => Some(gpui::UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                    wavy: true,
+                }),
+            };
             let strikethrough = run.strikethrough.then_some(gpui::StrikethroughStyle {
                 thickness: px(1.0),
                 color: Some(fg),
@@ -235,9 +392,7 @@ fn paint_terminal(
             if run.text.chars().any(is_geometric_cell_glyph) {
                 for ch in run.text.chars() {
                     if is_geometric_cell_glyph(ch) {
-                        powerline_glyphs.push((text.len(), ch, fg));
-                        // Reserve an exact single-cell advance so background fills and subsequent
-                        // columns align cleanly, while the symbol itself is drawn geometrically.
+                        geometric_glyphs.push((text.len(), ch, fg));
                         text.push(' ');
                     } else {
                         text.push(ch);
@@ -247,6 +402,9 @@ fn paint_terminal(
                 text.push_str(&run.text);
             }
             let run_len = text.len() - run_start;
+            if run.underline == UnderlineKind::Double && run_len > 0 {
+                double_underlines.push((run_start, run_start + run_len, fg));
+            }
             runs.push(TextRun {
                 len: run_len,
                 font,
@@ -280,7 +438,21 @@ fn paint_terminal(
             cx,
         );
 
-        for (byte_idx, ch, fg) in powerline_glyphs {
+        for (start_b, end_b, fg) in double_underlines {
+            let x0 = origin_x + shaped.x_for_index(start_b);
+            let x1 = origin_x + shaped.x_for_index(end_b);
+            if x1 > x0 {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(x0, y + line_height - px(1.0)),
+                        size: size(x1 - x0, px(1.0)),
+                    },
+                    fg,
+                ));
+            }
+        }
+
+        for (byte_idx, ch, fg) in geometric_glyphs {
             let x0 = origin_x + shaped.x_for_index(byte_idx);
             let x1 = origin_x + shaped.x_for_index(byte_idx + 1);
             let w = (x1 - x0).max(cell_width);
@@ -288,23 +460,113 @@ fn paint_terminal(
         }
     }
 
-    if snapshot.cursor.visible && snapshot.cursor.row < snapshot.rows.len() {
-        let cursor_origin = point(
-            origin_x + cell_width * snapshot.cursor.col as f32,
-            origin_y + line_height * snapshot.cursor.row as f32,
-        );
+    // 3. Paint selection highlight overlay.
+    if let Some(sel) = snapshot.selection {
+        let sel_color = snapshot.accent.opacity(0.32);
+        for row_idx in 0..snapshot.rows.len() {
+            let abs_line = row_idx as i32 - display_offset;
+            if let Some((c0, c1)) = sel.cols_for_line(abs_line, snapshot.cols) {
+                let y = origin_y + line_height * row_idx as f32;
+                let x0 = origin_x + cell_width * c0 as f32;
+                let w = cell_width * (c1 - c0 + 1) as f32;
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(x0, y),
+                        size: size(w, line_height),
+                    },
+                    sel_color,
+                ));
+            }
+        }
+    }
+
+    // 4. Paint hovered clickable link underline.
+    if let Some(link) = &snapshot.hovered_link
+        && link.row < snapshot.rows.len()
+    {
+        let y = origin_y + line_height * (link.row as f32 + 1.0) - px(1.5);
+        let x0 = origin_x + cell_width * link.start_col as f32;
+        let w = cell_width * (link.end_col.saturating_sub(link.start_col) + 1) as f32;
         window.paint_quad(fill(
             Bounds {
-                origin: cursor_origin,
-                size: size(cell_width, line_height),
+                origin: point(x0, y),
+                size: size(w, px(1.5)),
             },
-            Hsla {
-                h: 0.58,
-                s: 0.7,
-                l: 0.7,
-                a: 0.45,
-            },
+            snapshot.accent,
         ));
+    }
+
+    // 5. Paint cursor with accurate DECSCUSR shape (unfocused Block falls back to HollowBlock).
+    if snapshot.cursor.visible && snapshot.cursor.row < snapshot.rows.len() {
+        let cx0 = origin_x + cell_width * snapshot.cursor.col as f32;
+        let cy0 = origin_y + line_height * snapshot.cursor.row as f32;
+        let cursor_color = snapshot.accent.opacity(0.75);
+        let focused = snapshot.focus_handle.is_focused(window);
+        let effective_shape = match (snapshot.cursor.shape, focused) {
+            (TermCursorShape::Block, false) => TermCursorShape::HollowBlock,
+            (s, _) => s,
+        };
+        match effective_shape {
+            TermCursorShape::Block => {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0),
+                        size: size(cell_width, line_height),
+                    },
+                    snapshot.accent.opacity(0.45),
+                ));
+            }
+            TermCursorShape::Beam => {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0),
+                        size: size(px(2.0), line_height),
+                    },
+                    cursor_color,
+                ));
+            }
+            TermCursorShape::Underline => {
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0 + line_height - px(2.0)),
+                        size: size(cell_width, px(2.0)),
+                    },
+                    cursor_color,
+                ));
+            }
+            TermCursorShape::HollowBlock => {
+                let t = px(1.0);
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0),
+                        size: size(cell_width, t),
+                    },
+                    cursor_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0 + line_height - t),
+                        size: size(cell_width, t),
+                    },
+                    cursor_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0, cy0),
+                        size: size(t, line_height),
+                    },
+                    cursor_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(cx0 + cell_width - t, cy0),
+                        size: size(t, line_height),
+                    },
+                    cursor_color,
+                ));
+            }
+            TermCursorShape::Hidden => {}
+        }
     }
 }
 

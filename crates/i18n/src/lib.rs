@@ -83,6 +83,10 @@ pub enum TextKey {
     ConnectFailed,
     ManualSetupAction,
     RetryAction,
+    SearchTerminalPlaceholder,
+    NoMatches,
+    PreviousMatch,
+    NextMatch,
     PathAliasesAndVenvs,
     DynamicCredentialsTitle,
     DynamicCredentialsNote,
@@ -303,6 +307,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::RetryAction) => "Retry",
         (Locale::ZhCn, TextKey::RetryAction) => "重试",
+
+        (Locale::En, TextKey::SearchTerminalPlaceholder) => "Find in terminal…",
+        (Locale::ZhCn, TextKey::SearchTerminalPlaceholder) => "搜索终端输出…",
+
+        (Locale::En, TextKey::NoMatches) => "No matches",
+        (Locale::ZhCn, TextKey::NoMatches) => "无匹配",
+
+        (Locale::En, TextKey::PreviousMatch) => "Previous match",
+        (Locale::ZhCn, TextKey::PreviousMatch) => "上一个匹配",
+
+        (Locale::En, TextKey::NextMatch) => "Next match",
+        (Locale::ZhCn, TextKey::NextMatch) => "下一个匹配",
 
         (Locale::En, TextKey::PathAliasesAndVenvs) => "Path Aliases & Local Venvs",
         (Locale::ZhCn, TextKey::PathAliasesAndVenvs) => "本地路径别名与虚拟环境",

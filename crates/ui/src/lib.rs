@@ -18,16 +18,21 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::InputState,
+    input::{InputEvent, InputState},
     spinner::Spinner,
     theme::{Theme, ThemeMode},
     v_flex,
 };
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use term::TermGrid;
+use term::{
+    GridPoint, HoveredLink, MouseButtonCode, SearchMatch, SelectionRange, TermGrid, TerminalLayout,
+    encode_mouse_event,
+};
 use tmate_client::TmateClient;
 use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, ConfirmationPolicy,
@@ -165,6 +170,21 @@ fn save_terminal_font_size(size: f32) {
     let _ = std::fs::write(path, format!("terminal_font_size={size}\n"));
 }
 
+pub(crate) fn open_external_url(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+}
+
 /// Compact working-directory label for sidebar rows and quick-pick directory chips:
 /// replaces the user's `$HOME` prefix with `~` and trims deep paths to their tail.
 pub(crate) fn shorten_path_display(path: &str) -> String {
@@ -212,6 +232,11 @@ pub struct SessionTerminalBuffer {
     /// `on_measured` callbacks from every single paint pass can cheaply no-op.
     pub negotiated_cols: u16,
     pub negotiated_rows: u16,
+    pub layout: Rc<Cell<TerminalLayout>>,
+    pub selection: Option<SelectionRange>,
+    pub selecting: bool,
+    pub selection_anchor: Option<GridPoint>,
+    pub hovered_link: Option<HoveredLink>,
 }
 
 impl SessionTerminalBuffer {
@@ -224,6 +249,11 @@ impl SessionTerminalBuffer {
             grid: TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS),
             negotiated_cols: DEFAULT_COLS as u16,
             negotiated_rows: DEFAULT_ROWS as u16,
+            layout: Rc::new(Cell::new(TerminalLayout::default())),
+            selection: None,
+            selecting: false,
+            selection_anchor: None,
+            hovered_link: None,
         }
     }
 }
@@ -265,6 +295,10 @@ pub struct TmateApp {
     pub(crate) term_focus_handle: FocusHandle,
     pub(crate) terminal_font: Font,
     pub(crate) terminal_font_size: f32,
+    pub(crate) term_search_open: bool,
+    pub(crate) term_search_input: Entity<InputState>,
+    pub(crate) term_search_matches: Vec<SearchMatch>,
+    pub(crate) term_search_active_idx: usize,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
@@ -790,8 +824,25 @@ impl TmateApp {
             }
         });
 
+        let term_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::SearchTerminalPlaceholder))
+        });
+
+        let search_sub = cx.subscribe_in(
+            &term_search_input,
+            window,
+            |this, _entity, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => this.refresh_terminal_search(cx),
+                InputEvent::PressEnter { secondary, shift } => {
+                    this.step_terminal_search(if *shift || *secondary { -1 } else { 1 }, cx);
+                }
+                _ => {}
+            },
+        );
+
         let weak_self = cx.entity().downgrade();
-        let keystroke_sub = cx.intercept_keystrokes(move |event, _window, cx| {
+        let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             if event.keystroke.key != "escape" {
                 return;
             }
@@ -800,6 +851,9 @@ impl TmateApp {
                     if this.active_modal.is_some() {
                         this.active_modal = None;
                         cx.notify();
+                        true
+                    } else if this.term_search_open {
+                        this.close_terminal_search(window, cx);
                         true
                     } else {
                         false
@@ -828,6 +882,10 @@ impl TmateApp {
             term_focus_handle,
             terminal_font,
             terminal_font_size,
+            term_search_open: false,
+            term_search_input,
+            term_search_matches: Vec::new(),
+            term_search_active_idx: 0,
             poll_boost,
             current_files_dir: String::new(),
             workspace_files: Vec::new(),
@@ -883,7 +941,7 @@ impl TmateApp {
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![search_sub],
             _poll_task: poll_task,
             _event_task: event_task,
             _keystroke_sub: keystroke_sub,
@@ -1272,6 +1330,400 @@ impl TmateApp {
         self.terminal_font_size = clamped;
         save_terminal_font_size(clamped);
         cx.notify();
+    }
+
+    pub(crate) fn copy_terminal_selection(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(buf) = self.terminal_buffers.get(session_id) else {
+            return false;
+        };
+        let Some(sel) = buf.selection else {
+            return false;
+        };
+        let text = buf.grid.extract_text(sel);
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    pub(crate) fn active_terminal_session_id(&self) -> Option<String> {
+        if self.active_view == ActiveView::SelfImproveDebug {
+            self.self_evolve_session_id.clone()
+        } else {
+            self.selected_session_id.clone()
+        }
+    }
+
+    pub(crate) fn open_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search_open = true;
+        self.term_search_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.refresh_terminal_search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search_open = false;
+        self.term_search_matches.clear();
+        self.term_search_active_idx = 0;
+        window.focus(&self.term_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_terminal_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.term_search_input.read(cx).value().to_string();
+        let Some(sid) = self.active_terminal_session_id() else {
+            self.term_search_matches.clear();
+            self.term_search_active_idx = 0;
+            cx.notify();
+            return;
+        };
+        let Some(buf) = self.terminal_buffers.get_mut(&sid) else {
+            self.term_search_matches.clear();
+            self.term_search_active_idx = 0;
+            cx.notify();
+            return;
+        };
+        self.term_search_matches = buf.grid.search_text(&query);
+        if self.term_search_matches.is_empty() {
+            self.term_search_active_idx = 0;
+        } else {
+            // Default to the newest (bottom-most) match, matching Ghostty/Alacritty UX.
+            self.term_search_active_idx = self.term_search_matches.len() - 1;
+            let target_line = self.term_search_matches[self.term_search_active_idx].line;
+            buf.grid.scroll_to_line(target_line);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_terminal_search(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.term_search_matches.is_empty() {
+            return;
+        }
+        let len = self.term_search_matches.len() as isize;
+        let next = ((self.term_search_active_idx as isize + delta).rem_euclid(len)) as usize;
+        self.term_search_active_idx = next;
+        let target_line = self.term_search_matches[next].line;
+        if let Some(sid) = self.active_terminal_session_id()
+            && let Some(buf) = self.terminal_buffers.get_mut(&sid)
+        {
+            buf.grid.scroll_to_line(target_line);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_terminal_key_down(
+        &mut self,
+        session_id: &str,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        // Copy: Ctrl+Shift+C (Linux/Win) or Cmd+C (macOS when selection exists).
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("c") {
+            if self.copy_terminal_selection(session_id, cx) {
+                return;
+            }
+            if m.control && m.shift {
+                return;
+            }
+        }
+
+        // Paste: Ctrl+Shift+V or Cmd+V.
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("v") {
+            if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                buf.selection = None;
+                buf.grid.scroll_to_bottom();
+            }
+            self.paste_clipboard_to_terminal(session_id, cx);
+            return;
+        }
+
+        // Terminal search: Ctrl+Shift+F or Cmd+F.
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("f") {
+            self.open_terminal_search(window, cx);
+            return;
+        }
+
+        // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (or Cmd on macOS).
+        if (m.control || m.platform) && !m.alt {
+            if key == "=" || key == "+" {
+                self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
+                return;
+            }
+            if key == "-" && !m.shift {
+                self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
+                return;
+            }
+            if key == "0" && !m.shift {
+                self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+                return;
+            }
+        }
+
+        let app_cursor = self
+            .terminal_buffers
+            .get(session_id)
+            .map(|b| b.grid.app_cursor_keys())
+            .unwrap_or(false);
+        if let Some(bytes) = crate::term::encode_keystroke(&ev.keystroke, app_cursor) {
+            if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                buf.selection = None;
+                if buf.grid.display_offset() > 0 {
+                    buf.grid.scroll_to_bottom();
+                }
+            }
+            self.send_terminal_bytes(session_id, bytes, cx);
+        }
+    }
+
+    pub(crate) fn handle_terminal_mouse_down(
+        &mut self,
+        session_id: &str,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.term_focus_handle, cx);
+        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            return;
+        };
+
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            let btn = match ev.button {
+                MouseButton::Left => Some(MouseButtonCode::Left),
+                MouseButton::Middle => Some(MouseButtonCode::Middle),
+                MouseButton::Right => Some(MouseButtonCode::Right),
+                _ => None,
+            };
+            if let Some(btn) = btn
+                && let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    false,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mouse_mode.sgr,
+                )
+            {
+                self.send_terminal_bytes(session_id, bytes, cx);
+            }
+            return;
+        }
+
+        // Middle-click paste (classic Unix/X11 terminal ergonomics).
+        if ev.button == MouseButton::Middle {
+            buf.selection = None;
+            buf.grid.scroll_to_bottom();
+            self.paste_clipboard_to_terminal(session_id, cx);
+            return;
+        }
+
+        if ev.button != MouseButton::Left {
+            return;
+        }
+
+        // Ctrl+Click (or Cmd+Click on macOS) opens hovered OSC 8 or HTTP(S) hyperlink.
+        if (ev.modifiers.control || ev.modifiers.platform)
+            && let Some(link) = buf.grid.hyperlink_at(row, col)
+        {
+            open_external_url(&link.url);
+            return;
+        }
+
+        let gp = buf.grid.viewport_to_grid_point(row, col);
+        match ev.click_count {
+            2 => {
+                buf.selection = Some(buf.grid.word_bounds_at(gp));
+                buf.selecting = false;
+                buf.selection_anchor = None;
+            }
+            n if n >= 3 => {
+                buf.selection = Some(buf.grid.line_bounds_at(gp));
+                buf.selecting = false;
+                buf.selection_anchor = None;
+            }
+            _ => {
+                buf.selection = None;
+                buf.selecting = true;
+                buf.selection_anchor = Some(gp);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_terminal_mouse_up(
+        &mut self,
+        session_id: &str,
+        ev: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            if let Some((row, col)) = layout.point_to_cell(ev.position) {
+                let btn = match ev.button {
+                    MouseButton::Left => Some(MouseButtonCode::Left),
+                    MouseButton::Middle => Some(MouseButtonCode::Middle),
+                    MouseButton::Right => Some(MouseButtonCode::Right),
+                    _ => None,
+                };
+                if let Some(btn) = btn
+                    && let Some(bytes) = encode_mouse_event(
+                        btn,
+                        col,
+                        row,
+                        false,
+                        false,
+                        ev.modifiers.shift,
+                        ev.modifiers.alt,
+                        ev.modifiers.control,
+                        mouse_mode.sgr,
+                    )
+                {
+                    self.send_terminal_bytes(session_id, bytes, cx);
+                }
+            }
+            return;
+        }
+
+        if ev.button == MouseButton::Left && buf.selecting {
+            buf.selecting = false;
+            buf.selection_anchor = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_terminal_mouse_move(
+        &mut self,
+        session_id: &str,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            return;
+        };
+
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            let pressed_btn = ev.pressed_button.and_then(|b| match b {
+                MouseButton::Left => Some(MouseButtonCode::Left),
+                MouseButton::Middle => Some(MouseButtonCode::Middle),
+                MouseButton::Right => Some(MouseButtonCode::Right),
+                _ => None,
+            });
+            let should_send = mouse_mode.motion || (mouse_mode.drag && pressed_btn.is_some());
+            if should_send {
+                let btn = pressed_btn.unwrap_or(MouseButtonCode::Left);
+                if let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    true,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mouse_mode.sgr,
+                ) {
+                    self.send_terminal_bytes(session_id, bytes, cx);
+                }
+            }
+            return;
+        }
+
+        let mut changed = false;
+        if buf.selecting
+            && let Some(anchor) = buf.selection_anchor
+        {
+            let gp = buf.grid.viewport_to_grid_point(row, col);
+            let next_sel = Some(SelectionRange::normalized(anchor, gp));
+            if buf.selection != next_sel {
+                buf.selection = next_sel;
+                changed = true;
+            }
+        }
+
+        let next_link = if ev.modifiers.control || ev.modifiers.platform {
+            buf.grid.hyperlink_at(row, col)
+        } else {
+            None
+        };
+        if buf.hovered_link != next_link {
+            buf.hovered_link = next_link;
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_terminal_scroll(
+        &mut self,
+        session_id: &str,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / 16.0).round() as i32,
+        };
+        if lines == 0 {
+            return;
+        }
+        let mouse_send = self.terminal_buffers.get(session_id).and_then(|buf| {
+            let mm = buf.grid.mouse_mode();
+            if mm.is_active() && !ev.modifiers.shift {
+                let (row, col) = buf.layout.get().point_to_cell(ev.position)?;
+                let btn = if lines > 0 {
+                    MouseButtonCode::WheelUp
+                } else {
+                    MouseButtonCode::WheelDown
+                };
+                encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    false,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mm.sgr,
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(bytes) = mouse_send {
+            self.send_terminal_bytes(session_id, bytes, cx);
+            return;
+        }
+        self.scroll_terminal(session_id, lines, cx);
     }
 
     pub(crate) fn open_workspace_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {

@@ -366,6 +366,154 @@ impl TmateApp {
         bar
     }
 
+    pub(crate) fn render_session_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
+        let Some(buf) = self.terminal_buffers.get(sid) else {
+            return v_flex().flex_1().size_full();
+        };
+        let negotiated_size = (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
+        let key_sid = sid.to_string();
+        let down_sid = sid.to_string();
+        let up_sid = sid.to_string();
+        let move_sid = sid.to_string();
+        let scroll_sid = sid.to_string();
+        let resize_sid = sid.to_string();
+
+        let search_matches = if self.term_search_open {
+            self.term_search_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let active_search_match = if self.term_search_open && !self.term_search_matches.is_empty() {
+            Some(self.term_search_active_idx)
+        } else {
+            None
+        };
+
+        let opts = crate::term::TerminalRenderOptions {
+            font: self.terminal_font.clone(),
+            font_size: px(self.terminal_font_size),
+            bg: cx.theme().background,
+            accent: cx.theme().primary,
+            negotiated_size,
+            layout: std::rc::Rc::clone(&buf.layout),
+            selection: buf.selection,
+            search_matches,
+            active_search_match,
+            hovered_link: buf.hovered_link.clone(),
+        };
+
+        let callbacks = crate::term::TerminalCallbacks {
+            on_key_down: Box::new(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                this.handle_terminal_key_down(&key_sid, ev, window, cx);
+            })),
+            on_mouse_down: Box::new(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.handle_terminal_mouse_down(&down_sid, ev, window, cx);
+            })),
+            on_mouse_up: Box::new(cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                this.handle_terminal_mouse_up(&up_sid, ev, cx);
+            })),
+            on_mouse_move: Box::new(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_terminal_mouse_move(&move_sid, ev, cx);
+            })),
+            on_scroll: Box::new(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                this.handle_terminal_scroll(&scroll_sid, ev, cx);
+            })),
+            on_measured: Box::new(cx.processor(move |this, (cols, rows), _, cx| {
+                this.handle_terminal_resize(&resize_sid, cols, rows, cx);
+            })),
+        };
+
+        let mut container = v_flex()
+            .relative()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(crate::term::render_terminal(
+                &buf.grid,
+                opts,
+                self.term_focus_handle.clone(),
+                callbacks,
+            ));
+
+        if self.term_search_open {
+            let total = self.term_search_matches.len();
+            let count_label = if total == 0 {
+                let q = self.term_search_input.read(cx).value();
+                if q.trim().is_empty() {
+                    String::new()
+                } else {
+                    t(self.locale, TextKey::NoMatches).to_string()
+                }
+            } else {
+                format!("{}/{}", self.term_search_active_idx + 1, total)
+            };
+
+            container = container.child(
+                h_flex()
+                    .absolute()
+                    .top_2()
+                    .right_3()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w(px(200.0))
+                            .child(Input::new(&self.term_search_input).small()),
+                    )
+                    .when(!count_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(count_label),
+                        )
+                    })
+                    .child(
+                        Button::new("term-search-prev")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronUp)
+                            .tooltip(t(self.locale, TextKey::PreviousMatch))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_terminal_search(-1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-next")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .tooltip(t(self.locale, TextKey::NextMatch))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_terminal_search(1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_terminal_search(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        container
+    }
+
     pub(crate) fn render_sessions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
 
@@ -881,57 +1029,7 @@ impl TmateApp {
             .clone()
             .and_then(|sid| self.terminal_buffers.get(&sid).map(|_| sid))
         {
-            Some(sid) => {
-                let buf = self.terminal_buffers.get(&sid).expect("checked above");
-                let app_cursor = buf.grid.app_cursor_keys();
-                let negotiated_size = (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
-                let key_sid = sid.clone();
-                let scroll_sid = sid.clone();
-                let resize_sid = sid.clone();
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(crate::term::render_terminal(
-                        &buf.grid,
-                        self.terminal_font.clone(),
-                        px(self.terminal_font_size),
-                        cx.theme().background,
-                        negotiated_size,
-                        self.term_focus_handle.clone(),
-                        cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.modifiers.control
-                                && ev.keystroke.modifiers.shift
-                                && ev.keystroke.key.eq_ignore_ascii_case("v")
-                            {
-                                this.paste_clipboard_to_terminal(&key_sid, cx);
-                                return;
-                            }
-                            if let Some(bytes) =
-                                crate::term::encode_keystroke(&ev.keystroke, app_cursor)
-                            {
-                                this.send_terminal_bytes(&key_sid, bytes, cx);
-                            }
-                        }),
-                        cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.term_focus_handle, cx);
-                        }),
-                        cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                            let lines = match ev.delta {
-                                ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
-                                ScrollDelta::Pixels(p) => (f32::from(p.y) / 16.0).round() as i32,
-                            };
-                            if lines != 0 {
-                                this.scroll_terminal(&scroll_sid, lines, cx);
-                            }
-                        }),
-                        cx.processor(move |this, (cols, rows), _, cx| {
-                            this.handle_terminal_resize(&resize_sid, cols, rows, cx);
-                        }),
-                    ))
-            }
+            Some(sid) => self.render_session_terminal(&sid, cx),
             None => v_flex()
                 .flex_1()
                 .h_full()
@@ -3319,59 +3417,7 @@ impl TmateApp {
                 );
 
             let terminal_body = match self.terminal_buffers.get(&sid) {
-                Some(buf) => {
-                    let app_cursor = buf.grid.app_cursor_keys();
-                    let negotiated_size =
-                        (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
-                    let key_sid = sid.clone();
-                    let scroll_sid = sid.clone();
-                    let resize_sid = sid.clone();
-                    v_flex()
-                        .flex_1()
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(crate::term::render_terminal(
-                            &buf.grid,
-                            self.terminal_font.clone(),
-                            px(self.terminal_font_size),
-                            cx.theme().background,
-                            negotiated_size,
-                            self.term_focus_handle.clone(),
-                            cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                                if ev.keystroke.modifiers.control
-                                    && ev.keystroke.modifiers.shift
-                                    && ev.keystroke.key.eq_ignore_ascii_case("v")
-                                {
-                                    this.paste_clipboard_to_terminal(&key_sid, cx);
-                                    return;
-                                }
-                                if let Some(bytes) =
-                                    crate::term::encode_keystroke(&ev.keystroke, app_cursor)
-                                {
-                                    this.send_terminal_bytes(&key_sid, bytes, cx);
-                                }
-                            }),
-                            cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.term_focus_handle, cx);
-                            }),
-                            cx.listener(move |this, ev: &ScrollEvent, _, cx| {
-                                let lines = match ev.delta {
-                                    ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
-                                    ScrollDelta::Pixels(p) => {
-                                        (f32::from(p.y) / 16.0).round() as i32
-                                    }
-                                };
-                                if lines != 0 {
-                                    this.scroll_terminal(&scroll_sid, lines, cx);
-                                }
-                            }),
-                            cx.processor(move |this, (cols, rows), _, cx| {
-                                this.handle_terminal_resize(&resize_sid, cols, rows, cx);
-                            }),
-                        ))
-                }
+                Some(_) => self.render_session_terminal(&sid, cx),
                 None => v_flex()
                     .flex_1()
                     .size_full()
