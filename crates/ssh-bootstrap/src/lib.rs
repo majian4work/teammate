@@ -47,7 +47,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Result<Vec<ServerRecord>, Bootstrap
     Ok(endpoints
         .into_values()
         .map(|ssh| ServerRecord {
-            id: ssh.host_alias.clone(),
+            id: tmate_domain::normalize_server_id(&ssh.host_alias),
             node_id: None,
             display_name: ssh.host_alias.clone(),
             source: ServerSource::SshConfig,
@@ -215,7 +215,7 @@ pub struct CustomServerEntry {
 impl CustomServerEntry {
     pub fn into_server_record(self) -> ServerRecord {
         ServerRecord {
-            id: self.id.clone(),
+            id: tmate_domain::normalize_server_id(&self.id),
             node_id: None,
             display_name: self.display_name,
             source: ServerSource::Custom,
@@ -1028,6 +1028,70 @@ pub fn execute_remote_local_binary_bootstrap(
             stderr: format!("failed to start remote tmated: {e}"),
             plan,
         },
+    }
+}
+
+/// Best-effort remote teardown when removing a server from Teammate:
+/// stops all remote Teammate daemon/runner processes and clears Teammate's
+/// workspace/session/runner state on the remote host without touching user projects
+/// or `~/.ssh/config`.
+pub fn teardown_remote_server(
+    server_id: &str,
+    ssh: &SshEndpoint,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let host_lc = ssh.hostname.trim().to_ascii_lowercase();
+    if matches!(
+        host_lc.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+    ) {
+        return Err("refusing remote teardown on loopback host".to_string());
+    }
+
+    let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
+    let remote_cmd = "\
+        systemctl --user stop tmated.service 2>/dev/null || true; \
+        systemctl --user stop teammated.service 2>/dev/null || true; \
+        pkill -x tmated 2>/dev/null || true; \
+        pkill -x teammated 2>/dev/null || true; \
+        pkill -x tmate-runner 2>/dev/null || true; \
+        pkill -x teammate-runner 2>/dev/null || true; \
+        pkill -x tmate-supervisor 2>/dev/null || true; \
+        sleep 0.3; \
+        pkill -9 -x tmated 2>/dev/null || true; \
+        pkill -9 -x teammated 2>/dev/null || true; \
+        pkill -9 -x tmate-runner 2>/dev/null || true; \
+        pkill -9 -x teammate-runner 2>/dev/null || true; \
+        rm -rf ~/.local/share/tmate/runners \
+               ~/.local/share/tmate/tmated.db \
+               ~/.local/share/tmate/tmated.db-wal \
+               ~/.local/share/tmate/tmated.db-shm \
+               ~/.local/share/tmate/tmate.db \
+               ~/.local/share/tmate/tmate.db-wal \
+               ~/.local/share/tmate/tmate.db-shm \
+               ~/.local/share/tmate/tmated.sock \
+               ~/.local/share/teammate/runners \
+               ~/.local/share/teammate/tmated.db \
+               ~/.local/share/teammate/tmated.db-wal \
+               ~/.local/share/teammate/tmated.db-shm \
+               ~/.local/share/teammate/teammated.db \
+               ~/.local/share/teammate/teammated.db-wal \
+               ~/.local/share/teammate/teammated.db-shm \
+               ~/.local/share/teammate/tmated.sock \
+               ~/.local/share/teammate/teammated.sock 2>/dev/null || true; \
+        echo TM_TEARDOWN_OK";
+    args.push(remote_cmd.to_string());
+
+    match Command::new("ssh").args(&args).output() {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => Err(format!(
+            "ssh teardown exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => Err(format!("failed to invoke ssh teardown: {e}")),
     }
 }
 

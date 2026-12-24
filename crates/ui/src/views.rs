@@ -61,6 +61,26 @@ pub(crate) fn format_version_for_display(ver: &str) -> String {
 /// The first instance of each known agent gets its signature accent color; if multiple tabs
 /// inside the same session run the same agent (e.g. two `Copilot` tabs), subsequent tabs rotate
 /// through the theme palette so each sidebar pill and top tab share a unique matching color.
+/// Compact, low-intrusion colored mini-badge for hierarchical addresses (`wX`, `tY`, `pZ`).
+fn render_addr_chip(
+    label: impl Into<SharedString>,
+    tint: Hsla,
+    mono: SharedString,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .px(px(4.0))
+        .py(px(0.5))
+        .rounded(px(4.0))
+        .bg(tint.opacity(0.14))
+        .text_size(px(10.0))
+        .line_height(px(13.0))
+        .font_medium()
+        .font_family(mono)
+        .text_color(tint.opacity(0.9))
+        .child(label.into())
+}
+
 fn agent_tab_color(
     agent: &str,
     duplicate_index: usize,
@@ -299,7 +319,7 @@ impl TmateApp {
                     continue;
                 };
                 if let Some(ref cur_group) = active_group_id
-                    && sess.group_id() != cur_group
+                    && sess.workspace_key() != cur_group
                 {
                     continue;
                 }
@@ -429,8 +449,19 @@ impl TmateApp {
                 };
 
                 let cwd_warning_tip = self.tab_cwd_warning_tooltip(sess);
+                let tab_num_label = sess.tab_label();
+                let tab_chip_tint = if is_active {
+                    cx.theme().cyan
+                } else {
+                    cx.theme().muted_foreground
+                };
                 tab = tab
                     .child(tab_icon)
+                    .child(render_addr_chip(
+                        tab_num_label,
+                        tab_chip_tint,
+                        cx.theme().mono_font_family.clone(),
+                    ))
                     .child(title_el)
                     .when_some(cwd_warning_tip, |el, tip| {
                         el.child(
@@ -492,13 +523,33 @@ impl TmateApp {
                     .child(Icon::new(IconName::Plus).size(px(13.0))),
             );
 
+            let active_addr_label = self.active_session().map(|s| {
+                let is_split = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .filter(|other| {
+                        other.workspace_key() == s.workspace_key() && other.tab_num == s.tab_num
+                    })
+                    .count()
+                    > 1;
+                s.display_addr(is_split).to_string()
+            });
+
             let header_actions = h_flex()
                 .flex_shrink_0()
                 .pr(px(6.0))
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
+                })
+                .when_some(active_addr_label, |el, addr| {
+                    el.child(render_addr_chip(
+                        addr,
+                        cx.theme().primary,
+                        cx.theme().mono_font_family.clone(),
+                    ))
                 })
                 .child(
                     Button::new("btn-toggle-inspector")
@@ -731,7 +782,7 @@ impl TmateApp {
                     let mut tabs: Vec<(usize, &tmate_domain::SessionRecord)> = active_sessions
                         .iter()
                         .copied()
-                        .filter(|(_, s)| s.group_id() == member.group_id)
+                        .filter(|(_, s)| s.workspace_key() == member.group_id)
                         .collect();
                     if !tabs.is_empty() {
                         tabs.sort_by_key(|(_, s)| s.created_at);
@@ -748,12 +799,12 @@ impl TmateApp {
             }
 
             // Fallback auto-linking by non-empty `workspace_name` across 2+ distinct servers,
-            // excluding sessions that the user explicitly unlinked.
+            // excluding workspaces that the user explicitly unlinked.
             let mut ws_groups: BTreeMap<String, Vec<(usize, &tmate_domain::SessionRecord)>> =
                 BTreeMap::new();
             for &(idx, sess) in &active_sessions {
-                if !linked_group_ids.contains(sess.group_id())
-                    && !self.unlinked_group_ids.contains(sess.group_id())
+                if !linked_group_ids.contains(sess.workspace_key())
+                    && !self.unlinked_group_ids.contains(sess.workspace_key())
                     && !sess.workspace_name.trim().is_empty()
                 {
                     ws_groups
@@ -771,7 +822,7 @@ impl TmateApp {
                         Vec<(usize, &tmate_domain::SessionRecord)>,
                     )> = Vec::new();
                     for (idx, s) in rows {
-                        let gid = s.group_id().to_string();
+                        let gid = s.workspace_key().to_string();
                         linked_group_ids.insert(gid.clone());
                         if let Some((_, list)) = grouped_members.iter_mut().find(|(k, _)| k == &gid)
                         {
@@ -863,7 +914,6 @@ impl TmateApp {
 
                     for (gid, role, tabs) in members {
                         let (first_idx, first_tab) = tabs[0];
-                        let tab_count = tabs.len();
                         let selected = active_group_id.as_deref() == Some(gid.as_str());
                         let target_sid = if selected {
                             self.selected_session_id
@@ -920,6 +970,7 @@ impl TmateApp {
                             gpui_kit::assets::IconName::Server
                         };
                         let srv_label = self.server_display_label(&first_tab.server_id);
+                        let ws_num_label = first_tab.workspace_label();
                         let is_switching_linked =
                             self.switching_server.as_ref().is_some_and(|sw| {
                                 sw.target_server == first_tab.server_id
@@ -1016,7 +1067,12 @@ impl TmateApp {
                                                                     },
                                                                 )
                                                                 .child(srv_label),
-                                                        ),
+                                                        )
+                                                        .child(render_addr_chip(
+                                                            ws_num_label,
+                                                            cx.theme().blue,
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )),
                                                 )
                                                 .child(
                                                     h_flex()
@@ -1042,17 +1098,7 @@ impl TmateApp {
                                                                 .font_medium()
                                                                 .text_color(role_color)
                                                                 .child(role_label),
-                                                        )
-                                                        .when(tab_count > 1, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        cx.theme().muted_foreground,
-                                                                    )
-                                                                    .child(format!("{tab_count}")),
-                                                            )
-                                                        }),
+                                                        ),
                                                 ),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1318,15 +1364,15 @@ impl TmateApp {
                         ),
                 );
 
-                // Layer 2: Logical Sessions under this Server (grouped by `session_group_id`).
-                // Every session always stays visible under its Server even when linked across servers.
+                // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
+                // Every workspace always stays visible under its Server even when linked across servers.
                 let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
                     Vec::new();
                 for &(idx, sess) in &active_sessions {
                     if sess.server_id != server_id {
                         continue;
                     }
-                    let gid = sess.group_id().to_string();
+                    let gid = sess.workspace_key().to_string();
                     if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == &gid) {
                         list.push((idx, sess));
                     } else {
@@ -1341,7 +1387,6 @@ impl TmateApp {
 
                 for (gid, tabs) in grouped {
                     let (first_idx, first_tab) = tabs[0];
-                    let tab_count = tabs.len();
                     let selected = active_group_id.as_deref() == Some(gid.as_str());
                     let is_linked_group = linked_group_ids.contains(&gid);
                     let has_cwd_warn = tabs
@@ -1395,7 +1440,8 @@ impl TmateApp {
                         cx.theme().muted_foreground
                     };
                     let session_name = self.session_group_display_name(first_tab);
-                    let ctx_group_id = first_tab.group_id().to_string();
+                    let ws_num_label = first_tab.workspace_label();
+                    let ctx_group_id = first_tab.workspace_key().to_string();
                     let ctx_target_sid = target_sid.clone();
                     let is_switching_source = self
                         .switching_server
@@ -1462,6 +1508,11 @@ impl TmateApp {
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
+                                                    .child(render_addr_chip(
+                                                        ws_num_label,
+                                                        cx.theme().blue,
+                                                        cx.theme().mono_font_family.clone(),
+                                                    ))
                                                     .when(is_linked_group, |el| {
                                                         el.child(
                                                             Icon::new(
@@ -1476,16 +1527,6 @@ impl TmateApp {
                                                             Icon::new(IconName::TriangleAlert)
                                                                 .size(px(11.0))
                                                                 .text_color(cx.theme().yellow),
-                                                        )
-                                                    })
-                                                    .when(tab_count > 1, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(format!("{tab_count}")),
                                                         )
                                                     }),
                                             ),
@@ -1595,7 +1636,7 @@ impl TmateApp {
             .children(linked_split_panel);
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
-        let stream_placeholder = "No session selected.\n\nClick '+ New session' under a server in the left rail to start a Login Shell.";
+        let stream_placeholder = "No workspace selected.\n\nClick '+ New workspace' under a server in the left rail to start a Login Shell.";
 
         // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
         // colors/cursor and real-time keyboard capture — no separate bordered input box or
@@ -4244,11 +4285,8 @@ impl TmateApp {
                         std::collections::HashSet::new();
                     for member in &vg.members {
                         for sess in &self.snapshot.sessions {
-                            if sess.group_id() == member.group_id
-                                && let Some(ws) = sess
-                                    .workspace_id
-                                    .as_deref()
-                                    .and_then(|wid| ws_by_id.get(wid).copied())
+                            if sess.workspace_key() == member.group_id
+                                && let Some(ws) = ws_by_id.get(sess.workspace_id.as_str()).copied()
                                 && seen_in_group.insert(ws.id.as_str())
                             {
                                 group_ws.push(ws);
@@ -4326,6 +4364,7 @@ impl TmateApp {
                         let wid = ws.id.clone();
                         let enabled = ws.auto_checkpoint_enabled;
                         let srv_name = server_label(&ws.primary_server_id);
+                        let ws_addr = ws.addr().to_string();
                         let row_idx = switch_idx;
                         switch_idx += 1;
                         group_box = group_box.child(
@@ -4351,6 +4390,11 @@ impl TmateApp {
                                                 .text_color(cx.theme().foreground)
                                                 .child(srv_name),
                                         )
+                                        .child(render_addr_chip(
+                                            ws_addr,
+                                            cx.theme().blue,
+                                            cx.theme().mono_font_family.clone(),
+                                        ))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -4892,7 +4936,7 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "IPC: {} · Mesh: {} · Servers: {}/{} online · Active Sessions: {}",
+                                "IPC: {} · Mesh: {} · Servers: {}/{} online · Active Panes: {}",
                                 st.ipc_endpoint,
                                 mesh_str,
                                 st.online_servers,

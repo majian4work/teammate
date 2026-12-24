@@ -5,8 +5,10 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalItem, CausalEvent, ServerCapabilities, ServerRecord, ServerSource, ServerStatus,
@@ -36,6 +38,19 @@ pub enum MeshSyncError {
     Rejected(String),
 }
 
+/// TTL for recently removed peers so in-flight `sync_all_peers` / `GossipPeers` frames
+/// cannot resurrect a removed server or re-insert its raw hostname alias during teardown.
+const FORGOTTEN_PEER_TTL: Duration = Duration::from_secs(60);
+
+/// When a mesh grows beyond this many eligible peers, each background tick probes a rotating
+/// window of `GOSSIP_FANOUT_PER_TICK` peers (O(N) cluster traffic instead of O(N^2)).
+const FULL_MESH_SYNC_THRESHOLD: usize = 6;
+const GOSSIP_FANOUT_PER_TICK: usize = 4;
+const MAX_CONCURRENT_PEER_SYNCS: usize = 4;
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const OFFLINE_BACKOFF_BASE_SECS: u64 = 15;
+const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
+
 /// Manages pairing tokens, gossip peer propagation, and Version Vector anti-entropy sync over mTLS.
 #[derive(Clone)]
 pub struct MeshSyncEngine {
@@ -46,6 +61,9 @@ pub struct MeshSyncEngine {
     mesh_addr: Arc<Mutex<Option<String>>>,
     valid_tokens: Arc<Mutex<HashSet<String>>>,
     peer_vvs: Arc<Mutex<BTreeMap<String, VersionVector>>>,
+    forgotten_peers: Arc<Mutex<HashMap<String, Instant>>>,
+    offline_backoff: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    gossip_cursor: Arc<AtomicUsize>,
     store: Store,
     transport: TlsMeshTransport,
 }
@@ -67,9 +85,115 @@ impl MeshSyncEngine {
             mesh_addr: Arc::new(Mutex::new(None)),
             valid_tokens: Arc::new(Mutex::new(HashSet::new())),
             peer_vvs: Arc::new(Mutex::new(BTreeMap::new())),
+            forgotten_peers: Arc::new(Mutex::new(HashMap::new())),
+            offline_backoff: Arc::new(Mutex::new(HashMap::new())),
+            gossip_cursor: Arc::new(AtomicUsize::new(0)),
             store,
             transport,
         })
+    }
+
+    /// Tombstone a peer being removed so in-flight gossip or anti-entropy sync passes cannot
+    /// resurrect it or materialize its unlinked hostname alias while the remote daemon shuts down.
+    pub fn forget_peer(&self, server_id: &str, node_id: Option<&str>, mesh_addr: Option<&str>) {
+        let now = Instant::now();
+        let mut guard = self.forgotten_peers.lock().expect("forgotten_peers lock");
+        guard.retain(|_, ts| now.duration_since(*ts) < FORGOTTEN_PEER_TTL);
+        let sid = tmate_domain::normalize_server_id(server_id);
+        if !sid.is_empty() && sid != "local" {
+            guard.insert(format!("id:{sid}"), now);
+        }
+        if let Some(nid) = node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.insert(format!("node:{}", nid.to_ascii_lowercase()), now);
+        }
+        if let Some(addr) = mesh_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.insert(format!("addr:{}", addr.to_ascii_lowercase()), now);
+            self.peer_vvs.lock().expect("peer_vvs lock").remove(addr);
+            self.offline_backoff
+                .lock()
+                .expect("offline_backoff lock")
+                .remove(addr);
+        }
+    }
+
+    /// Clear any removal tombstone when the user explicitly re-joins/bootstraps a peer.
+    pub fn unforget_peer(
+        &self,
+        server_id: Option<&str>,
+        node_id: Option<&str>,
+        mesh_addr: Option<&str>,
+    ) {
+        let mut guard = self.forgotten_peers.lock().expect("forgotten_peers lock");
+        if let Some(sid) = server_id
+            .map(tmate_domain::normalize_server_id)
+            .filter(|s| !s.is_empty())
+        {
+            guard.remove(&format!("id:{sid}"));
+        }
+        if let Some(nid) = node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.remove(&format!("node:{}", nid.to_ascii_lowercase()));
+        }
+        if let Some(addr) = mesh_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            guard.remove(&format!("addr:{}", addr.to_ascii_lowercase()));
+            self.offline_backoff
+                .lock()
+                .expect("offline_backoff lock")
+                .remove(addr);
+        }
+    }
+
+    fn is_in_offline_backoff(&self, peer_addr: &str) -> bool {
+        let guard = self.offline_backoff.lock().expect("offline_backoff lock");
+        guard
+            .get(peer_addr)
+            .is_some_and(|(_, next_retry)| Instant::now() < *next_retry)
+    }
+
+    fn record_peer_success(&self, peer_addr: &str) {
+        self.offline_backoff
+            .lock()
+            .expect("offline_backoff lock")
+            .remove(peer_addr);
+    }
+
+    fn record_peer_failure(&self, peer_addr: &str) {
+        let mut guard = self.offline_backoff.lock().expect("offline_backoff lock");
+        let failures = guard.get(peer_addr).map(|(n, _)| *n).unwrap_or(0) + 1;
+        let shift = (failures - 1).min(OFFLINE_BACKOFF_MAX_SHIFT);
+        let delay = Duration::from_secs(OFFLINE_BACKOFF_BASE_SECS << shift);
+        guard.insert(peer_addr.to_string(), (failures, Instant::now() + delay));
+    }
+
+    fn is_peer_forgotten(&self, peer: &ServerRecord) -> bool {
+        let now = Instant::now();
+        let mut guard = self.forgotten_peers.lock().expect("forgotten_peers lock");
+        guard.retain(|_, ts| now.duration_since(*ts) < FORGOTTEN_PEER_TTL);
+        if guard.is_empty() {
+            return false;
+        }
+        let sid = tmate_domain::normalize_server_id(&peer.id);
+        if guard.contains_key(&format!("id:{sid}")) {
+            return true;
+        }
+        if let Some(nid) = peer
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && guard.contains_key(&format!("node:{}", nid.to_ascii_lowercase()))
+        {
+            return true;
+        }
+        if let Some(addr) = peer
+            .mesh_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && guard.contains_key(&format!("addr:{}", addr.to_ascii_lowercase()))
+        {
+            return true;
+        }
+        false
     }
 
     pub fn identity(&self) -> &NodeIdentity {
@@ -141,6 +265,129 @@ impl MeshSyncEngine {
     }
 
     /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
+    /// Upsert a remote Mesh peer while preserving canonical lowercase `server_id` and any
+    /// already-linked SSH alias (`id`, `display_name`, `ssh`, `path_aliases`, `local_venvs`).
+    fn upsert_remote_peer(&self, mut peer: ServerRecord) -> Result<ServerRecord, MeshSyncError> {
+        peer.id = tmate_domain::normalize_server_id(&peer.id);
+        if self.is_peer_forgotten(&peer) {
+            return Ok(peer);
+        }
+        let existing_servers = self.store.list_servers()?;
+
+        // 1. Prefer an existing record already linked to the same `node_id`.
+        let matched = peer
+            .node_id
+            .as_deref()
+            .and_then(|nid| {
+                existing_servers
+                    .iter()
+                    .find(|s| s.id != "local" && s.node_id.as_deref() == Some(nid))
+            })
+            // 2. Otherwise match an SshConfig/Custom entry by mesh host or remote hostname.
+            .or_else(|| {
+                let is_loopback = |h: &str| {
+                    matches!(
+                        h.trim().to_ascii_lowercase().as_str(),
+                        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+                    )
+                };
+                let peer_host = peer
+                    .mesh_addr
+                    .as_deref()
+                    .and_then(|raw| {
+                        let trimmed = raw.trim();
+                        if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+                            return Some(sock.ip().to_string());
+                        }
+                        trimmed
+                            .rsplit_once(':')
+                            .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+                            .filter(|h| !h.is_empty())
+                    })
+                    .filter(|h| !is_loopback(h));
+                peer_host.as_ref()?;
+                let peer_hostname = if !peer.capabilities.hostname.trim().is_empty() {
+                    peer.capabilities.hostname.trim()
+                } else {
+                    peer.id.as_str()
+                };
+                let mut candidates: Vec<&ServerRecord> = existing_servers
+                    .iter()
+                    .filter(|s| matches!(s.source, ServerSource::SshConfig | ServerSource::Custom))
+                    .filter(|s| {
+                        let Some(ep) = s.ssh.as_ref() else {
+                            return false;
+                        };
+                        let ssh_host = ep.hostname.trim();
+                        if ssh_host.is_empty() {
+                            return false;
+                        }
+                        if let Some(ph) = peer_host.as_deref()
+                            && ssh_host.eq_ignore_ascii_case(ph)
+                        {
+                            return true;
+                        }
+                        if !peer_hostname.is_empty() {
+                            if ssh_host.eq_ignore_ascii_case(peer_hostname) {
+                                return true;
+                            }
+                            let ssh_short = ssh_host.split('.').next().unwrap_or(ssh_host);
+                            let peer_short =
+                                peer_hostname.split('.').next().unwrap_or(peer_hostname);
+                            if !ssh_short.is_empty() && ssh_short.eq_ignore_ascii_case(peer_short) {
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    let rank = |src: ServerSource| match src {
+                        ServerSource::SshConfig => 0u8,
+                        _ => 1u8,
+                    };
+                    rank(a.source)
+                        .cmp(&rank(b.source))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                candidates.into_iter().next()
+            });
+
+        if let Some(prev) = matched {
+            let has_explicit_alias = prev.ssh.as_ref().is_some_and(|ep| {
+                !ep.host_alias.trim().is_empty()
+                    && (prev.source == ServerSource::SshConfig
+                        || !ep.host_alias.eq_ignore_ascii_case(&ep.hostname))
+            });
+            peer.id = tmate_domain::normalize_server_id(&prev.id);
+            if has_explicit_alias {
+                if let Some(ep) = prev.ssh.as_ref() {
+                    peer.display_name = ep.host_alias.clone();
+                } else {
+                    peer.display_name = prev.display_name.clone();
+                }
+            } else if prev.source == ServerSource::MeshPeer && !prev.display_name.trim().is_empty()
+            {
+                peer.display_name = prev.display_name.clone();
+            }
+            if peer.ssh.is_none() {
+                peer.ssh = prev.ssh.clone();
+            }
+            if peer.default_workspace_root.is_none() {
+                peer.default_workspace_root = prev.default_workspace_root.clone();
+            }
+            if peer.path_aliases.is_empty() {
+                peer.path_aliases = prev.path_aliases.clone();
+            }
+            if peer.local_venvs.is_empty() {
+                peer.local_venvs = prev.local_venvs.clone();
+            }
+        }
+
+        self.store.upsert_server(&peer)?;
+        Ok(peer)
+    }
+
     pub fn handle_incoming(&self, frame: MeshFrame) -> Result<MeshFrame, MeshSyncError> {
         self.handle_incoming_authenticated(frame, None)
     }
@@ -175,16 +422,23 @@ impl MeshSyncEngine {
                         ),
                     });
                 }
-                if let Some(tok) = join_token {
+                let accepted_join_token = if let Some(tok) = join_token {
                     let mut tokens = self.valid_tokens.lock().expect("tokens lock");
                     if !tokens.remove(&tok) {
                         return Ok(MeshFrame::Reject {
                             reason: "invalid or expired join token".to_string(),
                         });
                     }
+                    true
+                } else {
+                    false
+                };
+                let peer_id = tmate_domain::normalize_server_id(&display_name);
+                if accepted_join_token {
+                    self.unforget_peer(Some(&peer_id), Some(&node_id), Some(&mesh_addr));
                 }
                 let peer = ServerRecord {
-                    id: display_name.clone(),
+                    id: peer_id,
                     node_id: Some(node_id.clone()),
                     display_name,
                     source: ServerSource::MeshPeer,
@@ -199,7 +453,7 @@ impl MeshSyncEngine {
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
                 };
-                self.store.upsert_server(&peer)?;
+                let peer = self.upsert_remote_peer(peer)?;
                 let _ = self.store.append_local_causal_event(
                     &self.local_node_id,
                     "server",
@@ -224,7 +478,7 @@ impl MeshSyncEngine {
                         continue;
                     }
                     peer.source = ServerSource::MeshPeer;
-                    self.store.upsert_server(&peer)?;
+                    self.upsert_remote_peer(peer)?;
                 }
                 Ok(MeshFrame::GossipPeers {
                     peers: self.exportable_mesh_peers()?,
@@ -308,6 +562,7 @@ impl MeshSyncEngine {
                         "mTLS server certificate identity '{verified_peer_node_id}' does not match Welcome node_id '{node_id}'"
                     )));
                 }
+                self.unforget_peer(None, Some(&verified_peer_node_id), Some(peer_addr));
                 let mut merged = 0usize;
                 for mut p in peers {
                     if p.node_id.as_deref() == Some(self.local_node_id.as_str()) || p.id == "local"
@@ -325,7 +580,14 @@ impl MeshSyncEngine {
                     {
                         p.mesh_addr = Some(peer_addr.to_string());
                     }
-                    self.store.upsert_server(&p)?;
+                    if is_direct_peer {
+                        self.unforget_peer(
+                            Some(&p.id),
+                            p.node_id.as_deref(),
+                            p.mesh_addr.as_deref(),
+                        );
+                    }
+                    self.upsert_remote_peer(p)?;
                     merged += 1;
                 }
                 // Pull missing causal events via Version Vector anti-entropy (now pinned!).
@@ -352,11 +614,22 @@ impl MeshSyncEngine {
         }
     }
 
-    /// Run one background anti-entropy + heartbeat liveness pass across all known `MeshPeer`s.
-    /// Unreachable peers are marked `ServerStatus::Offline`; recovered peers transition back to
-    /// `ServerStatus::Online` and immediately reconcile missed causal events bi-directionally.
+    /// Run one background anti-entropy + heartbeat liveness pass across known `MeshPeer`s.
+    /// Applies offline exponential backoff (`15s -> 30s -> 60s -> 120s`), bounded rotating
+    /// gossip fan-out (`k=4` when >6 peers, keeping cluster load O(N) instead of O(N^2)), and
+    /// bounded concurrent probing so one unreachable peer never stalls healthy peers.
     pub async fn sync_all_peers(&self) -> Result<MeshSyncSummary, MeshSyncError> {
-        let peers: Vec<ServerRecord> = self
+        self.sync_peers_inner(false).await
+    }
+
+    /// Force an immediate full sync across all known `MeshPeer`s (used by explicit `SyncMeshNow`),
+    /// bypassing offline backoff and fan-out caps while still probing concurrently.
+    pub async fn sync_all_peers_force(&self) -> Result<MeshSyncSummary, MeshSyncError> {
+        self.sync_peers_inner(true).await
+    }
+
+    async fn sync_peers_inner(&self, force_all: bool) -> Result<MeshSyncSummary, MeshSyncError> {
+        let mut peers: Vec<ServerRecord> = self
             .store
             .list_servers()?
             .into_iter()
@@ -367,122 +640,204 @@ impl MeshSyncEngine {
                         .map(|a| !a.trim().is_empty())
                         .unwrap_or(false)
                     && s.node_id.as_deref() != Some(self.local_node_id.as_str())
+                    && !self.is_peer_forgotten(s)
             })
             .collect();
 
-        let mut summary = MeshSyncSummary::default();
+        if !force_all {
+            peers.retain(|p| {
+                p.mesh_addr
+                    .as_deref()
+                    .map(|addr| !self.is_in_offline_backoff(addr))
+                    .unwrap_or(false)
+            });
+
+            if peers.len() > FULL_MESH_SYNC_THRESHOLD {
+                let len = peers.len();
+                let start = self
+                    .gossip_cursor
+                    .fetch_add(GOSSIP_FANOUT_PER_TICK, Ordering::Relaxed)
+                    % len;
+                let mut selected = Vec::with_capacity(GOSSIP_FANOUT_PER_TICK);
+                for offset in 0..GOSSIP_FANOUT_PER_TICK.min(len) {
+                    selected.push(peers[(start + offset) % len].clone());
+                }
+                peers = selected;
+            }
+        }
+
         let exportable = self.exportable_mesh_peers()?;
+        let mut summary = MeshSyncSummary::default();
+        let mut join_set: tokio::task::JoinSet<MeshSyncSummary> = tokio::task::JoinSet::new();
 
-        for mut peer in peers {
-            let Some(peer_addr) = peer.mesh_addr.clone() else {
-                continue;
-            };
-            let peer_pin = peer.node_id.clone();
-            summary.peers_checked += 1;
+        for peer in peers {
+            if join_set.len() >= MAX_CONCURRENT_PEER_SYNCS
+                && let Some(Ok(part)) = join_set.join_next().await
+            {
+                summary.peers_checked += part.peers_checked;
+                summary.peers_online += part.peers_online;
+                summary.peers_offline += part.peers_offline;
+                summary.events_pulled += part.events_pulled;
+                summary.events_pushed += part.events_pushed;
+            }
+            let engine = self.clone();
+            let exportable_clone = exportable.clone();
+            join_set.spawn(async move { engine.sync_one_peer(peer, exportable_clone).await });
+        }
 
-            // 1. Gossip membership & heartbeat liveness probe (pinned mTLS!)
-            let gossip_res = self
-                .transport
-                .send_and_recv_pinned(
-                    &peer_addr,
-                    peer_pin.as_deref(),
-                    &MeshFrame::GossipPeers {
-                        peers: exportable.clone(),
-                    },
-                )
-                .await;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(part) = res {
+                summary.peers_checked += part.peers_checked;
+                summary.peers_online += part.peers_online;
+                summary.peers_offline += part.peers_offline;
+                summary.events_pulled += part.events_pulled;
+                summary.events_pushed += part.events_pushed;
+            }
+        }
 
-            match gossip_res {
-                Ok((
-                    MeshFrame::GossipPeers {
-                        peers: remote_peers,
-                    },
-                    _,
-                )) => {
-                    for mut rp in remote_peers {
-                        if rp.node_id.as_deref() == Some(self.local_node_id.as_str())
-                            || rp.id == "local"
-                        {
-                            continue;
-                        }
-                        rp.source = ServerSource::MeshPeer;
-                        if rp.id == peer.id && rp.mesh_addr.is_none() {
-                            rp.mesh_addr = Some(peer_addr.clone());
-                        }
-                        let _ = self.store.upsert_server(&rp);
-                    }
-                    peer.status = ServerStatus::Online;
-                    peer.last_seen_at = Some(Utc::now());
-                    let _ = self.store.upsert_server(&peer);
-                    summary.peers_online += 1;
+        Ok(summary)
+    }
 
-                    // 2. Pull missing causal events from peer
-                    if let Ok(local_vv) = self.store.version_vector()
-                        && let Ok((MeshFrame::SyncBatch { events }, _)) = self
-                            .transport
-                            .send_and_recv_pinned(
-                                &peer_addr,
-                                peer_pin.as_deref(),
-                                &MeshFrame::SyncRequest {
-                                    version_vector: local_vv,
-                                },
-                            )
-                            .await
-                        && let Ok(applied) = self.apply_causal_batch(&events)
+    async fn sync_one_peer(
+        &self,
+        mut peer: ServerRecord,
+        exportable: Vec<ServerRecord>,
+    ) -> MeshSyncSummary {
+        let mut summary = MeshSyncSummary::default();
+        if self.is_peer_forgotten(&peer) {
+            return summary;
+        }
+        let Some(peer_addr) = peer.mesh_addr.clone() else {
+            return summary;
+        };
+        let peer_pin = peer.node_id.clone();
+        summary.peers_checked = 1;
+
+        // 1. Gossip membership & heartbeat liveness probe (pinned mTLS, pooled keep-alive!)
+        let gossip_res = tokio::time::timeout(
+            PEER_PROBE_TIMEOUT,
+            self.transport.send_and_recv_pinned(
+                &peer_addr,
+                peer_pin.as_deref(),
+                &MeshFrame::GossipPeers { peers: exportable },
+            ),
+        )
+        .await;
+
+        // Never resurrect a server that was removed while the network probe was in flight.
+        if self.is_peer_forgotten(&peer) || self.store.get_server(&peer.id).ok().flatten().is_none()
+        {
+            return summary;
+        }
+
+        match gossip_res {
+            Ok(Ok((
+                MeshFrame::GossipPeers {
+                    peers: remote_peers,
+                },
+                _,
+            ))) => {
+                self.record_peer_success(&peer_addr);
+                for mut rp in remote_peers {
+                    if rp.node_id.as_deref() == Some(self.local_node_id.as_str())
+                        || rp.id == "local"
                     {
-                        summary.events_pulled += applied;
+                        continue;
                     }
+                    rp.source = ServerSource::MeshPeer;
+                    if rp.id == peer.id && rp.mesh_addr.is_none() {
+                        rp.mesh_addr = Some(peer_addr.clone());
+                    }
+                    let _ = self.upsert_remote_peer(rp);
+                }
+                peer.status = ServerStatus::Online;
+                peer.last_seen_at = Some(Utc::now());
+                if !self.is_peer_forgotten(&peer)
+                    && self.store.get_server(&peer.id).ok().flatten().is_some()
+                {
+                    let _ = self.store.upsert_server(&peer);
+                }
+                summary.peers_online = 1;
 
-                    // 3. Push our missing local causal events to peer (incremental via `peer_vvs`)
-                    let peer_vv = self
-                        .peer_vvs
-                        .lock()
-                        .expect("peer_vvs lock")
-                        .get(&peer_addr)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Ok(to_push) = self.store.events_missing_for(&peer_vv)
-                        && !to_push.is_empty()
-                        && self
-                            .transport
-                            .send_and_recv_pinned(
+                // 2. Pull missing causal events from peer
+                if let Ok(local_vv) = self.store.version_vector()
+                    && let Ok(Ok((MeshFrame::SyncBatch { events }, _))) = tokio::time::timeout(
+                        PEER_PROBE_TIMEOUT,
+                        self.transport.send_and_recv_pinned(
+                            &peer_addr,
+                            peer_pin.as_deref(),
+                            &MeshFrame::SyncRequest {
+                                version_vector: local_vv,
+                            },
+                        ),
+                    )
+                    .await
+                    && let Ok(applied) = self.apply_causal_batch(&events)
+                {
+                    summary.events_pulled += applied;
+                }
+
+                // 3. Push our missing local causal events to peer (incremental via `peer_vvs`)
+                let peer_vv = self
+                    .peer_vvs
+                    .lock()
+                    .expect("peer_vvs lock")
+                    .get(&peer_addr)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Ok(to_push) = self.store.events_missing_for(&peer_vv)
+                    && !to_push.is_empty()
+                    && matches!(
+                        tokio::time::timeout(
+                            PEER_PROBE_TIMEOUT,
+                            self.transport.send_and_recv_pinned(
                                 &peer_addr,
                                 peer_pin.as_deref(),
                                 &MeshFrame::SyncBatch {
                                     events: to_push.clone(),
                                 },
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        summary.events_pushed += to_push.len();
-                        let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
-                        let entry = map.entry(peer_addr.clone()).or_default();
-                        for ev in &to_push {
-                            let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
-                            if ev.origin_seq > *cur {
-                                *cur = ev.origin_seq;
-                            }
+                            ),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                {
+                    summary.events_pushed += to_push.len();
+                    let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
+                    let entry = map.entry(peer_addr.clone()).or_default();
+                    for ev in &to_push {
+                        let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
+                        if ev.origin_seq > *cur {
+                            *cur = ev.origin_seq;
                         }
                     }
                 }
-                Ok(_) => {
-                    peer.status = ServerStatus::Online;
-                    peer.last_seen_at = Some(Utc::now());
+            }
+            Ok(Ok(_)) => {
+                self.record_peer_success(&peer_addr);
+                peer.status = ServerStatus::Online;
+                peer.last_seen_at = Some(Utc::now());
+                if !self.is_peer_forgotten(&peer)
+                    && self.store.get_server(&peer.id).ok().flatten().is_some()
+                {
                     let _ = self.store.upsert_server(&peer);
-                    summary.peers_online += 1;
                 }
-                Err(_) => {
-                    if peer.status != ServerStatus::Offline {
-                        peer.status = ServerStatus::Offline;
-                        let _ = self.store.upsert_server(&peer);
-                    }
-                    summary.peers_offline += 1;
+                summary.peers_online = 1;
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.record_peer_failure(&peer_addr);
+                if peer.status != ServerStatus::Offline
+                    && !self.is_peer_forgotten(&peer)
+                    && self.store.get_server(&peer.id).ok().flatten().is_some()
+                {
+                    peer.status = ServerStatus::Offline;
+                    let _ = self.store.upsert_server(&peer);
                 }
+                summary.peers_offline = 1;
             }
         }
 
-        Ok(summary)
+        summary
     }
 
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
@@ -500,7 +855,7 @@ impl MeshSyncEngine {
                             if srv.source == ServerSource::Local {
                                 srv.source = ServerSource::MeshPeer;
                             }
-                            let _ = self.store.upsert_server(&srv);
+                            let _ = self.upsert_remote_peer(srv);
                         }
                     }
                     "workspace" => {
@@ -514,6 +869,28 @@ impl MeshSyncEngine {
                         {
                             // Never treat a remote runner's local socket path as local on another node.
                             sess.runner_socket = None;
+                            // N-1 compatibility: an older remote daemon omits workspace_id /
+                            // wX/tY/pZ (deserialized as "" / 0). Preserve locally assigned
+                            // hierarchy numbers instead of wiping them back to 0.
+                            if (sess.workspace_id.is_empty()
+                                || sess.workspace_num == 0
+                                || sess.tab_num == 0
+                                || sess.pane_num == 0)
+                                && let Ok(Some(existing)) = self.store.get_session(&sess.id)
+                            {
+                                if sess.workspace_id.is_empty() {
+                                    sess.workspace_id = existing.workspace_id;
+                                }
+                                if sess.workspace_num == 0 {
+                                    sess.workspace_num = existing.workspace_num;
+                                }
+                                if sess.tab_num == 0 {
+                                    sess.tab_num = existing.tab_num;
+                                }
+                                if sess.pane_num == 0 {
+                                    sess.pane_num = existing.pane_num;
+                                }
+                            }
                             let _ = self.store.upsert_session(&sess);
                         }
                     }
@@ -667,5 +1044,91 @@ mod tests {
         assert!(merged >= 1);
         assert!(store_b.get_server("server-a").unwrap().is_some());
         assert!(store_a.get_server("server-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn forget_peer_blocks_gossip_resurrection_and_hostname_alias() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.1.0".into(), store.clone()).unwrap();
+
+        engine.forget_peer("dvt02", Some("node-remote-1"), Some("10.0.0.2:47200"));
+
+        // Incoming GossipPeers advertising raw hostname `jf-aifw2` with the same node_id/mesh_addr
+        // must be ignored instead of spawning a ghost node.
+        let gossip = MeshFrame::GossipPeers {
+            peers: vec![ServerRecord {
+                id: "jf-aifw2".into(),
+                node_id: Some("node-remote-1".into()),
+                display_name: "jf-aifw2".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.0.0.2:47200".into()),
+                ..Default::default()
+            }],
+        };
+        engine.handle_incoming(gossip).unwrap();
+        assert!(store.get_server("jf-aifw2").unwrap().is_none());
+        assert!(store.get_server("dvt02").unwrap().is_none());
+
+        // Explicitly re-adding clears the tombstone.
+        engine.unforget_peer(Some("dvt02"), Some("node-remote-1"), Some("10.0.0.2:47200"));
+        let gossip2 = MeshFrame::GossipPeers {
+            peers: vec![ServerRecord {
+                id: "dvt02".into(),
+                node_id: Some("node-remote-1".into()),
+                display_name: "dvt02".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.0.0.2:47200".into()),
+                ..Default::default()
+            }],
+        };
+        engine.handle_incoming(gossip2).unwrap();
+        assert!(store.get_server("dvt02").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn offline_backoff_skips_background_sync_until_forced() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.1.0".into(), store.clone()).unwrap();
+
+        // Point at a closed local port so connection fails immediately.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "dead-peer".into(),
+                node_id: Some("node-dead".into()),
+                display_name: "dead-peer".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(closed_addr.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // First background pass probes it, marks it Offline, and enters backoff.
+        let first = engine.sync_all_peers().await.unwrap();
+        assert_eq!(first.peers_checked, 1);
+        assert_eq!(first.peers_offline, 1);
+        assert_eq!(
+            store.get_server("dead-peer").unwrap().unwrap().status,
+            ServerStatus::Offline
+        );
+
+        // Immediate second background pass skips it due to exponential backoff.
+        let second = engine.sync_all_peers().await.unwrap();
+        assert_eq!(second.peers_checked, 0);
+
+        // Explicit SyncMeshNow (`sync_all_peers_force`) bypasses backoff.
+        let forced = engine.sync_all_peers_force().await.unwrap();
+        assert_eq!(forced.peers_checked, 1);
+        assert_eq!(forced.peers_offline, 1);
     }
 }

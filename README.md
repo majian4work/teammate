@@ -2,6 +2,34 @@
 
 Lightweight, fast, low-memory personal multi-machine coding-agent workbench for Linux, macOS, and Windows — built in a single native Rust workspace (`GPUI` + `gpui-kit`, persistent `tmated` daemon, detached `tmate-runner` PTY hosts, peer-to-peer Mesh, and shared `tmate-client` crate).
 
+## Core Concepts & Addressing
+
+Teammate organizes all multi-machine work into a single, predictable hierarchy:
+
+```text
+Server (server_id)
+ └─ Workspace (w1, w2, …)         — a project directory on that server, unique per (server_id, root_path)
+     └─ Tab (t1, t2, …)           — an interactive view inside the workspace
+         └─ Pane (p1, p2, …)      — a live PTY / Login Shell / Agent process (tmate-runner)
+
+VGroup (Virtual Group)            — links Workspaces across different Servers for cross-machine Sync & Handoff
+```
+
+### Hierarchical Addressing (`server_id/wx/ty/pz`)
+
+Every level has a short, stable, human- and agent-readable address displayed directly in the UI and accepted by `tmate-ctl` and cross-machine agent tools:
+
+| Address | Meaning |
+| --- | --- |
+| `jf-aifw2` | The entire server `jf-aifw2` |
+| `jf-aifw2/w1` | Workspace #1 on `jf-aifw2` |
+| `jf-aifw2/w1/t2` | Tab #2 in Workspace #1 (omitting `/pz` addresses the whole Tab) |
+| `jf-aifw2/w1/t2/p1` | Pane #1 inside Tab #2 |
+
+- **Smallest-free 1-based numbering**: `w1`, `t1`, `p1` allocate the smallest unused 1-based index among currently active (`Running`/`Starting`) workspaces, tabs, or panes so addresses stay compact (typically single-digit). Closed slots are automatically reclaimed; internal audit and cross-machine references continue to anchor on immutable `ws-*` / `sess-*` IDs.
+- **Unambiguous separator**: `server_id` never contains `/`, so `/` is always the hierarchy delimiter.
+- **VGroup for Sync**: Only Workspaces linked into a `VGroup` across servers participate in cross-machine Sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`).
+
 ## Install
 
 Each GitHub Release ships two bundle types per platform (plus SHA-256 checksums in `SHA256SUMS.txt`):

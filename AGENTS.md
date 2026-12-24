@@ -4,6 +4,18 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 
 ## 1. Architecture & Strict Dependency Boundaries
 
+- **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `VGroup`)**:
+  - **Server** (`server_id`, slug-safe `[a-zA-Z0-9._-]`, never contains `/`): a machine running `tmated` (`local` or a remote Mesh peer).
+  - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, and its Tabs.
+  - **Tab** (`t1`, `t2`, …): an interactive view inside a Workspace.
+  - **Pane** (`p1`, `p2`, …): a single PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab (an unsplit Tab has one Pane `p1`).
+  - **VGroup** (Virtual Group): links 2+ Workspaces across different Servers for cross-machine sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`). Only `VGroup` members appear in Sync.
+  - **Hierarchical Address (`server_id/wx/ty/pz`)**:
+    - `server_id` → whole Server
+    - `server_id/w1` → Workspace #1 on that Server
+    - `server_id/w1/t2` → entire Tab #2 in Workspace #1
+    - `server_id/w1/t2/p1` → Pane #1 in Tab #2
+    - Indices `x`, `y`, `z` are **1-based** and **monotonically increasing per parent** (never reused after deletion within the parent's lifetime) so cross-machine agents and CLI automation never hit a recycled target. UI displays these numbers directly.
 - **Single Cargo Workspace**: all daemons, binaries, shared libraries, and UI live under `apps/*` and `crates/*`.
 - **Shared Client Control Crate (`crates/tmate-client`)**:
   - `apps/desktop` (`tmate-desktop`) and `apps/ctl` (`tmate-ctl`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/tmate-client`.
@@ -17,11 +29,11 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Model weights and Python venvs live strictly on each server's own local disk and are never synced. Use **Server-Local Path Aliases** (`.tm/<alias>` symlinks / Windows NTFS Junctions, `$TM_<ALIAS>`, container `/tm/<alias>:ro`) and **Server-Local Venvs**.
 - **Read-Only `~/.ssh/config`**:
   - `crates/ssh-bootstrap` MUST NEVER modify `~/.ssh/config`. Manually added servers are saved exclusively in Teammate's own `servers.toml`.
-- **Two-Zone Credentials**:
-  - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle & confirmation policy ONLY** — never read, display, edit, or persist key/token material.
-  - Custom credentials (`HF_TOKEN`, `JIRA_TOKEN`, etc.) support full Add/Edit/Delete on trusted clients and never write plaintext secrets to remote servers or Dev Containers.
+- **Environment & Dynamic Credentials**:
+  - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
+  - User environment variables live in the `Environment` `.env` configuration (global + per-server overrides) with live Login Shell refresh.
 - **Background Auto-Checkpointing OFF by Default**:
-  - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing must stay opt-in and OFF by default.
+  - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing belongs strictly to `VGroup` members and stays opt-in and OFF by default.
 
 ## 2. Protocol & Migration Discipline
 

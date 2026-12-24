@@ -785,12 +785,20 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
-                    for s in list {
+                    for s in &list {
+                        let is_split = list
+                            .iter()
+                            .filter(|other| {
+                                other.workspace_key() == s.workspace_key()
+                                    && other.tab_num == s.tab_num
+                            })
+                            .count()
+                            > 1;
                         println!(
-                            "{}  {:<12} {:<10} {:<16} {}",
+                            "{:<24} {:<16} {:<10} {:<16} {}",
+                            s.display_addr(is_split),
                             s.id,
                             format!("{:?}", s.status),
-                            s.server_id,
                             s.agent_label,
                             s.title
                         );
@@ -798,7 +806,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             SessionCmd::Read { session_id, since } => {
-                let chunk = client.read_terminal(session_id, since).await?;
+                let resolved = resolve_target_session(&client, &session_id).await?;
+                let chunk = client.read_terminal(resolved, since).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&chunk)?);
                 } else {
@@ -806,13 +815,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             SessionCmd::Send { session_id, text } => {
+                let resolved = resolve_target_session(&client, &session_id).await?;
                 let mut bytes = text.into_bytes();
                 bytes.push(b'\n');
-                client.write_terminal(session_id, bytes).await?;
+                client.write_terminal(resolved, bytes).await?;
                 println!("sent");
             }
             SessionCmd::Stop { session_id } => {
-                let s = client.stop_session(session_id).await?;
+                let resolved = resolve_target_session(&client, &session_id).await?;
+                let s = client.stop_session(resolved).await?;
                 println!("{}", serde_json::to_string_pretty(&s)?);
             }
         },
@@ -1093,4 +1104,50 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `SessionId`
+/// to the concrete `SessionId` for terminal read/write/stop operations.
+async fn resolve_target_session(
+    client: &tmate_client::TmateClient,
+    target: &str,
+) -> anyhow::Result<String> {
+    if !target.contains('/') {
+        return Ok(target.to_string());
+    }
+    let parsed: tmate_domain::TargetAddr = target
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid target address '{target}': {e}"))?;
+    let sessions = client.list_sessions().await?;
+    let matches: Vec<_> = sessions
+        .into_iter()
+        .filter(|s| {
+            if s.server_id != parsed.server_id {
+                return false;
+            }
+            if let Some(w) = parsed.workspace_num
+                && s.workspace_num != w
+            {
+                return false;
+            }
+            if let Some(t) = parsed.tab_num
+                && s.tab_num != t
+            {
+                return false;
+            }
+            if let Some(p) = parsed.pane_num
+                && s.pane_num != p
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].id.clone()),
+        0 => anyhow::bail!("no pane matches target address '{target}'"),
+        n => anyhow::bail!(
+            "target address '{target}' is ambiguous ({n} panes matched); specify /tY/pZ"
+        ),
+    }
 }

@@ -526,7 +526,7 @@ impl TmateClient {
         venv: Option<String>,
         extra_args: Vec<String>,
     ) -> Result<SessionRecord, ClientError> {
-        self.create_session_in_group(
+        self.create_session_in_workspace(
             server_id,
             working_dir,
             workspace_name,
@@ -537,12 +537,13 @@ impl TmateClient {
             venv,
             extra_args,
             None,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_session_in_group(
+    pub async fn create_session_in_workspace(
         &self,
         server_id: ServerId,
         working_dir: String,
@@ -553,7 +554,8 @@ impl TmateClient {
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
-        session_group_id: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        tab_num: Option<u32>,
     ) -> Result<SessionRecord, ClientError> {
         self.create_session_with_size(
             server_id,
@@ -565,7 +567,8 @@ impl TmateClient {
             aliases,
             venv,
             extra_args,
-            session_group_id,
+            workspace_id,
+            tab_num,
             None,
             None,
         )
@@ -584,7 +587,8 @@ impl TmateClient {
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
-        session_group_id: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        tab_num: Option<u32>,
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<SessionRecord, ClientError> {
@@ -600,7 +604,8 @@ impl TmateClient {
                 aliases,
                 venv,
                 extra_args,
-                session_group_id,
+                workspace_id,
+                tab_num,
                 cols,
                 rows,
             })

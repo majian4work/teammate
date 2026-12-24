@@ -89,6 +89,7 @@ pub fn scan_workspace(
 
     Ok(WorkspaceRecord {
         id: new_id("ws"),
+        workspace_num: 0,
         name,
         primary_server_id: server_id.to_string(),
         root_path: root.to_string_lossy().to_string(),

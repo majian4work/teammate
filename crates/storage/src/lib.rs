@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent, DynamicCredentialState,
-    HlcTimestamp, PrRecord, ServerRecord, SessionRecord, VersionVector, WorkspaceRecord,
+    HlcTimestamp, PrRecord, ServerRecord, SessionRecord, SessionStatus, VersionVector,
+    WorkspaceRecord,
 };
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -31,10 +32,13 @@ pub enum StorageError {
     NotFound(String),
 }
 
+type RecentAllocsMap = std::collections::HashMap<String, Vec<(u32, std::time::Instant)>>;
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     db_path: Option<PathBuf>,
+    recent_allocs: Arc<Mutex<RecentAllocsMap>>,
 }
 
 impl Store {
@@ -47,9 +51,11 @@ impl Store {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: Some(path),
+            recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
         };
         store.configure_and_migrate()?;
         let _ = store.deduplicate_workspaces()?;
+        store.backfill_hierarchy_numbers()?;
         Ok(store)
     }
 
@@ -58,9 +64,11 @@ impl Store {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path: None,
+            recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
         };
         store.configure_and_migrate()?;
         let _ = store.deduplicate_workspaces()?;
+        store.backfill_hierarchy_numbers()?;
         Ok(store)
     }
 
@@ -248,7 +256,179 @@ impl Store {
         Ok(())
     }
 
-    // --- Workspaces ---
+    /// Remove a server along with all of its local workspaces, sessions, and
+    /// monotonic hierarchy counters (`next_num:w:*`, `next_num:t:*`, `next_num:p:*`).
+    /// Returns `(workspaces_deleted, sessions_deleted)`.
+    pub fn purge_server_state(&self, server_id: &str) -> Result<(usize, usize), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+
+        let mut ws_ids = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, payload_json FROM workspaces")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, json) = row?;
+                if let Ok(ws) = serde_json::from_str::<WorkspaceRecord>(&json)
+                    && ws.primary_server_id == server_id
+                {
+                    ws_ids.push(id);
+                }
+            }
+        }
+
+        let mut sess_ids = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, payload_json FROM sessions")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, json) = row?;
+                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&json)
+                    && sess.server_id == server_id
+                {
+                    sess_ids.push(id);
+                }
+            }
+        }
+
+        for sid in &sess_ids {
+            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+        }
+        for wid in &ws_ids {
+            conn.execute("DELETE FROM workspaces WHERE id = ?1", params![wid])?;
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1 OR key LIKE ?2",
+                params![format!("next_num:t:{wid}"), format!("next_num:p:{wid}:%")],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![format!("next_num:w:{server_id}")],
+        )?;
+        conn.execute("DELETE FROM servers WHERE id = ?1", params![server_id])?;
+        drop(conn);
+        let mut recent = self
+            .recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned");
+        recent.remove(&format!("w:{server_id}"));
+        for wid in &ws_ids {
+            recent.remove(&format!("t:{wid}"));
+            let p_prefix = format!("p:{wid}:");
+            recent.retain(|k, _| !k.starts_with(&p_prefix));
+        }
+
+        Ok((ws_ids.len(), sess_ids.len()))
+    }
+
+    /// Clear all workspaces, sessions, and `next_num:*` hierarchy counters in this store
+    /// (used when a remote node receives `ClientRequest::TeardownNode`).
+    /// Returns `(workspaces_deleted, sessions_deleted)`.
+    pub fn purge_all_workspaces_and_sessions(&self) -> Result<(usize, usize), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let sess_del = conn.execute("DELETE FROM sessions", [])?;
+        let ws_del = conn.execute("DELETE FROM workspaces", [])?;
+        conn.execute("DELETE FROM meta WHERE key LIKE 'next_num:%'", [])?;
+        drop(conn);
+        self.recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned")
+            .clear();
+        Ok((ws_del, sess_del))
+    }
+
+    /// Atomically migrate a server record from `old_id` to canonical `new_id`, updating all
+    /// referencing `workspaces`, `sessions`, and `next_num:w:*` counters in SQLite.
+    pub fn rename_server_id(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        updated_server: &ServerRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(updated_server)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![new_id, json, now],
+        )?;
+        if old_id != new_id {
+            conn.execute("DELETE FROM servers WHERE id = ?1", params![old_id])?;
+
+            // Migrate workspaces referencing old_id.
+            let mut ws_stmt = conn.prepare("SELECT payload_json FROM workspaces")?;
+            let ws_rows = ws_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut workspaces: Vec<WorkspaceRecord> = Vec::new();
+            for row in ws_rows {
+                workspaces.push(serde_json::from_str(&row?)?);
+            }
+            drop(ws_stmt);
+            for mut ws in workspaces {
+                if ws.primary_server_id == old_id {
+                    ws.primary_server_id = new_id.to_string();
+                    let wj = serde_json::to_string(&ws)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![ws.id, wj, ws.updated_at.to_rfc3339()],
+                    )?;
+                }
+            }
+
+            // Migrate sessions referencing old_id.
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut sessions: Vec<SessionRecord> = Vec::new();
+            for row in sess_rows {
+                sessions.push(serde_json::from_str(&row?)?);
+            }
+            drop(sess_stmt);
+            for mut sess in sessions {
+                if sess.server_id == old_id {
+                    sess.server_id = new_id.to_string();
+                    let sj = serde_json::to_string(&sess)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![sess.id, sj, sess.updated_at.to_rfc3339()],
+                    )?;
+                }
+            }
+
+            // Merge workspace monotonic counter key `next_num:w:<old_id>` -> `next_num:w:<new_id>`.
+            let old_key = format!("next_num:w:{old_id}");
+            let new_key = format!("next_num:w:{new_id}");
+            let old_val: Option<u32> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![old_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(ov) = old_val {
+                let new_val: u32 = conn
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        params![new_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let merged = ov.max(new_val);
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![new_key, merged.to_string()],
+                )?;
+                conn.execute("DELETE FROM meta WHERE key = ?1", params![old_key])?;
+            }
+        }
+        Ok(())
+    }
+
+    // --- Workspaces & Monotonic Hierarchy Addressing (wX / tY / pZ) ---
     fn normalize_workspace_path(path: &str) -> String {
         let trimmed = path.trim();
         let stripped = trimmed.trim_end_matches(['/', '\\']);
@@ -257,6 +437,378 @@ impl Store {
         } else {
             stripped.to_string()
         }
+    }
+
+    fn alloc_next_num_locked(conn: &Connection, counter_key: &str) -> Result<u32, StorageError> {
+        let cur: u32 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![counter_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let next = cur.saturating_add(1).max(1);
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![counter_key, next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    fn raise_counter_floor_locked(
+        conn: &Connection,
+        counter_key: &str,
+        floor: u32,
+    ) -> Result<(), StorageError> {
+        let cur: u32 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![counter_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if floor > cur {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![counter_key, floor.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reserve_smallest_free(
+        &self,
+        bucket: &str,
+        used: &mut std::collections::HashSet<u32>,
+    ) -> u32 {
+        const RESERVATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned");
+        let entries = guard.entry(bucket.to_string()).or_default();
+        entries.retain(|(_, ts)| now.duration_since(*ts) < RESERVATION_TTL);
+        for (n, _) in entries.iter() {
+            used.insert(*n);
+        }
+        let mut candidate = 1u32;
+        while used.contains(&candidate) {
+            candidate = candidate.saturating_add(1);
+        }
+        entries.push((candidate, now));
+        candidate
+    }
+
+    fn release_recent_alloc(&self, bucket: &str, num: u32) {
+        if num == 0 {
+            return;
+        }
+        let mut guard = self
+            .recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned");
+        if let Some(entries) = guard.get_mut(bucket) {
+            entries.retain(|(n, _)| *n != num);
+        }
+    }
+
+    /// Allocate the smallest free 1-based workspace number (`wX`) on `server_id`.
+    /// A number is considered occupied if it has at least one live (`Running`/`Starting`)
+    /// session on `server_id`, or belongs to a freshly created workspace with no sessions yet.
+    pub fn alloc_workspace_num(&self, server_id: &str) -> Result<u32, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut used = std::collections::HashSet::new();
+        let mut ws_with_any_session = std::collections::HashSet::new();
+
+        {
+            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                    && sess.server_id == server_id
+                {
+                    if !sess.workspace_id.is_empty() {
+                        ws_with_any_session.insert(sess.workspace_id.clone());
+                    }
+                    if matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::Starting
+                    ) && sess.workspace_num > 0
+                    {
+                        used.insert(sess.workspace_num);
+                    }
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare("SELECT payload_json FROM workspaces")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(ws) = serde_json::from_str::<WorkspaceRecord>(&row?)
+                    && ws.primary_server_id == server_id
+                    && ws.workspace_num > 0
+                    && !ws_with_any_session.contains(&ws.id)
+                {
+                    // Freshly created or empty workspace still owns its wX slot.
+                    used.insert(ws.workspace_num);
+                }
+            }
+        }
+
+        Ok(self.reserve_smallest_free(&format!("w:{server_id}"), &mut used))
+    }
+
+    /// Allocate the smallest free 1-based tab number (`tY`) among live (`Running`/`Starting`)
+    /// sessions inside `workspace_id`.
+    pub fn alloc_tab_num(&self, workspace_id: &str) -> Result<u32, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut used = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                    && sess.workspace_id == workspace_id
+                    && matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::Starting
+                    )
+                    && sess.tab_num > 0
+                {
+                    used.insert(sess.tab_num);
+                }
+            }
+        }
+        Ok(self.reserve_smallest_free(&format!("t:{workspace_id}"), &mut used))
+    }
+
+    /// Allocate the smallest free 1-based pane number (`pZ`) among live (`Running`/`Starting`)
+    /// sessions inside `(workspace_id, tab_num)`.
+    pub fn alloc_pane_num(&self, workspace_id: &str, tab_num: u32) -> Result<u32, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut used = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                    && sess.workspace_id == workspace_id
+                    && sess.tab_num == tab_num
+                    && matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::Starting
+                    )
+                    && sess.pane_num > 0
+                {
+                    used.insert(sess.pane_num);
+                }
+            }
+        }
+        Ok(self.reserve_smallest_free(&format!("p:{workspace_id}:{tab_num}"), &mut used))
+    }
+
+    /// Always create a brand-new `WorkspaceRecord` with a fresh monotonic `wX` number, even if
+    /// another workspace already uses the same `(server_id, root_path)` (e.g. multiple workspaces
+    /// starting in `$HOME`).
+    pub fn create_workspace(
+        &self,
+        server_id: &str,
+        root_path: &str,
+        name_override: Option<String>,
+    ) -> Result<WorkspaceRecord, StorageError> {
+        self.create_workspace_with_id(None, server_id, root_path, name_override)
+    }
+
+    pub fn create_workspace_with_id(
+        &self,
+        id_override: Option<String>,
+        server_id: &str,
+        root_path: &str,
+        name_override: Option<String>,
+    ) -> Result<WorkspaceRecord, StorageError> {
+        let norm_path = Self::normalize_workspace_path(root_path);
+        let ws_name = name_override
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&norm_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "workspace".to_string())
+            });
+        let workspace_num = self.alloc_workspace_num(server_id)?;
+        let ws = WorkspaceRecord {
+            id: id_override
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| tmate_domain::new_id("ws")),
+            workspace_num,
+            name: ws_name,
+            primary_server_id: server_id.to_string(),
+            root_path: norm_path,
+            ..Default::default()
+        };
+        self.upsert_workspace(&ws)?;
+        Ok(ws)
+    }
+
+    /// Ensure a `WorkspaceRecord` exists for `(server_id, root_path)`, allocating a monotonic
+    /// `wX` number on creation or returning the existing workspace unchanged.
+    pub fn ensure_workspace(
+        &self,
+        server_id: &str,
+        root_path: &str,
+        name_override: Option<String>,
+    ) -> Result<WorkspaceRecord, StorageError> {
+        if let Some(existing) = self.find_workspace_by_server_and_path(server_id, root_path)? {
+            return Ok(existing);
+        }
+        self.create_workspace(server_id, root_path, name_override)
+    }
+
+    /// Backfill `workspace_num` (`wX`), `workspace_id`, `tab_num` (`tY`), and `pane_num` (`pZ`)
+    /// on any pre-existing records and raise monotonic counters above all assigned numbers.
+    pub fn backfill_hierarchy_numbers(&self) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+
+        // 1. Backfill workspace_num on workspaces (ordered oldest-first so w1 is the earliest).
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM workspaces ORDER BY updated_at ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut workspaces: Vec<WorkspaceRecord> = Vec::new();
+        for row in rows {
+            workspaces.push(serde_json::from_str(&row?)?);
+        }
+        drop(stmt);
+
+        for ws in &mut workspaces {
+            let counter_key = format!("next_num:w:{}", ws.primary_server_id);
+            if ws.workspace_num == 0 {
+                ws.workspace_num = Self::alloc_next_num_locked(&conn, &counter_key)?;
+                let json = serde_json::to_string(ws)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![ws.id, json, ws.updated_at.to_rfc3339()],
+                )?;
+            } else {
+                Self::raise_counter_floor_locked(&conn, &counter_key, ws.workspace_num)?;
+            }
+        }
+
+        let mut ws_by_key: std::collections::HashMap<(String, String), WorkspaceRecord> =
+            workspaces
+                .iter()
+                .map(|w| {
+                    (
+                        (
+                            w.primary_server_id.clone(),
+                            Self::normalize_workspace_path(&w.root_path),
+                        ),
+                        w.clone(),
+                    )
+                })
+                .collect();
+        let mut ws_by_id: std::collections::HashMap<String, WorkspaceRecord> =
+            workspaces.into_iter().map(|w| (w.id.clone(), w)).collect();
+
+        // 2. Backfill workspace_id / workspace_num / tab_num / pane_num on sessions.
+        let mut sess_stmt =
+            conn.prepare("SELECT payload_json FROM sessions ORDER BY updated_at ASC")?;
+        let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut sessions: Vec<SessionRecord> = Vec::new();
+        for row in sess_rows {
+            sessions.push(serde_json::from_str(&row?)?);
+        }
+        drop(sess_stmt);
+
+        let mut seen_pane_addrs: std::collections::HashSet<(String, u32, u32)> =
+            std::collections::HashSet::new();
+        for sess in &mut sessions {
+            let mut dirty = false;
+            let ws = if !sess.workspace_id.is_empty()
+                && let Some(found) = ws_by_id.get(&sess.workspace_id)
+            {
+                found.clone()
+            } else {
+                let norm_dir = Self::normalize_workspace_path(&sess.working_dir);
+                let key = (sess.server_id.clone(), norm_dir.clone());
+                if let Some(found) = ws_by_key.get(&key) {
+                    found.clone()
+                } else {
+                    let wnum = Self::alloc_next_num_locked(
+                        &conn,
+                        &format!("next_num:w:{}", sess.server_id),
+                    )?;
+                    let created = WorkspaceRecord {
+                        id: tmate_domain::new_id("ws"),
+                        workspace_num: wnum,
+                        name: if sess.workspace_name.trim().is_empty() {
+                            Path::new(&norm_dir)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "workspace".to_string())
+                        } else {
+                            sess.workspace_name.clone()
+                        },
+                        primary_server_id: sess.server_id.clone(),
+                        root_path: norm_dir,
+                        ..Default::default()
+                    };
+                    let json = serde_json::to_string(&created)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![created.id, json, created.updated_at.to_rfc3339()],
+                    )?;
+                    ws_by_key.insert(key, created.clone());
+                    ws_by_id.insert(created.id.clone(), created.clone());
+                    created
+                }
+            };
+
+            if sess.workspace_id != ws.id {
+                sess.workspace_id = ws.id.clone();
+                dirty = true;
+            }
+            if sess.workspace_num != ws.workspace_num {
+                sess.workspace_num = ws.workspace_num;
+                dirty = true;
+            }
+            let t_key = format!("next_num:t:{}", sess.workspace_id);
+            let addr_collision = sess.tab_num > 0
+                && sess.pane_num > 0
+                && seen_pane_addrs.contains(&(
+                    sess.workspace_id.clone(),
+                    sess.tab_num,
+                    sess.pane_num,
+                ));
+            if sess.tab_num == 0 || addr_collision {
+                sess.tab_num = Self::alloc_next_num_locked(&conn, &t_key)?;
+                sess.pane_num = 0;
+                dirty = true;
+            } else {
+                Self::raise_counter_floor_locked(&conn, &t_key, sess.tab_num)?;
+            }
+            let p_key = format!("next_num:p:{}:{}", sess.workspace_id, sess.tab_num);
+            if sess.pane_num == 0 {
+                sess.pane_num = Self::alloc_next_num_locked(&conn, &p_key)?;
+                dirty = true;
+            } else {
+                Self::raise_counter_floor_locked(&conn, &p_key, sess.pane_num)?;
+            }
+            seen_pane_addrs.insert((sess.workspace_id.clone(), sess.tab_num, sess.pane_num));
+            if dirty {
+                let json = serde_json::to_string(sess)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![sess.id, json, sess.updated_at.to_rfc3339()],
+                )?;
+            }
+        }
+
+        Ok(())
     }
 
     pub fn find_workspace_by_server_and_path(
@@ -318,10 +870,8 @@ impl Store {
             let mut sessions_to_update = Vec::new();
             for row in sess_rows {
                 let mut sess: SessionRecord = serde_json::from_str(&row?)?;
-                if let Some(wid) = sess.workspace_id.as_deref()
-                    && let Some(new_wid) = remap.get(wid)
-                {
-                    sess.workspace_id = Some(new_wid.clone());
+                if let Some(new_wid) = remap.get(&sess.workspace_id) {
+                    sess.workspace_id = new_wid.clone();
                     sessions_to_update.push(sess);
                 }
             }
@@ -408,6 +958,18 @@ impl Store {
             "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
             params![session.id, json, session.updated_at.to_rfc3339()],
         )?;
+        drop(conn);
+        if !matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Starting
+        ) {
+            self.release_recent_alloc(&format!("t:{}", session.workspace_id), session.tab_num);
+            self.release_recent_alloc(
+                &format!("p:{}:{}", session.workspace_id, session.tab_num),
+                session.pane_num,
+            );
+            self.release_recent_alloc(&format!("w:{}", session.server_id), session.workspace_num);
+        }
         Ok(())
     }
 
@@ -897,5 +1459,155 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn hierarchy_numbers_reuse_smallest_free_live_slot() {
+        let store = Store::open_in_memory().unwrap();
+        let w1 = store
+            .ensure_workspace("gpu-1", "/work/app-a", None)
+            .unwrap();
+        let w2 = store
+            .ensure_workspace("gpu-1", "/work/app-b", None)
+            .unwrap();
+        assert_eq!(w1.workspace_num, 1);
+        assert_eq!(w2.workspace_num, 2);
+        assert_eq!(w1.addr().to_string(), "gpu-1/w1");
+        assert_eq!(w2.addr().to_string(), "gpu-1/w2");
+
+        // Re-ensuring the same path reuses w1 instead of allocating w3.
+        let w1_again = store
+            .ensure_workspace("gpu-1", "/work/app-a/", None)
+            .unwrap();
+        assert_eq!(w1_again.id, w1.id);
+        assert_eq!(w1_again.workspace_num, 1);
+
+        // Concurrent/sequential allocations reserve distinct slots before upsert_session.
+        let t1 = store.alloc_tab_num(&w1.id).unwrap();
+        let t2 = store.alloc_tab_num(&w1.id).unwrap();
+        assert_eq!((t1, t2), (1, 2));
+        let p1 = store.alloc_pane_num(&w1.id, t1).unwrap();
+        let p2 = store.alloc_pane_num(&w1.id, t1).unwrap();
+        assert_eq!((p1, p2), (1, 2));
+        // Separate tab starts at p1.
+        assert_eq!(store.alloc_pane_num(&w1.id, t2).unwrap(), 1);
+
+        // Persist t1 and t2 as Running sessions in w1, then close t1 -> next tab reuses t1!
+        let mut s1 = SessionRecord {
+            id: "sess-t1".to_string(),
+            server_id: "gpu-1".to_string(),
+            workspace_id: w1.id.clone(),
+            workspace_num: w1.workspace_num,
+            tab_num: t1,
+            pane_num: 1,
+            status: SessionStatus::Running,
+            ..Default::default()
+        };
+        let mut s2 = SessionRecord {
+            id: "sess-t2".to_string(),
+            server_id: "gpu-1".to_string(),
+            workspace_id: w1.id.clone(),
+            workspace_num: w1.workspace_num,
+            tab_num: t2,
+            pane_num: 1,
+            status: SessionStatus::Running,
+            ..Default::default()
+        };
+        store.upsert_session(&s1).unwrap();
+        store.upsert_session(&s2).unwrap();
+
+        s1.status = SessionStatus::Completed;
+        store.upsert_session(&s1).unwrap();
+        assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 1);
+
+        // Close the remaining tab in w1 (while w2 stays alive) -> new workspace reuses w1!
+        s2.status = SessionStatus::Completed;
+        store.upsert_session(&s2).unwrap();
+        let w_reused = store
+            .create_workspace("gpu-1", "/work/app-c", None)
+            .unwrap();
+        assert_ne!(w_reused.id, w1.id);
+        assert_eq!(w_reused.workspace_num, 1);
+        assert_eq!(store.alloc_tab_num(&w_reused.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn backfill_assigns_hierarchy_numbers_to_legacy_records() {
+        let store = Store::open_in_memory().unwrap();
+        let legacy_sess = SessionRecord {
+            id: "sess-legacy".to_string(),
+            title: "Shell".to_string(),
+            server_id: "local".to_string(),
+            working_dir: "/tmp/proj".to_string(),
+            workspace_name: "proj".to_string(),
+            ..Default::default()
+        };
+        store.upsert_session(&legacy_sess).unwrap();
+        store.backfill_hierarchy_numbers().unwrap();
+
+        let updated = store.get_session("sess-legacy").unwrap().unwrap();
+        assert!(!updated.workspace_id.is_empty());
+        assert_eq!(updated.workspace_num, 1);
+        assert_eq!(updated.tab_num, 1);
+        assert_eq!(updated.pane_num, 1);
+        assert_eq!(updated.addr().to_string(), "local/w1/t1/p1");
+        // Next allocation on local must be w2.
+        assert_eq!(store.alloc_workspace_num("local").unwrap(), 2);
+    }
+
+    #[test]
+    fn purge_server_state_deletes_server_workspaces_sessions_and_counters() {
+        let store = Store::open_in_memory().unwrap();
+        let srv = ServerRecord {
+            id: "gpu01".to_string(),
+            ..Default::default()
+        };
+        let local_srv = ServerRecord {
+            id: "local".to_string(),
+            ..Default::default()
+        };
+        store.upsert_server(&srv).unwrap();
+        store.upsert_server(&local_srv).unwrap();
+
+        let ws_gpu = store
+            .create_workspace("gpu01", "/home/u/proj", Some("proj".to_string()))
+            .unwrap();
+        let ws_loc = store
+            .create_workspace("local", "/home/u/proj", Some("proj".to_string()))
+            .unwrap();
+        let _ = store.alloc_tab_num(&ws_gpu.id).unwrap();
+
+        let mut s_gpu = SessionRecord {
+            id: "sess-gpu".to_string(),
+            server_id: "gpu01".to_string(),
+            workspace_id: ws_gpu.id.clone(),
+            workspace_num: ws_gpu.workspace_num,
+            tab_num: 1,
+            pane_num: 1,
+            ..Default::default()
+        };
+        let s_loc = SessionRecord {
+            id: "sess-loc".to_string(),
+            server_id: "local".to_string(),
+            workspace_id: ws_loc.id.clone(),
+            workspace_num: ws_loc.workspace_num,
+            tab_num: 1,
+            pane_num: 1,
+            ..Default::default()
+        };
+        store.upsert_session(&s_gpu).unwrap();
+        s_gpu.id = "sess-gpu-2".to_string();
+        store.upsert_session(&s_gpu).unwrap();
+        store.upsert_session(&s_loc).unwrap();
+
+        let (ws_del, sess_del) = store.purge_server_state("gpu01").unwrap();
+        assert_eq!(ws_del, 1);
+        assert_eq!(sess_del, 2);
+        assert!(store.get_server("gpu01").unwrap().is_none());
+        assert!(store.get_server("local").unwrap().is_some());
+        assert_eq!(store.list_workspaces().unwrap().len(), 1);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        // Counter for gpu01 was reset so a freshly re-added gpu01 starts cleanly at w1.
+        assert_eq!(store.alloc_workspace_num("gpu01").unwrap(), 1);
     }
 }

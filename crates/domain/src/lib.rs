@@ -304,6 +304,8 @@ pub enum WorkspaceOwnership {
 #[serde(default)]
 pub struct WorkspaceRecord {
     pub id: WorkspaceId,
+    /// 1-based monotonic workspace number on `primary_server_id` (`w1`, `w2`, ...).
+    pub workspace_num: u32,
     pub name: String,
     pub primary_server_id: ServerId,
     pub root_path: String,
@@ -315,10 +317,21 @@ pub struct WorkspaceRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl WorkspaceRecord {
+    pub fn short_label(&self) -> String {
+        format!("w{}", self.workspace_num.max(1))
+    }
+
+    pub fn addr(&self) -> TargetAddr {
+        TargetAddr::workspace(self.primary_server_id.clone(), self.workspace_num.max(1))
+    }
+}
+
 impl Default for WorkspaceRecord {
     fn default() -> Self {
         Self {
             id: String::new(),
+            workspace_num: 0,
             name: String::new(),
             primary_server_id: String::new(),
             root_path: String::new(),
@@ -328,6 +341,144 @@ impl Default for WorkspaceRecord {
             auto_checkpoint_enabled: false,
             updated_at: Utc::now(),
         }
+    }
+}
+
+/// Normalize a `ServerId` to canonical lowercase (trimmed) so hierarchical addresses like
+/// `dvt02/w1/t2/p1` are always case-consistent while `ServerRecord.display_name` and
+/// `SshEndpoint.host_alias` preserve the user's original casing from `~/.ssh/config`.
+pub fn normalize_server_id(raw: &str) -> ServerId {
+    raw.trim().to_ascii_lowercase()
+}
+
+/// Canonical hierarchical address:
+/// - `server_id`           -> whole Server
+/// - `server_id/w1`        -> Workspace #1 on that Server
+/// - `server_id/w1/t2`     -> entire Tab #2 in Workspace #1
+/// - `server_id/w1/t2/p1`  -> Pane #1 in Tab #2
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TargetAddr {
+    pub server_id: ServerId,
+    pub workspace_num: Option<u32>,
+    pub tab_num: Option<u32>,
+    pub pane_num: Option<u32>,
+}
+
+impl TargetAddr {
+    pub fn server(server_id: impl Into<String>) -> Self {
+        Self {
+            server_id: normalize_server_id(&server_id.into()),
+            workspace_num: None,
+            tab_num: None,
+            pane_num: None,
+        }
+    }
+
+    pub fn workspace(server_id: impl Into<String>, workspace_num: u32) -> Self {
+        Self {
+            server_id: normalize_server_id(&server_id.into()),
+            workspace_num: Some(workspace_num),
+            tab_num: None,
+            pane_num: None,
+        }
+    }
+
+    pub fn tab(server_id: impl Into<String>, workspace_num: u32, tab_num: u32) -> Self {
+        Self {
+            server_id: normalize_server_id(&server_id.into()),
+            workspace_num: Some(workspace_num),
+            tab_num: Some(tab_num),
+            pane_num: None,
+        }
+    }
+
+    pub fn pane(
+        server_id: impl Into<String>,
+        workspace_num: u32,
+        tab_num: u32,
+        pane_num: u32,
+    ) -> Self {
+        Self {
+            server_id: normalize_server_id(&server_id.into()),
+            workspace_num: Some(workspace_num),
+            tab_num: Some(tab_num),
+            pane_num: Some(pane_num),
+        }
+    }
+
+    /// Returns `true` if `s` is a valid `server_id` (non-empty, ASCII `[a-zA-Z0-9._-]`, no `/`).
+    pub fn is_valid_server_id(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+}
+
+impl std::fmt::Display for TargetAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.server_id)?;
+        if let Some(w) = self.workspace_num {
+            write!(f, "/w{w}")?;
+            if let Some(t) = self.tab_num {
+                write!(f, "/t{t}")?;
+                if let Some(p) = self.pane_num {
+                    write!(f, "/p{p}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for TargetAddr {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("empty target address".to_string());
+        }
+        let parts: Vec<&str> = s.split('/').collect();
+        if parts.len() > 4 {
+            return Err(format!("too many segments in target address '{raw}'"));
+        }
+        let server_id = normalize_server_id(parts[0]);
+        if !Self::is_valid_server_id(&server_id) {
+            return Err(format!("invalid server_id '{}' in '{raw}'", parts[0]));
+        }
+        let parse_prefixed = |seg: &str, prefix: char| -> Result<u32, String> {
+            let num_str = seg
+                .strip_prefix(prefix)
+                .ok_or_else(|| format!("expected '{prefix}<num>' segment, got '{seg}'"))?;
+            let n: u32 = num_str
+                .parse()
+                .map_err(|_| format!("invalid number in segment '{seg}'"))?;
+            if n == 0 {
+                return Err(format!("address indices are 1-based, got '{seg}'"));
+            }
+            Ok(n)
+        };
+        let workspace_num = if parts.len() >= 2 {
+            Some(parse_prefixed(parts[1], 'w')?)
+        } else {
+            None
+        };
+        let tab_num = if parts.len() >= 3 {
+            Some(parse_prefixed(parts[2], 't')?)
+        } else {
+            None
+        };
+        let pane_num = if parts.len() == 4 {
+            Some(parse_prefixed(parts[3], 'p')?)
+        } else {
+            None
+        };
+        Ok(Self {
+            server_id,
+            workspace_num,
+            tab_num,
+            pane_num,
+        })
     }
 }
 
@@ -353,13 +504,31 @@ pub enum SessionStatus {
     UnknownOffline,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// A live interactive Pane inside a Tab inside a Workspace (`server_id/wX/tY/pZ`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionRecord {
     pub id: SessionId,
     pub title: String,
-    pub workspace_id: Option<WorkspaceId>,
+    /// Parent Workspace ID on `server_id` (unique per `(server_id, root_path)`).
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub workspace_id: WorkspaceId,
     pub workspace_name: String,
+    /// 1-based monotonic Workspace number on `server_id` (`wX`).
+    pub workspace_num: u32,
+    /// 1-based monotonic Tab number inside `workspace_id` (`tY`).
+    pub tab_num: u32,
+    /// 1-based monotonic Pane number inside `(workspace_id, tab_num)` (`pZ`).
+    pub pane_num: u32,
     pub server_id: ServerId,
     pub working_dir: String,
     pub task_folder_path: Option<String>,
@@ -374,11 +543,7 @@ pub struct SessionRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub version: u64,
-    /// Logical Session group ID shared by all shell tabs inside the same Session.
-    /// `None` (legacy `N-1` records) defaults to `self.id`.
-    #[serde(default)]
-    pub session_group_id: Option<String>,
-    /// Live coding agent CLI detected in this tab's process tree (e.g. `"Copilot"`, `"OpenCode"`).
+    /// Live coding agent CLI detected in this pane's process tree (e.g. `"Copilot"`, `"OpenCode"`).
     #[serde(default)]
     pub detected_agent: Option<String>,
     /// Transient diagnostics populated live from `tmate-runner` on `ListSessions`.
@@ -395,9 +560,55 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
-    /// Returns the logical Session group ID this shell tab belongs to.
-    pub fn group_id(&self) -> &str {
-        self.session_group_id.as_deref().unwrap_or(&self.id)
+    /// Returns the parent Workspace ID (falls back to `self.id` only if uninitialized).
+    pub fn workspace_key(&self) -> &str {
+        if self.workspace_id.is_empty() {
+            &self.id
+        } else {
+            &self.workspace_id
+        }
+    }
+
+    pub fn workspace_addr(&self) -> TargetAddr {
+        TargetAddr::workspace(self.server_id.clone(), self.workspace_num.max(1))
+    }
+
+    pub fn tab_addr(&self) -> TargetAddr {
+        TargetAddr::tab(
+            self.server_id.clone(),
+            self.workspace_num.max(1),
+            self.tab_num.max(1),
+        )
+    }
+
+    pub fn addr(&self) -> TargetAddr {
+        TargetAddr::pane(
+            self.server_id.clone(),
+            self.workspace_num.max(1),
+            self.tab_num.max(1),
+            self.pane_num.max(1),
+        )
+    }
+
+    /// Display address: omits `/p1` when the tab is not split (`!is_split && pane_num <= 1`).
+    pub fn display_addr(&self, is_split: bool) -> TargetAddr {
+        if is_split || self.pane_num > 1 {
+            self.addr()
+        } else {
+            self.tab_addr()
+        }
+    }
+
+    pub fn workspace_label(&self) -> String {
+        format!("w{}", self.workspace_num.max(1))
+    }
+
+    pub fn tab_label(&self) -> String {
+        format!("t{}", self.tab_num.max(1))
+    }
+
+    pub fn pane_label(&self) -> String {
+        format!("p{}", self.pane_num.max(1))
     }
 }
 
@@ -407,8 +618,11 @@ impl Default for SessionRecord {
         Self {
             id: String::new(),
             title: String::new(),
-            workspace_id: None,
+            workspace_id: String::new(),
             workspace_name: String::new(),
+            workspace_num: 0,
+            tab_num: 0,
+            pane_num: 0,
             server_id: String::new(),
             working_dir: String::new(),
             task_folder_path: None,
@@ -423,7 +637,6 @@ impl Default for SessionRecord {
             created_at: now,
             updated_at: now,
             version: 1,
-            session_group_id: None,
             detected_agent: None,
             runner_version: None,
             runner_pid: None,
@@ -1055,5 +1268,41 @@ EMPTY=
 
         cfg.enabled = false;
         assert!(cfg.effective_vars_for("bmg-dev").is_empty());
+    }
+
+    #[test]
+    fn target_addr_roundtrip_and_validation() {
+        let cases = [
+            ("bmg-dev", TargetAddr::server("bmg-dev")),
+            ("bmg-dev/w1", TargetAddr::workspace("bmg-dev", 1)),
+            ("bmg-dev/w1/t2", TargetAddr::tab("bmg-dev", 1, 2)),
+            ("bmg-dev/w1/t2/p3", TargetAddr::pane("bmg-dev", 1, 2, 3)),
+        ];
+        for (raw, expected) in cases {
+            let parsed: TargetAddr = raw.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), raw);
+        }
+        // server_id is canonical lowercase.
+        assert_eq!(
+            "BMG-Dev/w1/t2/p3"
+                .parse::<TargetAddr>()
+                .unwrap()
+                .to_string(),
+            "bmg-dev/w1/t2/p3"
+        );
+        // display_addr omits /p1 when unsplit and preserves /pZ when split.
+        let unsplit = SessionRecord {
+            server_id: "DVT02".to_string(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 1,
+            ..Default::default()
+        };
+        assert_eq!(unsplit.display_addr(false).to_string(), "dvt02/w1/t2");
+        assert_eq!(unsplit.display_addr(true).to_string(), "dvt02/w1/t2/p1");
+        for bad in ["", "a/w0", "a/t1", "a/w1/p1", "a/w1/t2/p3/x4", "a b/w1"] {
+            assert!(bad.parse::<TargetAddr>().is_err(), "expected err for {bad}");
+        }
     }
 }

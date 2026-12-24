@@ -728,7 +728,108 @@ impl TmatedEngine {
     /// endpoints are refreshed, and removed non-online `SshConfig` entries are pruned.
     fn sync_ssh_config_servers(&self) -> Result<(), ServerError> {
         let discovered = discover_ssh_config_hosts();
-        self.reconcile_ssh_config_servers(discovered)
+        self.reconcile_ssh_config_servers(discovered)?;
+        self.reconcile_server_ids_and_mesh_aliases()?;
+        Ok(())
+    }
+
+    /// Persist canonical lowercase `server_id`s and merge any `MeshPeer` (e.g. `jf-aifw2`)
+    /// that matches an `~/.ssh/config` or Custom SSH alias (e.g. `dvt02`) into that canonical
+    /// alias `server_id` in SQLite (migrating workspaces, sessions, and `wX` counters).
+    fn reconcile_server_ids_and_mesh_aliases(&self) -> Result<(), ServerError> {
+        let servers = self.store.list_servers()?;
+
+        // 1. Ensure every existing server_id is canonical lowercase.
+        for mut srv in servers {
+            let canonical = tmate_domain::normalize_server_id(&srv.id);
+            if !canonical.is_empty() && canonical != srv.id {
+                let old_id = srv.id.clone();
+                srv.id = canonical.clone();
+                self.store.rename_server_id(&old_id, &canonical, &srv)?;
+            }
+        }
+
+        // 2. Merge MeshPeer entries into matching SshConfig/Custom aliases so their canonical
+        //    `server_id` is the SSH alias (lowercase) and `display_name` preserves original case.
+        let servers = self.store.list_servers()?;
+        let candidates: Vec<(String, ServerSource, tmate_domain::SshEndpoint)> = servers
+            .iter()
+            .filter(|s| {
+                matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
+                    && s.status != ServerStatus::Online
+            })
+            .filter_map(|s| s.ssh.clone().map(|ep| (s.id.clone(), s.source, ep)))
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        for mut srv in servers {
+            if srv.source != ServerSource::MeshPeer || srv.mesh_addr.is_none() {
+                continue;
+            }
+            let peer_host = srv
+                .mesh_addr
+                .as_deref()
+                .and_then(extract_mesh_host)
+                .filter(|h| {
+                    !matches!(
+                        h.trim().to_ascii_lowercase().as_str(),
+                        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+                    )
+                });
+            if peer_host.is_none() {
+                continue;
+            }
+            let peer_hostname = if !srv.capabilities.hostname.trim().is_empty() {
+                srv.capabilities.hostname.trim().to_string()
+            } else {
+                srv.id.clone()
+            };
+
+            let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
+                .iter()
+                .filter(|(_, _, ep)| ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname))
+                .collect();
+            if matched.is_empty() {
+                continue;
+            }
+
+            matched.sort_by(|a, b| {
+                let rank = |src: ServerSource| match src {
+                    ServerSource::SshConfig => 0u8,
+                    _ => 1u8,
+                };
+                rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
+            });
+
+            let (_, best_src, best_ep) = matched[0];
+            let has_explicit_alias = !best_ep.host_alias.trim().is_empty()
+                && (*best_src == ServerSource::SshConfig
+                    || !best_ep.host_alias.eq_ignore_ascii_case(&best_ep.hostname));
+            if !has_explicit_alias {
+                continue;
+            }
+
+            let canonical_id = tmate_domain::normalize_server_id(&best_ep.host_alias);
+            if canonical_id.is_empty() || canonical_id == "local" {
+                continue;
+            }
+
+            let old_id = srv.id.clone();
+            srv.id = canonical_id.clone();
+            srv.display_name = best_ep.host_alias.clone();
+            if srv.ssh.is_none() {
+                srv.ssh = Some(best_ep.clone());
+            }
+            if old_id != canonical_id {
+                self.store.rename_server_id(&old_id, &canonical_id, &srv)?;
+            } else {
+                self.store.upsert_server(&srv)?;
+            }
+        }
+        Ok(())
     }
 
     fn reconcile_ssh_config_servers(
@@ -1119,11 +1220,20 @@ impl TmatedEngine {
     }
 
     pub async fn sync_mesh_and_refresh_caches(&self) -> Result<MeshSyncReport, String> {
-        let sum = self
-            .mesh
-            .sync_all_peers()
-            .await
-            .map_err(|e| e.to_string())?;
+        self.sync_mesh_inner(true).await
+    }
+
+    pub async fn sync_mesh_background(&self) -> Result<MeshSyncReport, String> {
+        self.sync_mesh_inner(false).await
+    }
+
+    async fn sync_mesh_inner(&self, force_all: bool) -> Result<MeshSyncReport, String> {
+        let sum = if force_all {
+            self.mesh.sync_all_peers_force().await
+        } else {
+            self.mesh.sync_all_peers().await
+        }
+        .map_err(|e| e.to_string())?;
         let report = MeshSyncReport {
             peers_checked: sum.peers_checked,
             peers_online: sum.peers_online,
@@ -1283,7 +1393,10 @@ impl TmatedEngine {
                         Err(e) => err_resp("storage", e),
                     }
                 }
-                ClientRequest::RemoveServer { server_id } => self.handle_remove_server(server_id),
+                ClientRequest::RemoveServer { server_id } => {
+                    self.handle_remove_server(server_id).await
+                }
+                ClientRequest::TeardownNode => self.handle_teardown_node().await,
                 ClientRequest::AddCustomServer {
                     id,
                     display_name,
@@ -1588,7 +1701,8 @@ impl TmatedEngine {
                     aliases,
                     venv,
                     extra_args,
-                    session_group_id,
+                    workspace_id,
+                    tab_num,
                     cols,
                     rows,
                 } => {
@@ -1602,7 +1716,8 @@ impl TmatedEngine {
                         aliases,
                         venv,
                         extra_args,
-                        session_group_id,
+                        workspace_id,
+                        tab_num,
                         cols,
                         rows,
                         is_forwarded,
@@ -1958,7 +2073,8 @@ impl TmatedEngine {
         identity_file: Option<String>,
         default_workspace_root: Option<String>,
     ) -> ClientResponse {
-        let clean_id = id.trim().to_string();
+        let raw_id = id.trim().to_string();
+        let clean_id = tmate_domain::normalize_server_id(&raw_id);
         if clean_id.is_empty() {
             return ClientResponse::Error {
                 code: "invalid_arg".into(),
@@ -1968,11 +2084,12 @@ impl TmatedEngine {
 
         let servers_toml = self.config.config_dir.join("servers.toml");
         let mut file = load_custom_servers(&servers_toml).unwrap_or_default();
-        file.servers.retain(|s| s.id != clean_id);
+        file.servers
+            .retain(|s| tmate_domain::normalize_server_id(&s.id) != clean_id);
         let entry = CustomServerEntry {
             id: clean_id.clone(),
             display_name: if display_name.trim().is_empty() {
-                clean_id.clone()
+                raw_id.clone()
             } else {
                 display_name
             },
@@ -1996,7 +2113,7 @@ impl TmatedEngine {
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: Some(SshEndpoint {
-                host_alias: entry.id.clone(),
+                host_alias: raw_id,
                 hostname,
                 user,
                 port,
@@ -2032,9 +2149,11 @@ impl TmatedEngine {
 
     /// Explicitly forget a server record (e.g. a stale self-identity Mesh peer ghost, or a
     /// no-longer-wanted custom/SSH-discovered entry). For a `Custom` record this also removes it
-    /// from Teammate's own `servers.toml` so it is not re-seeded on next daemon startup; `local`
-    /// can never be removed since it represents this running daemon itself.
-    fn handle_remove_server(&self, server_id: String) -> ClientResponse {
+    /// Remove a server: best-effort shut down all Teammate processes & workspace state on the
+    /// remote host (via SSH teardown when an SSH endpoint is known, or via Mesh `StopSession`
+    /// fallback for pure Mesh peers), purge all local workspace/session records and counters for
+    /// that server, and remove it from `servers.toml` if custom. `local` can never be removed.
+    async fn handle_remove_server(&self, server_id: String) -> ClientResponse {
         if server_id == "local" {
             return ClientResponse::Error {
                 code: "invalid_arg".into(),
@@ -2047,6 +2166,107 @@ impl TmatedEngine {
                 message: format!("server {server_id} not found"),
             };
         };
+
+        // Tombstone this peer immediately (before remote teardown) so any in-flight
+        // `sync_all_peers()` or incoming `GossipPeers` during the remote daemon's 250ms exit
+        // window cannot resurrect `server_id` or materialize its raw hostname alias.
+        self.mesh
+            .forget_peer(&server_id, srv.node_id.as_deref(), srv.mesh_addr.as_deref());
+
+        // 1. Best-effort remote teardown:
+        //    Priority A: Mesh `TeardownNode` (gracefully terminates all remote workspaces/runners,
+        //                purges remote workspace/session DB state, and exits remote `tmated`).
+        //    Priority B: SSH teardown fallback (when Mesh is unreachable or peer is an N-1 daemon
+        //                without `TeardownNode`).
+        //    Priority C: Mesh `StopSession` per running session (pure MeshPeer N-1 without SSH).
+        let is_self_node = srv.node_id.as_deref() == Some(self.node_id.as_str());
+        let mut remote_torn_down = false;
+        let mut remote_note = String::new();
+
+        if !is_self_node && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.forward_request_to_peer(&peer_addr, ClientRequest::TeardownNode),
+            )
+            .await
+            {
+                Ok(ClientResponse::Ok { message }) => {
+                    remote_torn_down = true;
+                    remote_note = format!("mesh teardown ok ({message})");
+                }
+                Ok(ClientResponse::Error { message, .. }) => {
+                    tracing::info!(
+                        server_id = %server_id,
+                        error = %message,
+                        "mesh TeardownNode unsupported/failed, trying fallback"
+                    );
+                    remote_note = format!("mesh teardown failed ({message})");
+                }
+                Ok(_) => {
+                    remote_note = "mesh teardown unexpected response".to_string();
+                }
+                Err(_) => {
+                    remote_note = "mesh teardown timed out".to_string();
+                }
+            }
+        }
+
+        if !remote_torn_down && let Some(ssh) = srv.ssh.clone() {
+            let sid = server_id.clone();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || {
+                    tmate_ssh_bootstrap::teardown_remote_server(&sid, &ssh, 8)
+                }),
+            )
+            .await
+            {
+                Ok(Ok(Ok(_))) => {
+                    remote_torn_down = true;
+                    remote_note = "ssh fallback: remote processes stopped & state cleared".into();
+                }
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(server_id = %server_id, error = %e, "remote SSH teardown skipped/failed");
+                    remote_note = format!("ssh fallback skipped ({e})");
+                }
+                Ok(Err(e)) => remote_note = format!("ssh fallback task error ({e})"),
+                Err(_) => remote_note = "ssh fallback timed out".to_string(),
+            }
+        }
+
+        if !remote_torn_down
+            && !is_self_node
+            && let Some(peer_addr) = self.peer_mesh_addr(&server_id)
+        {
+            let mut stopped = 0usize;
+            if let Ok(sessions) = self.store.list_sessions() {
+                for sess in sessions.into_iter().filter(|s| {
+                    s.server_id == server_id
+                        && matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                }) {
+                    if let Ok(ClientResponse::Session(_) | ClientResponse::Ok { .. }) =
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            self.forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::StopSession {
+                                    session_id: sess.id,
+                                },
+                            ),
+                        )
+                        .await
+                    {
+                        stopped += 1;
+                    }
+                }
+            }
+            remote_note = format!("mesh N-1 fallback: stopped {stopped} remote session(s)");
+        }
+
+        if remote_note.is_empty() {
+            remote_note = "offline/unconfigured (local cleanup only)".to_string();
+        }
+
         if srv.source == ServerSource::Custom {
             let servers_toml = self.config.config_dir.join("servers.toml");
             if let Ok(mut file) = load_custom_servers(&servers_toml) {
@@ -2054,24 +2274,110 @@ impl TmatedEngine {
                 let _ = save_custom_servers(&servers_toml, &file);
             }
         }
-        if let Err(e) = self.store.remove_server(&server_id) {
-            return err_resp("storage", e);
+        let (mut ws_deleted, mut sess_deleted) = match self.store.purge_server_state(&server_id) {
+            Ok(counts) => counts,
+            Err(e) => return err_resp("storage", e),
+        };
+        // Also purge any duplicate sibling MeshPeer rows pointing to the same physical node
+        // (e.g. an unlinked hostname alias like `jf-aifw2` alongside SSH alias `dvt02`).
+        if let Ok(all_servers) = self.store.list_servers() {
+            for dup in all_servers {
+                if dup.id == "local" || dup.id == server_id || dup.source != ServerSource::MeshPeer
+                {
+                    continue;
+                }
+                let same_node = srv.node_id.is_some() && dup.node_id == srv.node_id;
+                let same_addr = srv.mesh_addr.is_some() && dup.mesh_addr == srv.mesh_addr;
+                if same_node || same_addr {
+                    self.mesh.forget_peer(
+                        &dup.id,
+                        dup.node_id.as_deref(),
+                        dup.mesh_addr.as_deref(),
+                    );
+                    if let Ok((w, s)) = self.store.purge_server_state(&dup.id) {
+                        ws_deleted += w;
+                        sess_deleted += s;
+                    }
+                }
+            }
         }
-        self.record_audit(
-            "client",
-            "server.removed",
-            &server_id,
-            "Removed server record",
+        let summary = format!(
+            "Removed server {server_id} (cleaned {ws_deleted} workspaces, {sess_deleted} sessions; {remote_note})"
         );
+        self.record_audit("client", "server.removed", &server_id, &summary);
         self.emit_event(
             "server.removed",
             &server_id,
-            format!("Removed server {server_id}"),
-            serde_json::json!({}),
+            summary.clone(),
+            serde_json::json!({
+                "workspaces_deleted": ws_deleted,
+                "sessions_deleted": sess_deleted,
+                "remote_note": remote_note,
+            }),
         );
-        ClientResponse::Ok {
-            message: format!("Removed server {server_id}"),
+        ClientResponse::Ok { message: summary }
+    }
+
+    /// Gracefully tear down this daemon when requested by a peer removing this server:
+    /// 1) Terminate all local `tmate-runner` processes and inline PTY hosts.
+    /// 2) Remove runner descriptor files under `<data_dir>/runners`.
+    /// 3) Purge all workspaces, sessions, and hierarchy counters from SQLite.
+    /// 4) Schedule `tmated` process exit shortly after replying `ClientResponse::Ok`.
+    async fn handle_teardown_node(&self) -> ClientResponse {
+        let mut stopped_runners = 0usize;
+        if let Ok(sessions) = self.store.list_sessions() {
+            for sess in sessions {
+                if let Some(endpoint) = sess.runner_socket.as_deref()
+                    && tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        send_runner_request(endpoint, &RunnerRequest::Terminate),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    stopped_runners += 1;
+                }
+            }
         }
+
+        let inline_drained: Vec<_> = {
+            let mut guard = self.inline_hosts.lock().expect("inline_hosts lock");
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        let stopped_inline = inline_drained.len();
+        for host in inline_drained {
+            host.terminate();
+        }
+
+        // Remove any lingering runner descriptor files and sockets under <data_dir>/runners.
+        let runners_dir = self.config.data_dir.join("runners");
+        if runners_dir.exists() {
+            let _ = std::fs::remove_dir_all(&runners_dir);
+        }
+
+        let (ws_deleted, sess_deleted) = self
+            .store
+            .purge_all_workspaces_and_sessions()
+            .unwrap_or((0, 0));
+
+        let msg = format!(
+            "stopped {} runner(s) + {} inline host(s), purged {} workspaces & {} sessions; exiting",
+            stopped_runners, stopped_inline, ws_deleted, sess_deleted
+        );
+        tracing::info!(%msg, "received TeardownNode; scheduling daemon exit");
+
+        let ipc_path = self.config.ipc_endpoint.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&ipc_path);
+            }
+            let _ = ipc_path;
+            std::process::exit(0);
+        });
+
+        ClientResponse::Ok { message: msg }
     }
 
     fn handle_set_server_aliases(
@@ -3425,7 +3731,10 @@ impl TmatedEngine {
                     .find_workspace_by_server_and_path(&server_id, &ws.root_path)
                 {
                     ws.id = existing.id;
+                    ws.workspace_num = existing.workspace_num;
                     ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
+                } else {
+                    ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
                 }
                 if let Err(e) = self.store.upsert_workspace(&ws) {
                     return err_resp("storage", e);
@@ -3481,12 +3790,17 @@ impl TmatedEngine {
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
-        session_group_id: Option<String>,
+        workspace_id: Option<String>,
+        tab_num: Option<u32>,
         cols: Option<u16>,
         rows: Option<u16>,
         is_forwarded: bool,
     ) -> ClientResponse {
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+            let req_workspace_id = workspace_id.clone();
+            let req_working_dir = working_dir.clone();
+            let req_workspace_name = workspace_name.clone();
+            let req_tab_num = tab_num;
             let remote_resp = self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -3500,25 +3814,74 @@ impl TmatedEngine {
                         aliases,
                         venv,
                         extra_args,
-                        session_group_id,
+                        workspace_id,
+                        tab_num,
                         cols,
                         rows,
                     },
                 )
                 .await;
             if let ClientResponse::Session(mut sess) = remote_resp {
-                sess.server_id = server_id;
+                sess.server_id = server_id.clone();
                 // Runner socket belongs to the remote node's filesystem, never local.
                 sess.runner_socket = None;
+
+                // N-1 rolling compatibility: if the remote peer is an older tmated that did not
+                // populate workspace_id / wX / tY / pZ, allocate them locally so multi-tab
+                // handoffs stay grouped in one Workspace with unique monotonic addresses.
+                if sess.workspace_id.trim().is_empty()
+                    || sess.workspace_num == 0
+                    || sess.tab_num == 0
+                    || sess.pane_num == 0
+                {
+                    let ws = req_workspace_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                        .and_then(|id| self.store.get_workspace(id).ok().flatten())
+                        .or_else(|| {
+                            let sid = sess.workspace_id.trim();
+                            if sid.is_empty() {
+                                None
+                            } else {
+                                self.store.get_workspace(sid).ok().flatten()
+                            }
+                        })
+                        .or_else(|| {
+                            let dir = if !sess.working_dir.trim().is_empty() {
+                                sess.working_dir.as_str()
+                            } else {
+                                req_working_dir.as_str()
+                            };
+                            self.store
+                                .create_workspace(&server_id, dir, req_workspace_name)
+                                .ok()
+                        });
+                    if let Some(ws) = ws {
+                        sess.workspace_id = ws.id.clone();
+                        sess.workspace_num = ws.workspace_num;
+                        if sess.tab_num == 0 {
+                            sess.tab_num = req_tab_num
+                                .filter(|&n| n > 0)
+                                .unwrap_or_else(|| self.store.alloc_tab_num(&ws.id).unwrap_or(1));
+                        }
+                        if sess.pane_num == 0 {
+                            sess.pane_num =
+                                self.store.alloc_pane_num(&ws.id, sess.tab_num).unwrap_or(1);
+                        }
+                    }
+                }
+
                 let _ = self.store.upsert_session(&sess);
                 self.emit_event(
                     "session.created_remote",
                     &sess.id,
                     format!(
-                        "Started remote session {} on {}",
-                        sess.title, sess.server_id
+                        "Started remote pane {} ({}) on {}",
+                        sess.title,
+                        sess.addr(),
+                        sess.server_id
                     ),
-                    serde_json::json!({ "server_id": sess.server_id }),
+                    serde_json::json!({ "server_id": sess.server_id, "addr": sess.addr().to_string() }),
                 );
                 return ClientResponse::Session(sess);
             }
@@ -3593,9 +3956,50 @@ impl TmatedEngine {
             Err(e) => return err_resp("alias_projection", e),
         };
 
+        // Resolve the existing Workspace when `workspace_id` is explicitly provided (new Tab/Pane
+        // inside an existing Workspace), or always allocate a brand-new Workspace when `None`
+        // (Server `+` / New Workspace). Allocate monotonic tY / pZ numbers BEFORE spawning the
+        // PTY so TMATE_ADDR is immediately available inside the shell/agent.
+        let req_ws_id = workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let workspace = match req_ws_id
+            .as_deref()
+            .and_then(|id| self.store.get_workspace(id).ok().flatten())
+        {
+            Some(existing) => existing,
+            None => match self.store.create_workspace_with_id(
+                req_ws_id,
+                &server_id,
+                &resolved_working_dir,
+                workspace_name.clone(),
+            ) {
+                Ok(ws) => ws,
+                Err(e) => return err_resp("storage", e),
+            },
+        };
+        let resolved_tab_num = match tab_num.filter(|&n| n > 0) {
+            Some(n) => n,
+            None => match self.store.alloc_tab_num(&workspace.id) {
+                Ok(n) => n,
+                Err(e) => return err_resp("storage", e),
+            },
+        };
+        let resolved_pane_num = match self.store.alloc_pane_num(&workspace.id, resolved_tab_num) {
+            Ok(n) => n,
+            Err(e) => return err_resp("storage", e),
+        };
+        let tmate_addr = format!(
+            "{}/w{}/t{}/p{}",
+            server_id, workspace.workspace_num, resolved_tab_num, resolved_pane_num
+        );
+
         let mut launch_args = launch.args.clone();
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
+        env_vars.insert("TMATE_ADDR".to_string(), tmate_addr.clone());
         let (dotenv_active_here, dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
             let active = guard.dotenv_enabled;
@@ -3717,22 +4121,17 @@ impl TmatedEngine {
                 .insert(session_id.clone(), host);
         }
 
-        let ws_name = workspace_name.unwrap_or_else(|| {
-            work_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "workspace".to_string())
-        });
+        let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
         let session_title =
             title.unwrap_or_else(|| format!("{} · {}", launch.agent_label, ws_name));
         let now = Utc::now();
-        let group_id = session_group_id
-            .filter(|g| !g.trim().is_empty())
-            .unwrap_or_else(|| session_id.clone());
         let session = SessionRecord {
             id: session_id.clone(),
             title: session_title,
-            workspace_id: None,
+            workspace_id: workspace.id.clone(),
+            workspace_num: workspace.workspace_num,
+            tab_num: resolved_tab_num,
+            pane_num: resolved_pane_num,
             workspace_name: ws_name,
             server_id,
             working_dir: resolved_working_dir,
@@ -3752,7 +4151,6 @@ impl TmatedEngine {
             created_at: now,
             updated_at: now,
             version: 1,
-            session_group_id: Some(group_id),
             detected_agent: None,
             runner_version: None,
             runner_pid: None,
@@ -3767,8 +4165,11 @@ impl TmatedEngine {
         self.emit_event(
             "session.created",
             &session.id,
-            format!("Started {} on {}", session.title, session.server_id),
-            serde_json::json!({ "detached_runner": spawned_external }),
+            format!(
+                "Started {} ({}) on {}",
+                session.title, tmate_addr, session.server_id
+            ),
+            serde_json::json!({ "detached_runner": spawned_external, "addr": tmate_addr }),
         );
         ClientResponse::Session(session)
     }
@@ -4106,10 +4507,11 @@ impl TmatedEngine {
             return;
         }
         let existing = self.store.list_prs().unwrap_or_default();
-        let ws_name = sess
-            .workspace_id
-            .as_deref()
-            .and_then(|id| self.store.get_workspace(id).ok().flatten())
+        let ws_name = self
+            .store
+            .get_workspace(&sess.workspace_id)
+            .ok()
+            .flatten()
             .map(|w| w.name);
 
         for (repo, number, _url) in refs {
@@ -4122,7 +4524,7 @@ impl TmatedEngine {
                 number,
                 format!("PR #{number} (detected in {})", sess.title),
                 "detected".to_string(),
-                sess.workspace_id.clone(),
+                Some(sess.workspace_id.clone()),
                 ws_name.clone(),
                 Some(sess.id.clone()),
                 Some(sess.server_id.clone()),
@@ -4926,6 +5328,7 @@ impl TmatedEngine {
                 None,
                 None,
                 None,
+                None,
                 false,
             )
             .await;
@@ -5501,18 +5904,19 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
         });
     }
 
-    // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 5s).
+    // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 15s, reusing
+    //    pooled persistent mTLS keep-alive streams with offline backoff & bounded gossip fan-out).
     {
         let sync_engine = Arc::clone(&engine);
         let mut sync_shutdown = engine.subscribe_shutdown();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let _ = sync_engine.sync_mesh_and_refresh_caches().await;
+                        let _ = sync_engine.sync_mesh_background().await;
                     }
                     _ = sync_shutdown.changed() => {
                         if *sync_shutdown.borrow() {

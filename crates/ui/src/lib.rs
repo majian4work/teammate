@@ -298,6 +298,72 @@ impl VirtualSessionGroup {
     }
 }
 
+/// Case-insensitive multi-token fuzzy matcher (prefix > substring > ordered subsequence).
+/// Returns `Some(score)` where higher scores indicate closer matches, or `None` if any
+/// whitespace-separated token fails to match `haystack`.
+pub(crate) fn fuzzy_match_score(query: &str, haystack: &str) -> Option<i32> {
+    let q_trim = query.trim();
+    if q_trim.is_empty() {
+        return Some(0);
+    }
+    let hay_lc: Vec<char> = haystack.to_lowercase().chars().collect();
+    let hay_str: String = hay_lc.iter().collect();
+    let mut total_score = 0i32;
+
+    for token in q_trim.split_whitespace() {
+        let tok_lc = token.to_lowercase();
+        if hay_str.starts_with(&tok_lc) {
+            total_score += 200;
+            continue;
+        }
+        if let Some(pos) = hay_str.find(&tok_lc) {
+            let boundary_bonus = if pos == 0
+                || hay_str[..pos]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, ' ' | '-' | '_' | '.' | '@' | '/'))
+            {
+                30
+            } else {
+                0
+            };
+            total_score += 120 + boundary_bonus - (pos.min(60) as i32);
+            continue;
+        }
+        // Ordered subsequence match with bonuses for consecutive runs & word boundaries.
+        let tok_chars: Vec<char> = tok_lc.chars().collect();
+        let mut h_idx = 0usize;
+        let mut prev_match: Option<usize> = None;
+        let mut sub_score = 40i32;
+        for tc in tok_chars {
+            let mut found = None;
+            while h_idx < hay_lc.len() {
+                if hay_lc[h_idx] == tc {
+                    found = Some(h_idx);
+                    h_idx += 1;
+                    break;
+                }
+                h_idx += 1;
+            }
+            let m = found?;
+            if let Some(pm) = prev_match {
+                if m == pm + 1 {
+                    sub_score += 12;
+                } else {
+                    sub_score -= ((m - pm - 1).min(8)) as i32;
+                }
+            }
+            if m == 0 || matches!(hay_lc[m - 1], ' ' | '-' | '_' | '.' | '@' | '/') {
+                sub_score += 10;
+            }
+            prev_match = Some(m);
+        }
+        total_score += sub_score;
+    }
+
+    Some(total_score)
+}
+
 /// Convert a path inside `home_dir` (e.g. `/home/majian/teammate`) into a portable
 /// home-relative path (`~/teammate`). Returns `None` for paths outside `$HOME`.
 pub(crate) fn to_home_relative_path(path: &str, home_dir: Option<&str>) -> Option<String> {
@@ -796,6 +862,7 @@ pub struct TmateApp {
     // Add Custom Server modal state
     // Add machine modal input (accepts full `ssh ...` command or `user@host`)
     pub(crate) add_srv_ssh_cmd_input: Entity<InputState>,
+    pub(crate) add_srv_search_input: Entity<InputState>,
     pub(crate) add_srv_scroll_handle: ScrollHandle,
 
     // Setup Server (GitHub Releases + manual fallback) modal state
@@ -893,11 +960,15 @@ impl TmateApp {
         });
         let ns_title_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional session title (auto-generated if empty)")
+                .placeholder("Optional workspace title (auto-generated if empty)")
         });
 
         let add_srv_ssh_cmd_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("ssh -p 2222 user@10.0.0.24  or  user@gpu-lab")
+        });
+        let add_srv_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::FilterSshConfigPlaceholder))
         });
 
         let verify_cmd_input = cx.new(|cx| {
@@ -1432,6 +1503,18 @@ impl TmateApp {
             },
         );
 
+        let add_srv_search_sub = cx.subscribe_in(
+            &add_srv_search_input,
+            window,
+            |this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.add_srv_scroll_handle
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+            },
+        );
+
         let weak_self = cx.entity().downgrade();
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             if event.keystroke.key != "escape" {
@@ -1516,6 +1599,7 @@ impl TmateApp {
             ns_selected_aliases: Vec::new(),
             ns_advanced_expanded: false,
             add_srv_ssh_cmd_input,
+            add_srv_search_input,
             add_srv_scroll_handle: ScrollHandle::new(),
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
@@ -1559,7 +1643,7 @@ impl TmateApp {
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
-            _subscriptions: vec![search_sub, rename_sub],
+            _subscriptions: vec![search_sub, rename_sub, add_srv_search_sub],
             _poll_task: poll_task,
             _event_task: event_task,
             _keystroke_sub: keystroke_sub,
@@ -1762,7 +1846,7 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .filter(|s| !Self::is_self_evolve_session(s) && s.group_id() == group_id)
+            .filter(|s| !Self::is_self_evolve_session(s) && s.workspace_key() == group_id)
             .map(|s| {
                 (
                     s.id.clone(),
@@ -1840,7 +1924,7 @@ impl TmateApp {
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     if let Some(e) = first_err {
-                        this.banner_message = Some(format!("Close session error: {e}"));
+                        this.banner_message = Some(format!("Close workspace error: {e}"));
                     }
                     this.poll_boost
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1885,7 +1969,7 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .find(|s| !Self::is_self_evolve_session(s) && s.group_id() == group_id)
+            .find(|s| !Self::is_self_evolve_session(s) && s.workspace_key() == group_id)
             .map(|s| self.session_group_display_name(s))
             .unwrap_or_default();
         self.rename_session_input.update(cx, |input, cx| {
@@ -1927,7 +2011,7 @@ impl TmateApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| s.group_id().to_string());
+            .map(|s| s.workspace_key().to_string());
         let closed_server_id = self
             .snapshot
             .sessions
@@ -1953,7 +2037,7 @@ impl TmateApp {
             let group_still_live = self.snapshot.sessions.iter().any(|s| {
                 !Self::is_self_evolve_session(s)
                     && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.group_id() == gid
+                    && s.workspace_key() == gid
             });
             if !group_still_live {
                 self.purge_session_group_prefs(gid);
@@ -1969,7 +2053,7 @@ impl TmateApp {
                             .sessions
                             .iter()
                             .find(|s| &s.id == *tid)
-                            .is_some_and(|s| s.group_id() == gid)
+                            .is_some_and(|s| s.workspace_key() == gid)
                     })
                     .cloned()
             });
@@ -2037,11 +2121,11 @@ impl TmateApp {
     }
 
     pub(crate) fn active_session_group_id(&self) -> Option<String> {
-        self.active_session().map(|s| s.group_id().to_string())
+        self.active_session().map(|s| s.workspace_key().to_string())
     }
 
     pub(crate) fn session_group_display_name(&self, first_tab: &SessionRecord) -> String {
-        if let Some(custom) = self.session_group_aliases.get(first_tab.group_id())
+        if let Some(custom) = self.session_group_aliases.get(first_tab.workspace_key())
             && !custom.trim().is_empty()
         {
             return custom.clone();
@@ -2131,7 +2215,7 @@ impl TmateApp {
                     .sessions
                     .iter()
                     .find(|s| &s.id == *tid)
-                    .is_some_and(|s| s.group_id() == gid)
+                    .is_some_and(|s| s.workspace_key() == gid)
             })
             .cloned()
             .collect();
@@ -2898,7 +2982,7 @@ impl TmateApp {
 
     pub(crate) fn send_text_to_active_session(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(sid) = self.selected_session_id.clone() else {
-            self.banner_message = Some("No active session selected.".into());
+            self.banner_message = Some("No active workspace selected.".into());
             cx.notify();
             return;
         };
@@ -2935,7 +3019,7 @@ impl TmateApp {
                 .sessions
                 .iter()
                 .find(|s| s.id == session_id)
-                .map(|s| s.group_id().to_string())
+                .map(|s| s.workspace_key().to_string())
         {
             let mut changed = false;
             for vg in &mut self.virtual_session_groups {
@@ -3273,6 +3357,7 @@ impl TmateApp {
                     None,
                     Vec::new(),
                     None,
+                    None,
                     cols,
                     rows,
                 )
@@ -3290,7 +3375,7 @@ impl TmateApp {
                 self.refresh_workspace_inspector();
             }
             Err(e) => {
-                self.banner_message = Some(format!("Failed to start session: {e}"));
+                self.banner_message = Some(format!("Failed to start workspace: {e}"));
             }
         }
         cx.notify();
@@ -3308,20 +3393,20 @@ impl TmateApp {
         self.spawn_shell_tab(server_id, None, cx);
     }
 
-    /// Create a new Login Shell tab inside the currently active Session (or a new Session on `local`
+    /// Create a new Login Shell tab inside the currently active Workspace (or a new Workspace on `local`
     /// if none is active), defaulting to `$HOME`.
     pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
-        let (server_id, group_id) = match self.active_session() {
-            Some(s) => (s.server_id.clone(), Some(s.group_id().to_string())),
+        let (server_id, workspace_id) = match self.active_session() {
+            Some(s) => (s.server_id.clone(), Some(s.workspace_key().to_string())),
             None => ("local".to_string(), None),
         };
-        self.spawn_shell_tab(server_id, group_id, cx);
+        self.spawn_shell_tab(server_id, workspace_id, cx);
     }
 
     fn spawn_shell_tab(
         &mut self,
         server_id: String,
-        session_group_id: Option<String>,
+        workspace_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let viewport_size = self.last_viewport_size;
@@ -3342,7 +3427,8 @@ impl TmateApp {
                     Vec::new(),
                     None,
                     Vec::new(),
-                    session_group_id,
+                    workspace_id,
+                    None,
                     cols,
                     rows,
                 )
@@ -3811,28 +3897,97 @@ impl TmateApp {
         self.persist_ui_prefs();
     }
 
-    /// Return an existing live `session_group_id` on `target_server` belonging to the same
-    /// Virtual Group as `source_group_id` so multi-hop switches (`A -> B -> C -> A`) reuse
-    /// the existing session instead of creating duplicates.
+    /// Return an existing live `workspace_id` on `target_server` that should be reused during
+    /// Switch Server (Handoff) instead of creating a duplicate Workspace:
+    /// 1. Same VGroup member on `target_server` (matched against live `s.server_id` so renamed
+    ///    server IDs still resolve).
+    /// 2. Live Workspace on `target_server` with the same project directory (non-bare `$HOME`).
     pub(crate) fn reusable_virtual_member_on_server(
         &self,
         source_group_id: &str,
         target_server: &str,
     ) -> Option<String> {
-        let vg = self
+        // 1. Check explicit VGroup membership first.
+        if let Some(vg) = self
             .virtual_session_groups
             .iter()
-            .find(|vg| vg.members.iter().any(|m| m.group_id == source_group_id))?;
-        let candidate = vg
-            .members
-            .iter()
-            .find(|m| m.server_id == target_server && m.group_id != source_group_id)?;
-        let is_live = self.snapshot.sessions.iter().any(|s| {
+            .find(|vg| vg.members.iter().any(|m| m.group_id == source_group_id))
+        {
+            for m in &vg.members {
+                if m.group_id == source_group_id {
+                    continue;
+                }
+                let is_live_on_target = self.snapshot.sessions.iter().any(|s| {
+                    !Self::is_self_evolve_session(s)
+                        && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                        && s.server_id == target_server
+                        && s.workspace_key() == m.group_id
+                });
+                if is_live_on_target {
+                    return Some(m.group_id.clone());
+                }
+            }
+        }
+
+        // 2. Fallback: reuse an existing live Workspace on `target_server` at the same concrete
+        //    project directory (skip bare `$HOME` / `/` so users can still open multiple shell
+        //    workspaces in `~`).
+        let source_sess = self.snapshot.sessions.iter().find(|s| {
             !Self::is_self_evolve_session(s)
                 && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                && s.group_id() == candidate.group_id
-        });
-        is_live.then(|| candidate.group_id.clone())
+                && s.workspace_key() == source_group_id
+        })?;
+        let norm_project_key = |cwd: &str, home: Option<&str>| -> Option<String> {
+            let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() || trimmed == "/" || trimmed == "~" {
+                return None;
+            }
+            if let Some(h) = home {
+                let nh = h.trim().trim_end_matches(['/', '\\']);
+                if !nh.is_empty() {
+                    if trimmed == nh {
+                        return None;
+                    }
+                    if let Some(rel) = trimmed
+                        .strip_prefix(nh)
+                        .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
+                        && !rel.is_empty()
+                    {
+                        return Some(format!("~/{rel}"));
+                    }
+                }
+            }
+            Some(trimmed.to_string())
+        };
+        let server_home = |sid: &str| -> Option<String> {
+            if sid == "local" {
+                std::env::var("HOME")
+                    .ok()
+                    .or_else(|| std::env::var("USERPROFILE").ok())
+            } else {
+                let def = self.default_cwd_for_server(sid);
+                (!def.is_empty() && def != "~").then_some(def)
+            }
+        };
+        let src_home = server_home(&source_sess.server_id);
+        let src_cwd = self.session_display_cwd(source_sess);
+        let src_key = norm_project_key(&src_cwd, src_home.as_deref())?;
+        let tgt_home = server_home(target_server);
+
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|s| {
+                !Self::is_self_evolve_session(s)
+                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                    && s.server_id == target_server
+                    && s.workspace_key() != source_group_id
+                    && !self.unlinked_group_ids.contains(s.workspace_key())
+                    && norm_project_key(&self.session_display_cwd(s), tgt_home.as_deref())
+                        .as_deref()
+                        == Some(src_key.as_str())
+            })
+            .map(|s| s.workspace_key().to_string())
     }
 
     /// Return the first live session ID belonging to `group_id`.
@@ -3844,7 +3999,7 @@ impl TmateApp {
             .filter(|s| {
                 !Self::is_self_evolve_session(s)
                     && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.group_id() == group_id
+                    && s.workspace_key() == group_id
             })
             .collect();
         rows.sort_by_key(|s| s.created_at);
@@ -4029,7 +4184,7 @@ impl TmateApp {
             self.snapshot.sessions.iter().find(|s| {
                 !Self::is_self_evolve_session(s)
                     && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.group_id() == gid
+                    && s.workspace_key() == gid
             })
         });
         let source_root = source_group_first_sess
@@ -4068,7 +4223,7 @@ impl TmateApp {
                 .filter(|s| {
                     !Self::is_self_evolve_session(s)
                         && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                        && s.group_id() == gid
+                        && s.workspace_key() == gid
                 })
                 .collect();
             rows.sort_by_key(|s| s.created_at);
@@ -4100,7 +4255,7 @@ impl TmateApp {
                 self.snapshot
                     .sessions
                     .iter()
-                    .find(|s| s.group_id() == gid)
+                    .find(|s| s.workspace_key() == gid)
                     .map(|s| self.session_group_display_name(s))
             })
             .unwrap_or_default();
@@ -4197,18 +4352,13 @@ impl TmateApp {
                                 fallback_cwd.clone()
                             };
 
-                            // Pre-generate a shared `session_group_id` so every tab in the session
-                            // can be probed, created, and restored IN PARALLEL while preserving
-                            // original tab order.
-                            let shared_group_id = format!(
-                                "sg-{}",
-                                chrono::Utc::now()
-                                    .timestamp_nanos_opt()
-                                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
-                            );
-
-                            let mut join_set = tokio::task::JoinSet::new();
-                            for (tab_idx, tab) in source_tabs.into_iter().enumerate() {
+                            // Create the first tab on `target_bg` so the target daemon allocates
+                            // its authoritative `WorkspaceRecord` (`wX` + `workspace_id`), then
+                            // spawn remaining tabs concurrently inside that exact `workspace_id`
+                            // so every tab lands in the same Workspace (`t1..tN`).
+                            let spawn_tab = |tab_idx: usize,
+                                             tab: SwitchTabSpec,
+                                             ws_id_opt: Option<String>| {
                                 let client = Arc::clone(&client);
                                 let target_bg = target_bg.clone();
                                 let ws_name = ws_name.clone();
@@ -4217,9 +4367,7 @@ impl TmateApp {
                                 let report_target_path = report.target_path.clone();
                                 let default_fallback = default_fallback.clone();
                                 let fallback_cwd = fallback_cwd.clone();
-                                let shared_group_id = shared_group_id.clone();
-
-                                join_set.spawn(async move {
+                                async move {
                                     // CWD resolution rules:
                                     // 1. If inside `$HOME` (portable `~/...`) and handoff did not
                                     //    fall back to isolated, pass `~/...` directly — target
@@ -4302,7 +4450,8 @@ impl TmateApp {
                                             Vec::new(),
                                             None,
                                             Vec::new(),
-                                            Some(shared_group_id.clone()),
+                                            ws_id_opt.clone(),
+                                            None,
                                             init_cols,
                                             init_rows,
                                         )
@@ -4326,7 +4475,8 @@ impl TmateApp {
                                                     Vec::new(),
                                                     None,
                                                     Vec::new(),
-                                                    Some(shared_group_id),
+                                                    ws_id_opt,
+                                                    None,
                                                     init_cols,
                                                     init_rows,
                                                 )
@@ -4353,7 +4503,26 @@ impl TmateApp {
                                         cwd_warning,
                                         expected_agent: tab.detected_agent,
                                     })
-                                });
+                                }
+                            };
+
+                            let mut tabs_iter = source_tabs.into_iter().enumerate();
+                            let mut shared_workspace_id: Option<String> = None;
+                            if let Some((first_idx, first_tab)) = tabs_iter.next() {
+                                let first = spawn_tab(first_idx, first_tab, None).await?;
+                                if !first.sess.workspace_id.is_empty() {
+                                    shared_workspace_id = Some(first.sess.workspace_id.clone());
+                                }
+                                created_tabs.push(first);
+                            }
+
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (tab_idx, tab) in tabs_iter {
+                                join_set.spawn(spawn_tab(
+                                    tab_idx,
+                                    tab,
+                                    shared_workspace_id.clone(),
+                                ));
                             }
 
                             while let Some(joined) = join_set.join_next().await {
@@ -4387,7 +4556,7 @@ impl TmateApp {
                         for tab in created_tabs {
                             let sess = tab.sess;
                             if target_gid.is_none() {
-                                target_gid = Some(sess.group_id().to_string());
+                                target_gid = Some(sess.workspace_key().to_string());
                             }
                             if let Some(warn) = tab.cwd_warning {
                                 cwd_warn_count += 1;
@@ -4690,7 +4859,7 @@ impl TmateApp {
         match res {
             Ok(launched) => {
                 self.banner_message = Some(format!(
-                    "Self-Evolve worktree ready ({}) — session launched!",
+                    "Self-Evolve worktree ready ({}) — workspace launched!",
                     launched.plan.branch
                 ));
                 self.last_evolve_plan = Some(launched.plan);
@@ -5253,8 +5422,11 @@ impl TmateApp {
 
     pub(crate) fn active_workspace_name(&self) -> String {
         if let Some(sess) = self.active_session()
-            && let Some(wid) = sess.workspace_id.as_deref()
-            && let Some(ws) = self.snapshot.workspaces.iter().find(|w| w.id == wid)
+            && let Some(ws) = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == sess.workspace_id)
         {
             return ws.name.clone();
         }
@@ -5357,17 +5529,46 @@ impl TmateApp {
 
     pub(crate) fn remove_server(&mut self, server_id: String, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.remove_server(server_id).await });
-        match res {
-            Ok(msg) => {
-                self.banner_message = Some(msg);
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Remove server failed: {e}")),
-        }
+        let runtime = Arc::clone(&self.runtime);
+        let sid_bg = server_id.clone();
+        self.banner_message = Some(format!(
+            "Removing server {server_id} (stopping remote processes & cleaning workspaces)…"
+        ));
         cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { runtime.block_on(client.remove_server(sid_bg)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(msg) => {
+                        // Prune VGroup members & local selection belonging to the removed server.
+                        for vg in &mut this.virtual_session_groups {
+                            vg.members.retain(|m| m.server_id != server_id);
+                        }
+                        this.virtual_session_groups
+                            .retain(|vg| vg.members.len() >= 2);
+                        if this
+                            .selected_session_id
+                            .as_deref()
+                            .and_then(|sid| this.snapshot.sessions.iter().find(|s| s.id == sid))
+                            .is_some_and(|s| s.server_id == server_id)
+                        {
+                            this.selected_session_id = None;
+                        }
+                        this.banner_message = Some(msg);
+                        this.refresh_sync();
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Remove server failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn generate_mesh_join_token(&mut self, cx: &mut Context<Self>) {
@@ -6366,8 +6567,19 @@ mod tests {
         assert_eq!(snap.servers.len(), 2);
         assert_eq!(snap.prs[0].repo, "majian4work/teammate");
         assert_eq!(snap.credentials.as_ref().unwrap().dynamic.len(), 1);
-        assert_eq!(t(Locale::En, TextKey::NavSessions), "Sessions");
-        assert_eq!(t(Locale::ZhCn, TextKey::NavSessions), "会话");
+        assert_eq!(t(Locale::En, TextKey::NavSessions), "Workspaces");
+        assert_eq!(t(Locale::ZhCn, TextKey::NavSessions), "工作区");
+    }
+
+    #[test]
+    fn fuzzy_match_score_ranks_prefix_substring_and_subsequence() {
+        let prefix = super::fuzzy_match_score("dvt", "dvt02 10.23.218.107 majian").unwrap();
+        let substr = super::fuzzy_match_score("107", "dvt02 10.23.218.107 majian").unwrap();
+        let subseq = super::fuzzy_match_score("d2", "dvt02 10.23.218.107 majian").unwrap();
+        assert!(prefix > substr);
+        assert!(substr > subseq);
+        assert!(super::fuzzy_match_score("bmg 107", "bmg-dev 10.23.218.107").is_some());
+        assert!(super::fuzzy_match_score("zzz", "dvt02 10.23.218.107").is_none());
     }
 
     #[test]

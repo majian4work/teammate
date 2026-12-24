@@ -273,7 +273,7 @@ impl TmateApp {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Session name (optional)"),
+                        .child("Workspace name (optional)"),
                 )
                 .child(Input::new(&self.ns_title_input).small()),
         );
@@ -427,13 +427,43 @@ impl TmateApp {
             format!("→ {}", parts.join(" · "))
         });
 
-        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> = self
+        let all_offline: Vec<(usize, &tmate_domain::ServerRecord)> = self
             .snapshot
             .servers
             .iter()
             .enumerate()
             .filter(|(_, s)| s.status != ServerStatus::Online)
             .collect();
+        let total_offline = all_offline.len();
+
+        let search_query = self.add_srv_search_input.read(cx).value().to_string();
+        let search_trimmed = search_query.trim();
+        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> =
+            if search_trimmed.is_empty() {
+                all_offline
+            } else {
+                let mut scored: Vec<(i32, usize, &tmate_domain::ServerRecord)> = all_offline
+                    .into_iter()
+                    .filter_map(|(idx, srv)| {
+                        let haystack = if let Some(ssh) = &srv.ssh {
+                            format!(
+                                "{} {} {} {} {}",
+                                srv.display_name,
+                                srv.id,
+                                ssh.host_alias,
+                                ssh.hostname,
+                                ssh.user.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            format!("{} {}", srv.display_name, srv.id)
+                        };
+                        crate::fuzzy_match_score(search_trimmed, &haystack)
+                            .map(|score| (score, idx, srv))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored.into_iter().map(|(_, idx, srv)| (idx, srv)).collect()
+            };
 
         const ROW_H: f32 = 48.0;
         const ROW_GAP: f32 = 6.0;
@@ -448,7 +478,11 @@ impl TmateApp {
                     .py_3()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No unconnected machines found in ~/.ssh/config."),
+                    .child(if search_trimmed.is_empty() {
+                        "No unconnected machines found in ~/.ssh/config."
+                    } else {
+                        t(loc, TextKey::NoMatchingSshServers)
+                    }),
             );
         } else {
             for (idx, srv) in &offline_servers {
@@ -537,14 +571,18 @@ impl TmateApp {
             }
         }
 
+        let fixed_visible_rows = total_offline.min(MAX_VISIBLE_ROWS);
+        let viewport_h = (fixed_visible_rows as f32) * ROW_H
+            + ((fixed_visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
         let offline_scroll = if offline_servers.is_empty() {
-            div().w_full().child(offline_list).into_any_element()
+            div()
+                .w_full()
+                .when(total_offline > 0, |el| el.h(px(viewport_h)))
+                .child(offline_list)
+                .into_any_element()
         } else {
             let total_rows = offline_servers.len();
-            let visible_rows = total_rows.min(MAX_VISIBLE_ROWS);
-            let viewport_h =
-                (visible_rows as f32) * ROW_H + ((visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
-            let max_row = total_rows.saturating_sub(visible_rows);
+            let max_row = total_rows.saturating_sub(fixed_visible_rows);
             let scroll_handle = self.add_srv_scroll_handle.clone();
             div()
                 .id("add-srv-offline-scroll")
@@ -615,7 +653,21 @@ impl TmateApp {
                             .child(preview)
                     })),
             )
-            .when(!offline_servers.is_empty(), |el| {
+            .when(total_offline > 0, |el| {
+                let count_label = if search_trimmed.is_empty() {
+                    format!(
+                        "{} ({})",
+                        t(loc, TextKey::OfflineAndSshMachines),
+                        total_offline
+                    )
+                } else {
+                    format!(
+                        "{} ({}/{})",
+                        t(loc, TextKey::OfflineAndSshMachines),
+                        offline_servers.len(),
+                        total_offline
+                    )
+                };
                 el.child(
                     v_flex()
                         .w_full()
@@ -630,11 +682,7 @@ impl TmateApp {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{} ({})",
-                                            t(loc, TextKey::OfflineAndSshMachines),
-                                            offline_servers.len()
-                                        )),
+                                        .child(count_label),
                                 )
                                 .child(
                                     Button::new("add-m-rescan")
@@ -647,6 +695,12 @@ impl TmateApp {
                                             cx.notify();
                                         })),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pr_3()
+                                .child(Input::new(&self.add_srv_search_input).small()),
                         )
                         .child(offline_scroll),
                 )
@@ -1352,13 +1406,43 @@ impl TmateApp {
                 s.status == ServerStatus::Online && active_sid.as_deref() != Some(s.id.as_str())
             })
             .collect();
-        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> = self
+        let all_offline: Vec<(usize, &tmate_domain::ServerRecord)> = self
             .snapshot
             .servers
             .iter()
             .enumerate()
             .filter(|(_, s)| s.status != ServerStatus::Online)
             .collect();
+        let total_offline = all_offline.len();
+
+        let search_query = self.add_srv_search_input.read(cx).value().to_string();
+        let search_trimmed = search_query.trim();
+        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> =
+            if search_trimmed.is_empty() {
+                all_offline
+            } else {
+                let mut scored: Vec<(i32, usize, &tmate_domain::ServerRecord)> = all_offline
+                    .into_iter()
+                    .filter_map(|(idx, srv)| {
+                        let haystack = if let Some(ssh) = &srv.ssh {
+                            format!(
+                                "{} {} {} {} {}",
+                                srv.display_name,
+                                srv.id,
+                                ssh.host_alias,
+                                ssh.hostname,
+                                ssh.user.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            format!("{} {}", srv.display_name, srv.id)
+                        };
+                        crate::fuzzy_match_score(search_trimmed, &haystack)
+                            .map(|score| (score, idx, srv))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scored.into_iter().map(|(_, idx, srv)| (idx, srv)).collect()
+            };
 
         const ROW_H: f32 = 44.0;
         const ROW_GAP: f32 = 6.0;
@@ -1438,7 +1522,11 @@ impl TmateApp {
                     .py_2()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("—"),
+                    .child(if search_trimmed.is_empty() {
+                        "—"
+                    } else {
+                        t(loc, TextKey::NoMatchingSshServers)
+                    }),
             );
         } else {
             for (idx, srv) in &offline_servers {
@@ -1511,14 +1599,18 @@ impl TmateApp {
             }
         }
 
+        let fixed_visible_rows = total_offline.min(MAX_OFFLINE_ROWS);
+        let viewport_h = (fixed_visible_rows as f32) * ROW_H
+            + ((fixed_visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
         let offline_scroll = if offline_servers.is_empty() {
-            div().w_full().child(offline_list).into_any_element()
+            div()
+                .w_full()
+                .when(total_offline > 0, |el| el.h(px(viewport_h)))
+                .child(offline_list)
+                .into_any_element()
         } else {
             let total_rows = offline_servers.len();
-            let visible_rows = total_rows.min(MAX_OFFLINE_ROWS);
-            let viewport_h =
-                (visible_rows as f32) * ROW_H + ((visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
-            let max_row = total_rows.saturating_sub(visible_rows);
+            let max_row = total_rows.saturating_sub(fixed_visible_rows);
             let scroll_handle = self.add_srv_scroll_handle.clone();
             div()
                 .id("sw-srv-offline-scroll")
@@ -1549,9 +1641,8 @@ impl TmateApp {
                 .into_any_element()
         };
 
-        let has_sections = mode == SwitchMode::RemoteVerify
-            || !online_servers.is_empty()
-            || !offline_servers.is_empty();
+        let has_sections =
+            mode == SwitchMode::RemoteVerify || !online_servers.is_empty() || total_offline > 0;
         let mut sections = v_flex().w_full().p_4().gap_3();
         if mode == SwitchMode::RemoteVerify {
             sections = sections.child(
@@ -1597,7 +1688,21 @@ impl TmateApp {
             );
         }
 
-        if !offline_servers.is_empty() {
+        if total_offline > 0 {
+            let offline_count_label = if search_trimmed.is_empty() {
+                format!(
+                    "{} ({})",
+                    t(loc, TextKey::OfflineAndSshMachines),
+                    total_offline
+                )
+            } else {
+                format!(
+                    "{} ({}/{})",
+                    t(loc, TextKey::OfflineAndSshMachines),
+                    offline_servers.len(),
+                    total_offline
+                )
+            };
             sections = sections.child(
                 v_flex()
                     .w_full()
@@ -1611,11 +1716,7 @@ impl TmateApp {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} ({})",
-                                        t(loc, TextKey::OfflineAndSshMachines),
-                                        offline_servers.len()
-                                    )),
+                                    .child(offline_count_label),
                             )
                             .child(
                                 Button::new("sw-m-rescan")
@@ -1628,6 +1729,12 @@ impl TmateApp {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pr_3()
+                            .child(Input::new(&self.add_srv_search_input).small()),
                     )
                     .child(offline_scroll),
             );

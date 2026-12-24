@@ -52,6 +52,15 @@ Note: Native Windows GPUI builds require MSVC + Windows SDK (`fxc.exe` for relea
 
 ## 3. Domain Model & Core Workflows
 
+### Unified Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `VGroup`)
+
+- **Server (`server_id`)**: A machine running `tmated` (`local` or a Mesh peer; `server_id` never contains `/`).
+- **Workspace (`w1`, `w2`, …)**: A real working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, directory env, and its Tabs.
+- **Tab (`t1`, `t2`, …)**: An interactive view inside a Workspace.
+- **Pane (`p1`, `p2`, …)**: A single detached `tmate-runner` PTY / Login Shell / Agent process inside a Tab (an unsplit Tab contains `p1`).
+- **VGroup (Virtual Group)**: Links 2+ Workspaces across different Servers (`Active / Standby / Outdated / Diverged`) for `Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`. Only `VGroup` members participate in Sync.
+- **Hierarchical Address (`server_id/wx/ty/pz`)**: Prefix-addressable coordinates (`server_id`, `server_id/w1`, `server_id/w1/t2`, `server_id/w1/t2/p1`) with 1-based monotonic numbering (never reused within a parent) surfaced in both UI and CLI/Agent interop.
+
 - **Servers (Auto-Discovered from `~/.ssh/config` + Custom Config)**:
   - Teammate parses `~/.ssh/config` (`%USERPROFILE%\.ssh\config` on Windows) **read-only** to list your SSH hosts automatically (skipping wildcards such as `Host *`), and lets you add extra servers saved strictly in Teammate's own config file without modifying `~/.ssh/config`.
   - Every server has one of three clear states: **`Local`** (auto-spawned local `teammated`), **`Discovered / Not Initialized`** (known SSH host without `teammated` yet — one-click **`Setup / Connect…`** probes OS/arch over SSH and downloads matching binaries from GitHub Releases, or prints exact manual commands if download fails), and **`Online (Mesh Connected)`** (reporting live probed CLIs, Docker/Podman, GPUs, and local path aliases/venvs).

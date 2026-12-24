@@ -81,6 +81,8 @@ pub enum TextKey {
     SaveOnly,
     RescanSshConfig,
     OfflineAndSshMachines,
+    FilterSshConfigPlaceholder,
+    NoMatchingSshServers,
     SetupServer,
     ConnectingToServer,
     ConnectedToServer,
@@ -216,8 +218,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::AppTitle) => "Teammate",
         (Locale::ZhCn, TextKey::AppTitle) => "Teammate",
 
-        (Locale::En, TextKey::NavSessions) => "Sessions",
-        (Locale::ZhCn, TextKey::NavSessions) => "会话",
+        (Locale::En, TextKey::NavSessions) => "Workspaces",
+        (Locale::ZhCn, TextKey::NavSessions) => "工作区",
 
         (Locale::En, TextKey::NavNeedsYou) => "Needs You",
         (Locale::ZhCn, TextKey::NavNeedsYou) => "待你处理",
@@ -300,8 +302,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::DebugActionOpenTab) => "Open",
         (Locale::ZhCn, TextKey::DebugActionOpenTab) => "跳转",
 
-        (Locale::En, TextKey::NewSession) => "New session",
-        (Locale::ZhCn, TextKey::NewSession) => "新建会话",
+        (Locale::En, TextKey::NewSession) => "New workspace",
+        (Locale::ZhCn, TextKey::NewSession) => "新建工作区",
 
         (Locale::En, TextKey::NewTerminal) => "New terminal",
         (Locale::ZhCn, TextKey::NewTerminal) => "新建终端",
@@ -333,11 +335,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::RenameSession) => "Rename",
         (Locale::ZhCn, TextKey::RenameSession) => "重命名",
 
-        (Locale::En, TextKey::RenameSessionPlaceholder) => "Session name",
-        (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "会话名称",
+        (Locale::En, TextKey::RenameSessionPlaceholder) => "Workspace name",
+        (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "工作区名称",
 
-        (Locale::En, TextKey::CloseSession) => "Close session",
-        (Locale::ZhCn, TextKey::CloseSession) => "关闭会话",
+        (Locale::En, TextKey::CloseSession) => "Close workspace",
+        (Locale::ZhCn, TextKey::CloseSession) => "关闭工作区",
 
         (Locale::En, TextKey::RemoteVerify) => "Remote Verify",
         (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证",
@@ -362,6 +364,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::OfflineAndSshMachines) => "SSH Config",
         (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "SSH 配置",
+
+        (Locale::En, TextKey::FilterSshConfigPlaceholder) => "Filter SSH config machines…",
+        (Locale::ZhCn, TextKey::FilterSshConfigPlaceholder) => "搜索 SSH 配置机器…",
+
+        (Locale::En, TextKey::NoMatchingSshServers) => "No matching machines.",
+        (Locale::ZhCn, TextKey::NoMatchingSshServers) => "没有匹配的机器。",
 
         (Locale::En, TextKey::SetupServer) => "Connect",
         (Locale::ZhCn, TextKey::SetupServer) => "连接",
@@ -638,8 +646,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionReprobe) => "Re-probe",
         (Locale::ZhCn, TextKey::ActionReprobe) => "重新探测",
 
-        (Locale::En, TextKey::ActionStartSession) => "Start session",
-        (Locale::ZhCn, TextKey::ActionStartSession) => "启动会话",
+        (Locale::En, TextKey::ActionStartSession) => "Open workspace",
+        (Locale::ZhCn, TextKey::ActionStartSession) => "打开工作区",
 
         (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
         (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",
@@ -724,18 +732,16 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TabSync) => "同步",
 
         (Locale::En, TextKey::EmptyNoSessions) => {
-            "No sessions yet. Click New session to launch a persistent Login Shell or live-probed Agent."
+            "No workspaces yet. Click New workspace to launch a persistent Login Shell or live-probed Agent."
         }
         (Locale::ZhCn, TextKey::EmptyNoSessions) => {
-            "暂无会话。点击「新建会话」启动持久化 Login Shell 或已探测到的 Agent。"
+            "暂无工作区。点击「新建工作区」启动持久化 Login Shell 或已探测到的 Agent。"
         }
 
         (Locale::En, TextKey::EmptyNoWorkspaces) => {
-            "No workspaces registered yet. Start a session to register a workspace."
+            "No workspaces registered yet. Open a workspace to register it."
         }
-        (Locale::ZhCn, TextKey::EmptyNoWorkspaces) => {
-            "暂无已注册工作区，新建会话后会自动记录工作区。"
-        }
+        (Locale::ZhCn, TextKey::EmptyNoWorkspaces) => "暂无已注册工作区，打开工作区后会自动记录。",
 
         (Locale::En, TextKey::EmptyNoFiles) => "No workspace files listed yet.",
         (Locale::ZhCn, TextKey::EmptyNoFiles) => "当前目录暂无可展示的文件。",
@@ -786,24 +792,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionPromoteActive) => "Promote as Active",
         (Locale::ZhCn, TextKey::ActionPromoteActive) => "设为主写端",
 
-        (Locale::En, TextKey::ResolveDivergenceTitle) => "Resolve Diverged Session",
-        (Locale::ZhCn, TextKey::ResolveDivergenceTitle) => "处理已分叉的关联会话",
+        (Locale::En, TextKey::ResolveDivergenceTitle) => "Resolve Diverged Workspace",
+        (Locale::ZhCn, TextKey::ResolveDivergenceTitle) => "处理已分叉的关联工作区",
 
         (Locale::En, TextKey::ResolveDivergenceDesc) => {
-            "This standby session has local activity while another server is Active. Choose how to proceed:"
+            "This standby workspace has local activity while another server is Active. Choose how to proceed:"
         }
         (Locale::ZhCn, TextKey::ResolveDivergenceDesc) => {
-            "该待命节点在另一台主写端工作期间产生了本地操作，请选择处理方式："
+            "该待命工作区在另一台主写端工作期间产生了本地操作，请选择处理方式："
         }
 
-        (Locale::En, TextKey::ReusedSessionDetail) => "reused session",
-        (Locale::ZhCn, TextKey::ReusedSessionDetail) => "复用已有会话",
+        (Locale::En, TextKey::ReusedSessionDetail) => "reused workspace",
+        (Locale::ZhCn, TextKey::ReusedSessionDetail) => "复用已有工作区",
 
         (Locale::En, TextKey::PromotedAsActive) => "Promoted as Active",
         (Locale::ZhCn, TextKey::PromotedAsActive) => "已设为主写端",
 
-        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from virtual group",
-        (Locale::ZhCn, TextKey::UnlinkedSession) => "已解除跨机关联",
+        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from VGroup",
+        (Locale::ZhCn, TextKey::UnlinkedSession) => "已解除 VGroup 关联",
     }
 }
 
@@ -815,7 +821,7 @@ mod tests {
     fn default_locale_is_english_and_toggle_switches() {
         let locale = Locale::default();
         assert_eq!(locale, Locale::En);
-        assert_eq!(t(locale, TextKey::NavSessions), "Sessions");
-        assert_eq!(t(locale.toggle(), TextKey::NavSessions), "会话");
+        assert_eq!(t(locale, TextKey::NavSessions), "Workspaces");
+        assert_eq!(t(locale.toggle(), TextKey::NavSessions), "工作区");
     }
 }

@@ -108,6 +108,9 @@ pub enum ClientRequest {
     RemoveServer {
         server_id: ServerId,
     },
+    /// Gracefully tear down the target node: terminate all local runner/inline sessions,
+    /// purge local workspace/session state, and exit `tmated` after replying `Ok`.
+    TeardownNode,
     SetServerAliases {
         server_id: ServerId,
         path_aliases: Vec<PathAlias>,
@@ -193,7 +196,9 @@ pub enum ClientRequest {
         #[serde(default)]
         extra_args: Vec<String>,
         #[serde(default)]
-        session_group_id: Option<String>,
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default)]
+        tab_num: Option<u32>,
         #[serde(default)]
         cols: Option<u16>,
         #[serde(default)]
