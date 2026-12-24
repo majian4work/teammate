@@ -2868,11 +2868,18 @@ impl TmatedEngine {
                 .await;
         }
 
-        let srv = match self.store.get_server(&server_id) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                return err_resp("server_not_found", format!("Unknown server '{server_id}'"));
-            }
+        let _ = self.sync_ssh_config_servers();
+        let srv = match self.store.list_servers() {
+            Ok(list) => match self
+                .dedupe_local_servers(list)
+                .into_iter()
+                .find(|s| s.id == server_id)
+            {
+                Some(s) => s,
+                None => {
+                    return err_resp("server_not_found", format!("Unknown server '{server_id}'"));
+                }
+            },
             Err(e) => return err_resp("storage", e),
         };
         let prev_ver = srv.daemon_version.clone();
@@ -3057,6 +3064,12 @@ impl TmatedEngine {
             Ok(out) => {
                 if out.succeeded {
                     let _ = self.sync_mesh_and_refresh_caches().await;
+                } else {
+                    tracing::warn!(
+                        server_id = %server_id,
+                        stderr = %out.stderr,
+                        "SSH/SCP upgrade fallback failed"
+                    );
                 }
                 let new_ver = self
                     .store

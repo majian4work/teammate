@@ -25,10 +25,13 @@ pub const GIT_SHA: &str = env!("TMATE_GIT_SHA");
 /// Cargo build profile baked in at compile time (e.g. `"debug"` or `"release"`).
 pub const BUILD_PROFILE: &str = env!("TMATE_BUILD_PROFILE");
 
-/// Semver with git SHA build metadata (e.g. `"0.1.0+8e2bb8a"`).
+/// UTC build timestamp baked in at compile time (e.g. `"2026-12-24 07:20Z"`).
+pub const BUILD_TIME: &str = env!("TMATE_BUILD_TIME");
+
+/// Semver with git SHA and build timestamp (e.g. `"0.1.0+8e2bb8a (2026-12-24 07:20Z)"`).
 pub const BUILD_VERSION: &str = env!("TMATE_BUILD_VERSION");
 
-/// Full human-readable version string with build profile (e.g. `"0.1.0+8e2bb8a (release)"`).
+/// Full human-readable version string with build profile and timestamp.
 pub const FULL_VERSION: &str = env!("TMATE_FULL_VERSION");
 
 /// Generate a prefixed short unique identifier suitable for logs and CLI usage.
