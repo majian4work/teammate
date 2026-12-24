@@ -84,6 +84,10 @@ pub enum TextKey {
     ConnectingToServer,
     ConnectedToServer,
     ConnectFailed,
+    SwitchingToServer,
+    SwitchedToServer,
+    SwitchServerFailed,
+    TabCwdMismatchTooltip,
     ManualSetupAction,
     RetryAction,
     SearchTerminalPlaceholder,
@@ -165,6 +169,19 @@ pub enum TextKey {
     EmptyNoApprovals,
     EmptyNoPrs,
     EmptyNoBots,
+    RoleActive,
+    RoleStandby,
+    RoleOutdated,
+    RoleDiverged,
+    ActionSyncActivate,
+    ActionUnlink,
+    ActionSyncFromActive,
+    ActionPromoteActive,
+    ResolveDivergenceTitle,
+    ResolveDivergenceDesc,
+    ReusedSessionDetail,
+    PromotedAsActive,
+    UnlinkedSession,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -215,8 +232,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "在隔离的 self-evolve/<slug> git worktree 中启动本地 Agent，并自动注入 AGENTS.md 与 self-evolve/SKILL.md 上下文。直接在终端里描述改进需求即可自动修改与验证。"
         }
 
-        (Locale::En, TextKey::ImproveTeammate) => "Improve Teammate…",
-        (Locale::ZhCn, TextKey::ImproveTeammate) => "改进 Teammate…",
+        (Locale::En, TextKey::ImproveTeammate) => "Improve Teammate",
+        (Locale::ZhCn, TextKey::ImproveTeammate) => "改进 Teammate",
 
         (Locale::En, TextKey::SelfImproveDebugTitle) => "Self-Improve & Debug",
         (Locale::ZhCn, TextKey::SelfImproveDebugTitle) => "自我进化与调试",
@@ -280,11 +297,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TerminalDrawer) => "Terminal",
         (Locale::ZhCn, TextKey::TerminalDrawer) => "终端",
 
-        (Locale::En, TextKey::SwitchServer) => "Switch server…",
-        (Locale::ZhCn, TextKey::SwitchServer) => "切换服务器…",
+        (Locale::En, TextKey::SwitchServer) => "Switch Server",
+        (Locale::ZhCn, TextKey::SwitchServer) => "切换服务器",
 
-        (Locale::En, TextKey::RenameSession) => "Rename…",
-        (Locale::ZhCn, TextKey::RenameSession) => "重命名…",
+        (Locale::En, TextKey::RenameSession) => "Rename",
+        (Locale::ZhCn, TextKey::RenameSession) => "重命名",
 
         (Locale::En, TextKey::RenameSessionPlaceholder) => "Session name",
         (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "会话名称",
@@ -292,14 +309,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::CloseSession) => "Close session",
         (Locale::ZhCn, TextKey::CloseSession) => "关闭会话",
 
-        (Locale::En, TextKey::RemoteVerify) => "Remote verify…",
-        (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证…",
+        (Locale::En, TextKey::RemoteVerify) => "Remote Verify",
+        (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证",
 
-        (Locale::En, TextKey::AddServer) => "Add server…",
-        (Locale::ZhCn, TextKey::AddServer) => "添加服务器…",
+        (Locale::En, TextKey::AddServer) => "Add Server",
+        (Locale::ZhCn, TextKey::AddServer) => "添加服务器",
 
-        (Locale::En, TextKey::AddMachine) => "Add machine…",
-        (Locale::ZhCn, TextKey::AddMachine) => "添加机器…",
+        (Locale::En, TextKey::AddMachine) => "Add Server",
+        (Locale::ZhCn, TextKey::AddMachine) => "添加服务器",
 
         (Locale::En, TextKey::SshCommandLabel) => "SSH command or target",
         (Locale::ZhCn, TextKey::SshCommandLabel) => "SSH 指令或目标主机",
@@ -313,8 +330,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::RescanSshConfig) => "Rescan ~/.ssh/config",
         (Locale::ZhCn, TextKey::RescanSshConfig) => "重扫 ~/.ssh/config",
 
-        (Locale::En, TextKey::OfflineAndSshMachines) => "SSH Config & Saved Machines",
-        (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "SSH 配置与已保存机器",
+        (Locale::En, TextKey::OfflineAndSshMachines) => "SSH Config",
+        (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "SSH 配置",
 
         (Locale::En, TextKey::SetupServer) => "Connect",
         (Locale::ZhCn, TextKey::SetupServer) => "连接",
@@ -328,14 +345,26 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ConnectFailed) => "Failed to connect",
         (Locale::ZhCn, TextKey::ConnectFailed) => "连接失败",
 
-        (Locale::En, TextKey::ManualSetupAction) => "Manual Setup…",
-        (Locale::ZhCn, TextKey::ManualSetupAction) => "手动操作…",
+        (Locale::En, TextKey::SwitchingToServer) => "Switching to",
+        (Locale::ZhCn, TextKey::SwitchingToServer) => "正在切换到",
+
+        (Locale::En, TextKey::SwitchedToServer) => "Switched to",
+        (Locale::ZhCn, TextKey::SwitchedToServer) => "已切换到",
+
+        (Locale::En, TextKey::SwitchServerFailed) => "Switch failed",
+        (Locale::ZhCn, TextKey::SwitchServerFailed) => "切换失败",
+
+        (Locale::En, TextKey::TabCwdMismatchTooltip) => "Directory unavailable on target server",
+        (Locale::ZhCn, TextKey::TabCwdMismatchTooltip) => "目标服务器不存在原目录，已回退",
+
+        (Locale::En, TextKey::ManualSetupAction) => "Manual Setup",
+        (Locale::ZhCn, TextKey::ManualSetupAction) => "手动操作",
 
         (Locale::En, TextKey::RetryAction) => "Retry",
         (Locale::ZhCn, TextKey::RetryAction) => "重试",
 
-        (Locale::En, TextKey::SearchTerminalPlaceholder) => "Find in terminal…",
-        (Locale::ZhCn, TextKey::SearchTerminalPlaceholder) => "搜索终端输出…",
+        (Locale::En, TextKey::SearchTerminalPlaceholder) => "Find in terminal",
+        (Locale::ZhCn, TextKey::SearchTerminalPlaceholder) => "搜索终端输出",
 
         (Locale::En, TextKey::NoMatches) => "No matches",
         (Locale::ZhCn, TextKey::NoMatches) => "无匹配",
@@ -454,8 +483,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::LinkedWorkspaces) => "Linked Workspaces",
         (Locale::ZhCn, TextKey::LinkedWorkspaces) => "跨机关联工作区",
 
-        (Locale::En, TextKey::BrowseFolder) => "Browse…",
-        (Locale::ZhCn, TextKey::BrowseFolder) => "选择文件夹…",
+        (Locale::En, TextKey::BrowseFolder) => "Browse",
+        (Locale::ZhCn, TextKey::BrowseFolder) => "选择文件夹",
 
         (Locale::En, TextKey::WorkingDirectory) => "Working Directory",
         (Locale::ZhCn, TextKey::WorkingDirectory) => "工作目录",
@@ -554,8 +583,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionSyncMesh) => "Sync Mesh",
         (Locale::ZhCn, TextKey::ActionSyncMesh) => "同步 Mesh",
 
-        (Locale::En, TextKey::ActionPairMesh) => "Pair / Join Mesh…",
-        (Locale::ZhCn, TextKey::ActionPairMesh) => "配对 / 加入 Mesh…",
+        (Locale::En, TextKey::ActionPairMesh) => "Pair / Join Mesh",
+        (Locale::ZhCn, TextKey::ActionPairMesh) => "配对 / 加入 Mesh",
 
         (Locale::En, TextKey::ActionGenerateJoinToken) => "Generate Join Token",
         (Locale::ZhCn, TextKey::ActionGenerateJoinToken) => "生成配对令牌",
@@ -610,6 +639,49 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::EmptyNoBots) => {
             "暂无 Bot 规则。新增规则默认暂停，方便先通过「立即运行」验证。"
         }
+
+        (Locale::En, TextKey::RoleActive) => "Active",
+        (Locale::ZhCn, TextKey::RoleActive) => "主写",
+
+        (Locale::En, TextKey::RoleStandby) => "Standby",
+        (Locale::ZhCn, TextKey::RoleStandby) => "待命",
+
+        (Locale::En, TextKey::RoleOutdated) => "Outdated",
+        (Locale::ZhCn, TextKey::RoleOutdated) => "待同步",
+
+        (Locale::En, TextKey::RoleDiverged) => "Diverged",
+        (Locale::ZhCn, TextKey::RoleDiverged) => "已分叉",
+
+        (Locale::En, TextKey::ActionSyncActivate) => "Sync & Activate",
+        (Locale::ZhCn, TextKey::ActionSyncActivate) => "同步并激活",
+
+        (Locale::En, TextKey::ActionUnlink) => "Unlink",
+        (Locale::ZhCn, TextKey::ActionUnlink) => "解除关联",
+
+        (Locale::En, TextKey::ActionSyncFromActive) => "Sync from Active",
+        (Locale::ZhCn, TextKey::ActionSyncFromActive) => "从主端同步",
+
+        (Locale::En, TextKey::ActionPromoteActive) => "Promote as Active",
+        (Locale::ZhCn, TextKey::ActionPromoteActive) => "设为主写端",
+
+        (Locale::En, TextKey::ResolveDivergenceTitle) => "Resolve Diverged Session",
+        (Locale::ZhCn, TextKey::ResolveDivergenceTitle) => "处理已分叉的关联会话",
+
+        (Locale::En, TextKey::ResolveDivergenceDesc) => {
+            "This standby session has local activity while another server is Active. Choose how to proceed:"
+        }
+        (Locale::ZhCn, TextKey::ResolveDivergenceDesc) => {
+            "该待命节点在另一台主写端工作期间产生了本地操作，请选择处理方式："
+        }
+
+        (Locale::En, TextKey::ReusedSessionDetail) => "reused session",
+        (Locale::ZhCn, TextKey::ReusedSessionDetail) => "复用已有会话",
+
+        (Locale::En, TextKey::PromotedAsActive) => "Promoted as Active",
+        (Locale::ZhCn, TextKey::PromotedAsActive) => "已设为主写端",
+
+        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from virtual group",
+        (Locale::ZhCn, TextKey::UnlinkedSession) => "已解除跨机关联",
     }
 }
 

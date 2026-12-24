@@ -276,7 +276,7 @@ impl TmateApp {
                 let is_active = self.selected_session_id.as_deref() == Some(tab_sid.as_str());
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
-                let tab_agent = sess.detected_agent.clone();
+                let tab_agent = self.session_detected_agent(sess);
                 let agent_color = tab_agent.as_deref().map(|agent| {
                     let count = seen_tab_agents.entry(agent.to_string()).or_insert(0);
                     let dup_idx = *count;
@@ -294,14 +294,22 @@ impl TmateApp {
                         None => cx.theme().muted_foreground,
                     },
                 };
-                let tab_icon = if tab_agent.is_some() {
+                let is_warming = self.warming_tabs.contains_key(tab_sid);
+                let tab_icon = if is_warming {
+                    gpui_kit::component::spinner::Spinner::new()
+                        .xsmall()
+                        .color(cx.theme().primary)
+                        .into_any_element()
+                } else if tab_agent.is_some() {
                     Icon::new(IconName::Bot)
                         .size(px(13.0))
                         .text_color(tab_icon_color)
+                        .into_any_element()
                 } else {
                     Icon::new(gpui_kit::assets::IconName::Terminal)
                         .size(px(12.0))
                         .text_color(tab_icon_color)
+                        .into_any_element()
                 };
                 let dir_label = self.session_display_title(sess);
 
@@ -390,26 +398,43 @@ impl TmateApp {
                         .into_any_element()
                 };
 
-                tab = tab.child(tab_icon).child(title_el).child(
-                    div()
-                        .id(("term-tab-close", idx))
-                        .size(px(18.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_terminal_tab(close_sid.clone(), cx);
-                        }))
-                        .child(Icon::new(IconName::Close).size(px(11.0))),
-                );
+                let cwd_warning_tip = self.tab_cwd_warning_tooltip(sess);
+                tab = tab
+                    .child(tab_icon)
+                    .child(title_el)
+                    .when_some(cwd_warning_tip, |el, tip| {
+                        el.child(
+                            Button::new(("term-tab-cwd-warn", idx))
+                                .ghost()
+                                .xsmall()
+                                .tooltip(tip)
+                                .icon(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(12.0))
+                                        .text_color(cx.theme().yellow),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("term-tab-close", idx))
+                            .size(px(18.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_terminal_tab(close_sid.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(11.0))),
+                    );
 
                 terminal_tabs = terminal_tabs.child(tab);
             }
@@ -652,58 +677,122 @@ impl TmateApp {
             .pr_3()
             .gap_1()
             .overflow_y_scrollbar();
+        let mut linked_split_panel: Option<AnyElement> = None;
         {
-            // Virtual Linked Workspaces: automatically surfaced at the top ONLY when a workspace
-            // spans 2+ distinct servers (e.g., after a cross-server Handoff).
+            let active_group_id = self.active_session_group_id();
+
+            // Virtual Session Groups: visually link original and switched logical sessions
+            // across N servers (rendered in a dedicated bottom split panel while keeping every
+            // session intact under its own Server above).
+            let mut linked_group_ids: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            type LinkedMember<'a> = (
+                String,
+                crate::VirtualMemberRole,
+                Vec<(usize, &'a tmate_domain::SessionRecord)>,
+            );
+            type LinkedGroup<'a> = (String, Vec<LinkedMember<'a>>);
+            let mut virtual_groups: Vec<LinkedGroup<'_>> = Vec::new();
+
+            for vg in &self.virtual_session_groups {
+                let mut members: Vec<LinkedMember<'_>> = Vec::new();
+                for member in &vg.members {
+                    let mut tabs: Vec<(usize, &tmate_domain::SessionRecord)> = active_sessions
+                        .iter()
+                        .copied()
+                        .filter(|(_, s)| s.group_id() == member.group_id)
+                        .collect();
+                    if !tabs.is_empty() {
+                        tabs.sort_by_key(|(_, s)| s.created_at);
+                        let role = vg.member_role(&member.group_id);
+                        members.push((member.group_id.clone(), role, tabs));
+                    }
+                }
+                if members.len() >= 2 {
+                    for (gid, _, _) in &members {
+                        linked_group_ids.insert(gid.clone());
+                    }
+                    virtual_groups.push((vg.name.clone(), members));
+                }
+            }
+
+            // Fallback auto-linking by non-empty `workspace_name` across 2+ distinct servers,
+            // excluding sessions that the user explicitly unlinked.
             let mut ws_groups: BTreeMap<String, Vec<(usize, &tmate_domain::SessionRecord)>> =
                 BTreeMap::new();
             for &(idx, sess) in &active_sessions {
-                if !sess.workspace_name.trim().is_empty() {
+                if !linked_group_ids.contains(sess.group_id())
+                    && !self.unlinked_group_ids.contains(sess.group_id())
+                    && !sess.workspace_name.trim().is_empty()
+                {
                     ws_groups
                         .entry(sess.workspace_name.clone())
                         .or_default()
                         .push((idx, sess));
                 }
             }
-            let mut linked_session_ids: std::collections::BTreeSet<&str> =
-                std::collections::BTreeSet::new();
-            let mut linked_workspaces: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
-                Vec::new();
             for (ws_name, rows) in ws_groups {
                 let distinct_servers: std::collections::BTreeSet<&str> =
                     rows.iter().map(|(_, s)| s.server_id.as_str()).collect();
                 if distinct_servers.len() >= 2 {
-                    for (_, s) in &rows {
-                        linked_session_ids.insert(s.id.as_str());
+                    let mut grouped_members: Vec<(
+                        String,
+                        Vec<(usize, &tmate_domain::SessionRecord)>,
+                    )> = Vec::new();
+                    for (idx, s) in rows {
+                        let gid = s.group_id().to_string();
+                        linked_group_ids.insert(gid.clone());
+                        if let Some((_, list)) = grouped_members.iter_mut().find(|(k, _)| k == &gid)
+                        {
+                            list.push((idx, s));
+                        } else {
+                            grouped_members.push((gid, vec![(idx, s)]));
+                        }
                     }
-                    linked_workspaces.push((ws_name, rows));
+                    for (_, tabs) in &mut grouped_members {
+                        tabs.sort_by_key(|(_, s)| s.created_at);
+                    }
+                    grouped_members.sort_by_key(|(_, tabs)| tabs[0].1.created_at);
+                    let last_idx = grouped_members.len().saturating_sub(1);
+                    let typed_members: Vec<LinkedMember<'_>> = grouped_members
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (gid, tabs))| {
+                            let role = if i == last_idx {
+                                crate::VirtualMemberRole::Active
+                            } else {
+                                crate::VirtualMemberRole::Standby
+                            };
+                            (gid, role, tabs)
+                        })
+                        .collect();
+                    virtual_groups.push((ws_name, typed_members));
                 }
             }
 
-            if !linked_workspaces.is_empty() {
-                session_list = session_list.child(
-                    div()
-                        .px_2()
-                        .pt_1()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().primary)
-                        .child(t(loc, TextKey::LinkedWorkspaces)),
-                );
-                for (ws_name, rows) in linked_workspaces {
-                    let servers_chain: Vec<&str> = {
+            if !virtual_groups.is_empty() {
+                let vg_count = virtual_groups.len();
+                let mut linked_scroll = v_flex()
+                    .max_h(px(210.0))
+                    .pr_3()
+                    .gap_1()
+                    .overflow_y_scrollbar();
+
+                for (vg_name, members) in virtual_groups {
+                    let servers_chain: Vec<String> = {
                         let mut seen = Vec::new();
-                        for (_, s) in &rows {
-                            if !seen.contains(&s.server_id.as_str()) {
-                                seen.push(s.server_id.as_str());
+                        for (_, _, tabs) in &members {
+                            let label = self.server_display_label(&tabs[0].1.server_id);
+                            if !seen.contains(&label) {
+                                seen.push(label);
                             }
                         }
                         seen
                     };
-                    session_list = session_list.child(
+                    linked_scroll = linked_scroll.child(
                         h_flex()
-                            .px_2()
-                            .pt_1p5()
+                            .px_1()
+                            .pt_1()
                             .pb_0p5()
                             .items_center()
                             .justify_between()
@@ -717,11 +806,11 @@ impl TmateApp {
                                     .overflow_hidden()
                                     .child(
                                         Icon::new(gpui_kit::assets::IconName::Link2)
-                                            .size(px(13.0))
+                                            .size(px(12.0))
                                             .text_color(cx.theme().primary),
                                     )
                                     .child(
-                                        div().text_xs().font_semibold().truncate().child(ws_name),
+                                        div().text_xs().font_semibold().truncate().child(vg_name),
                                     ),
                             )
                             .child(
@@ -729,78 +818,341 @@ impl TmateApp {
                                     .text_xs()
                                     .flex_shrink_0()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(servers_chain.join(" ↔ ")),
+                                    .child(servers_chain.join(" → ")),
                             ),
                     );
-                    for (idx, sess) in rows {
-                        let sid = sess.id.clone();
-                        let selected =
-                            self.selected_session_id.as_deref() == Some(sess.id.as_str());
-                        let icon_color = match sess.status {
-                            SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
-                                cx.theme().yellow
-                            }
-                            SessionStatus::Failed => cx.theme().red,
-                            _ if selected => cx.theme().foreground,
-                            _ => cx.theme().muted_foreground,
+
+                    // Visually connect all linked sessions with a left primary accent line.
+                    let mut group_box = v_flex()
+                        .ml_2()
+                        .pl_2()
+                        .gap(px(2.0))
+                        .border_l_2()
+                        .border_color(cx.theme().primary);
+
+                    for (gid, role, tabs) in members {
+                        let (first_idx, first_tab) = tabs[0];
+                        let tab_count = tabs.len();
+                        let selected = active_group_id.as_deref() == Some(gid.as_str());
+                        let target_sid = if selected {
+                            self.selected_session_id
+                                .clone()
+                                .unwrap_or_else(|| first_tab.id.clone())
+                        } else {
+                            first_tab.id.clone()
                         };
-                        let srv_icon = if sess.server_id == "local" {
+                        let has_cwd_warn = tabs
+                            .iter()
+                            .any(|(_, s)| self.tab_cwd_warning_tooltip(s).is_some());
+                        let mut seen_agents: HashMap<String, usize> = HashMap::new();
+                        let mut agent_entries: Vec<(usize, String, String, Hsla, bool)> =
+                            Vec::new();
+                        for (tab_idx, s) in &tabs {
+                            if let Some(agent) = self.session_detected_agent(s) {
+                                let dup_idx = {
+                                    let count = seen_agents.entry(agent.clone()).or_insert(0);
+                                    let current = *count;
+                                    *count += 1;
+                                    current
+                                };
+                                let color = agent_tab_color(&agent, dup_idx, cx.theme());
+                                let is_tab_active =
+                                    self.selected_session_id.as_deref() == Some(s.id.as_str());
+                                agent_entries.push((
+                                    *tab_idx,
+                                    s.id.clone(),
+                                    agent,
+                                    color,
+                                    is_tab_active,
+                                ));
+                            }
+                        }
+                        let icon_color = if tabs.iter().any(|(_, s)| {
+                            matches!(
+                                s.status,
+                                SessionStatus::NeedsApproval | SessionStatus::WaitingCredential
+                            )
+                        }) {
+                            cx.theme().yellow
+                        } else if tabs.iter().any(|(_, s)| s.status == SessionStatus::Failed) {
+                            cx.theme().red
+                        } else if !agent_entries.is_empty() {
+                            cx.theme().primary
+                        } else if selected {
+                            cx.theme().foreground
+                        } else {
+                            cx.theme().muted_foreground
+                        };
+                        let srv_icon = if first_tab.server_id == "local" {
                             gpui_kit::assets::IconName::Laptop
                         } else {
                             gpui_kit::assets::IconName::Server
                         };
-                        session_list = session_list.child(
-                            div().pl_3().child(
-                                Button::new(("sess-linked-row", idx))
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .selected(selected)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        Icon::new(srv_icon)
-                                                            .size(px(12.0))
-                                                            .text_color(icon_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .child(sess.server_id.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .flex_shrink_0()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(crate::shorten_path_display(
-                                                        &self.session_display_cwd(sess),
-                                                    )),
-                                            ),
+                        let srv_label = self.server_display_label(&first_tab.server_id);
+                        let is_switching_linked =
+                            self.switching_server.as_ref().is_some_and(|sw| {
+                                sw.target_server == first_tab.server_id
+                                    || sw.source_group_id.as_deref() == Some(gid.as_str())
+                            });
+                        let ctx_group_id = gid.clone();
+                        let ctx_target_sid = target_sid.clone();
+                        let activate_gid = gid.clone();
+                        let unlink_gid = gid.clone();
+                        let (role_label, role_color) = match role {
+                            crate::VirtualMemberRole::Active => {
+                                (t(loc, TextKey::RoleActive), cx.theme().primary)
+                            }
+                            crate::VirtualMemberRole::Standby => {
+                                (t(loc, TextKey::RoleStandby), cx.theme().muted_foreground)
+                            }
+                            crate::VirtualMemberRole::Outdated => {
+                                (t(loc, TextKey::RoleOutdated), cx.theme().yellow)
+                            }
+                            crate::VirtualMemberRole::Diverged => {
+                                (t(loc, TextKey::RoleDiverged), cx.theme().yellow)
+                            }
+                        };
+
+                        let mut row_block = v_flex().gap(px(2.0)).child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(2.0))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.session_context_menu =
+                                            Some(crate::SessionContextMenu {
+                                                group_id: ctx_group_id.clone(),
+                                                target_sid: ctx_target_sid.clone(),
+                                                position: ev.position,
+                                            });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    Button::new(("sess-linked-row", first_idx))
+                                        .ghost()
+                                        .small()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .selected(selected)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .overflow_hidden()
+                                                        .child(if is_switching_linked {
+                                                            gpui_kit::component::spinner::Spinner::new()
+                                                                .xsmall()
+                                                                .color(cx.theme().primary)
+                                                                .into_any_element()
+                                                        } else {
+                                                            Icon::new(srv_icon)
+                                                                .size(px(12.0))
+                                                                .text_color(if role == crate::VirtualMemberRole::Active {
+                                                                    cx.theme().primary
+                                                                } else {
+                                                                    icon_color
+                                                                })
+                                                                .into_any_element()
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .when(
+                                                                    role == crate::VirtualMemberRole::Active,
+                                                                    |d| d.font_semibold(),
+                                                                )
+                                                                .when(
+                                                                    role != crate::VirtualMemberRole::Active
+                                                                        && !selected,
+                                                                    |d| {
+                                                                        d.text_color(
+                                                                            cx.theme()
+                                                                                .muted_foreground,
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(srv_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .when(
+                                                            role == crate::VirtualMemberRole::Diverged
+                                                                || has_cwd_warn,
+                                                            |el| {
+                                                                el.child(
+                                                                    Icon::new(
+                                                                        IconName::TriangleAlert,
+                                                                    )
+                                                                    .size(px(11.0))
+                                                                    .text_color(cx.theme().yellow),
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_medium()
+                                                                .text_color(role_color)
+                                                                .child(role_label),
+                                                        )
+                                                        .when(tab_count > 1, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    )
+                                                                    .child(format!("{tab_count}")),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.session_context_menu = None;
+                                            this.select_session(target_sid.clone(), cx);
+                                            window.focus(&this.term_focus_handle, cx);
+                                        })),
+                                )
+                                .when(role != crate::VirtualMemberRole::Active, |el| {
+                                    el.child(
+                                        Button::new(("sess-linked-sync", first_idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RefreshCw)
+                                            .tooltip(t(loc, TextKey::ActionSyncActivate))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.activate_virtual_member(
+                                                    activate_gid.clone(),
+                                                    cx,
+                                                );
+                                            })),
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_session(sid.clone(), cx);
-                                        window.focus(&this.term_focus_handle, cx);
-                                    })),
-                            ),
+                                })
+                                .child(
+                                    Button::new(("sess-linked-unlink", first_idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .tooltip(t(loc, TextKey::ActionUnlink))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.unlink_virtual_member(unlink_gid.clone(), cx);
+                                        })),
+                                ),
                         );
+
+                        if !agent_entries.is_empty() {
+                            let mut agent_pills = h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .pl(px(18.0))
+                                .pr_1()
+                                .pb(px(3.0));
+                            for (tab_idx, agent_sid, agent_name, agent_color, is_tab_active) in
+                                agent_entries
+                            {
+                                let pill = h_flex()
+                                    .id(("sess-linked-agent-pill", tab_idx))
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if is_tab_active {
+                                        agent_color
+                                    } else {
+                                        agent_color.opacity(0.45)
+                                    })
+                                    .bg(if is_tab_active {
+                                        agent_color.opacity(0.22)
+                                    } else {
+                                        agent_color.opacity(0.10)
+                                    })
+                                    .text_color(agent_color)
+                                    .text_xs()
+                                    .font_medium()
+                                    .hover(|s| s.bg(agent_color.opacity(0.25)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.session_context_menu = None;
+                                        this.select_session(agent_sid.clone(), cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Bot)
+                                            .size(px(11.0))
+                                            .text_color(agent_color),
+                                    )
+                                    .child(agent_name);
+                                agent_pills = agent_pills.child(pill);
+                            }
+                            row_block = row_block.child(agent_pills);
+                        }
+
+                        group_box = group_box.child(row_block);
                     }
+                    linked_scroll = linked_scroll.child(group_box);
                 }
-                session_list =
-                    session_list.child(div().my_1().h(px(1.0)).w_full().bg(cx.theme().border));
+
+                linked_split_panel = Some(
+                    v_flex()
+                        .flex_shrink_0()
+                        .pt_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .px_1()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Icon::new(gpui_kit::assets::IconName::Link2)
+                                                .size(px(12.0))
+                                                .text_color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t(loc, TextKey::LinkedWorkspaces)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{vg_count}")),
+                                ),
+                        )
+                        .child(linked_scroll)
+                        .into_any_element(),
+                );
             }
 
             // Layer 1: Servers (local pinned at top, all other online servers sorted by name).
@@ -812,9 +1164,7 @@ impl TmateApp {
                 .map(|s| s.id.clone())
                 .collect();
             for &(_, sess) in &active_sessions {
-                if !linked_session_ids.contains(sess.id.as_str())
-                    && !server_ids.iter().any(|id| id == &sess.server_id)
-                {
+                if !server_ids.iter().any(|id| id == &sess.server_id) {
                     server_ids.push(sess.server_id.clone());
                 }
             }
@@ -861,6 +1211,10 @@ impl TmateApp {
                     gpui_kit::assets::IconName::Server
                 };
                 let add_server_id = server_id.clone();
+                let is_switching_target = self
+                    .switching_server
+                    .as_ref()
+                    .is_some_and(|sw| sw.target_server == server_id);
 
                 session_list = session_list.child(
                     h_flex()
@@ -913,23 +1267,32 @@ impl TmateApp {
                                             window.focus(&this.term_focus_handle, cx);
                                         })),
                                 )
-                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
-                                    if srv_online {
-                                        cx.theme().green
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    },
-                                )),
+                                .child(if is_switching_target {
+                                    gpui_kit::component::spinner::Spinner::new()
+                                        .xsmall()
+                                        .color(cx.theme().primary)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if srv_online {
+                                            cx.theme().green
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .into_any_element()
+                                }),
                         ),
                 );
 
                 // Layer 2: Logical Sessions under this Server (grouped by `session_group_id`).
-                // Only one row per Session is rendered; extra shell tabs live in the top tab bar.
+                // Every session always stays visible under its Server even when linked across servers.
                 let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
                     Vec::new();
                 for &(idx, sess) in &active_sessions {
-                    if sess.server_id != server_id || linked_session_ids.contains(sess.id.as_str())
-                    {
+                    if sess.server_id != server_id {
                         continue;
                     }
                     let gid = sess.group_id().to_string();
@@ -949,6 +1312,10 @@ impl TmateApp {
                     let (first_idx, first_tab) = tabs[0];
                     let tab_count = tabs.len();
                     let selected = active_group_id.as_deref() == Some(gid.as_str());
+                    let is_linked_group = linked_group_ids.contains(&gid);
+                    let has_cwd_warn = tabs
+                        .iter()
+                        .any(|(_, s)| self.tab_cwd_warning_tooltip(s).is_some());
                     let target_sid = if selected {
                         self.selected_session_id
                             .clone()
@@ -957,23 +1324,23 @@ impl TmateApp {
                         first_tab.id.clone()
                     };
                     // Collect every tab running a detected agent (unmerged) with its matched color.
-                    let mut seen_agents: HashMap<&str, usize> = HashMap::new();
+                    let mut seen_agents: HashMap<String, usize> = HashMap::new();
                     let mut agent_entries: Vec<(usize, String, String, Hsla, bool)> = Vec::new();
                     for (tab_idx, s) in &tabs {
-                        if let Some(agent) = s.detected_agent.as_deref() {
+                        if let Some(agent) = self.session_detected_agent(s) {
                             let dup_idx = {
-                                let count = seen_agents.entry(agent).or_insert(0);
+                                let count = seen_agents.entry(agent.clone()).or_insert(0);
                                 let current = *count;
                                 *count += 1;
                                 current
                             };
-                            let color = agent_tab_color(agent, dup_idx, cx.theme());
+                            let color = agent_tab_color(&agent, dup_idx, cx.theme());
                             let is_tab_active =
                                 self.selected_session_id.as_deref() == Some(s.id.as_str());
                             agent_entries.push((
                                 *tab_idx,
                                 s.id.clone(),
-                                agent.to_string(),
+                                agent,
                                 color,
                                 is_tab_active,
                             ));
@@ -999,6 +1366,11 @@ impl TmateApp {
                     let session_name = self.session_group_display_name(first_tab);
                     let ctx_group_id = first_tab.group_id().to_string();
                     let ctx_target_sid = target_sid.clone();
+                    let is_switching_source = self
+                        .switching_server
+                        .as_ref()
+                        .and_then(|sw| sw.source_group_id.as_deref())
+                        == Some(gid.as_str());
 
                     let mut session_block = v_flex().pl_3().gap(px(2.0)).child(
                         div()
@@ -1034,13 +1406,19 @@ impl TmateApp {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .overflow_hidden()
-                                                    .child(
+                                                    .child(if is_switching_source {
+                                                        gpui_kit::component::spinner::Spinner::new()
+                                                            .xsmall()
+                                                            .color(cx.theme().primary)
+                                                            .into_any_element()
+                                                    } else {
                                                         Icon::new(
                                                             gpui_kit::assets::IconName::Terminal,
                                                         )
                                                         .size(px(12.0))
-                                                        .text_color(term_icon_color),
-                                                    )
+                                                        .text_color(term_icon_color)
+                                                        .into_any_element()
+                                                    })
                                                     .child(
                                                         div()
                                                             .text_xs()
@@ -1048,15 +1426,38 @@ impl TmateApp {
                                                             .child(session_name),
                                                     ),
                                             )
-                                            .when(tab_count > 1, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(format!("{tab_count}")),
-                                                )
-                                            }),
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when(is_linked_group, |el| {
+                                                        el.child(
+                                                            Icon::new(
+                                                                gpui_kit::assets::IconName::Link2,
+                                                            )
+                                                            .size(px(11.0))
+                                                            .text_color(cx.theme().primary),
+                                                        )
+                                                    })
+                                                    .when(has_cwd_warn, |el| {
+                                                        el.child(
+                                                            Icon::new(IconName::TriangleAlert)
+                                                                .size(px(11.0))
+                                                                .text_color(cx.theme().yellow),
+                                                        )
+                                                    })
+                                                    .when(tab_count > 1, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(format!("{tab_count}")),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.session_context_menu = None;
@@ -1159,7 +1560,8 @@ impl TmateApp {
                             })),
                     ),
             )
-            .child(session_list);
+            .child(session_list)
+            .children(linked_split_panel);
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
         let stream_placeholder = "No session selected.\n\nClick '+ New session' under a server in the left rail to start a Login Shell.";
@@ -1994,8 +2396,16 @@ impl TmateApp {
             .filter(|a| a.status == ApprovalStatus::Pending)
             .count();
         let has_error = self.snapshot.last_error.is_some();
-        let has_banner = self.banner_message.is_some();
-        let total_badge = pending_count + usize::from(has_error);
+        let pending_banner = self
+            .banner_message
+            .as_ref()
+            .filter(|_| self.banner_message != self.last_recorded_banner)
+            .cloned();
+        let has_history = !self.notification_history.is_empty() || pending_banner.is_some();
+        let total_badge = pending_count
+            + usize::from(has_error)
+            + self.notification_history.len()
+            + usize::from(pending_banner.is_some());
 
         let mut list = v_flex()
             .flex_1()
@@ -2030,13 +2440,48 @@ impl TmateApp {
                             .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.snapshot.last_error = None;
+                                this.status_notice_last = None;
+                                this.status_notice_shown_at = None;
                                 cx.notify();
                             })),
                     ),
             );
         }
 
-        if let Some(msg) = &self.banner_message {
+        if let Some(msg) = pending_banner {
+            list = list.child(
+                h_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .justify_between()
+                    .items_start()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(msg),
+                    )
+                    .child(
+                        Button::new("notif-clear-pending-banner")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.banner_message = None;
+                                this.last_recorded_banner = None;
+                                this.status_notice_shown_at = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        for (notif_id, msg) in self.notification_history.clone() {
             list = list.child(
                 h_flex()
                     .p_2p5()
@@ -2055,19 +2500,24 @@ impl TmateApp {
                             .child(msg.clone()),
                     )
                     .child(
-                        Button::new("notif-clear-banner")
+                        Button::new(("notif-clear-item", notif_id))
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.banner_message = None;
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.notification_history.retain(|(id, _)| *id != notif_id);
+                                if this.banner_message.as_deref() == Some(msg.as_str()) {
+                                    this.banner_message = None;
+                                    this.last_recorded_banner = None;
+                                    this.status_notice_shown_at = None;
+                                }
                                 cx.notify();
                             })),
                     ),
             );
         }
 
-        if self.snapshot.approvals.is_empty() && !has_error && !has_banner {
+        if self.snapshot.approvals.is_empty() && !has_error && !has_history {
             list = list.child(
                 div()
                     .py_6()
@@ -2865,7 +3315,7 @@ impl TmateApp {
                                                 .xsmall()
                                                 .color(cx.theme().primary),
                                         )
-                                        .child(format!("{}…", t(loc, TextKey::ConnectingToServer))),
+                                        .child(t(loc, TextKey::ConnectingToServer)),
                                 );
                             } else {
                                 right = right.child(
@@ -2892,6 +3342,11 @@ impl TmateApp {
                             );
                         }
 
+                        let is_switching_srv = self
+                            .switching_server
+                            .as_ref()
+                            .is_some_and(|sw| sw.target_server == srv.id);
+
                         col = col.child(
                             h_flex()
                                 .p_3()
@@ -2904,7 +3359,18 @@ impl TmateApp {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(div().size_2().rounded_full().bg(dot_color))
+                                        .child(if is_switching_srv {
+                                            gpui_kit::component::spinner::Spinner::new()
+                                                .xsmall()
+                                                .color(cx.theme().primary)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .size_2()
+                                                .rounded_full()
+                                                .bg(dot_color)
+                                                .into_any_element()
+                                        })
                                         .child(
                                             v_flex()
                                                 .gap_0p5()
@@ -3852,7 +4318,7 @@ impl TmateApp {
                             .text_xs()
                             .font_family(mono)
                             .text_color(cx.theme().muted_foreground)
-                            .child("Starting isolated Self-Improve agent terminal…"),
+                            .child("Starting isolated Self-Improve agent terminal"),
                     ),
             };
 

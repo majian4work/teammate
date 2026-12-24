@@ -348,6 +348,301 @@ pub fn package_workspace_delta(
     })
 }
 
+/// Outcome returned by [`resolve_and_apply_workspace_delta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedDeltaOutcome {
+    /// Final directory where the workspace delta was materialized (or reused).
+    pub target_path: PathBuf,
+    /// Number of patches applied.
+    pub patches_applied: usize,
+    /// True when a hard conflict (e.g. different Git repo or missing path outside `$HOME`)
+    /// forced falling back to the isolated workspace directory.
+    pub fell_back_to_isolated: bool,
+}
+
+fn normalize_git_remote(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("git@")
+        && let Some((host, path)) = rest.split_once(':')
+    {
+        return format!("{}/{}", host.to_ascii_lowercase(), path);
+    }
+    trimmed
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("ssh://")
+        .to_ascii_lowercase()
+}
+
+fn git_remote_origin(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn is_same_git_repo(
+    repo_dir: &Path,
+    expected_remote: Option<&str>,
+    expected_head: Option<&str>,
+) -> bool {
+    if !repo_dir.join(".git").exists() {
+        return false;
+    }
+    if let (Some(actual), Some(expected)) = (git_remote_origin(repo_dir), expected_remote) {
+        return normalize_git_remote(&actual) == normalize_git_remote(expected);
+    }
+    if let Some(head) = expected_head
+        && !head.trim().is_empty()
+        && let Ok(out) = Command::new("git")
+            .current_dir(repo_dir)
+            .args(["rev-parse", "--verify", &format!("{head}^{{commit}}")])
+            .output()
+        && out.status.success()
+    {
+        return true;
+    }
+    false
+}
+
+fn auto_stash_if_dirty(repo_dir: &Path) {
+    let Ok(out) = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["status", "--porcelain"])
+        .output()
+    else {
+        return;
+    };
+    if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+        let _ = Command::new("git")
+            .current_dir(repo_dir)
+            .args(["stash", "push", "-u", "-m", "teammate-handoff-pre-apply"])
+            .status();
+    }
+}
+
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+}
+
+fn is_teammate_managed_dir(dir: &Path) -> bool {
+    dir.join(".tm").exists()
+}
+
+fn write_tm_marker(dir: &Path, workspace_name: &str) {
+    let tm_dir = dir.join(".tm");
+    if std::fs::create_dir_all(&tm_dir).is_ok() {
+        let escaped_name = workspace_name.replace('\\', "\\\\").replace('"', "\\\"");
+        let marker = format!(
+            "{{\"workspace\":\"{escaped_name}\",\"updated_at\":\"{}\"}}\n",
+            Utc::now().to_rfc3339()
+        );
+        let _ = std::fs::write(tm_dir.join("workspace.json"), marker);
+    }
+}
+
+fn path_is_inside_home(path: &Path, home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else {
+        return false;
+    };
+    let norm_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    // Walk up to the nearest existing ancestor so non-existent paths under `$HOME` still match.
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            return path.starts_with(home) || path.starts_with(&norm_home);
+        };
+        cur = parent;
+    }
+    let norm_cur = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+    norm_cur.starts_with(&norm_home)
+}
+
+fn apply_repo_delta_into(
+    repo: &RepoDelta,
+    repo_dir: &Path,
+    preserve_existing_files: bool,
+) -> Result<usize, WorkspaceSyncError> {
+    std::fs::create_dir_all(repo_dir)?;
+
+    if repo_dir.join(".git").exists() {
+        auto_stash_if_dirty(repo_dir);
+    }
+
+    for uf in &repo.untracked_files {
+        let dest = repo_dir.join(&uf.relative_path);
+        if preserve_existing_files && dest.exists() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &uf.content)?;
+    }
+
+    if !repo.uncommitted_diff.trim().is_empty() {
+        let patch_file = repo_dir.join(".tmate-handoff.patch");
+        std::fs::write(&patch_file, &repo.uncommitted_diff)?;
+        if repo_dir.join(".git").exists() {
+            let status = Command::new("git")
+                .current_dir(repo_dir)
+                .args(["apply", "--3way", ".tmate-handoff.patch"])
+                .status();
+            if let Ok(s) = status
+                && s.success()
+            {
+                let _ = std::fs::remove_file(&patch_file);
+            }
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+/// Resolve the target directory for an incoming Handoff delta using Teammate's safe home-dir
+/// creation & same-name directory rules, then materialize the delta:
+///
+/// 1. Missing directory inside `$HOME` -> auto-create + mark `.tm/workspace.json` + apply.
+/// 2. Missing directory outside `$HOME` -> never create; fall back to `isolated_fallback`.
+/// 3. Existing directory with top-level `.git`:
+///    - Same Git repo -> auto-stash if dirty + apply in place.
+///    - Different Git repo -> never touch; fall back to `isolated_fallback`.
+/// 4. Existing directory without top-level `.git`:
+///    - Multi-repo workspace (sub-repos in `delta.repos`) -> reuse top-level dir; per-subrepo apply
+///      (same-repo stash+apply, missing subrepo create, conflicting subrepo untouched).
+///    - Empty or Teammate-managed (`.tm/`) dir -> reuse and apply directly.
+///    - Plain non-empty dir -> reuse as CWD without overwriting existing files.
+pub fn resolve_and_apply_workspace_delta(
+    delta: &WorkspaceDelta,
+    requested_target: Option<&Path>,
+    isolated_fallback: &Path,
+    home_dir: Option<&Path>,
+) -> Result<AppliedDeltaOutcome, WorkspaceSyncError> {
+    let Some(requested) = requested_target else {
+        let patches = apply_workspace_delta(delta, isolated_fallback)?;
+        return Ok(AppliedDeltaOutcome {
+            target_path: isolated_fallback.to_path_buf(),
+            patches_applied: patches,
+            fell_back_to_isolated: false,
+        });
+    };
+
+    // Case 1 & 2: requested path does not exist yet.
+    if !requested.exists() {
+        if path_is_inside_home(requested, home_dir) {
+            let patches = apply_workspace_delta(delta, requested)?;
+            write_tm_marker(requested, &delta.workspace_name);
+            return Ok(AppliedDeltaOutcome {
+                target_path: requested.to_path_buf(),
+                patches_applied: patches,
+                fell_back_to_isolated: false,
+            });
+        }
+        let patches = apply_workspace_delta(delta, isolated_fallback)?;
+        return Ok(AppliedDeltaOutcome {
+            target_path: isolated_fallback.to_path_buf(),
+            patches_applied: patches,
+            fell_back_to_isolated: true,
+        });
+    }
+
+    if !requested.is_dir() {
+        let patches = apply_workspace_delta(delta, isolated_fallback)?;
+        return Ok(AppliedDeltaOutcome {
+            target_path: isolated_fallback.to_path_buf(),
+            patches_applied: patches,
+            fell_back_to_isolated: true,
+        });
+    }
+
+    // Case 3: existing directory with a top-level `.git` repo.
+    if requested.join(".git").exists() {
+        let top_repo = delta.repos.iter().find(|r| r.relative_path == ".");
+        let same_repo = top_repo.is_some_and(|r| {
+            is_same_git_repo(requested, r.remote_url.as_deref(), r.head_commit.as_deref())
+        });
+        if !same_repo {
+            let patches = apply_workspace_delta(delta, isolated_fallback)?;
+            return Ok(AppliedDeltaOutcome {
+                target_path: isolated_fallback.to_path_buf(),
+                patches_applied: patches,
+                fell_back_to_isolated: true,
+            });
+        }
+        let patches = apply_workspace_delta(delta, requested)?;
+        return Ok(AppliedDeltaOutcome {
+            target_path: requested.to_path_buf(),
+            patches_applied: patches,
+            fell_back_to_isolated: false,
+        });
+    }
+
+    // Case 4: existing directory WITHOUT a top-level `.git`.
+    let has_sub_repos = delta.repos.iter().any(|r| r.relative_path != ".");
+    let empty_or_managed = dir_is_empty(requested) || is_teammate_managed_dir(requested);
+    let preserve_existing = !empty_or_managed;
+
+    for rf in &delta.root_files {
+        let dest = requested.join(&rf.relative_path);
+        if preserve_existing && dest.exists() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &rf.content)?;
+    }
+
+    let mut patches_applied = 0usize;
+    if has_sub_repos {
+        for repo in &delta.repos {
+            if repo.relative_path == "." {
+                continue;
+            }
+            let repo_dir = requested.join(&repo.relative_path);
+            if repo_dir.join(".git").exists()
+                && !is_same_git_repo(
+                    &repo_dir,
+                    repo.remote_url.as_deref(),
+                    repo.head_commit.as_deref(),
+                )
+            {
+                // Conflicting sub-repo: leave it untouched.
+                continue;
+            }
+            let sub_preserve = repo_dir.exists()
+                && !dir_is_empty(&repo_dir)
+                && !is_teammate_managed_dir(&repo_dir)
+                && !repo_dir.join(".git").exists();
+            patches_applied += apply_repo_delta_into(repo, &repo_dir, sub_preserve)?;
+        }
+    } else if empty_or_managed {
+        for repo in &delta.repos {
+            let repo_dir = if repo.relative_path == "." {
+                requested.to_path_buf()
+            } else {
+                requested.join(&repo.relative_path)
+            };
+            patches_applied += apply_repo_delta_into(repo, &repo_dir, false)?;
+        }
+        write_tm_marker(requested, &delta.workspace_name);
+    }
+
+    Ok(AppliedDeltaOutcome {
+        target_path: requested.to_path_buf(),
+        patches_applied,
+        fell_back_to_isolated: false,
+    })
+}
+
 /// Materialize a Workspace Delta onto a target server's directory (creates workspace folder if needed,
 /// writes root files and untracked files, and applies uncommitted patches where matching repos exist).
 pub fn apply_workspace_delta(
@@ -371,32 +666,7 @@ pub fn apply_workspace_delta(
         } else {
             target_root.join(&repo.relative_path)
         };
-        std::fs::create_dir_all(&repo_dir)?;
-
-        for uf in &repo.untracked_files {
-            let dest = repo_dir.join(&uf.relative_path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dest, &uf.content)?;
-        }
-
-        if !repo.uncommitted_diff.trim().is_empty() {
-            let patch_file = repo_dir.join(".tmate-handoff.patch");
-            std::fs::write(&patch_file, &repo.uncommitted_diff)?;
-            if repo_dir.join(".git").exists() {
-                let status = Command::new("git")
-                    .current_dir(&repo_dir)
-                    .args(["apply", "--3way", ".tmate-handoff.patch"])
-                    .status();
-                if let Ok(s) = status
-                    && s.success()
-                {
-                    let _ = std::fs::remove_file(&patch_file);
-                }
-            }
-            applied_patches += 1;
-        }
+        applied_patches += apply_repo_delta_into(repo, &repo_dir, false)?;
     }
 
     Ok(applied_patches)
@@ -837,5 +1107,128 @@ mod tests {
         assert!(diffs.iter().any(|d| d.repo == "inference-engine"
             && d.relative_path == "new_note.txt"
             && d.status == "??"));
+    }
+
+    #[test]
+    fn resolve_and_apply_enforces_home_creation_and_conflict_rules() {
+        let fake_home = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let isolated = tempdir().unwrap();
+
+        let make_delta = |remote: Option<&str>, root_content: &[u8]| WorkspaceDelta {
+            workspace_name: "proj".into(),
+            source_server_id: "local".into(),
+            created_at: Utc::now().to_rfc3339(),
+            repos: remote
+                .map(|u| {
+                    vec![RepoDelta {
+                        relative_path: ".".into(),
+                        branch: Some("main".into()),
+                        head_commit: None,
+                        remote_url: Some(u.into()),
+                        uncommitted_diff: String::new(),
+                        untracked_files: Vec::new(),
+                    }]
+                })
+                .unwrap_or_default(),
+            root_files: vec![InlineFile {
+                relative_path: "note.txt".into(),
+                content: root_content.to_vec(),
+            }],
+        };
+
+        // 1. Missing directory inside $HOME -> auto-created with .tm marker.
+        let missing_in_home = fake_home.path().join("new-proj");
+        let out1 = resolve_and_apply_workspace_delta(
+            &make_delta(None, b"hello"),
+            Some(&missing_in_home),
+            isolated.path(),
+            Some(fake_home.path()),
+        )
+        .unwrap();
+        assert_eq!(out1.target_path, missing_in_home);
+        assert!(!out1.fell_back_to_isolated);
+        assert!(missing_in_home.join(".tm/workspace.json").exists());
+        assert_eq!(
+            std::fs::read(missing_in_home.join("note.txt")).unwrap(),
+            b"hello"
+        );
+
+        // 2. Missing directory outside $HOME -> never created; falls back to isolated.
+        let missing_outside = outside.path().join("no-create");
+        let iso2 = isolated.path().join("iso2");
+        let out2 = resolve_and_apply_workspace_delta(
+            &make_delta(None, b"outside"),
+            Some(&missing_outside),
+            &iso2,
+            Some(fake_home.path()),
+        )
+        .unwrap();
+        assert!(!missing_outside.exists());
+        assert_eq!(out2.target_path, iso2);
+        assert!(out2.fell_back_to_isolated);
+
+        // 3. Existing plain non-empty directory -> reused as CWD without overwriting existing files.
+        let plain_dir = fake_home.path().join("plain-ws");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        std::fs::write(plain_dir.join("note.txt"), b"keep-local").unwrap();
+        let out3 = resolve_and_apply_workspace_delta(
+            &make_delta(None, b"incoming"),
+            Some(&plain_dir),
+            isolated.path(),
+            Some(fake_home.path()),
+        )
+        .unwrap();
+        assert_eq!(out3.target_path, plain_dir);
+        assert!(!out3.fell_back_to_isolated);
+        assert_eq!(
+            std::fs::read(plain_dir.join("note.txt")).unwrap(),
+            b"keep-local"
+        );
+
+        // 4. Existing top-level different Git repo -> untouched, falls back to isolated.
+        let diff_repo = fake_home.path().join("other-repo");
+        std::fs::create_dir_all(&diff_repo).unwrap();
+        Command::new("git")
+            .current_dir(&diff_repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .current_dir(&diff_repo)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/org/other.git",
+            ])
+            .status()
+            .unwrap();
+        let iso4 = isolated.path().join("iso4");
+        let out4 = resolve_and_apply_workspace_delta(
+            &make_delta(Some("git@github.com:org/teammate.git"), b"from-teammate"),
+            Some(&diff_repo),
+            &iso4,
+            Some(fake_home.path()),
+        )
+        .unwrap();
+        assert_eq!(out4.target_path, iso4);
+        assert!(out4.fell_back_to_isolated);
+        assert!(!diff_repo.join("note.txt").exists());
+
+        // 5. Same Git repo (SSH vs HTTPS remote equivalence) -> reused in place.
+        let out5 = resolve_and_apply_workspace_delta(
+            &make_delta(Some("git@github.com:org/other"), b"matched"),
+            Some(&diff_repo),
+            isolated.path(),
+            Some(fake_home.path()),
+        )
+        .unwrap();
+        assert_eq!(out5.target_path, diff_repo);
+        assert!(!out5.fell_back_to_isolated);
+        assert_eq!(
+            std::fs::read(diff_repo.join("note.txt")).unwrap(),
+            b"matched"
+        );
     }
 }

@@ -350,6 +350,7 @@ fn build_server_tls_config(
 pub struct TlsMeshTransport {
     identity: NodeIdentity,
     default_connector: TlsConnector,
+    pinned_connectors: Arc<std::sync::Mutex<std::collections::HashMap<String, TlsConnector>>>,
 }
 
 impl TlsMeshTransport {
@@ -358,6 +359,7 @@ impl TlsMeshTransport {
         Ok(Self {
             identity,
             default_connector: TlsConnector::from(cfg),
+            pinned_connectors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -371,13 +373,27 @@ impl TlsMeshTransport {
     ) -> Result<(MeshFrame, String), MeshTransportError> {
         let connector = match expected_node_id {
             Some(pin) => {
-                let cfg = build_client_tls_config(&self.identity, Some(pin.to_string()))?;
-                TlsConnector::from(cfg)
+                if let Some(cached) = self
+                    .pinned_connectors
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(pin).cloned())
+                {
+                    cached
+                } else {
+                    let cfg = build_client_tls_config(&self.identity, Some(pin.to_string()))?;
+                    let c = TlsConnector::from(cfg);
+                    if let Ok(mut map) = self.pinned_connectors.lock() {
+                        map.insert(pin.to_string(), c.clone());
+                    }
+                    c
+                }
             }
             None => self.default_connector.clone(),
         };
 
         let tcp = TcpStream::connect(peer_addr).await?;
+        let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(MESH_TLS_SNI.to_string())
             .map_err(|e| MeshTransportError::Tls(e.to_string()))?;
         let mut tls = connector
@@ -428,6 +444,7 @@ pub struct TlsMeshListener {
 impl TlsMeshListener {
     pub async fn accept(&self) -> Result<(ServerTlsStream<TcpStream>, String), MeshTransportError> {
         let (tcp, _) = self.tcp.accept().await?;
+        let _ = tcp.set_nodelay(true);
         let tls = self
             .acceptor
             .accept(tcp)

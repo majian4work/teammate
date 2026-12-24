@@ -28,6 +28,7 @@ impl TmateApp {
         let modal_width = match modal {
             ActiveModal::NewSession => px(480.0),
             ActiveModal::RenameSession { .. } => px(400.0),
+            ActiveModal::ResolveDivergence { .. } => px(460.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
@@ -49,6 +50,22 @@ impl TmateApp {
                 display_name,
             } => self
                 .render_server_env_modal(&server_id, &display_name, cx)
+                .into_any_element(),
+            ActiveModal::ResolveDivergence {
+                group_name,
+                active_server_id,
+                active_group_id,
+                target_server_id,
+                target_group_id,
+            } => self
+                .render_resolve_divergence_modal(
+                    &group_name,
+                    &active_server_id,
+                    &active_group_id,
+                    &target_server_id,
+                    &target_group_id,
+                    cx,
+                )
                 .into_any_element(),
         };
 
@@ -442,15 +459,7 @@ impl TmateApp {
                     srv.id.clone()
                 };
 
-                let mut actions = h_flex().items_center().gap_1().flex_shrink_0().child(
-                    Button::new(("add-m-setup", *idx))
-                        .primary()
-                        .small()
-                        .label(t(loc, TextKey::SetupServer))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.connect_server(sid_setup.clone(), cx);
-                        })),
-                );
+                let mut actions = h_flex().items_center().gap_1().flex_shrink_0();
                 if srv.source == ServerSource::Custom {
                     actions = actions.child(
                         Button::new(("add-m-rm", *idx))
@@ -463,6 +472,16 @@ impl TmateApp {
                             })),
                     );
                 }
+                actions = actions.child(
+                    Button::new(("add-m-setup", *idx))
+                        .primary()
+                        .small()
+                        .w(px(80.0))
+                        .label(t(loc, TextKey::SetupServer))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_server(sid_setup.clone(), cx);
+                        })),
+                );
 
                 offline_list = offline_list.child(
                     h_flex()
@@ -562,6 +581,7 @@ impl TmateApp {
                     .child(
                         h_flex()
                             .w_full()
+                            .pr(px(23.0))
                             .items_center()
                             .gap_2()
                             .child(
@@ -574,6 +594,7 @@ impl TmateApp {
                                 Button::new("add-srv-setup")
                                     .primary()
                                     .small()
+                                    .w(px(80.0))
                                     .label(t(loc, TextKey::SetupServer))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_add_custom_server(true, window, cx);
@@ -587,58 +608,42 @@ impl TmateApp {
                             .child(preview)
                     })),
             )
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} ({})",
-                                        t(loc, TextKey::OfflineAndSshMachines),
-                                        offline_servers.len()
-                                    )),
-                            )
-                            .child(
-                                Button::new("add-m-rescan")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label(t(loc, TextKey::RescanSshConfig))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_sync();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(offline_scroll),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2p5()
-                    .justify_end()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("add-srv-close")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionClose))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .when(!offline_servers.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .w_full()
+                        .p_4()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} ({})",
+                                            t(loc, TextKey::OfflineAndSshMachines),
+                                            offline_servers.len()
+                                        )),
+                                )
+                                .child(
+                                    Button::new("add-m-rescan")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip(t(loc, TextKey::RescanSshConfig))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_sync();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(offline_scroll),
+                )
+            })
     }
 
     fn render_setup_server_modal(
@@ -730,7 +735,7 @@ impl TmateApp {
                                 .xsmall()
                                 .disabled(self.bootstrap_busy.is_some())
                                 .label(if self.bootstrap_busy.is_some() {
-                                    "Connecting…"
+                                    "Connecting"
                                 } else {
                                     "Connect"
                                 })
@@ -1179,15 +1184,15 @@ impl TmateApp {
         }
 
         let sid_upsert = server_id.to_string();
-        let summary = if disabled_count > 0 {
-            format!("{active_count} active · {disabled_count} disabled")
+        let header_title = if disabled_count > 0 {
+            format!("{title} ({active_count} active · {disabled_count} disabled)")
         } else {
-            format!("{active_count} active")
+            format!("{title} ({active_count} active)")
         };
 
         v_flex()
             .w_full()
-            .child(self.render_modal_header(&title, cx))
+            .child(self.render_modal_header(&header_title, cx))
             .child(
                 v_flex()
                     .p_3()
@@ -1224,28 +1229,6 @@ impl TmateApp {
                             .h(px(340.0))
                             .overflow_y_scrollbar()
                             .child(list),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .pt_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(summary),
-                            )
-                            .child(
-                                Button::new("srv-env-close")
-                                    .ghost()
-                                    .small()
-                                    .label(t(loc, TextKey::ActionClose))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_modal = None;
-                                        cx.notify();
-                                    })),
-                            ),
                     ),
             )
     }
@@ -1256,118 +1239,361 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let loc = self.locale;
-        let (title, cta) = match mode {
-            SwitchMode::Handoff => (t(loc, TextKey::SwitchServer), "Run Handoff"),
-            SwitchMode::RemoteVerify => {
-                (t(loc, TextKey::RemoteVerify), "Prepare Remote Verify Slot")
-            }
+        let (title, switch_label) = match mode {
+            SwitchMode::Handoff => (t(loc, TextKey::SwitchServer), "Switch"),
+            SwitchMode::RemoteVerify => (t(loc, TextKey::RemoteVerify), "Verify"),
         };
 
-        let mut target_row = h_flex().flex_wrap().gap_1();
-        for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
-            let sid = srv.id.clone();
-            let label = if srv.id == "local" {
-                "Local".to_string()
+        let raw_ssh = self.add_srv_ssh_cmd_input.read(cx).value().to_string();
+        let parsed_preview = crate::parse_ssh_command(&raw_ssh).map(|p| {
+            let mut parts = Vec::new();
+            if let Some(u) = &p.user {
+                parts.push(format!("{u}@{}", p.hostname));
             } else {
-                srv.display_name.clone()
-            };
-            target_row = target_row.child(
-                Button::new(("sw-target", idx))
-                    .ghost()
-                    .xsmall()
-                    .selected(self.switch_target_server == srv.id)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_target_server = sid.clone();
-                        cx.notify();
-                    })),
+                parts.push(p.hostname.clone());
+            }
+            if let Some(port) = p.port {
+                parts.push(format!("port {port}"));
+            }
+            if let Some(key) = &p.identity_file {
+                parts.push(format!("key {key}"));
+            }
+            format!("→ {}", parts.join(" · "))
+        });
+
+        let active_sid = self.active_server_id();
+        let online_servers: Vec<(usize, &tmate_domain::ServerRecord)> = self
+            .snapshot
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.status == ServerStatus::Online && active_sid.as_deref() != Some(s.id.as_str())
+            })
+            .collect();
+        let offline_servers: Vec<(usize, &tmate_domain::ServerRecord)> = self
+            .snapshot
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.status != ServerStatus::Online)
+            .collect();
+
+        const ROW_H: f32 = 44.0;
+        const ROW_GAP: f32 = 6.0;
+        const ROW_STEP: f32 = ROW_H + ROW_GAP;
+        const MAX_OFFLINE_ROWS: usize = 4;
+
+        let mut online_list = v_flex().w_full().pr_3().gap(px(ROW_GAP));
+        if online_servers.is_empty() {
+            online_list = online_list.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("—"),
             );
+        } else {
+            for (idx, srv) in &online_servers {
+                let sid = srv.id.clone();
+                let name = if srv.id == "local" {
+                    "Local".to_string()
+                } else {
+                    srv.display_name.clone()
+                };
+                let detail = format!("{}/{}", srv.capabilities.os, srv.capabilities.arch);
+                online_list = online_list.child(
+                    h_flex()
+                        .h(px(ROW_H))
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size_2().rounded_full().bg(cx.theme().green))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div().text_xs().font_semibold().truncate().child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(detail),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new(("sw-online-go", *idx))
+                                .primary()
+                                .small()
+                                .w(px(80.0))
+                                .label(switch_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_to_server(sid.clone(), mode, cx);
+                                })),
+                        ),
+                );
+            }
         }
 
-        let mut body = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(div().text_xs().font_semibold().child("Target Server"))
-            .child(target_row);
+        let mut offline_list = v_flex().w_full().pr_3().gap(px(ROW_GAP));
+        if offline_servers.is_empty() {
+            offline_list = offline_list.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("—"),
+            );
+        } else {
+            for (idx, srv) in &offline_servers {
+                let sid_setup = srv.id.clone();
+                let ssh_detail = if let Some(ssh) = &srv.ssh {
+                    let user_prefix = ssh
+                        .user
+                        .as_deref()
+                        .map(|u| format!("{u}@"))
+                        .unwrap_or_default();
+                    let port_suffix = ssh.port.map(|p| format!(" -p {p}")).unwrap_or_default();
+                    format!("ssh {user_prefix}{}{port_suffix}", ssh.hostname)
+                } else {
+                    srv.id.clone()
+                };
 
+                offline_list = offline_list.child(
+                    h_flex()
+                        .h(px(ROW_H))
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Server)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .truncate()
+                                                .child(srv.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(ssh_detail),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new(("sw-off-connect", *idx))
+                                .primary()
+                                .small()
+                                .w(px(80.0))
+                                .label(t(loc, TextKey::SetupServer))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.connect_and_switch_server(sid_setup.clone(), mode, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        let offline_scroll = if offline_servers.is_empty() {
+            div().w_full().child(offline_list).into_any_element()
+        } else {
+            let total_rows = offline_servers.len();
+            let visible_rows = total_rows.min(MAX_OFFLINE_ROWS);
+            let viewport_h =
+                (visible_rows as f32) * ROW_H + ((visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
+            let max_row = total_rows.saturating_sub(visible_rows);
+            let scroll_handle = self.add_srv_scroll_handle.clone();
+            div()
+                .id("sw-srv-offline-scroll")
+                .w_full()
+                .h(px(viewport_h))
+                .overflow_y_scroll()
+                .track_scroll(&self.add_srv_scroll_handle)
+                .vertical_scrollbar(&self.add_srv_scroll_handle)
+                .on_scroll(move |ev: &ScrollEvent, _, cx| {
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y,
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    if dy == 0.0 || max_row == 0 {
+                        return;
+                    }
+                    let cur_y = -f32::from(scroll_handle.offset().y);
+                    let cur_row = (cur_y / ROW_STEP).round().max(0.0) as usize;
+                    let next_row = if dy < 0.0 {
+                        (cur_row + 1).min(max_row)
+                    } else {
+                        cur_row.saturating_sub(1)
+                    };
+                    scroll_handle.set_offset(point(px(0.0), px(-(next_row as f32) * ROW_STEP)));
+                    cx.stop_propagation();
+                })
+                .child(offline_list)
+                .into_any_element()
+        };
+
+        let has_sections = mode == SwitchMode::RemoteVerify
+            || !online_servers.is_empty()
+            || !offline_servers.is_empty();
+        let mut sections = v_flex().w_full().p_4().gap_3();
         if mode == SwitchMode::RemoteVerify {
-            body = body
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child("Verification Command"),
-                )
-                .child(Input::new(&self.verify_cmd_input).small());
-        }
-
-        if let Some(report) = &self.last_handoff_report {
-            body = body.child(
-                v_flex()
-                    .p_3()
-                    .gap_1()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
+            sections = sections.child(
+                h_flex()
+                    .w_full()
+                    .pr(px(23.0))
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .font_semibold()
-                            .text_color(cx.theme().green)
-                            .child(format!(
-                                "Delta packaged: {} -> {} ({} repos, {} patches, {} bytes)",
-                                report.from_server_id,
-                                report.to_server_id,
-                                report.repos_packaged,
-                                report.patches_packaged,
-                                report.delta_bytes
-                            )),
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Command"),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Target path: {} (source RO archive: {})",
-                                report.target_path, report.source_marked_read_only
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.verify_cmd_input).small()),
                     ),
             );
         }
 
-        v_flex()
-            .size_full()
-            .child(self.render_modal_header(title, cx))
-            .child(body)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+        if !online_servers.is_empty() {
+            sections = sections.child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
                     .child(
-                        Button::new("sw-cancel")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionClose))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{} ({})",
+                                t(loc, TextKey::ServerGroupOnline),
+                                online_servers.len()
+                            )),
                     )
-                    .child(Button::new("sw-run").primary().small().label(cta).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.execute_server_switch(mode, cx);
-                        }),
-                    )),
+                    .child(online_list),
+            );
+        }
+
+        if !offline_servers.is_empty() {
+            sections = sections.child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} ({})",
+                                        t(loc, TextKey::OfflineAndSshMachines),
+                                        offline_servers.len()
+                                    )),
+                            )
+                            .child(
+                                Button::new("sw-m-rescan")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip(t(loc, TextKey::RescanSshConfig))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_sync();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(offline_scroll),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .overflow_hidden()
+            .child(self.render_modal_header(title, cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_1p5()
+                    .when(has_sections, |el| {
+                        el.border_b_1().border_color(cx.theme().border)
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pr(px(23.0))
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.add_srv_ssh_cmd_input).small()),
+                            )
+                            .child(
+                                Button::new("sw-custom-go")
+                                    .primary()
+                                    .small()
+                                    .w(px(80.0))
+                                    .label(t(loc, TextKey::SetupServer))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.submit_switch_custom_server(mode, window, cx);
+                                    })),
+                            ),
+                    )
+                    .children(parsed_preview.map(|preview| {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(preview)
+                    })),
             )
+            .when(has_sections, |el| el.child(sections))
     }
 
     fn render_rename_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1407,6 +1633,101 @@ impl TmateApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_rename_session(cx);
                             })),
+                    ),
+            )
+    }
+
+    fn render_resolve_divergence_modal(
+        &self,
+        group_name: &str,
+        active_server_id: &str,
+        active_group_id: &str,
+        target_server_id: &str,
+        target_group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let active_label = self.server_display_label(active_server_id);
+        let target_label = self.server_display_label(target_server_id);
+        let sync_active_gid = active_group_id.to_string();
+        let sync_target_srv = target_server_id.to_string();
+        let sync_target_gid = target_group_id.to_string();
+        let promote_gid = target_group_id.to_string();
+        let unlink_gid = target_group_id.to_string();
+
+        v_flex()
+            .w_full()
+            .overflow_hidden()
+            .child(self.render_modal_header(t(loc, TextKey::ResolveDivergenceTitle), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(14.0))
+                                    .text_color(cx.theme().yellow),
+                            )
+                            .child(
+                                div().text_xs().font_semibold().child(format!(
+                                    "{group_name} · {active_label} → {target_label}"
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::ResolveDivergenceDesc)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("diverge-sync-from-active")
+                                    .primary()
+                                    .small()
+                                    .w_full()
+                                    .label(format!(
+                                        "{} ({active_label} → {target_label})",
+                                        t(loc, TextKey::ActionSyncFromActive)
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sync_diverged_from_active(
+                                            sync_active_gid.clone(),
+                                            sync_target_srv.clone(),
+                                            sync_target_gid.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("diverge-promote-active")
+                                    .outline()
+                                    .small()
+                                    .w_full()
+                                    .label(format!(
+                                        "{} ({target_label})",
+                                        t(loc, TextKey::ActionPromoteActive)
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.promote_virtual_member(promote_gid.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("diverge-unlink")
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .label(t(loc, TextKey::ActionUnlink))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.unlink_virtual_member(unlink_gid.clone(), cx);
+                                    })),
+                            ),
                     ),
             )
     }

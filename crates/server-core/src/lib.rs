@@ -53,7 +53,7 @@ use tmate_storage::Store;
 use tmate_workspace_sync::{
     InlineFile, WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
     list_workspace_files, package_workspace_delta, project_server_local_environment,
-    read_workspace_file_safe, scan_workspace,
+    read_workspace_file_safe, resolve_and_apply_workspace_delta, scan_workspace,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, watch};
@@ -1088,25 +1088,55 @@ impl TmatedEngine {
                 };
             }
         };
-        let target_dir = target_root.map(PathBuf::from).unwrap_or_else(|| {
-            if read_only_slot {
+        let expand_tilde = |raw: String| -> PathBuf {
+            let trimmed = raw.trim();
+            if trimmed == "~" {
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+            } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| PathBuf::from(trimmed))
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+
+        let (target_dir, patches_applied) = if read_only_slot {
+            let slot_dir = target_root.map(expand_tilde).unwrap_or_else(|| {
                 self.config
                     .data_dir
                     .join("remote-verify-slots")
                     .join(format!("{workspace_name}--ro"))
-            } else {
-                self.config
-                    .data_dir
-                    .join("workspaces")
-                    .join(&workspace_name)
-            }
-        });
-        let patches_applied = match apply_workspace_delta(&delta, &target_dir) {
-            Ok(n) => n,
-            Err(e) => {
-                return MeshFrame::Reject {
-                    reason: format!("failed to apply workspace delta: {e}"),
-                };
+            });
+            let patches = match apply_workspace_delta(&delta, &slot_dir) {
+                Ok(n) => n,
+                Err(e) => {
+                    return MeshFrame::Reject {
+                        reason: format!("failed to apply workspace delta: {e}"),
+                    };
+                }
+            };
+            (slot_dir, patches)
+        } else {
+            let isolated_fallback = self
+                .config
+                .data_dir
+                .join("workspaces")
+                .join(&workspace_name);
+            let requested = target_root.map(expand_tilde);
+            let home_dir = dirs::home_dir();
+            match resolve_and_apply_workspace_delta(
+                &delta,
+                requested.as_deref(),
+                &isolated_fallback,
+                home_dir.as_deref(),
+            ) {
+                Ok(outcome) => (outcome.target_path, outcome.patches_applied),
+                Err(e) => {
+                    return MeshFrame::Reject {
+                        reason: format!("failed to apply workspace delta: {e}"),
+                    };
+                }
             }
         };
         let workspace = if read_only_slot {
@@ -3708,17 +3738,36 @@ impl TmatedEngine {
                     Err(e) => return err_resp("mesh_delta_push", e),
                 }
             } else {
-                let target_dir = target_root_path.map(PathBuf::from).unwrap_or_else(|| {
-                    self.config
-                        .data_dir
-                        .join("handoff-targets")
-                        .join(&target_server_id)
-                        .join(&ws.name)
+                let isolated_fallback = self
+                    .config
+                    .data_dir
+                    .join("handoff-targets")
+                    .join(&target_server_id)
+                    .join(&ws.name);
+                let requested = target_root_path.map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed == "~" {
+                        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                        dirs::home_dir()
+                            .map(|h| h.join(rest))
+                            .unwrap_or_else(|| PathBuf::from(trimmed))
+                    } else {
+                        PathBuf::from(trimmed)
+                    }
                 });
-                let patches = match apply_workspace_delta(&delta, &target_dir) {
-                    Ok(n) => n,
+                let home_dir = dirs::home_dir();
+                let outcome = match resolve_and_apply_workspace_delta(
+                    &delta,
+                    requested.as_deref(),
+                    &isolated_fallback,
+                    home_dir.as_deref(),
+                ) {
+                    Ok(o) => o,
                     Err(e) => return err_resp("delta_apply", e),
                 };
+                let target_dir = outcome.target_path;
+                let patches = outcome.patches_applied;
                 if let Ok(new_ws) =
                     scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone()))
                 {
