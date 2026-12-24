@@ -43,7 +43,7 @@ use tmate_i18n::{Locale, TextKey, t};
 use tmate_protocol::{
     BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView, HandoffReport,
     MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
-    SelfEvolvePlanView, WorkspaceFileEntry,
+    SelfEvolvePlanView, UpdateSource, WorkspaceFileEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +700,13 @@ pub struct WorkbenchSnapshot {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum NodeUpdateUiStatus {
+    Updating,
+    Done(String),
+    Failed(String),
+}
+
 pub struct TmateApp {
     pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
@@ -748,6 +755,9 @@ pub struct TmateApp {
     pub(crate) status_notice_last: Option<String>,
     pub(crate) status_notice_shown_at: Option<std::time::Instant>,
     pub(crate) last_recorded_banner: Option<String>,
+    pub(crate) update_source: UpdateSource,
+    pub(crate) update_in_progress: bool,
+    pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
 
     // Interactive inputs
     pub(crate) diff_comment_input: Entity<InputState>,
@@ -1490,6 +1500,9 @@ impl TmateApp {
             status_notice_last: None,
             status_notice_shown_at: None,
             last_recorded_banner: None,
+            update_source: UpdateSource::Auto,
+            update_in_progress: false,
+            node_update_status: BTreeMap::new(),
             diff_comment_input,
             ns_server_id: "local".to_string(),
             ns_cwd_input,
@@ -2181,6 +2194,240 @@ impl TmateApp {
         self.terminal_font_size = clamped;
         self.persist_ui_prefs();
         cx.notify();
+    }
+
+    pub(crate) fn trigger_upgrade_node(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if self.update_in_progress {
+            return;
+        }
+        let source = self.update_source;
+        self.update_in_progress = true;
+        self.node_update_status
+            .insert(server_id.clone(), NodeUpdateUiStatus::Updating);
+        self.banner_message = Some(format!("Updating {server_id}…"));
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let sid = server_id.clone();
+            let res = rt
+                .spawn(async move {
+                    let out = client.upgrade_node(sid.clone(), source, None, None).await;
+                    if let Ok(ref o) = out
+                        && sid == "local"
+                        && o.restarted_daemon
+                    {
+                        wait_for_local_daemon_ready(&client).await;
+                    }
+                    out
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.update_in_progress = false;
+                let mut restart_desktop: Option<String> = None;
+                match res {
+                    Ok(Ok(out)) if out.succeeded => {
+                        let summary = match &out.new_version {
+                            Some(v) => format!("{} ({v})", out.method),
+                            None => out.method.clone(),
+                        };
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::Done(summary));
+                        this.banner_message = Some(out.message.clone());
+                        if out.desktop_updated {
+                            restart_desktop = out.desktop_bin_path.clone();
+                        }
+                    }
+                    Ok(Ok(out)) => {
+                        this.node_update_status.insert(
+                            server_id.clone(),
+                            NodeUpdateUiStatus::Failed(out.message.clone()),
+                        );
+                        this.banner_message = Some(format!("Update {server_id}: {}", out.message));
+                    }
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
+                        this.banner_message = Some(format!("Update {server_id} failed: {msg}"));
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
+                        this.banner_message = Some(format!("Update {server_id} failed: {msg}"));
+                    }
+                }
+                if let Some(bin_path) = restart_desktop {
+                    this.banner_message =
+                        Some(t(this.locale, TextKey::RestartingDesktopNotice).to_string());
+                    cx.notify();
+                    if spawn_detached_desktop_restart(&bin_path) {
+                        cx.quit();
+                        return;
+                    }
+                }
+                this.refresh_sync();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_upgrade_all(&mut self, cx: &mut Context<Self>) {
+        if self.update_in_progress {
+            return;
+        }
+        let source = self.update_source;
+        let remote_ids: Vec<String> = self
+            .snapshot
+            .servers
+            .iter()
+            .filter(|s| s.id != "local" && !s.is_local_alias)
+            .map(|s| s.id.clone())
+            .collect();
+
+        self.update_in_progress = true;
+        self.node_update_status
+            .insert("local".to_string(), NodeUpdateUiStatus::Updating);
+        for id in &remote_ids {
+            self.node_update_status
+                .insert(id.clone(), NodeUpdateUiStatus::Updating);
+        }
+        self.banner_message = Some(format!(
+            "Updating {} remote node(s) + local…",
+            remote_ids.len()
+        ));
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            // Step 1: Upgrade all remote nodes concurrently over Mesh mTLS (or Release/SSH fallback).
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+                String,
+                Result<tmate_protocol::NodeUpgradeOutcome, String>,
+            )>();
+            let client_remotes = Arc::clone(&client);
+            let remote_count = remote_ids.len();
+            let remotes_handle = rt.spawn(async move {
+                let mut set = tokio::task::JoinSet::new();
+                for sid in remote_ids {
+                    let c = Arc::clone(&client_remotes);
+                    let tx_i = tx.clone();
+                    set.spawn(async move {
+                        let r = c
+                            .upgrade_node(sid.clone(), source, None, None)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx_i.send((sid, r));
+                    });
+                }
+                while set.join_next().await.is_some() {}
+            });
+
+            let mut ok_count = 0usize;
+            let mut fail_count = 0usize;
+            for _ in 0..remote_count {
+                if let Some((sid, outcome)) = rx.recv().await {
+                    let _ = weak.update(cx, |this, cx| {
+                        match outcome {
+                            Ok(o) if o.succeeded => {
+                                ok_count += 1;
+                                let label = match &o.new_version {
+                                    Some(v) => format!("{} ({v})", o.method),
+                                    None => o.method.clone(),
+                                };
+                                this.node_update_status
+                                    .insert(sid, NodeUpdateUiStatus::Done(label));
+                            }
+                            Ok(o) => {
+                                fail_count += 1;
+                                this.node_update_status
+                                    .insert(sid, NodeUpdateUiStatus::Failed(o.message));
+                            }
+                            Err(e) => {
+                                fail_count += 1;
+                                this.node_update_status
+                                    .insert(sid, NodeUpdateUiStatus::Failed(e));
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            let _ = remotes_handle.await;
+
+            // Step 2: Upgrade local tmated / tmate-runner / tmate-desktop & wait for daemon health.
+            let local_res = rt
+                .spawn(async move {
+                    let out = client
+                        .upgrade_node("local".to_string(), source, None, None)
+                        .await;
+                    if let Ok(ref o) = out
+                        && o.restarted_daemon
+                    {
+                        wait_for_local_daemon_ready(&client).await;
+                    }
+                    out
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.update_in_progress = false;
+                let mut restart_desktop: Option<String> = None;
+                match local_res {
+                    Ok(Ok(out)) if out.succeeded => {
+                        ok_count += 1;
+                        let label = match &out.new_version {
+                            Some(v) => format!("{} ({v})", out.method),
+                            None => out.method.clone(),
+                        };
+                        this.node_update_status
+                            .insert("local".to_string(), NodeUpdateUiStatus::Done(label));
+                        if out.desktop_updated {
+                            restart_desktop = out.desktop_bin_path.clone();
+                        }
+                    }
+                    Ok(Ok(out)) => {
+                        fail_count += 1;
+                        this.node_update_status
+                            .insert("local".to_string(), NodeUpdateUiStatus::Failed(out.message));
+                    }
+                    Ok(Err(e)) => {
+                        fail_count += 1;
+                        this.node_update_status.insert(
+                            "local".to_string(),
+                            NodeUpdateUiStatus::Failed(e.to_string()),
+                        );
+                    }
+                    Err(e) => {
+                        fail_count += 1;
+                        this.node_update_status.insert(
+                            "local".to_string(),
+                            NodeUpdateUiStatus::Failed(e.to_string()),
+                        );
+                    }
+                }
+                this.banner_message = Some(format!(
+                    "Update All finished: {ok_count} succeeded, {fail_count} failed."
+                ));
+                if let Some(bin_path) = restart_desktop {
+                    this.banner_message =
+                        Some(t(this.locale, TextKey::RestartingDesktopNotice).to_string());
+                    cx.notify();
+                    if spawn_detached_desktop_restart(&bin_path) {
+                        cx.quit();
+                        return;
+                    }
+                }
+                this.refresh_sync();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn persist_ui_prefs(&self) {
@@ -5942,6 +6189,50 @@ pub(crate) fn parse_ssh_command(raw: &str) -> Option<ParsedSshTarget> {
         port,
         identity_file,
     })
+}
+
+async fn wait_for_local_daemon_ready(client: &TmateClient) {
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    for _ in 0..20 {
+        if client.status().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
+    let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 0.35; exec \"$0\" \"$@\"")
+            .arg(bin_path);
+        for a in &orig_args {
+            cmd.arg(a);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        let joined = orig_args
+            .iter()
+            .map(|a| format!("\"{}\"", a.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        cmd.arg("/C").arg(format!(
+            "timeout /T 1 /NOBREAK >NUL & start \"\" \"{bin_path}\" {joined}"
+        ));
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().is_ok()
+    }
 }
 
 #[cfg(test)]

@@ -135,6 +135,17 @@ pub enum ClientRequest {
     PushLocalBootstrap {
         server_id: ServerId,
     },
+    /// Upgrade local or remote node binaries (prefers Mesh mTLS copy for same OS/arch,
+    /// with automatic GitHub Release or SSH/SCP N-1 fallback).
+    UpgradeNode {
+        server_id: ServerId,
+        #[serde(default)]
+        source: UpdateSource,
+        #[serde(default)]
+        local_bin_dir: Option<String>,
+        #[serde(default)]
+        release_tag: Option<String>,
+    },
     ListWorkspaces,
     ScanWorkspace {
         server_id: ServerId,
@@ -388,6 +399,43 @@ pub struct RemoteSshProbeResult {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    /// Same OS/arch prefers local binary copy over Mesh; cross-OS/arch falls back to GitHub Release.
+    #[default]
+    Auto,
+    /// Force copying local binaries (over Mesh mTLS for remote nodes, atomic install for local).
+    LocalCopy,
+    /// Force downloading official GitHub Release artifacts with SHA-256 verification.
+    GithubRelease,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedBinaryDigest {
+    pub binary_name: String,
+    pub sha256: String,
+    pub total_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeUpgradeOutcome {
+    pub server_id: ServerId,
+    pub succeeded: bool,
+    pub method: String,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub new_version: Option<String>,
+    #[serde(default)]
+    pub restarted_daemon: bool,
+    #[serde(default)]
+    pub desktop_updated: bool,
+    #[serde(default)]
+    pub desktop_bin_path: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteBootstrapOutcome {
     pub succeeded: bool,
@@ -528,6 +576,7 @@ pub enum ClientResponse {
     RemoteSshProbe(RemoteSshProbeResult),
     BootstrapPlan(BootstrapPlanSummary),
     BootstrapOutcome(RemoteBootstrapOutcome),
+    UpgradeNodeOutcome(NodeUpgradeOutcome),
     Workspaces(Vec<WorkspaceRecord>),
     Workspace(WorkspaceRecord),
     WorkspaceFiles(Vec<WorkspaceFileEntry>),
@@ -635,6 +684,36 @@ pub enum MeshFrame {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Stream a binary chunk over mTLS Mesh for OTA node upgrade.
+    StageBinaryChunk {
+        transfer_id: String,
+        binary_name: String,
+        offset: u64,
+        total_size: u64,
+        data: Vec<u8>,
+    },
+    StageBinaryChunkAck {
+        transfer_id: String,
+        bytes_written: u64,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Verify SHA-256 digests of staged binaries, atomically replace them, and optionally restart `tmated`.
+    CommitBinaryUpgrade {
+        transfer_id: String,
+        files: Vec<StagedBinaryDigest>,
+        restart_daemon: bool,
+    },
+    CommitBinaryUpgradeAck {
+        succeeded: bool,
+        installed_dir: String,
+        #[serde(default)]
+        new_version: Option<String>,
+        #[serde(default)]
+        restarting: bool,
         #[serde(default)]
         error: Option<String>,
     },

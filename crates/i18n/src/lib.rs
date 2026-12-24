@@ -123,6 +123,17 @@ pub enum TextKey {
     LanguageSetting,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
+    UpdatesTitle,
+    UpdatesNote,
+    UpdateAllAction,
+    UpdateNodeAction,
+    UpdateSourceAuto,
+    UpdateSourceLocal,
+    UpdateSourceGithub,
+    UpdateStatusUpdating,
+    UpdateStatusDone,
+    UpdateStatusFailed,
+    RestartingDesktopNotice,
     LinkedWorkspaces,
     BrowseFolder,
     WorkingDirectory,
@@ -479,6 +490,43 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Adjust the embedded terminal font size (takes effect immediately)."
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
+
+        (Locale::En, TextKey::UpdatesTitle) => "Component Updates (Local & Mesh)",
+        (Locale::ZhCn, TextKey::UpdatesTitle) => "一键更新组件（本地与远端节点）",
+
+        (Locale::En, TextKey::UpdatesNote) => {
+            "Same-platform nodes transfer binaries directly over mTLS Mesh; cross-platform nodes use GitHub Release."
+        }
+        (Locale::ZhCn, TextKey::UpdatesNote) => {
+            "同系统架构节点优先通过自身 mTLS Mesh 网络传输二进制，跨架构或按需走 GitHub Release。"
+        }
+
+        (Locale::En, TextKey::UpdateAllAction) => "Update All",
+        (Locale::ZhCn, TextKey::UpdateAllAction) => "一键更新全部",
+
+        (Locale::En, TextKey::UpdateNodeAction) => "Update",
+        (Locale::ZhCn, TextKey::UpdateNodeAction) => "更新",
+
+        (Locale::En, TextKey::UpdateSourceAuto) => "Auto (Mesh / Release)",
+        (Locale::ZhCn, TextKey::UpdateSourceAuto) => "自动（同架构 Mesh）",
+
+        (Locale::En, TextKey::UpdateSourceLocal) => "Local Mesh Copy",
+        (Locale::ZhCn, TextKey::UpdateSourceLocal) => "本地 Mesh 分发",
+
+        (Locale::En, TextKey::UpdateSourceGithub) => "GitHub Release",
+        (Locale::ZhCn, TextKey::UpdateSourceGithub) => "GitHub Release",
+
+        (Locale::En, TextKey::UpdateStatusUpdating) => "Updating…",
+        (Locale::ZhCn, TextKey::UpdateStatusUpdating) => "更新中…",
+
+        (Locale::En, TextKey::UpdateStatusDone) => "Updated",
+        (Locale::ZhCn, TextKey::UpdateStatusDone) => "已更新",
+
+        (Locale::En, TextKey::UpdateStatusFailed) => "Failed",
+        (Locale::ZhCn, TextKey::UpdateStatusFailed) => "失败",
+
+        (Locale::En, TextKey::RestartingDesktopNotice) => "Restarting Teammate Desktop…",
+        (Locale::ZhCn, TextKey::RestartingDesktopNotice) => "正在重启 Teammate Desktop…",
 
         (Locale::En, TextKey::LinkedWorkspaces) => "Linked Workspaces",
         (Locale::ZhCn, TextKey::LinkedWorkspaces) => "跨机关联工作区",

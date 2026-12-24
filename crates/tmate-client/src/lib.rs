@@ -23,9 +23,9 @@ use tmate_domain::{
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView,
-    MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
-    RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, WorkspaceFileContent,
-    WorkspaceFileEntry, read_frame, write_frame,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
+    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
 };
 use uuid::Uuid;
 
@@ -351,6 +351,28 @@ impl TmateClient {
             .await?
         {
             ClientResponse::BootstrapOutcome(o) => Ok(o),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn upgrade_node(
+        &self,
+        server_id: ServerId,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::UpgradeNode {
+                server_id,
+                source,
+                local_bin_dir,
+                release_tag,
+            })
+            .await?
+        {
+            ClientResponse::UpgradeNodeOutcome(o) => Ok(o),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

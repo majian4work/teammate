@@ -395,6 +395,44 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     );
     upstream_task.await.unwrap();
 
+    // 5b. Mesh OTA binary upgrade: stream multi-chunk (>1 MiB) binaries over mTLS from
+    //     `server-a` to `server-b`, verify SHA-256 and atomic installation into `data_b/bin`.
+    let ota_src_dir = tmp_a.path().join("ota-src");
+    std::fs::create_dir_all(&ota_src_dir).unwrap();
+    let payload_tmated = vec![0x7au8; 1_250_000]; // > 1 MiB to exercise multi-chunk transfer
+    let payload_runner = b"#!/bin/sh\necho runner-ota-ok\n".to_vec();
+    let tmated_name = if cfg!(windows) {
+        "tmated.exe"
+    } else {
+        "tmated"
+    };
+    let runner_name = if cfg!(windows) {
+        "tmate-runner.exe"
+    } else {
+        "tmate-runner"
+    };
+    std::fs::write(ota_src_dir.join(tmated_name), &payload_tmated).unwrap();
+    std::fs::write(ota_src_dir.join(runner_name), &payload_runner).unwrap();
+
+    let ota_out = client_a
+        .upgrade_node(
+            "server-b".to_string(),
+            tmate_protocol::UpdateSource::Auto,
+            Some(ota_src_dir.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        ota_out.succeeded,
+        "expected Mesh OTA upgrade to succeed: {ota_out:?}"
+    );
+    assert_eq!(ota_out.method, "mesh_local_copy");
+    let installed_tmated = data_b.join("bin").join(tmated_name);
+    let installed_runner = data_b.join("bin").join(runner_name);
+    assert_eq!(std::fs::read(&installed_tmated).unwrap(), payload_tmated);
+    assert_eq!(std::fs::read(&installed_runner).unwrap(), payload_runner);
+
     // 6. Heartbeat liveness: shut down `server-b` and verify `server-a` detects it as Offline!
     client_b.shutdown_daemon().await.unwrap();
     task_b.await.unwrap().unwrap();

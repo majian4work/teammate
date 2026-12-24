@@ -3979,6 +3979,194 @@ impl TmateApp {
             );
         }
 
+        // One-Click Component Updates (Local + All Remote Mesh Nodes)
+        {
+            let update_source = self.update_source;
+            let busy = self.update_in_progress;
+            let mut nodes_list = v_flex().gap_1p5();
+
+            let local_ver = self
+                .snapshot
+                .status
+                .as_ref()
+                .map(|s| s.daemon_version.clone())
+                .unwrap_or_else(|| tmate_domain::BUILD_VERSION.to_string());
+            let mut all_nodes: Vec<(String, String, String, String)> = vec![(
+                "local".to_string(),
+                format!(
+                    "Local ({}/{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                local_ver,
+                "local".to_string(),
+            )];
+            for srv in &self.snapshot.servers {
+                if srv.id == "local" || srv.is_local_alias {
+                    continue;
+                }
+                let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
+                    format!("{}/{}", srv.capabilities.os, srv.capabilities.arch)
+                } else {
+                    "ssh".to_string()
+                };
+                let ver = srv
+                    .daemon_version
+                    .clone()
+                    .unwrap_or_else(|| "not initialized".to_string());
+                all_nodes.push((
+                    srv.id.clone(),
+                    format!("{} ({plat})", srv.display_name),
+                    ver,
+                    srv.id.clone(),
+                ));
+            }
+
+            for (row_idx, (sid, label, ver, target_id)) in all_nodes.into_iter().enumerate() {
+                let status_el: AnyElement = match self.node_update_status.get(&sid) {
+                    Some(crate::NodeUpdateUiStatus::Updating) => h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(gpui_kit::component::spinner::Spinner::new().xsmall())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::UpdateStatusUpdating)),
+                        )
+                        .into_any_element(),
+                    Some(crate::NodeUpdateUiStatus::Done(detail)) => div()
+                        .text_xs()
+                        .text_color(cx.theme().success)
+                        .child(format!("{} · {detail}", t(loc, TextKey::UpdateStatusDone)))
+                        .into_any_element(),
+                    Some(crate::NodeUpdateUiStatus::Failed(err)) => div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .max_w(px(320.))
+                        .truncate()
+                        .child(format!("{}: {err}", t(loc, TextKey::UpdateStatusFailed)))
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(ver)
+                        .into_any_element(),
+                };
+
+                nodes_list = nodes_list.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(label),
+                        )
+                        .child(
+                            h_flex().gap_2().items_center().child(status_el).child(
+                                Button::new(("settings-update-node", row_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .label(t(loc, TextKey::UpdateNodeAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_upgrade_node(target_id.clone(), cx);
+                                    })),
+                            ),
+                        ),
+                );
+            }
+
+            let source_pills = h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    Button::new("settings-update-src-auto")
+                        .ghost()
+                        .xsmall()
+                        .selected(update_source == tmate_protocol::UpdateSource::Auto)
+                        .label(t(loc, TextKey::UpdateSourceAuto))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_source = tmate_protocol::UpdateSource::Auto;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("settings-update-src-local")
+                        .ghost()
+                        .xsmall()
+                        .selected(update_source == tmate_protocol::UpdateSource::LocalCopy)
+                        .label(t(loc, TextKey::UpdateSourceLocal))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_source = tmate_protocol::UpdateSource::LocalCopy;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("settings-update-src-gh")
+                        .ghost()
+                        .xsmall()
+                        .selected(update_source == tmate_protocol::UpdateSource::GithubRelease)
+                        .label(t(loc, TextKey::UpdateSourceGithub))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_source = tmate_protocol::UpdateSource::GithubRelease;
+                            cx.notify();
+                        })),
+                );
+
+            col = col.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t(loc, TextKey::UpdatesTitle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::UpdatesNote)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-update-all-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(busy)
+                                    .label(t(loc, TextKey::UpdateAllAction))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_upgrade_all(cx);
+                                    })),
+                            ),
+                    )
+                    .child(source_pills)
+                    .child(nodes_list),
+            );
+        }
+
         let (hs_enabled, local_mem_count) = self
             .snapshot
             .memory_config

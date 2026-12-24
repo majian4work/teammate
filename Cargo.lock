@@ -7328,8 +7328,10 @@ version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tmate-agent-adapters",

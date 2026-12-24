@@ -7,6 +7,7 @@
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -37,10 +38,10 @@ use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
-    MeshSyncReport, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult,
-    RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView,
-    TerminalChunk, WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
-    write_frame,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolveLaunchView,
+    SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource, WorkspaceFileContent,
+    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
 };
 use tmate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
@@ -186,6 +187,195 @@ fn find_local_server_binaries() -> Vec<PathBuf> {
         }
     }
     found
+}
+
+enum MeshOtaError {
+    UnsupportedByPeer(String),
+    Failed(String),
+}
+
+fn is_allowed_upgrade_binary(name: &str) -> bool {
+    matches!(
+        name,
+        "tmated"
+            | "tmate-runner"
+            | "tmate-ctl"
+            | "tmate-desktop"
+            | "tmate-supervisor"
+            | "tmated.exe"
+            | "tmate-runner.exe"
+            | "tmate-ctl.exe"
+            | "tmate-desktop.exe"
+            | "tmate-supervisor.exe"
+    )
+}
+
+fn validate_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
+    let tmp = parent.join(format!(".{file_name}.new.{}", std::process::id()));
+    std::fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn probe_binary_version(bin: &Path) -> Option<String> {
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.split_whitespace().last().map(|s| s.to_string())
+}
+
+fn download_and_extract_github_release(
+    archive_url: &str,
+    checksums_url: &str,
+    tmp_dir: &Path,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    std::fs::create_dir_all(tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
+    let archive_name = archive_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("release.tar.gz");
+    let archive_path = tmp_dir.join(archive_name);
+    let checksums_path = tmp_dir.join("SHA256SUMS.txt");
+
+    let dl_archive = std::process::Command::new("curl")
+        .args(["-fsSL", archive_url, "-o"])
+        .arg(&archive_path)
+        .output()
+        .map_err(|e| format!("curl archive failed: {e}"))?;
+    if !dl_archive.status.success() {
+        return Err(format!(
+            "Failed to download {archive_url}: {}",
+            String::from_utf8_lossy(&dl_archive.stderr).trim()
+        ));
+    }
+
+    let dl_sums = std::process::Command::new("curl")
+        .args(["-fsSL", checksums_url, "-o"])
+        .arg(&checksums_path)
+        .output()
+        .map_err(|e| format!("curl SHA256SUMS.txt failed: {e}"))?;
+    if !dl_sums.status.success() {
+        return Err(format!(
+            "Failed to download {checksums_url}: {}",
+            String::from_utf8_lossy(&dl_sums.stderr).trim()
+        ));
+    }
+
+    let sums_text =
+        std::fs::read_to_string(&checksums_path).map_err(|e| format!("read checksums: {e}"))?;
+    let expected = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let digest = parts.next()?.trim();
+            let rest = parts.next()?.trim().trim_start_matches('*');
+            let base = Path::new(rest).file_name()?.to_str()?;
+            (base == archive_name).then(|| digest.to_string())
+        })
+        .ok_or_else(|| format!("'{archive_name}' not found in SHA256SUMS.txt"))?;
+    let actual = sha256_file(&archive_path).map_err(|e| format!("hash archive: {e}"))?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA-256 mismatch for {archive_name}: got {actual}, expected {expected}"
+        ));
+    }
+
+    let extract_dir = tmp_dir.join("extracted");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("create extract dir: {e}"))?;
+    if archive_name.ends_with(".zip") {
+        let out = std::process::Command::new("unzip")
+            .arg("-o")
+            .arg(&archive_path)
+            .arg("-d")
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("unzip failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "unzip failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    } else {
+        let out = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("tar failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "tar extract failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut stack = vec![extract_dir];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file()
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && is_allowed_upgrade_binary(name)
+                {
+                    found.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "No Teammate binaries found inside release archive {archive_name}"
+        ));
+    }
+    Ok(found)
 }
 
 fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
@@ -1014,6 +1204,38 @@ impl TmatedEngine {
                     },
                 }
             }
+            MeshFrame::StageBinaryChunk {
+                transfer_id,
+                binary_name,
+                offset,
+                total_size,
+                data,
+            } => {
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && !self.mesh.is_paired_peer_node(auth_id)
+                {
+                    return MeshFrame::Reject {
+                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for binary stage"),
+                    };
+                }
+                self.handle_stage_binary_chunk(transfer_id, binary_name, offset, total_size, data)
+            }
+            MeshFrame::CommitBinaryUpgrade {
+                transfer_id,
+                files,
+                restart_daemon,
+            } => {
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && !self.mesh.is_paired_peer_node(auth_id)
+                {
+                    return MeshFrame::Reject {
+                        reason: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for binary upgrade commit"
+                        ),
+                    };
+                }
+                self.handle_commit_binary_upgrade(transfer_id, files, restart_daemon)
+            }
             other => match self
                 .mesh
                 .handle_incoming_authenticated(other, authenticated_peer_node_id)
@@ -1254,6 +1476,15 @@ impl TmatedEngine {
                 }
                 ClientRequest::PushLocalBootstrap { server_id } => {
                     self.handle_push_local_bootstrap(server_id).await
+                }
+                ClientRequest::UpgradeNode {
+                    server_id,
+                    source,
+                    local_bin_dir,
+                    release_tag,
+                } => {
+                    self.handle_upgrade_node(server_id, source, local_bin_dir, release_tag)
+                        .await
                 }
                 ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
                     Ok(ws) => ClientResponse::Workspaces(ws),
@@ -2231,6 +2462,974 @@ impl TmatedEngine {
                 })
             }
             Err(e) => err_resp("bootstrap_join", e),
+        }
+    }
+
+    fn resolve_install_bin_dir(&self) -> PathBuf {
+        if self.config.sandbox_mode {
+            return self.config.data_dir.join("bin");
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            let parent_str = parent.to_string_lossy();
+            let is_cargo_target = parent_str.ends_with("/target/debug")
+                || parent_str.ends_with("/target/release")
+                || parent_str.ends_with("\\target\\debug")
+                || parent_str.ends_with("\\target\\release");
+            if !is_cargo_target && parent.is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".local")
+            .join("bin")
+    }
+
+    fn discover_upgrade_source_binaries(
+        &self,
+        local_bin_dir: Option<&str>,
+        include_desktop: bool,
+    ) -> Result<(PathBuf, Vec<(String, PathBuf)>), String> {
+        let mut names: Vec<&str> = if cfg!(windows) {
+            vec![
+                "tmated.exe",
+                "tmate-runner.exe",
+                "tmate-ctl.exe",
+                "tmate-supervisor.exe",
+            ]
+        } else {
+            vec!["tmated", "tmate-runner", "tmate-ctl", "tmate-supervisor"]
+        };
+        if include_desktop {
+            names.push(if cfg!(windows) {
+                "tmate-desktop.exe"
+            } else {
+                "tmate-desktop"
+            });
+        }
+        let tmated_name = names[0];
+
+        let chosen_dir = if let Some(explicit) = local_bin_dir.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(explicit.trim());
+            if !p.join(tmated_name).is_file() {
+                return Err(format!(
+                    "No `{tmated_name}` found in specified directory {}",
+                    p.display()
+                ));
+            }
+            p
+        } else {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(repo) = &self.config.repo_root_hint {
+                candidates.push(repo.join("target").join("release"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("target").join("release"));
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                candidates.push(parent.to_path_buf());
+            }
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join(".local").join("bin"));
+            }
+            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+            for dir in candidates {
+                let bin = dir.join(tmated_name);
+                if let Ok(meta) = std::fs::metadata(&bin)
+                    && meta.is_file()
+                {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(b_t, _)| mtime > *b_t) {
+                        best = Some((mtime, dir));
+                    }
+                }
+            }
+            match best {
+                Some((_, dir)) => dir,
+                None => {
+                    return Err(format!(
+                        "Could not locate local `{tmated_name}` binary in target/release or ~/.local/bin"
+                    ));
+                }
+            }
+        };
+
+        let mut found = Vec::new();
+        for name in names {
+            let p = chosen_dir.join(name);
+            if p.is_file() {
+                found.push((name.to_string(), p));
+            }
+        }
+        if found.is_empty() {
+            return Err(format!(
+                "No Teammate binaries found in {}",
+                chosen_dir.display()
+            ));
+        }
+        Ok((chosen_dir, found))
+    }
+
+    fn backup_db_before_upgrade(&self) {
+        let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let backup_path = self
+            .config
+            .data_dir
+            .join("backups")
+            .join(format!("tmated-pre-upgrade-{ts}.db"));
+        if let Err(e) = self.store.checkpoint_and_backup(&backup_path) {
+            tracing::warn!("pre-upgrade SQLite backup skipped: {e}");
+        }
+    }
+
+    fn schedule_detached_self_restart(&self, new_tmated_bin: PathBuf) {
+        if self.config.sandbox_mode {
+            return;
+        }
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let bin_str = new_tmated_bin.to_string_lossy().to_string();
+            #[cfg(unix)]
+            {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c")
+                    .arg("sleep 0.45; exec \"$0\" \"$@\"")
+                    .arg(&bin_str);
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached tmated restart: {e}");
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            {
+                let mut cmd = std::process::Command::new("cmd");
+                let joined_args = orig_args
+                    .iter()
+                    .map(|a| format!("\"{}\"", a.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                cmd.arg("/C").arg(format!(
+                    "timeout /T 1 /NOBREAK >NUL & start \"\" \"{bin_str}\" {joined_args}"
+                ));
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached tmated restart: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    fn handle_stage_binary_chunk(
+        &self,
+        transfer_id: String,
+        binary_name: String,
+        offset: u64,
+        total_size: u64,
+        data: Vec<u8>,
+    ) -> MeshFrame {
+        const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+        if !validate_transfer_id(&transfer_id) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some("invalid transfer_id".to_string()),
+            };
+        }
+        if !is_allowed_upgrade_binary(&binary_name) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("binary '{binary_name}' is not allowed")),
+            };
+        }
+        if total_size == 0 || total_size > MAX_BINARY_BYTES {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("invalid total_size {total_size}")),
+            };
+        }
+        let end = match offset.checked_add(data.len() as u64) {
+            Some(v) if v <= total_size => v,
+            _ => {
+                return MeshFrame::StageBinaryChunkAck {
+                    transfer_id,
+                    bytes_written: 0,
+                    error: Some("chunk range exceeds total_size".to_string()),
+                };
+            }
+        };
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("create stage dir: {e}")),
+            };
+        }
+        let part_path = stage_dir.join(format!("{binary_name}.part"));
+        let res = (|| -> std::io::Result<u64> {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(offset == 0)
+                .open(&part_path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(&data)?;
+            Ok(end)
+        })();
+        match res {
+            Ok(written) => MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: written,
+                error: None,
+            },
+            Err(e) => MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("write chunk failed: {e}")),
+            },
+        }
+    }
+
+    fn handle_commit_binary_upgrade(
+        &self,
+        transfer_id: String,
+        files: Vec<StagedBinaryDigest>,
+        restart_daemon: bool,
+    ) -> MeshFrame {
+        let install_dir = self.resolve_install_bin_dir();
+        if !validate_transfer_id(&transfer_id) || files.is_empty() {
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some("invalid transfer_id or empty file list".to_string()),
+            };
+        }
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        let mut verified: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
+        for spec in &files {
+            if !is_allowed_upgrade_binary(&spec.binary_name) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!("disallowed binary '{}'", spec.binary_name)),
+                };
+            }
+            let part_path = stage_dir.join(format!("{}.part", spec.binary_name));
+            let meta = match std::fs::metadata(&part_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!("missing staged '{}': {e}", spec.binary_name)),
+                    };
+                }
+            };
+            if meta.len() != spec.total_size {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!(
+                        "size mismatch for '{}': got {}, expected {}",
+                        spec.binary_name,
+                        meta.len(),
+                        spec.total_size
+                    )),
+                };
+            }
+            match sha256_file(&part_path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&spec.sha256) => {
+                    verified.push((spec.binary_name.clone(), part_path));
+                }
+                Ok(actual) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!(
+                            "SHA-256 mismatch for '{}': got {actual}, expected {}",
+                            spec.binary_name, spec.sha256
+                        )),
+                    };
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!("hash '{}': {e}", spec.binary_name)),
+                    };
+                }
+            }
+        }
+
+        self.backup_db_before_upgrade();
+
+        if let Err(e) = std::fs::create_dir_all(&install_dir) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(format!("create install dir: {e}")),
+            };
+        }
+        let mut installed_tmated: Option<PathBuf> = None;
+        for (name, part_path) in &verified {
+            let dst = install_dir.join(name);
+            if let Err(e) = atomic_install_binary(part_path, &dst) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!("install '{name}' failed: {e}")),
+                };
+            }
+            if name == "tmated" || name == "tmated.exe" {
+                installed_tmated = Some(dst);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+
+        let new_version = installed_tmated.as_deref().and_then(probe_binary_version);
+        let restarting = restart_daemon && installed_tmated.is_some() && !self.config.sandbox_mode;
+        if restarting && let Some(bin) = installed_tmated {
+            self.schedule_detached_self_restart(bin);
+        }
+
+        self.record_audit(
+            "mesh",
+            "node.ota_commit",
+            &install_dir.to_string_lossy(),
+            &format!(
+                "Installed {} binaries via Mesh mTLS (restarting={restarting})",
+                verified.len()
+            ),
+        );
+
+        MeshFrame::CommitBinaryUpgradeAck {
+            succeeded: true,
+            installed_dir: install_dir.to_string_lossy().to_string(),
+            new_version,
+            restarting,
+            error: None,
+        }
+    }
+
+    async fn handle_upgrade_node(
+        &self,
+        server_id: String,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+    ) -> ClientResponse {
+        if server_id == "local" || server_id == self.node_id {
+            return self
+                .handle_upgrade_local_node(source, local_bin_dir, release_tag)
+                .await;
+        }
+
+        let srv = match self.store.get_server(&server_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return err_resp("server_not_found", format!("Unknown server '{server_id}'"));
+            }
+            Err(e) => return err_resp("storage", e),
+        };
+        let prev_ver = srv.daemon_version.clone();
+        let mut remote_os = srv.capabilities.os.clone();
+        let mut remote_arch = srv.capabilities.arch.clone();
+        if (remote_os.is_empty() || remote_arch.is_empty()) && srv.ssh.is_some() {
+            let sid = server_id.clone();
+            let ssh = srv.ssh.clone();
+            if let Ok(probe) =
+                tokio::task::spawn_blocking(move || probe_remote_ssh_host(&sid, ssh.as_ref(), 10))
+                    .await
+                && probe.reachable
+            {
+                if let Some(os) = probe.detected_os {
+                    remote_os = os;
+                }
+                if let Some(arch) = probe.detected_arch {
+                    remote_arch = arch;
+                }
+            }
+        }
+        let same_platform =
+            remote_os == std::env::consts::OS && remote_arch == std::env::consts::ARCH;
+
+        let use_github = match source {
+            UpdateSource::GithubRelease => true,
+            UpdateSource::LocalCopy => {
+                if !same_platform {
+                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!(
+                            "Platform mismatch: local is {}/{}, remote is {}/{}. Use Auto or GitHub Release.",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            remote_os,
+                            remote_arch
+                        ),
+                    });
+                }
+                false
+            }
+            UpdateSource::Auto => !same_platform,
+        };
+
+        if use_github {
+            let target_os = if remote_os.is_empty() {
+                "linux".to_string()
+            } else {
+                remote_os
+            };
+            let target_arch = if remote_arch.is_empty() {
+                "x86_64".to_string()
+            } else {
+                remote_arch
+            };
+            let resp = self
+                .handle_execute_remote_bootstrap(
+                    server_id.clone(),
+                    target_os,
+                    target_arch,
+                    release_tag,
+                )
+                .await;
+            return match resp {
+                ClientResponse::BootstrapOutcome(out) => {
+                    let new_ver = self
+                        .store
+                        .get_server(&server_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.daemon_version);
+                    ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: out.succeeded,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: new_ver,
+                        restarted_daemon: out.succeeded,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: if out.succeeded {
+                            format!("Updated from GitHub Release ({})", out.plan.release_tag)
+                        } else {
+                            format!("GitHub Release update failed: {}", out.stderr)
+                        },
+                    })
+                }
+                ClientResponse::Error { message, .. } => {
+                    ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message,
+                    })
+                }
+                _ => err_resp("upgrade", "unexpected bootstrap response"),
+            };
+        }
+
+        let (src_dir, bins) =
+            match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "mesh_local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: e,
+                    });
+                }
+            };
+
+        if let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+            match self
+                .upgrade_remote_via_mesh(&server_id, &peer_addr, &src_dir, &bins, prev_ver.clone())
+                .await
+            {
+                Ok(outcome) => return ClientResponse::UpgradeNodeOutcome(outcome),
+                Err(MeshOtaError::UnsupportedByPeer(reason)) => {
+                    tracing::info!(
+                        "remote node '{server_id}' does not support Mesh OTA yet ({reason}); falling back to SSH/SCP"
+                    );
+                }
+                Err(MeshOtaError::Failed(msg)) => {
+                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "mesh_local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: msg,
+                    });
+                }
+            }
+        }
+
+        let ssh = srv.ssh.clone();
+        let token = self.mesh.create_join_token();
+        let peer_addr = self.advertise_mesh_addr();
+        let plan = build_github_release_plan(
+            &server_id,
+            ssh.as_ref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            "local-dev",
+            &peer_addr,
+            &token,
+        );
+        let bin_paths: Vec<PathBuf> = bins.into_iter().map(|(_, p)| p).collect();
+        let res = tokio::task::spawn_blocking(move || {
+            execute_remote_local_binary_bootstrap(
+                ssh.as_ref(),
+                plan,
+                &bin_paths,
+                &peer_addr,
+                &token,
+                20,
+            )
+        })
+        .await;
+        match res {
+            Ok(out) => {
+                if out.succeeded {
+                    let _ = self.sync_mesh_and_refresh_caches().await;
+                }
+                let new_ver = self
+                    .store
+                    .get_server(&server_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.daemon_version);
+                ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    server_id,
+                    succeeded: out.succeeded,
+                    method: "ssh_local_fallback".to_string(),
+                    previous_version: prev_ver,
+                    new_version: new_ver,
+                    restarted_daemon: out.succeeded,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: if out.succeeded {
+                        format!(
+                            "Updated via SSH/SCP fallback from {} (next update will use Mesh)",
+                            src_dir.display()
+                        )
+                    } else {
+                        format!("SSH/SCP fallback failed: {}", out.stderr)
+                    },
+                })
+            }
+            Err(e) => err_resp("upgrade_join", e),
+        }
+    }
+
+    async fn upgrade_remote_via_mesh(
+        &self,
+        server_id: &str,
+        peer_addr: &str,
+        src_dir: &Path,
+        bins: &[(String, PathBuf)],
+        prev_ver: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, MeshOtaError> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        let transfer_id = new_id("ota");
+        let mut manifests = Vec::with_capacity(bins.len());
+
+        for (bin_idx, (name, path)) in bins.iter().enumerate() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| MeshOtaError::Failed(format!("read {}: {e}", path.display())))?;
+            let total_size = bytes.len() as u64;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let digest = hex::encode(hasher.finalize());
+
+            let mut offset: u64 = 0;
+            for chunk in bytes.chunks(CHUNK_BYTES) {
+                let frame = MeshFrame::StageBinaryChunk {
+                    transfer_id: transfer_id.clone(),
+                    binary_name: name.clone(),
+                    offset,
+                    total_size,
+                    data: chunk.to_vec(),
+                };
+                match self.mesh.send_frame(peer_addr, &frame).await {
+                    Ok(MeshFrame::StageBinaryChunkAck { error: None, .. }) => {}
+                    Ok(MeshFrame::StageBinaryChunkAck {
+                        error: Some(err), ..
+                    }) => return Err(MeshOtaError::Failed(format!("stage '{name}': {err}"))),
+                    Ok(MeshFrame::Reject { reason }) => {
+                        if bin_idx == 0 && offset == 0 {
+                            return Err(MeshOtaError::UnsupportedByPeer(reason));
+                        }
+                        return Err(MeshOtaError::Failed(format!(
+                            "peer rejected chunk: {reason}"
+                        )));
+                    }
+                    Ok(other) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "unexpected stage reply: {other:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "Mesh chunk transfer to {peer_addr} failed: {e}"
+                        )));
+                    }
+                }
+                offset += chunk.len() as u64;
+            }
+            manifests.push(StagedBinaryDigest {
+                binary_name: name.clone(),
+                sha256: digest,
+                total_size,
+            });
+        }
+
+        let commit = MeshFrame::CommitBinaryUpgrade {
+            transfer_id,
+            files: manifests,
+            restart_daemon: true,
+        };
+        let (installed_dir, mut new_version, restarting) =
+            match self.mesh.send_frame(peer_addr, &commit).await {
+                Ok(MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: true,
+                    installed_dir,
+                    new_version,
+                    restarting,
+                    ..
+                }) => (installed_dir, new_version, restarting),
+                Ok(MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    error,
+                    ..
+                }) => {
+                    return Err(MeshOtaError::Failed(
+                        error.unwrap_or_else(|| "remote commit failed".to_string()),
+                    ));
+                }
+                Ok(MeshFrame::Reject { reason }) => {
+                    return Err(MeshOtaError::UnsupportedByPeer(reason));
+                }
+                Ok(other) => {
+                    return Err(MeshOtaError::Failed(format!(
+                        "unexpected commit reply: {other:?}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(MeshOtaError::Failed(format!(
+                        "Mesh commit to {peer_addr} failed: {e}"
+                    )));
+                }
+            };
+
+        if restarting {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            for _ in 0..18 {
+                let _ = self.sync_mesh_and_refresh_caches().await;
+                if let Ok(Some(s)) = self.store.get_server(server_id)
+                    && s.status == ServerStatus::Online
+                {
+                    if s.daemon_version.is_some() {
+                        new_version = s.daemon_version;
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+
+        self.record_audit(
+            "client",
+            "server.upgrade_mesh",
+            server_id,
+            &format!("Pushed {} binaries over mTLS Mesh", bins.len()),
+        );
+
+        Ok(NodeUpgradeOutcome {
+            server_id: server_id.to_string(),
+            succeeded: true,
+            method: "mesh_local_copy".to_string(),
+            previous_version: prev_ver,
+            new_version,
+            restarted_daemon: restarting,
+            desktop_updated: false,
+            desktop_bin_path: None,
+            message: format!(
+                "Updated {} binaries over Mesh mTLS from {} -> {}",
+                bins.len(),
+                src_dir.display(),
+                installed_dir
+            ),
+        })
+    }
+
+    async fn handle_upgrade_local_node(
+        &self,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+    ) -> ClientResponse {
+        let prev_ver = Some(DAEMON_VERSION.to_string());
+        let install_dir = self.resolve_install_bin_dir();
+
+        if source == UpdateSource::GithubRelease {
+            let tag = release_tag.unwrap_or_else(|| "latest".to_string());
+            let plan = build_github_release_plan(
+                "local",
+                None,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &tag,
+                &self.advertise_mesh_addr(),
+                "",
+            );
+            let archive_url = plan.archive_url.clone();
+            let checksums_url = plan.checksums_url.clone();
+            let tmp_dir = self
+                .config
+                .data_dir
+                .join("ota-stage")
+                .join(new_id("gh-local"));
+            let tmp_clone = tmp_dir.clone();
+            let dl = tokio::task::spawn_blocking(move || {
+                download_and_extract_github_release(&archive_url, &checksums_url, &tmp_clone)
+            })
+            .await;
+            let extracted_bins = match dl {
+                Ok(Ok(bins)) => bins,
+                Ok(Err(e)) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: e,
+                    });
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return err_resp("upgrade_join", e);
+                }
+            };
+            let res = self.install_local_binaries_atomic(
+                &install_dir,
+                &extracted_bins,
+                prev_ver,
+                "github_release",
+                &format!("GitHub Release ({tag})"),
+            );
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return ClientResponse::UpgradeNodeOutcome(res);
+        }
+
+        let (src_dir, bins) =
+            match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), true) {
+                Ok(v) => v,
+                Err(e) => {
+                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "local_atomic".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: e,
+                    });
+                }
+            };
+
+        let outcome = self.install_local_binaries_atomic(
+            &install_dir,
+            &bins,
+            prev_ver,
+            "local_atomic",
+            &src_dir.to_string_lossy(),
+        );
+        ClientResponse::UpgradeNodeOutcome(outcome)
+    }
+
+    fn install_local_binaries_atomic(
+        &self,
+        install_dir: &Path,
+        bins: &[(String, PathBuf)],
+        prev_ver: Option<String>,
+        method: &str,
+        source_label: &str,
+    ) -> NodeUpgradeOutcome {
+        if let Err(e) = std::fs::create_dir_all(install_dir) {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: format!("create {}: {e}", install_dir.display()),
+            };
+        }
+
+        self.backup_db_before_upgrade();
+
+        let mut installed_count = 0usize;
+        let mut daemon_changed = false;
+        let mut desktop_updated = false;
+        let mut desktop_bin_path: Option<String> = None;
+        let mut installed_tmated: Option<PathBuf> = None;
+
+        for (name, src) in bins {
+            let dst = install_dir.join(name);
+            let same_path = std::fs::canonicalize(src)
+                .ok()
+                .zip(std::fs::canonicalize(&dst).ok())
+                .is_some_and(|(a, b)| a == b);
+            let src_hash = sha256_file(src).ok();
+            let dst_hash = if dst.is_file() {
+                sha256_file(&dst).ok()
+            } else {
+                None
+            };
+            let changed = !same_path && src_hash != dst_hash;
+
+            if changed {
+                if let Err(e) = atomic_install_binary(src, &dst) {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: method.to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("install '{name}' failed: {e}"),
+                    };
+                }
+                installed_count += 1;
+            }
+            if name == "tmated" || name == "tmated.exe" {
+                installed_tmated = Some(dst.clone());
+                if changed {
+                    daemon_changed = true;
+                }
+            }
+            if name == "tmate-desktop" || name == "tmate-desktop.exe" {
+                desktop_bin_path = Some(dst.to_string_lossy().to_string());
+                if changed {
+                    desktop_updated = true;
+                }
+            }
+        }
+
+        let new_version = installed_tmated
+            .as_deref()
+            .and_then(probe_binary_version)
+            .or_else(|| Some(DAEMON_VERSION.to_string()));
+        let restarting = daemon_changed && !self.config.sandbox_mode;
+        if restarting && let Some(bin) = installed_tmated {
+            self.schedule_detached_self_restart(bin);
+        }
+
+        self.record_audit(
+            "client",
+            "node.upgrade_local",
+            "local",
+            &format!("Updated {installed_count} local binaries from {source_label}"),
+        );
+
+        NodeUpgradeOutcome {
+            server_id: "local".to_string(),
+            succeeded: true,
+            method: method.to_string(),
+            previous_version: prev_ver,
+            new_version,
+            restarted_daemon: restarting,
+            desktop_updated,
+            desktop_bin_path,
+            message: if installed_count == 0 {
+                format!(
+                    "Local binaries in {} are already up to date",
+                    install_dir.display()
+                )
+            } else {
+                format!(
+                    "Updated {installed_count} binaries from {source_label} -> {}",
+                    install_dir.display()
+                )
+            },
         }
     }
 
