@@ -916,10 +916,10 @@ pub fn execute_remote_local_binary_bootstrap(
         };
     }
 
-    // 1. Ensure remote directories exist and stop any running tmated so scp doesn't hit ETXTBSY.
+    // 1. Ensure remote staging and data directories exist (never overwrite running binaries in-place).
     let (_, mut prep_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
     prep_args.push(
-        "mkdir -p ~/.local/bin ~/.local/share/tmate && pkill -x tmated 2>/dev/null || true"
+        "mkdir -p ~/.local/bin/.tmate-scp-stage ~/.local/share/tmate && rm -f ~/.local/bin/.tmate-scp-stage/*"
             .to_string(),
     );
     match Command::new("ssh").args(&prep_args).output() {
@@ -947,12 +947,12 @@ pub fn execute_remote_local_binary_bootstrap(
         _ => {}
     }
 
-    // 2. SCP local binaries to remote ~/.local/bin/
+    // 2. SCP local binaries into the staging directory (avoids ETXTBSY on running tmated/tmate-runner).
     let (target, mut scp_args) = build_scp_base_args(&plan.server_id, ssh, timeout_secs);
     for bin in local_binaries {
         scp_args.push(bin.to_string_lossy().to_string());
     }
-    scp_args.push(format!("{target}:~/.local/bin/"));
+    scp_args.push(format!("{target}:~/.local/bin/.tmate-scp-stage/"));
 
     match Command::new("scp").args(&scp_args).output() {
         Ok(out) if !out.status.success() => {
@@ -979,11 +979,16 @@ pub fn execute_remote_local_binary_bootstrap(
         _ => {}
     }
 
-    // 3. chmod +x, launch detached remote tmated, wait for IPC socket, and join Mesh.
+    // 3. Atomically mv staged binaries into ~/.local/bin/, restart tmated (preserving tmate-runner),
+    //    wait for IPC socket, and join Mesh.
     let (_, mut start_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
     let remote_start = format!(
         "set -euo pipefail; \
-         chmod +x ~/.local/bin/tmated ~/.local/bin/tmate-runner ~/.local/bin/tmate-ctl 2>/dev/null || true; \
+         chmod +x ~/.local/bin/.tmate-scp-stage/* 2>/dev/null || true; \
+         mv -f ~/.local/bin/.tmate-scp-stage/* ~/.local/bin/; \
+         rmdir ~/.local/bin/.tmate-scp-stage 2>/dev/null || true; \
+         pkill -x tmated 2>/dev/null || true; \
+         sleep 0.3; \
          rm -f ~/.local/share/tmate/tmated.sock; \
          if command -v setsid >/dev/null 2>&1; then \
            setsid -f ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
