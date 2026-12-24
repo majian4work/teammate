@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 use gpui_kit::assets::{Assets, icon_assets};
@@ -8,10 +10,15 @@ use tmate_ui::TmateApp;
 
 icon_assets!(ExtraIcons, [Laptop, Server, Terminal, Link2]);
 
+const TEAMMATE_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate-128.png");
+
 struct TmateAssets;
 
 impl AssetSource for TmateAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "icons/teammate.png" {
+            return Ok(Some(std::borrow::Cow::Borrowed(TEAMMATE_APP_ICON_PNG)));
+        }
         if let Some(data) = ExtraIcons.load(path)? {
             return Ok(Some(data));
         }
@@ -21,6 +28,9 @@ impl AssetSource for TmateAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = Assets.list(path)?;
         items.extend(ExtraIcons.list(path)?);
+        if path.is_empty() || path == "icons" {
+            items.push("icons/teammate.png".into());
+        }
         Ok(items)
     }
 }

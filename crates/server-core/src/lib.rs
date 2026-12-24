@@ -45,7 +45,7 @@ use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
     execute_remote_github_bootstrap, execute_remote_local_binary_bootstrap, load_custom_servers,
-    probe_local_capabilities, probe_remote_ssh_host, save_custom_servers,
+    probe_local_capabilities, probe_remote_ssh_host, quick_local_capabilities, save_custom_servers,
 };
 use tmate_storage::Store;
 use tmate_workspace_sync::{
@@ -553,7 +553,7 @@ impl TmatedEngine {
         let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
 
-        let caps = probe_local_capabilities();
+        let caps = quick_local_capabilities();
         let display_name = config
             .node_name
             .clone()
@@ -673,10 +673,20 @@ impl TmatedEngine {
         caps: tmate_domain::ServerCapabilities,
     ) -> Result<(), ServerError> {
         let existing_local = self.store.get_server("local")?;
+        let effective_caps = match existing_local.as_ref() {
+            Some(prev) if prev.capabilities.probed_at.is_some() && caps.probed_at.is_none() => {
+                let mut merged = prev.capabilities.clone();
+                if !caps.hostname.is_empty() {
+                    merged.hostname = caps.hostname.clone();
+                }
+                merged
+            }
+            _ => caps,
+        };
         let local_server = ServerRecord {
             id: "local".to_string(),
             node_id: Some(self.node_id.clone()),
-            display_name: format!("local ({})", caps.hostname),
+            display_name: format!("local ({})", effective_caps.hostname),
             source: ServerSource::Local,
             status: ServerStatus::Online,
             ssh: None,
@@ -688,7 +698,7 @@ impl TmatedEngine {
                 .or_else(|| {
                     dirs::home_dir().map(|h| h.join("workspaces").to_string_lossy().to_string())
                 }),
-            capabilities: caps,
+            capabilities: effective_caps,
             path_aliases: existing_local
                 .as_ref()
                 .map(|s| s.path_aliases.clone())
@@ -5899,6 +5909,28 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                             break;
                         }
                     }
+                }
+            }
+        });
+    }
+
+    // 1b. Probe full local tool/GPU capabilities asynchronously so IPC is immediately ready on startup.
+    {
+        let probe_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            if let Ok(caps) = tokio::task::spawn_blocking(probe_local_capabilities).await
+                && let Ok(Some(mut local)) = probe_engine.store.get_server("local")
+            {
+                local.display_name = format!("local ({})", caps.hostname);
+                local.capabilities = caps;
+                local.last_seen_at = Some(Utc::now());
+                if probe_engine.store.upsert_server(&local).is_ok() {
+                    probe_engine.emit_event(
+                        "server.probed",
+                        "local",
+                        "Completed background local capability probe",
+                        serde_json::json!({}),
+                    );
                 }
             }
         });

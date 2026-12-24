@@ -169,7 +169,7 @@ impl TmateClient {
             reason: e.to_string(),
         })?;
 
-        for _ in 0..60 {
+        for _ in 0..120 {
             if self.ping().await.is_ok() {
                 return Ok(());
             }
@@ -1100,8 +1100,7 @@ impl TmateClient {
         }
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ClientOptions as PipeClientOptions;
-            let mut stream = PipeClientOptions::new().open(&self.options.ipc_endpoint)?;
+            let mut stream = open_windows_named_pipe(&self.options.ipc_endpoint).await?;
             write_frame(&mut stream, &env).await?;
             loop {
                 match read_frame::<_, ClientResponse>(&mut stream).await {
@@ -1119,6 +1118,25 @@ impl TmateClient {
     }
 }
 
+#[cfg(windows)]
+async fn open_windows_named_pipe(
+    endpoint: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions as PipeClientOptions;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    for _ in 0..200 {
+        match PipeClientOptions::new().open(endpoint) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    PipeClientOptions::new().open(endpoint)
+}
+
 async fn send_ipc_frame(
     endpoint: &str,
     env: &ClientEnvelope,
@@ -1132,8 +1150,7 @@ async fn send_ipc_frame(
     }
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ClientOptions as PipeClientOptions;
-        let mut stream = PipeClientOptions::new().open(endpoint)?;
+        let mut stream = open_windows_named_pipe(endpoint).await?;
         write_frame(&mut stream, env).await?;
         let resp: ClientResponse = read_frame(&mut stream).await?;
         Ok(resp)

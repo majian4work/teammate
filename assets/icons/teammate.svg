@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep obsidian-indigo squircle backdrop -->
+    <linearGradient id="bg-grad" x1="120" y1="48" x2="904" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252b42"/>
+      <stop offset="55%" stop-color="#181c2b"/>
+      <stop offset="100%" stop-color="#10131d"/>
+    </linearGradient>
+
+    <!-- Subtle luminous top-left highlight on squircle -->
+    <linearGradient id="border-grad" x1="160" y1="36" x2="864" y2="988" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a5b4fc" stop-opacity="0.48"/>
+      <stop offset="45%" stop-color="#6366f1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#4338ca" stop-opacity="0.38"/>
+    </linearGradient>
+
+    <!-- Ambient indigo glow behind emblem -->
+    <radialGradient id="ambient-glow" cx="512" cy="496" r="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.30"/>
+      <stop offset="60%" stop-color="#4f46e5" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#4f46e5" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous indigo gradient for terminal chevron & node -->
+    <linearGradient id="accent-grad" x1="196" y1="312" x2="430" y2="712" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a5b4fc"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+
+    <!-- Crisp white-to-ice gradient for T monogram -->
+    <linearGradient id="letter-grad" x1="460" y1="264" x2="780" y2="764" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="75%" stop-color="#eef2ff"/>
+      <stop offset="100%" stop-color="#c7d2fe"/>
+    </linearGradient>
+
+    <!-- Subtle drop shadow for depth -->
+    <filter id="mark-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#080a10" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- App Icon Squircle -->
+  <rect x="36" y="36" width="952" height="952" rx="220" fill="url(#bg-grad)"/>
+  <rect x="36" y="36" width="952" height="952" rx="220" fill="url(#ambient-glow)"/>
+  <rect x="42" y="42" width="940" height="940" rx="214" fill="none" stroke="url(#border-grad)" stroke-width="12"/>
+
+  <!-- Teammate ">T" Coding-Agent Workbench Mark -->
+  <g filter="url(#mark-shadow)">
+    <!-- Bold Terminal Prompt Chevron ">" -->
+    <path
+      d="M 208 352 L 364 512 L 208 672"
+      fill="none"
+      stroke="url(#accent-grad)"
+      stroke-width="84"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Bold Geometric "T" Top Bar -->
+    <rect x="432" y="280" width="388" height="92" rx="46" fill="url(#letter-grad)"/>
+
+    <!-- Bold Geometric "T" Vertical Stem -->
+    <rect x="580" y="340" width="92" height="404" rx="46" fill="url(#letter-grad)"/>
+
+    <!-- Remote Mesh Node Indicator (top-right pill accent on T bar) -->
+    <circle cx="774" cy="326" r="28" fill="#6366f1"/>
+  </g>
+</svg>

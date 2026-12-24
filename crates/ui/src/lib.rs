@@ -665,9 +665,14 @@ pub(crate) fn open_external_url(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(trimmed).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
-        .spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
 }
@@ -6473,6 +6478,8 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = std::process::Command::new("cmd");
         let joined = orig_args
             .iter()
@@ -6482,6 +6489,7 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
         cmd.arg("/C").arg(format!(
             "timeout /T 1 /NOBREAK >NUL & start \"\" \"{bin_path}\" {joined}"
         ));
+        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());

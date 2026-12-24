@@ -257,6 +257,31 @@ pub fn save_custom_servers(path: &Path, file: &CustomServersFile) -> Result<(), 
     Ok(())
 }
 
+/// Fast, zero-subprocess local host metadata used during daemon startup so IPC becomes
+/// reachable immediately (full tool/GPU probing runs asynchronously in the background).
+pub fn quick_local_capabilities() -> ServerCapabilities {
+    ServerCapabilities {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        hostname: hostname_best_effort(),
+        default_shell: default_shell_best_effort(),
+        ..ServerCapabilities::default()
+    }
+}
+
+/// Build a `Command` that suppresses console window flashes on Windows (`CREATE_NO_WINDOW`).
+fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Live local host capability prober (strictly read-only; never installs third-party tools).
 pub fn probe_local_capabilities() -> ServerCapabilities {
     let os = std::env::consts::OS.to_string();
@@ -365,7 +390,7 @@ fn probe_tool(binary: &str, version_args: &[&str], extras: &[PathBuf]) -> ToolPr
     let Some(path) = find_in_path_or_extras(binary, extras) else {
         return ToolProbe::default();
     };
-    let version = Command::new(&path)
+    let version = hidden_command(&path)
         .args(version_args)
         .output()
         .ok()
@@ -384,7 +409,7 @@ fn probe_tool(binary: &str, version_args: &[&str], extras: &[PathBuf]) -> ToolPr
 }
 
 fn command_succeeds(binary: &str, args: &[&str]) -> bool {
-    Command::new(binary)
+    hidden_command(binary)
         .args(args)
         .output()
         .map(|o| o.status.success())
@@ -392,7 +417,7 @@ fn command_succeeds(binary: &str, args: &[&str]) -> bool {
 }
 
 fn probe_nvidia_gpus() -> Vec<GpuInfo> {
-    let output = Command::new("nvidia-smi")
+    let output = hidden_command("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
             "--format=csv,noheader,nounits",
@@ -439,7 +464,7 @@ fn hostname_best_effort() -> String {
     {
         return h;
     }
-    Command::new("hostname")
+    hidden_command("hostname")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -757,7 +782,7 @@ pub fn probe_remote_ssh_host(
         \"$(command -v tmate-ctl || ls ~/.local/bin/tmate-ctl 2>/dev/null || true)\"";
     args.push(remote_probe.to_string());
 
-    match Command::new("ssh").args(&args).output() {
+    match hidden_command("ssh").args(&args).output() {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             parse_remote_probe_output(server_id, &target, &stdout)
@@ -823,7 +848,7 @@ pub fn execute_remote_github_bootstrap(
     };
     args.push(remote_cmd);
 
-    match Command::new("ssh").args(&args).output() {
+    match hidden_command("ssh").args(&args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -922,7 +947,7 @@ pub fn execute_remote_local_binary_bootstrap(
         "mkdir -p ~/.local/bin/.tmate-scp-stage ~/.local/share/tmate && rm -f ~/.local/bin/.tmate-scp-stage/*"
             .to_string(),
     );
-    match Command::new("ssh").args(&prep_args).output() {
+    match hidden_command("ssh").args(&prep_args).output() {
         Ok(out) if !out.status.success() => {
             return RemoteBootstrapExecution {
                 succeeded: false,
@@ -954,7 +979,7 @@ pub fn execute_remote_local_binary_bootstrap(
     }
     scp_args.push(format!("{target}:~/.local/bin/.tmate-scp-stage/"));
 
-    match Command::new("scp").args(&scp_args).output() {
+    match hidden_command("scp").args(&scp_args).output() {
         Ok(out) if !out.status.success() => {
             return RemoteBootstrapExecution {
                 succeeded: false,
@@ -1008,7 +1033,7 @@ pub fn execute_remote_local_binary_bootstrap(
     );
     start_args.push(remote_start);
 
-    match Command::new("ssh").args(&start_args).output() {
+    match hidden_command("ssh").args(&start_args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1082,7 +1107,7 @@ pub fn teardown_remote_server(
         echo TM_TEARDOWN_OK";
     args.push(remote_cmd.to_string());
 
-    match Command::new("ssh").args(&args).output() {
+    match hidden_command("ssh").args(&args).output() {
         Ok(out) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }

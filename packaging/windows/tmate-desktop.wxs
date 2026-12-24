@@ -8,6 +8,8 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of Teammate is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="TmateIcon" SourceFile="assets\icons\teammate.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TmateIcon" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="TmateRootDir" Name="tmate">
@@ -48,6 +50,7 @@
             Name="Teammate"
             Description="Lightweight native multi-machine coding-agent workbench"
             Target="[INSTALLFOLDER]tmate-desktop.exe"
+            Icon="TmateIcon"
             WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveProgramsDir" On="uninstall" />
           <RegistryValue

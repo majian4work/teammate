@@ -105,7 +105,11 @@ jobs:
             DEB_VER="0.1.0"
           fi
           DEB_ROOT="deb-pkg"
-          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps"
           install -m 755 \
             target/release/tmate-desktop \
             target/release/tmated \
@@ -113,11 +117,15 @@ jobs:
             target/release/tmate-supervisor \
             target/release/tmate-ctl \
             "${DEB_ROOT}/usr/bin/"
+          install -m 644 assets/icons/teammate.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/tmate-desktop.svg"
+          install -m 644 assets/icons/teammate.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/tmate-desktop.png"
           cat > "${DEB_ROOT}/usr/share/applications/tmate-desktop.desktop" <<'DESKTOP'
           [Desktop Entry]
           Name=Teammate
           Comment=Lightweight native multi-machine coding-agent workbench
           Exec=/usr/bin/tmate-desktop
+          Icon=tmate-desktop
+          StartupWMClass=dev.tmate.desktop
           Type=Application
           Categories=Development;IDE;
           Terminal=false

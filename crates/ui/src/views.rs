@@ -257,27 +257,37 @@ impl TmateApp {
         // Activity bar (`w_12` = 48px) + Sessions sidebar (`w_64` = 256px) = 304px.
         let sessions_left_offset = (48.0 + 256.0) - title_bar_left_pad;
 
+        let brand_logo = || {
+            img("icons/teammate.png")
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+        };
         let brand_slot = if self.active_view == ActiveView::Sessions {
             h_flex()
                 .flex_shrink_0()
                 .w(px(sessions_left_offset))
                 .h_full()
+                .gap(px(6.0))
                 .items_center()
                 .border_r_1()
                 .border_color(cx.theme().border)
                 .text_xs()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
+                .child(brand_logo())
                 .child("Teammate")
         } else {
             h_flex()
                 .flex_shrink_0()
                 .h_full()
                 .pr(px(10.0))
+                .gap(px(6.0))
                 .items_center()
                 .text_xs()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
+                .child(brand_logo())
                 .child("Teammate")
         };
 
