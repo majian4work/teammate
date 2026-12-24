@@ -2285,7 +2285,13 @@ impl TmateApp {
             .snapshot
             .servers
             .iter()
-            .filter(|s| s.id != "local" && !s.is_local_alias)
+            .filter(|s| {
+                s.id != "local"
+                    && !s.is_local_alias
+                    && (s.mesh_addr.is_some()
+                        || s.daemon_version.is_some()
+                        || s.status != tmate_domain::ServerStatus::NotInitialized)
+            })
             .map(|s| s.id.clone())
             .collect();
 

@@ -3135,6 +3135,11 @@ impl TmatedEngine {
                         )));
                     }
                     Err(e) => {
+                        if bin_idx == 0 && offset == 0 {
+                            return Err(MeshOtaError::UnsupportedByPeer(format!(
+                                "first chunk rejected/closed by peer ({e})"
+                            )));
+                        }
                         return Err(MeshOtaError::Failed(format!(
                             "Mesh chunk transfer to {peer_addr} failed: {e}"
                         )));

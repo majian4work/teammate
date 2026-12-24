@@ -4002,7 +4002,12 @@ impl TmateApp {
                 "local".to_string(),
             )];
             for srv in &self.snapshot.servers {
-                if srv.id == "local" || srv.is_local_alias {
+                if srv.id == "local"
+                    || srv.is_local_alias
+                    || (srv.mesh_addr.is_none()
+                        && srv.daemon_version.is_none()
+                        && srv.status == tmate_domain::ServerStatus::NotInitialized)
+                {
                     continue;
                 }
                 let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
