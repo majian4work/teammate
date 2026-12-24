@@ -4,15 +4,15 @@
 
 use crate::gpui::prelude::FluentBuilder as _;
 use crate::{
-    ActiveModal, ActiveView, PreviewContent, RightInspectorTab, SelfImproveSubTab, ServerSubTab,
-    SwitchMode, TmateApp,
+    ActiveView, PreviewContent, RightInspectorTab, SelfImproveSubTab, ServerSubTab, SwitchMode,
+    SyncSubTab, TmateApp,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, Textarea},
+    input::Input,
     scroll::ScrollableElement as _,
     switch::Switch,
     text::TextView,
@@ -20,10 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
-use tmate_domain::{
-    ApprovalStatus, CiStatus, ConfirmationPolicy, ForwardingMode, PrRecord, PrState, ServerStatus,
-    SessionStatus,
-};
+use tmate_domain::{ApprovalStatus, CiStatus, PrRecord, PrState, ServerStatus, SessionStatus};
 use tmate_i18n::{TextKey, t};
 
 /// Convert any embedded UTC build timestamp (`YYYY-MM-DD HH:MMZ`) in a version
@@ -3037,7 +3034,11 @@ impl TmateApp {
         col
     }
 
-    pub(crate) fn render_servers_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_servers_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let loc = self.locale;
         let is_nodes = self.server_sub_tab == ServerSubTab::Nodes;
         let is_env = self.server_sub_tab == ServerSubTab::Environment;
@@ -3169,49 +3170,6 @@ impl TmateApp {
                                 el.child(div().size(px(6.)).rounded_full().bg(cx.theme().yellow))
                             }),
                     ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("srv-sync-mesh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label(t(loc, TextKey::ActionSyncMesh))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_mesh_now(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("srv-pair-mesh")
-                            .ghost()
-                            .xsmall()
-                            .label(t(loc, TextKey::ActionPairMesh))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = Some(ActiveModal::PairMesh);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("srv-reprobe")
-                            .ghost()
-                            .xsmall()
-                            .label(t(loc, TextKey::ActionReprobe))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reprobe_local_server(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("srv-add-btn")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label(t(loc, TextKey::AddMachine))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_add_machine_modal(cx);
-                            })),
-                    ),
             );
 
         if is_env {
@@ -3223,7 +3181,7 @@ impl TmateApp {
                 .overflow_hidden()
                 .bg(cx.theme().background)
                 .child(tab_bar)
-                .child(self.render_credentials_view(cx));
+                .child(self.render_credentials_view(window, cx));
         }
 
         if is_updates {
@@ -3250,34 +3208,33 @@ impl TmateApp {
         match self.server_sub_tab {
             ServerSubTab::Environment | ServerSubTab::Updates => {}
             ServerSubTab::Nodes => {
-                let online_idx: Vec<usize> = self
+                let mut online_idx: Vec<usize> = self
                     .snapshot
                     .servers
                     .iter()
                     .enumerate()
                     .filter_map(|(i, s)| (s.status == ServerStatus::Online).then_some(i))
                     .collect();
+                online_idx.sort_by(|&a, &b| {
+                    let sa = &self.snapshot.servers[a];
+                    let sb = &self.snapshot.servers[b];
+                    let a_local = sa.id == "local";
+                    let b_local = sb.id == "local";
+                    b_local
+                        .cmp(&a_local)
+                        .then_with(|| {
+                            sa.display_name
+                                .to_ascii_lowercase()
+                                .cmp(&sb.display_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| sa.id.to_ascii_lowercase().cmp(&sb.id.to_ascii_lowercase()))
+                });
 
                 if !online_idx.is_empty() {
-                    col = col.child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} ({})",
-                                t(loc, TextKey::ServerGroupOnline),
-                                online_idx.len()
-                            )),
-                    );
+                    const NODE_CHIP_W: f32 = 78.0;
+                    const NODE_CHIP_H: f32 = 40.0;
                     for &idx in &online_idx {
                         let srv = &self.snapshot.servers[idx];
-                        let status_txt = match srv.status {
-                            ServerStatus::Online => t(loc, TextKey::StatusOnline),
-                            ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
-                            ServerStatus::Offline => t(loc, TextKey::StatusOffline),
-                            ServerStatus::Upgrading => t(loc, TextKey::StatusUpgrading),
-                        };
                         let dot_color = match srv.status {
                             ServerStatus::Online => cx.theme().green,
                             ServerStatus::NotInitialized => cx.theme().yellow,
@@ -3291,25 +3248,8 @@ impl TmateApp {
                                 .map(|v| format!("v{} · ", format_version_for_display(v)))
                                 .unwrap_or_default();
                             format!(
-                                "{ver_prefix}{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
-                                srv.capabilities.os,
-                                srv.capabilities.arch,
-                                if srv.capabilities.copilot_cli.installed {
-                                    "yes"
-                                } else {
-                                    "no"
-                                },
-                                if srv.capabilities.opencode.installed {
-                                    "yes"
-                                } else {
-                                    "no"
-                                },
-                                if srv.capabilities.docker_daemon_running {
-                                    "live"
-                                } else {
-                                    "off"
-                                },
-                                srv.path_aliases.len(),
+                                "{ver_prefix}{}/{}",
+                                srv.capabilities.os, srv.capabilities.arch,
                             )
                         } else if let Some(ssh) = &srv.ssh {
                             format!(
@@ -3326,77 +3266,20 @@ impl TmateApp {
 
                         let sid = srv.id.clone();
                         let sid_rm = srv.id.clone();
-                        let sid_env = srv.id.clone();
                         let sid_custom = srv.id.clone();
                         let srv_label = if srv.id == "local" {
                             "Local".to_string()
                         } else {
                             srv.display_name.clone()
                         };
-                        let dotenv_global_on = self.snapshot.dotenv_config.enabled;
-                        let env_hook_on = dotenv_global_on
+                        let env_hook_on = self.snapshot.dotenv_config.enabled
                             && !self
                                 .snapshot
                                 .dotenv_config
                                 .disabled_servers
                                 .iter()
                                 .any(|d| d == &srv.id);
-                        let effective_count = self
-                            .snapshot
-                            .dotenv_config
-                            .effective_vars_for(&srv.id)
-                            .len();
-                        let has_custom = self
-                            .snapshot
-                            .dotenv_config
-                            .server_overrides
-                            .get(&srv.id)
-                            .is_some_and(|raw| !tmate_domain::parse_dotenv(raw).is_empty())
-                            || self
-                                .snapshot
-                                .dotenv_config
-                                .server_disabled_keys
-                                .get(&srv.id)
-                                .is_some_and(|keys| !keys.is_empty());
-                        let env_btn_label = if effective_count > 0 {
-                            format!("Env ({effective_count})")
-                        } else {
-                            "Env".to_string()
-                        };
-                        let mut right = h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Switch::new(("srv-env-hook", idx))
-                                    .xsmall()
-                                    .checked(env_hook_on)
-                                    .disabled(!dotenv_global_on)
-                                    .label(t(loc, TextKey::DotenvHookLabel))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_dotenv_server(sid_env.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("srv-env-edit", idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(has_custom)
-                                    .label(env_btn_label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_server_env_modal(
-                                            sid_custom.clone(),
-                                            srv_label.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{:?} · {status_txt}", srv.source)),
-                            );
+                        let mut right = h_flex().gap_2().items_center();
 
                         let is_connecting = matches!(
                             &self.connect_notice,
@@ -3423,7 +3306,9 @@ impl TmateApp {
                                 right = right.child(
                                     Button::new(("srv-setup", idx))
                                         .primary()
-                                        .xsmall()
+                                        .small()
+                                        .w(px(NODE_CHIP_W))
+                                        .h(px(NODE_CHIP_H))
                                         .label(t(loc, TextKey::SetupServer))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.connect_server(sid.clone(), cx);
@@ -3435,14 +3320,41 @@ impl TmateApp {
                         if srv.id != "local" {
                             right = right.child(
                                 Button::new(("srv-rm", idx))
-                                    .ghost()
-                                    .xsmall()
+                                    .danger()
+                                    .small()
+                                    .w(px(NODE_CHIP_W))
+                                    .h(px(NODE_CHIP_H))
                                     .label(t(loc, TextKey::ActionRemoveServer))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_server(sid_rm.clone(), cx);
                                     })),
                             );
+                        } else {
+                            right = right.child(div().w(px(NODE_CHIP_W)).flex_shrink_0());
                         }
+
+                        let env_btn = Button::new(("srv-env-edit", idx))
+                            .small()
+                            .w(px(NODE_CHIP_W))
+                            .h(px(NODE_CHIP_H))
+                            .label("Env")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_server_env_modal(
+                                    sid_custom.clone(),
+                                    srv_label.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }));
+                        let env_btn = if env_hook_on {
+                            env_btn.primary()
+                        } else {
+                            env_btn
+                                .outline()
+                                .bg(cx.theme().secondary)
+                                .text_color(cx.theme().muted_foreground)
+                        };
+                        right = right.child(env_btn);
 
                         let is_switching_srv = self
                             .switching_server
@@ -3451,7 +3363,8 @@ impl TmateApp {
 
                         col = col.child(
                             h_flex()
-                                .p_3()
+                                .px_3()
+                                .py_2()
                                 .justify_between()
                                 .items_center()
                                 .border_1()
@@ -3530,7 +3443,6 @@ impl TmateApp {
 
     pub(crate) fn render_server_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let update_source = self.update_source;
         let busy = self.update_in_progress;
 
         let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
@@ -3543,66 +3455,11 @@ impl TmateApp {
         let ref_ver = local_daemon_ver.clone();
         let local_outdated = local_daemon_ver != desktop_ver;
 
-        let mut col = v_flex()
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar();
-
-        // 1. Local Build & Daemon Version Info
-        let mut info_card = v_flex()
-            .p_3()
-            .gap_1()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child("Local Build & tmated Daemon"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Desktop UI: v{} · protocol v{} · pid={}",
-                        format_version_for_display(tmate_domain::FULL_VERSION),
-                        tmate_protocol::PROTOCOL_VERSION,
-                        std::process::id(),
-                    )),
-            );
-
-        if let Some(st) = &self.snapshot.status {
-            info_card = info_card.child(
-                div()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Local tmated: v{} (protocol v{}) · node={} · pid={} · mesh={} (mTLS={}) · proxy={}",
-                        format_version_for_display(&st.daemon_version),
-                        st.protocol_version,
-                        st.node_id,
-                        st.pid,
-                        st.mesh_listen_addr.as_deref().unwrap_or("disabled"),
-                        if st.mesh_tls { "on" } else { "off" },
-                        st.cred_proxy_url.as_deref().unwrap_or("off")
-                    )),
-            );
-        }
-        col = col.child(info_card);
-
-        // 2. One-Click Component Updates (Local + All Initialized/Mesh Remote Nodes)
         let mut nodes_list = v_flex().gap_1p5();
         let local_daemon_disp = format_version_for_display(&local_daemon_ver);
         let desktop_disp = format_version_for_display(&desktop_ver);
-        let mut all_nodes: Vec<(String, String, String, Option<bool>, String)> = vec![(
+        // (sid, label, ver, up_to_date, is_online, target_id)
+        let mut all_nodes: Vec<(String, String, String, Option<bool>, bool, String)> = vec![(
             "local".to_string(),
             format!(
                 "Local ({}/{})",
@@ -3615,17 +3472,28 @@ impl TmateApp {
                 format!("v{local_daemon_disp}")
             },
             Some(!local_outdated),
+            true,
             "local".to_string(),
         )];
-        for srv in &self.snapshot.servers {
-            if srv.id == "local"
-                || srv.is_local_alias
-                || (srv.mesh_addr.is_none()
-                    && srv.daemon_version.is_none()
-                    && srv.status == tmate_domain::ServerStatus::NotInitialized)
-            {
-                continue;
-            }
+        let mut remote_servers: Vec<&tmate_domain::ServerRecord> = self
+            .snapshot
+            .servers
+            .iter()
+            .filter(|srv| {
+                !(srv.id == "local"
+                    || srv.is_local_alias
+                    || (srv.mesh_addr.is_none()
+                        && srv.daemon_version.is_none()
+                        && srv.status == ServerStatus::NotInitialized))
+            })
+            .collect();
+        remote_servers.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for srv in remote_servers {
             let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
                 format!("{}/{}", srv.capabilities.os, srv.capabilities.arch)
             } else {
@@ -3643,18 +3511,16 @@ impl TmateApp {
                 format!("{} ({plat})", srv.display_name),
                 ver_text,
                 up_to_date,
+                srv.status == ServerStatus::Online,
                 srv.id.clone(),
             ));
         }
 
-        for (row_idx, (sid, label, ver, up_to_date, target_id)) in all_nodes.into_iter().enumerate()
+        for (row_idx, (sid, label, ver, up_to_date, is_online, target_id)) in
+            all_nodes.into_iter().enumerate()
         {
-            let version_badge: Option<AnyElement> = up_to_date.map(|same| {
-                let (text, color) = if same {
-                    (t(loc, TextKey::UpdateBadgeUpToDate), cx.theme().success)
-                } else {
-                    (t(loc, TextKey::UpdateBadgeOutdated), cx.theme().yellow)
-                };
+            let version_badge: Option<AnyElement> = (up_to_date == Some(true)).then(|| {
+                let color = cx.theme().success;
                 div()
                     .px_1p5()
                     .py_0p5()
@@ -3663,7 +3529,7 @@ impl TmateApp {
                     .border_color(color)
                     .text_size(px(10.))
                     .text_color(color)
-                    .child(text)
+                    .child(t(loc, TextKey::UpdateBadgeUpToDate))
                     .into_any_element()
             });
 
@@ -3715,16 +3581,19 @@ impl TmateApp {
             if let Some(st_el) = status_el {
                 right_row = right_row.child(st_el);
             }
-            right_row = right_row.child(
-                Button::new(("srv-update-node", row_idx))
-                    .ghost()
-                    .xsmall()
-                    .disabled(busy)
-                    .label(t(loc, TextKey::UpdateNodeAction))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.trigger_upgrade_node(target_id.clone(), cx);
-                    })),
-            );
+            if is_online && up_to_date != Some(true) {
+                right_row = right_row.child(
+                    Button::new(("srv-update-node", row_idx))
+                        .primary()
+                        .small()
+                        .w(px(96.))
+                        .disabled(busy)
+                        .label(t(loc, TextKey::UpdateNodeAction))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_upgrade_node(target_id.clone(), cx);
+                        })),
+                );
+            }
 
             nodes_list = nodes_list.child(
                 h_flex()
@@ -3751,94 +3620,124 @@ impl TmateApp {
             );
         }
 
-        let source_pills = h_flex()
-            .gap_1()
-            .items_center()
+        v_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .gap_3()
+            .overflow_y_scrollbar()
             .child(
-                Button::new("srv-update-src-auto")
-                    .ghost()
-                    .xsmall()
-                    .selected(update_source == tmate_protocol::UpdateSource::Auto)
-                    .label(t(loc, TextKey::UpdateSourceAuto))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.update_source = tmate_protocol::UpdateSource::Auto;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("srv-update-src-local")
-                    .ghost()
-                    .xsmall()
-                    .selected(update_source == tmate_protocol::UpdateSource::LocalCopy)
-                    .label(t(loc, TextKey::UpdateSourceLocal))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.update_source = tmate_protocol::UpdateSource::LocalCopy;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("srv-update-src-gh")
-                    .ghost()
-                    .xsmall()
-                    .selected(update_source == tmate_protocol::UpdateSource::GithubRelease)
-                    .label(t(loc, TextKey::UpdateSourceGithub))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.update_source = tmate_protocol::UpdateSource::GithubRelease;
-                        cx.notify();
-                    })),
-            );
-
-        col = col.child(
-            v_flex()
-                .p_3()
-                .gap_2()
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(cx.theme().radius)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::UpdatesTitle)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::UpdatesNote)),
-                                ),
-                        )
-                        .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t(loc, TextKey::UpdatesTitle)),
+                    )
+                    .child(nodes_list)
+                    .child(
+                        h_flex().px_2p5().justify_end().pt_1().child(
                             Button::new("srv-update-all-btn")
                                 .primary()
                                 .small()
+                                .w(px(96.))
                                 .disabled(busy)
                                 .label(t(loc, TextKey::UpdateAllAction))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_upgrade_all(cx);
                                 })),
                         ),
-                )
-                .child(source_pills)
-                .child(nodes_list),
-        );
-
-        col
+                    ),
+            )
     }
 
-    pub(crate) fn render_credentials_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_credentials_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.sync_global_env_row_inputs(window, cx);
         let loc = self.locale;
-        let dotenv = &self.snapshot.dotenv_config;
-        let parsed_count = tmate_domain::parse_dotenv(&dotenv.raw_dotenv).len();
-        let dotenv_enabled = dotenv.enabled;
+        let dotenv_enabled = self.snapshot.dotenv_config.enabled;
+
+        let mut env_body = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(260.))
+                        .child(Input::new(&self.env_key_input).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.env_val_input).small()),
+                )
+                .child(
+                    Button::new("global-env-add")
+                        .small()
+                        .primary()
+                        .w(px(80.))
+                        .label(t(loc, TextKey::ActionAdd))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.upsert_global_env_var(window, cx);
+                        })),
+                ),
+        );
+
+        if !self.env_row_inputs.is_empty() {
+            let mut list = v_flex().gap_1p5();
+            for (idx, row) in self.env_row_inputs.iter().enumerate() {
+                let rm_key = row.original_key.clone();
+                list = list.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().w(px(260.)).child(Input::new(&row.key_input).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&row.val_input).small()),
+                        )
+                        .child(
+                            Button::new(("global-env-rm", idx))
+                                .danger()
+                                .small()
+                                .w(px(80.))
+                                .label(t(loc, TextKey::ActionRemove))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_global_env_var(rm_key.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+            env_body = env_body.child(list);
+        }
+
+        let env_body_wrapped = div()
+            .relative()
+            .child(env_body.when(!dotenv_enabled, |this| this.opacity(0.45)))
+            .when(!dotenv_enabled, |this| {
+                this.child(
+                    div()
+                        .id("global-env-disabled-mask")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().overlay.opacity(0.35)),
+                )
+            });
 
         let dotenv_card = v_flex()
             .p_3()
@@ -3851,24 +3750,10 @@ impl TmateApp {
                     .justify_between()
                     .items_center()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(t(loc, TextKey::DotenvTitle)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "v{} · {} vars",
-                                        dotenv.generation, parsed_count
-                                    )),
-                            ),
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t(loc, TextKey::DotenvTitle)),
                     )
                     .child(
                         Switch::new("dotenv-global-toggle")
@@ -3883,18 +3768,7 @@ impl TmateApp {
                             })),
                     ),
             )
-            .child(Textarea::new(&self.dotenv_input).small())
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("dotenv-save")
-                        .small()
-                        .primary()
-                        .label(t(loc, TextKey::DotenvSaveAndRefresh))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_dotenv_config(cx);
-                        })),
-                ),
-            );
+            .child(env_body_wrapped);
 
         let mut col = v_flex()
             .flex_1()
@@ -3904,307 +3778,65 @@ impl TmateApp {
             .p_4()
             .gap_3()
             .overflow_y_scrollbar()
-            .child(dotenv_card)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child(t(loc, TextKey::DynamicCredentialsTitle)),
-            );
+            .child(dotenv_card);
 
         if let Some(catalog) = &self.snapshot.credentials {
+            let mut dyn_card = v_flex()
+                .p_3()
+                .gap_2p5()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(t(loc, TextKey::DynamicCredentialsTitle)),
+                );
+
             for (idx, dyn_cred) in catalog.dynamic.iter().enumerate() {
                 let kind = dyn_cred.kind;
-                let checked = dyn_cred.enabled;
-                let next_policy = match dyn_cred.policy {
-                    ConfirmationPolicy::ConfirmEveryUse => ConfirmationPolicy::AllowForSession,
-                    ConfirmationPolicy::AllowForSession => ConfirmationPolicy::ConfirmEveryUse,
-                };
-                col = col.child(
+                let detected = dyn_cred.detected_locally;
+                let checked = detected && dyn_cred.enabled;
+                let mut left = v_flex().gap_0p5().child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(dyn_cred.display_name.clone()),
+                );
+                if !detected {
+                    left = left.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::CredentialNotDetected)),
+                    );
+                }
+                dyn_card = dyn_card.child(
                     h_flex()
                         .p_3()
                         .justify_between()
                         .items_center()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(dyn_cred.display_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "Detected: {} · Policy: {:?}",
-                                            dyn_cred.detected_locally, dyn_cred.policy
-                                        )),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Button::new(("dyn-pol", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .label(format!("{:?}", dyn_cred.policy))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_dynamic_cred(
-                                                kind,
-                                                checked,
-                                                Some(next_policy),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Switch::new(("dyn-cred-sw", idx)).checked(checked).on_click(
-                                        cx.listener(move |this, next: &bool, _, cx| {
-                                            this.toggle_dynamic_cred(kind, *next, None, cx);
-                                        }),
-                                    ),
-                                ),
-                        ),
-                );
-            }
-
-            col = col
-                .child(
-                    h_flex()
-                        .pt_2()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .child(t(loc, TextKey::CustomCredentialsTitle)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "Proxy: {}",
-                                    catalog.proxy_url.as_deref().unwrap_or("off")
-                                )),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .p_2()
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
                         .rounded(cx.theme().radius)
+                        .when(!detected, |this| this.opacity(0.55))
+                        .child(left)
                         .child(
-                            div()
-                                .w_32()
-                                .child(Input::new(&self.cred_name_input).xsmall()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.cred_domains_input).xsmall()),
-                        )
-                        .child(
-                            div()
-                                .w_48()
-                                .child(Input::new(&self.cred_secret_input).xsmall()),
-                        )
-                        .child(
-                            Button::new("cred-mode-toggle")
-                                .ghost()
-                                .xsmall()
-                                .label(match self.cred_new_mode {
-                                    ForwardingMode::HttpProxyHeader => "HTTP Proxy (0 plaintext)",
-                                    ForwardingMode::EphemeralEnvMemory => "Ephemeral Memory Env",
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cred_new_mode = match this.cred_new_mode {
-                                        ForwardingMode::HttpProxyHeader => {
-                                            ForwardingMode::EphemeralEnvMemory
-                                        }
-                                        ForwardingMode::EphemeralEnvMemory => {
-                                            ForwardingMode::HttpProxyHeader
-                                        }
-                                    };
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("cred-add-btn")
-                                .primary()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .label(t(loc, TextKey::ActionAddCustomCred))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_add_custom_credential(window, cx);
-                                })),
-                        ),
-                );
-
-            for (idx, custom) in catalog.custom.iter().enumerate() {
-                let cname = custom.name.clone();
-                let has_local_secret = catalog.secret_stored_locally.contains(&custom.name);
-                col = col.child(
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().text_sm().font_semibold().child(format!(
-                                    "{}  [{}]",
-                                    custom.name,
-                                    if has_local_secret {
-                                        "Secret in local 0600 vault"
-                                    } else {
-                                        "Metadata only"
+                            Switch::new(("dyn-cred-sw", idx))
+                                .checked(checked)
+                                .disabled(!detected)
+                                .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                    if detected {
+                                        this.toggle_dynamic_cred(kind, *next, cx);
                                     }
-                                )))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{:?} · domains: {}",
-                                            custom.mode,
-                                            custom.domain_allowlist.join(", ")
-                                        )),
-                                ),
-                        )
-                        .child(
-                            Button::new(("cred-del", idx))
-                                .ghost()
-                                .xsmall()
-                                .label(t(loc, TextKey::ActionDelete))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_custom_credential(cname.clone(), cx);
                                 })),
                         ),
                 );
             }
-        }
 
-        // Filterable Security Audit Log (zero plaintext secrets ever logged)
-        let filter_q = self
-            .audit_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-        let filtered_audit: Vec<_> = self
-            .snapshot
-            .audit_log
-            .iter()
-            .filter(|e| {
-                filter_q.is_empty()
-                    || e.action.to_ascii_lowercase().contains(&filter_q)
-                    || e.actor.to_ascii_lowercase().contains(&filter_q)
-                    || e.target.to_ascii_lowercase().contains(&filter_q)
-                    || e.detail.to_ascii_lowercase().contains(&filter_q)
-            })
-            .take(30)
-            .collect();
-
-        col = col
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .text_base()
-                    .font_semibold()
-                    .child(t(loc, TextKey::AuditLogTitle)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::AuditLogNote)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .child(Input::new(&self.audit_filter_input).xsmall()),
-            );
-
-        if filtered_audit.is_empty() {
-            col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoAuditLog)),
-            );
-        } else {
-            for entry in filtered_audit {
-                let badge_color = if entry.action.contains("denied")
-                    || entry.detail.contains("rejected")
-                    || entry.action.contains("delete")
-                {
-                    cx.theme().red
-                } else if entry.action.contains("relay") || entry.action.contains("use") {
-                    cx.theme().yellow
-                } else {
-                    cx.theme().green
-                };
-                col = col.child(
-                    h_flex()
-                        .p_2()
-                        .gap_2()
-                        .justify_between()
-                        .items_center()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(badge_color)
-                                        .child(format!(
-                                            "{} · {} -> {}",
-                                            entry.action, entry.actor, entry.target
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(entry.detail.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(entry.timestamp.format("%H:%M:%S").to_string()),
-                        ),
-                );
-            }
+            col = col.child(dyn_card);
         }
 
         col
@@ -4357,45 +3989,118 @@ impl TmateApp {
 
     pub(crate) fn render_sync_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let (hs_enabled, local_mem_count) = self
-            .snapshot
-            .memory_config
-            .as_ref()
-            .map(|c| (c.hindsight.enabled, c.local_entries_count))
-            .unwrap_or((false, 0));
+        let is_memory = self.sync_sub_tab == SyncSubTab::Memory;
+        let is_sync = self.sync_sub_tab == SyncSubTab::Sync;
+
+        let mut tab_bar = h_flex()
+            .flex_shrink_0()
+            .h(px(38.0))
+            .pr_3()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .h_full()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id("sync-tab-memory")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_memory, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_memory, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sync_sub_tab = SyncSubTab::Memory;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(loc, TextKey::TabMemory)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("sync-tab-sync")
+                            .h_full()
+                            .px_4()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .border_b_2()
+                            .when(is_sync, |el| {
+                                el.bg(cx.theme().background)
+                                    .border_color(cx.theme().primary)
+                                    .text_color(cx.theme().foreground)
+                                    .font_semibold()
+                            })
+                            .when(!is_sync, |el| {
+                                el.border_color(gpui::transparent_black())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .hover(|s| {
+                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
+                                    })
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.sync_sub_tab = SyncSubTab::Sync;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(loc, TextKey::TabSync)),
+                    ),
+            );
+
+        if is_sync {
+            tab_bar = tab_bar.child(
+                Button::new("sync-view-mesh-now")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label(t(loc, TextKey::ActionSyncMesh))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_mesh_now(cx);
+                    })),
+            );
+        }
 
         let mut col = v_flex()
             .flex_1()
-            .size_full()
+            .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
-            .bg(cx.theme().background)
-            .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child(t(loc, TextKey::NavSync)),
-                    )
-                    .child(
-                        Button::new("sync-view-mesh-now")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label(t(loc, TextKey::ActionSyncMesh))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_mesh_now(cx);
-                            })),
-                    ),
-            )
-            // 1. Cross-Machine Agent Memory
-            .child(
+            .overflow_y_scrollbar();
+
+        if is_memory {
+            let (hs_enabled, local_mem_count) = self
+                .snapshot
+                .memory_config
+                .as_ref()
+                .map(|c| (c.hindsight.enabled, c.local_entries_count))
+                .unwrap_or((false, 0));
+
+            col = col.child(
                 v_flex()
                     .p_3()
                     .gap_2()
@@ -4466,61 +4171,227 @@ impl TmateApp {
                             ),
                     ),
             );
-
-        // 2. Background Auto-Checkpointing (per-workspace, OFF by default)
-        let mut auto_cp_card = v_flex()
-            .p_3()
-            .gap_2()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child(t(loc, TextKey::AutoCheckpointSetting)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::AutoCheckpointOffNote)),
-            );
-
-        if self.snapshot.workspaces.is_empty() {
-            auto_cp_card = auto_cp_card.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoWorkspaces)),
-            );
         } else {
-            for (idx, ws) in self.snapshot.workspaces.iter().enumerate() {
-                let wid = ws.id.clone();
-                let enabled = ws.auto_checkpoint_enabled;
+            // Background Auto-Checkpointing (per-workspace, OFF by default)
+            let mut auto_cp_card = v_flex()
+                .p_3()
+                .gap_2()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .child(t(loc, TextKey::AutoCheckpointSetting)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::AutoCheckpointOffNote)),
+                );
+
+            if self.snapshot.workspaces.is_empty() {
                 auto_cp_card = auto_cp_card.child(
-                    h_flex()
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::EmptyNoWorkspaces)),
+                );
+            } else {
+                // Deduplicate by (primary_server_id, normalized root_path), keeping the newest record
+                let mut dedup_map: HashMap<(String, String), &tmate_domain::WorkspaceRecord> =
+                    HashMap::new();
+                for ws in &self.snapshot.workspaces {
+                    let norm_path = ws
+                        .root_path
+                        .trim()
+                        .trim_end_matches(['/', '\\'])
+                        .to_string();
+                    let key = (ws.primary_server_id.clone(), norm_path);
+                    dedup_map
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if ws.updated_at > cur.updated_at {
+                                *cur = ws;
+                            }
+                        })
+                        .or_insert(ws);
+                }
+                let mut unique_workspaces: Vec<&tmate_domain::WorkspaceRecord> =
+                    dedup_map.into_values().collect();
+                unique_workspaces.sort_by(|a, b| {
+                    a.primary_server_id
+                        .cmp(&b.primary_server_id)
+                        .then_with(|| a.root_path.cmp(&b.root_path))
+                });
+
+                let ws_by_id: std::collections::HashMap<&str, &tmate_domain::WorkspaceRecord> =
+                    unique_workspaces
+                        .iter()
+                        .map(|ws| (ws.id.as_str(), *ws))
+                        .collect();
+                let mut grouped_ws_ids: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                let mut vg_sections: Vec<(String, Vec<&tmate_domain::WorkspaceRecord>)> =
+                    Vec::new();
+
+                // 1. Explicit Virtual Groups from handoff / migration chains
+                for vg in &self.virtual_session_groups {
+                    let mut group_ws: Vec<&tmate_domain::WorkspaceRecord> = Vec::new();
+                    let mut seen_in_group: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for member in &vg.members {
+                        for sess in &self.snapshot.sessions {
+                            if sess.group_id() == member.group_id
+                                && let Some(ws) = sess
+                                    .workspace_id
+                                    .as_deref()
+                                    .and_then(|wid| ws_by_id.get(wid).copied())
+                                && seen_in_group.insert(ws.id.as_str())
+                            {
+                                group_ws.push(ws);
+                            }
+                        }
+                    }
+                    if !group_ws.is_empty() {
+                        for ws in &group_ws {
+                            grouped_ws_ids.insert(ws.id.as_str());
+                        }
+                        vg_sections.push((vg.name.clone(), group_ws));
+                    }
+                }
+
+                // 2. Fallback auto-linked Virtual Groups: workspaces sharing a name across 2+ servers
+                let mut by_name: BTreeMap<String, Vec<&tmate_domain::WorkspaceRecord>> =
+                    BTreeMap::new();
+                for &ws in &unique_workspaces {
+                    if !grouped_ws_ids.contains(ws.id.as_str()) && !ws.name.trim().is_empty() {
+                        by_name.entry(ws.name.clone()).or_default().push(ws);
+                    }
+                }
+                for (name, list) in by_name {
+                    let distinct_servers: std::collections::HashSet<&str> =
+                        list.iter().map(|w| w.primary_server_id.as_str()).collect();
+                    if distinct_servers.len() >= 2 {
+                        for ws in &list {
+                            grouped_ws_ids.insert(ws.id.as_str());
+                        }
+                        vg_sections.push((name, list));
+                    }
+                }
+
+                // Only Virtual Groups need cross-machine sync
+                if vg_sections.is_empty() {
+                    auto_cp_card = auto_cp_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoWorkspaces)),
+                    );
+                }
+
+                let server_label = |sid: &str| -> String {
+                    if sid == "local" {
+                        "Local".to_string()
+                    } else {
+                        self.snapshot
+                            .servers
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .map(|s| s.display_name.clone())
+                            .unwrap_or_else(|| sid.to_string())
+                    }
+                };
+
+                let mut switch_idx = 0usize;
+                for (group_name, workspaces) in vg_sections {
+                    let mut group_box = v_flex()
                         .p_2p5()
-                        .justify_between()
-                        .items_center()
+                        .gap_1p5()
                         .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
                         .bg(cx.theme().secondary)
                         .child(
                             div()
                                 .text_xs()
-                                .child(format!("{} ({})", ws.name, ws.root_path)),
-                        )
-                        .child(Switch::new(("ws-auto-cp", idx)).checked(enabled).on_click(
-                            cx.listener(move |this, next: &bool, _, cx| {
-                                this.toggle_workspace_auto_checkpoint(wid.clone(), *next, cx);
-                            }),
-                        )),
-                );
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(group_name),
+                        );
+
+                    for ws in workspaces {
+                        let wid = ws.id.clone();
+                        let enabled = ws.auto_checkpoint_enabled;
+                        let srv_name = server_label(&ws.primary_server_id);
+                        let row_idx = switch_idx;
+                        switch_idx += 1;
+                        group_box = group_box.child(
+                            h_flex()
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().background)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child(srv_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(ws.root_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new(("ws-auto-cp", row_idx))
+                                        .checked(enabled)
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            this.toggle_workspace_auto_checkpoint(
+                                                wid.clone(),
+                                                *next,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        );
+                    }
+
+                    auto_cp_card = auto_cp_card.child(group_box);
+                }
             }
+
+            col = col.child(auto_cp_card);
         }
 
-        col = col.child(auto_cp_card);
-        col
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(tab_bar)
+            .child(col)
     }
 
     pub(crate) fn render_self_improve_debug_view(

@@ -5,8 +5,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tmate_client::{ClientOptions, TmateClient};
 use tmate_domain::{
-    BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, PathAlias,
-    RuntimeKind, ServerStatus, WorkspaceOwnership,
+    BotRule, BotTrigger, DynamicCredentialKind, PathAlias, RuntimeKind, ServerStatus,
+    WorkspaceOwnership,
 };
 use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
@@ -256,13 +256,9 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         WorkspaceOwnership::HandedOffReadOnly
     );
 
-    // 5. Two-Zone Credentials: Dynamic toggle-only + ConfirmEveryUse live approval gate + Custom CRUD
+    // 5. Dynamic Credentials: On/Off toggle only (no confirmation policy or custom credentials)
     let creds = client
-        .toggle_dynamic_credential(
-            DynamicCredentialKind::SshAgent,
-            true,
-            Some(ConfirmationPolicy::ConfirmEveryUse),
-        )
+        .toggle_dynamic_credential(DynamicCredentialKind::SshAgent, true)
         .await
         .unwrap();
     assert!(
@@ -272,72 +268,29 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             .any(|c| c.kind == DynamicCredentialKind::SshAgent && c.enabled)
     );
 
-    // 5a-1. ConfirmEveryUse suspends until user Approves in Needs You
-    let requester_ok = TmateClient::new(ClientOptions {
-        ipc_endpoint: ipc.clone(),
-        data_dir: Some(data_dir.clone()),
-        sandbox_mode: true,
-        auto_spawn: false,
-        daemon_binary: None,
-    });
-    let wait_ok = tokio::spawn(async move {
-        requester_ok
-            .request_dynamic_credential_use(
-                DynamicCredentialKind::SshAgent,
-                "git push origin feat/mtls".into(),
-                Some("github.com".into()),
-                Some(10),
-            )
-            .await
-    });
-    let mut found_id = None;
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let pending = client.list_approvals().await.unwrap();
-        if let Some(a) = pending.into_iter().find(|a| {
-            a.kind == "dynamic_credential_use" && a.status == tmate_domain::ApprovalStatus::Pending
-        }) {
-            found_id = Some(a.id);
-            break;
-        }
-    }
-    let apr_id = found_id.expect("expected live dynamic_credential_use pending approval");
-    client.resolve_approval(apr_id, true, 1).await.unwrap();
-    let ok_msg = wait_ok.await.unwrap().unwrap();
-    assert!(ok_msg.contains("Approved"));
+    let ok_msg = client
+        .request_dynamic_credential_use(
+            DynamicCredentialKind::SshAgent,
+            "git push origin feat/mtls".into(),
+            Some("github.com".into()),
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert!(ok_msg.contains("Allowed"));
 
-    // 5a-2. ConfirmEveryUse rejects cleanly when user clicks Reject
-    let requester_no = TmateClient::new(ClientOptions {
-        ipc_endpoint: ipc.clone(),
-        data_dir: Some(data_dir.clone()),
-        sandbox_mode: true,
-        auto_spawn: false,
-        daemon_binary: None,
-    });
-    let wait_no = tokio::spawn(async move {
-        requester_no
-            .request_dynamic_credential_use(
-                DynamicCredentialKind::SshAgent,
-                "ssh untrusted-host".into(),
-                Some("untrusted.example".into()),
-                Some(10),
-            )
-            .await
-    });
-    let mut found_no_id = None;
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let pending = client.list_approvals().await.unwrap();
-        if let Some(a) = pending.into_iter().find(|a| {
-            a.kind == "dynamic_credential_use" && a.status == tmate_domain::ApprovalStatus::Pending
-        }) {
-            found_no_id = Some(a.id);
-            break;
-        }
-    }
-    let apr_no_id = found_no_id.expect("expected second dynamic_credential_use pending approval");
-    client.resolve_approval(apr_no_id, false, 1).await.unwrap();
-    let denied_res = wait_no.await.unwrap();
+    client
+        .toggle_dynamic_credential(DynamicCredentialKind::SshAgent, false)
+        .await
+        .unwrap();
+    let denied_res = client
+        .request_dynamic_credential_use(
+            DynamicCredentialKind::SshAgent,
+            "ssh untrusted-host".into(),
+            Some("untrusted.example".into()),
+            Some(10),
+        )
+        .await;
     assert!(denied_res.is_err());
 
     let audit_entries = client.list_audit_log(30).await.unwrap();
@@ -352,40 +305,13 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             .any(|e| e.action == "credential.dynamic_denied")
     );
 
-    let creds = client
-        .upsert_custom_credential(
-            "HF_TOKEN".into(),
-            true,
-            ForwardingMode::HttpProxyHeader,
-            vec!["huggingface.co".into()],
-            "Authorization".into(),
-            "Bearer ".into(),
-            Some("hf_e2e_top_secret_987654".into()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(creds.custom.len(), 1);
-    assert!(
-        creds
-            .secret_stored_locally
-            .contains(&"HF_TOKEN".to_string())
-    );
-    assert!(
-        creds
-            .proxy_url
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("http://127.0.0.1:")
-    );
-    assert!(data_dir.join("secrets.vault.json").is_file());
-
-    // 5b. Live PTY terminal redaction & `TMATE_CRED_PROXY_URL` injection!
+    // 5b. Live PTY terminal stream & automatic PR URL detection
     let sess = client
         .create_session(
             "local".into(),
             ws_root.to_string_lossy().to_string(),
             Some(ws.name.clone()),
-            Some("Redaction Check".into()),
+            Some("PR Detect Check".into()),
             RuntimeKind::LoginShell,
             false,
             vec![],
@@ -394,13 +320,13 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         )
         .await
         .unwrap();
-    let redaction_cmd: &[u8] = if cfg!(windows) {
-        b"Write-Output \"PROXY=$env:TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\"\r\n"
+    let pr_cmd: &[u8] = if cfg!(windows) {
+        b"Write-Output \"PR=https://github.com/majian4work/teammate/pull/99\"\r\n"
     } else {
-        b"echo PROXY=$TMATE_CRED_PROXY_URL SECRET=hf_e2e_top_secret_987654 PR=https://github.com/majian4work/teammate/pull/99\n"
+        b"echo PR=https://github.com/majian4work/teammate/pull/99\n"
     };
     client
-        .write_terminal(sess.id.clone(), redaction_cmd.to_vec())
+        .write_terminal(sess.id.clone(), pr_cmd.to_vec())
         .await
         .unwrap();
     let mut captured = String::new();
@@ -417,25 +343,10 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
                 .await;
         }
         captured.push_str(&chunk_str);
-        if captured.contains("[REDACTED:HF_TOKEN]")
-            && captured.contains("PROXY=http://127.0.0.1:")
-            && captured.contains("pull/99")
-        {
+        if captured.contains("pull/99") {
             break;
         }
     }
-    assert!(
-        captured.contains("PROXY=http://127.0.0.1:"),
-        "expected TMATE_CRED_PROXY_URL in session env, got: {captured}"
-    );
-    assert!(
-        captured.contains("[REDACTED:HF_TOKEN]"),
-        "expected live secret redaction in terminal stream, got: {captured}"
-    );
-    assert!(
-        !captured.contains("hf_e2e_top_secret_987654"),
-        "plaintext secret leaked to terminal stream: {captured}"
-    );
     let sess_id_for_pr = sess.id.clone();
     let _ = client.stop_session(sess.id).await;
 
@@ -449,7 +360,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     // When Dynamic GitHub CLI credential is toggled OFF, sync_prs refuses to invoke `gh` cleanly.
     client
-        .toggle_dynamic_credential(DynamicCredentialKind::GithubCli, false, None)
+        .toggle_dynamic_credential(DynamicCredentialKind::GithubCli, false)
         .await
         .unwrap();
     let blocked_sync = client.sync_prs(None).await.unwrap();

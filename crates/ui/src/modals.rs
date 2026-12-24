@@ -5,7 +5,7 @@
 //! - `Switch server…` (Handoff) & `Remote verify…` (Read-Only Borrowed GPU Slot)
 //! - `Improve Teammate…` (Built-in Self-Evolve planner)
 
-use crate::{ActiveModal, SwitchMode, TmateApp};
+use crate::{ActiveModal, PairMeshTab, SwitchMode, TmateApp};
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -21,6 +21,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use tmate_domain::{ServerSource, ServerStatus};
 use tmate_i18n::{TextKey, t};
+
+/// Standard minimum width for modal action buttons so short labels (e.g. "Join", "Save")
+/// keep consistent visual weight while longer labels expand naturally.
+const MODAL_ACTION_MIN_W: f32 = 88.0;
 
 impl TmateApp {
     pub(crate) fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -72,6 +76,7 @@ impl TmateApp {
         Some(
             div()
                 .id("modal-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .flex()
@@ -382,6 +387,7 @@ impl TmateApp {
                         Button::new("ns-cancel")
                             .ghost()
                             .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionCancel))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
@@ -392,6 +398,7 @@ impl TmateApp {
                         Button::new("ns-submit")
                             .primary()
                             .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
                             .disabled(!is_online)
                             .label(t(loc, TextKey::ActionStartSession))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -476,7 +483,7 @@ impl TmateApp {
                     Button::new(("add-m-setup", *idx))
                         .primary()
                         .small()
-                        .w(px(80.0))
+                        .min_w(px(MODAL_ACTION_MIN_W))
                         .label(t(loc, TextKey::SetupServer))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.connect_server(sid_setup.clone(), cx);
@@ -594,7 +601,7 @@ impl TmateApp {
                                 Button::new("add-srv-setup")
                                     .primary()
                                     .small()
-                                    .w(px(80.0))
+                                    .min_w(px(MODAL_ACTION_MIN_W))
                                     .label(t(loc, TextKey::SetupServer))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_add_custom_server(true, window, cx);
@@ -644,6 +651,26 @@ impl TmateApp {
                         .child(offline_scroll),
                 )
             })
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_end()
+                    .items_center()
+                    .child(
+                        Button::new("add-srv-pair-mesh")
+                            .ghost()
+                            .xsmall()
+                            .label(t(loc, TextKey::ActionPairMesh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = Some(ActiveModal::PairMesh);
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn render_setup_server_modal(
@@ -1004,6 +1031,7 @@ impl TmateApp {
                         Button::new("setup-close")
                             .primary()
                             .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionClose))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
@@ -1184,6 +1212,10 @@ impl TmateApp {
         }
 
         let sid_upsert = server_id.to_string();
+        let sid_hook = server_id.to_string();
+        let dotenv_global_on = dotenv.enabled;
+        let env_hook_on =
+            dotenv_global_on && !dotenv.disabled_servers.iter().any(|d| d == server_id);
         let header_title = if disabled_count > 0 {
             format!("{title} ({active_count} active · {disabled_count} disabled)")
         } else {
@@ -1199,36 +1231,85 @@ impl TmateApp {
                     .gap_2p5()
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .justify_between()
                             .items_center()
+                            .px_2p5()
+                            .py_1p5()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
                             .child(
                                 div()
-                                    .w(px(180.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&self.server_env_key_input).xsmall()),
+                                    .text_xs()
+                                    .font_medium()
+                                    .child(t(loc, TextKey::DotenvHookLabel)),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.server_env_val_input).xsmall()),
-                            )
-                            .child(
-                                Button::new("srv-env-upsert")
-                                    .primary()
+                                Switch::new("srv-env-modal-hook")
                                     .xsmall()
-                                    .label(t(loc, TextKey::ActionSave))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.upsert_server_env_var(sid_upsert.clone(), window, cx);
+                                    .checked(env_hook_on)
+                                    .disabled(!dotenv_global_on)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_dotenv_server(sid_hook.clone(), cx);
                                     })),
                             ),
                     )
                     .child(
                         div()
+                            .relative()
                             .w_full()
-                            .h(px(340.0))
-                            .overflow_y_scrollbar()
-                            .child(list),
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .when(!env_hook_on, |el| el.opacity(0.45))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(div().w(px(180.0)).flex_shrink_0().child(
+                                                Input::new(&self.server_env_key_input).xsmall(),
+                                            ))
+                                            .child(div().flex_1().min_w_0().child(
+                                                Input::new(&self.server_env_val_input).xsmall(),
+                                            ))
+                                            .child(
+                                                Button::new("srv-env-upsert")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                                    .label(t(loc, TextKey::ActionSave))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.upsert_server_env_var(
+                                                                sid_upsert.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(340.0))
+                                            .overflow_y_scrollbar()
+                                            .child(list),
+                                    ),
+                            )
+                            .when(!env_hook_on, |el| {
+                                el.child(
+                                    div()
+                                        .id("srv-env-disabled-mask")
+                                        .occlude()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(cx.theme().radius)
+                                        .bg(cx.theme().overlay),
+                                )
+                            }),
                     ),
             )
     }
@@ -1340,7 +1421,7 @@ impl TmateApp {
                             Button::new(("sw-online-go", *idx))
                                 .primary()
                                 .small()
-                                .w(px(80.0))
+                                .min_w(px(MODAL_ACTION_MIN_W))
                                 .label(switch_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.switch_to_server(sid.clone(), mode, cx);
@@ -1420,7 +1501,7 @@ impl TmateApp {
                             Button::new(("sw-off-connect", *idx))
                                 .primary()
                                 .small()
-                                .w(px(80.0))
+                                .min_w(px(MODAL_ACTION_MIN_W))
                                 .label(t(loc, TextKey::SetupServer))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.connect_and_switch_server(sid_setup.clone(), mode, cx);
@@ -1579,7 +1660,7 @@ impl TmateApp {
                                 Button::new("sw-custom-go")
                                     .primary()
                                     .small()
-                                    .w(px(80.0))
+                                    .min_w(px(MODAL_ACTION_MIN_W))
                                     .label(t(loc, TextKey::SetupServer))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.submit_switch_custom_server(mode, window, cx);
@@ -1619,6 +1700,7 @@ impl TmateApp {
                         Button::new("rename-sess-cancel")
                             .ghost()
                             .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionCancel))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
@@ -1629,6 +1711,7 @@ impl TmateApp {
                         Button::new("rename-sess-save")
                             .primary()
                             .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionSave))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_rename_session(cx);
@@ -1734,162 +1817,219 @@ impl TmateApp {
 
     fn render_pair_mesh_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let is_invite = self.pair_mesh_tab == PairMeshTab::Invite;
+
+        let tab_bar = h_flex()
+            .px_4()
+            .pt_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .id("pair-tab-invite")
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .font_medium()
+                    .border_b_2()
+                    .border_color(if is_invite {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .text_color(if is_invite {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pair_mesh_tab = PairMeshTab::Invite;
+                        cx.notify();
+                    }))
+                    .child(t(loc, TextKey::PairMeshTabInvite)),
+            )
+            .child(
+                div()
+                    .id("pair-tab-join")
+                    .px_3()
+                    .py_1p5()
+                    .text_xs()
+                    .font_medium()
+                    .border_b_2()
+                    .border_color(if !is_invite {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().transparent
+                    })
+                    .text_color(if !is_invite {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pair_mesh_tab = PairMeshTab::Join;
+                        cx.notify();
+                    }))
+                    .child(t(loc, TextKey::PairMeshTabJoin)),
+            );
+
         let mut body = v_flex()
             .flex_1()
             .min_h_0()
             .p_4()
             .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+            .overflow_y_scrollbar();
+
+        if is_invite {
+            let invite_action = match self.mesh_generated_token.as_ref() {
+                None => h_flex()
+                    .justify_start()
+                    .items_center()
                     .child(
-                        "All peer-to-peer Mesh traffic uses Mutual TLS (TLS 1.3 + X.509 NodeId fingerprint pinning). Pair any two online nodes once and gossip spreads membership automatically.",
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child("1. Invite Another Machine to Join This Node"),
-                            )
-                            .child(
-                                Button::new("pair-gen-token")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(t(loc, TextKey::ActionGenerateJoinToken))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.generate_mesh_join_token(cx);
+                        Button::new("pair-gen-token")
+                            .primary()
+                            .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
+                            .label(t(loc, TextKey::ActionGenerateJoinToken))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.generate_mesh_join_token(cx);
+                            })),
+                    )
+                    .into_any_element(),
+                Some((tok, addr)) => {
+                    let cmd = format!("tmate join {addr} --token {tok}");
+                    let cmd_copy = cmd.clone();
+                    v_flex()
+                        .p_3()
+                        .gap_1p5()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().green)
+                                .child(cmd),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Peer addr: {addr} · Token: {tok}")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("pair-regen-token")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip(t(loc, TextKey::ActionGenerateJoinToken))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.generate_mesh_join_token(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("pair-copy-cmd")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Copy)
+                                                .label(t(loc, TextKey::ActionCopy))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.banner_message =
+                                                        Some("Copied Mesh join command.".into());
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(cmd_copy.clone()),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            };
+
+            body = body
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::PairMeshInviteHint)),
+                )
+                .child(invite_action);
+
+            if let Some(st) = &self.snapshot.status {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "This node: {} · mTLS listener: {}",
+                            st.node_id,
+                            st.mesh_listen_addr.as_deref().unwrap_or("disabled")
+                        )),
+                );
+            }
+        } else {
+            body = body
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::PairMeshJoinHint)),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::PairMeshPeerAddrLabel)),
+                        )
+                        .child(Input::new(&self.mesh_peer_addr_input).small())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::PairMeshTokenLabel)),
+                        )
+                        .child(Input::new(&self.mesh_peer_token_input).small())
+                        .child(
+                            h_flex().pt_1().justify_end().child(
+                                Button::new("pair-join-btn")
+                                    .primary()
+                                    .small()
+                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                    .label(t(loc, TextKey::ActionJoinPeer))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_join_mesh_peer(window, cx);
                                     })),
                             ),
-                    )
-                    .children(self.mesh_generated_token.as_ref().map(|(tok, addr)| {
-                        let cmd = format!("tmate join {addr} --token {tok}");
-                        let cmd_copy = cmd.clone();
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().green)
-                                    .child(cmd),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("Peer addr: {addr} · Token: {tok}")),
-                                    )
-                                    .child(
-                                        Button::new("pair-copy-cmd")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Copy)
-                                            .label(t(loc, TextKey::ActionCopy))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd_copy.clone(),
-                                                ));
-                                                this.banner_message =
-                                                    Some("Copied Mesh join command.".into());
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                    })),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("2. Join an Existing Peer Node"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Peer Mesh Address (host:port)"),
-                    )
-                    .child(Input::new(&self.mesh_peer_addr_input).small())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("One-time Join Token"),
-                    )
-                    .child(Input::new(&self.mesh_peer_token_input).small()),
-            );
-
-        if let Some(st) = &self.snapshot.status {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "This node: {} · mTLS listener: {}",
-                        st.node_id,
-                        st.mesh_listen_addr.as_deref().unwrap_or("disabled")
-                    )),
-            );
+                        ),
+                );
         }
 
         v_flex()
             .size_full()
             .child(self.render_modal_header(t(loc, TextKey::ActionPairMesh), cx))
+            .child(tab_bar)
             .child(body)
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("pair-close")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionClose))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("pair-join-btn")
-                            .primary()
-                            .small()
-                            .label(t(loc, TextKey::ActionJoinPeer))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_join_mesh_peer(window, cx);
-                            })),
-                    ),
-            )
     }
 }

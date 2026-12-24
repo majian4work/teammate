@@ -507,7 +507,7 @@ impl Default for PrRecord {
     }
 }
 
-/// Strictly two-zone Credentials model.
+/// Dynamic / external credentials managed strictly as On/Off toggles (never reading key/token contents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DynamicCredentialKind {
@@ -515,15 +515,7 @@ pub enum DynamicCredentialKind {
     GithubCli,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfirmationPolicy {
-    #[default]
-    ConfirmEveryUse,
-    AllowForSession,
-}
-
-/// Zone 1: Dynamic / External credential — Teammate ONLY manages On/Off & policy, NEVER content.
+/// Dynamic / external credential — Teammate ONLY manages On/Off availability, NEVER content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DynamicCredentialState {
@@ -532,7 +524,6 @@ pub struct DynamicCredentialState {
     pub display_name: String,
     pub enabled: bool,
     pub detected_locally: bool,
-    pub policy: ConfirmationPolicy,
     pub provider_clients: Vec<String>,
 }
 
@@ -544,49 +535,7 @@ impl Default for DynamicCredentialState {
             display_name: String::new(),
             enabled: false,
             detected_locally: false,
-            policy: ConfirmationPolicy::ConfirmEveryUse,
             provider_clients: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForwardingMode {
-    /// Zero plaintext on remote: HTTP proxy injects Authorization headers only for allowlisted domains.
-    #[default]
-    HttpProxyHeader,
-    /// Opt-in ephemeral child-process memory injection with live output redaction.
-    EphemeralEnvMemory,
-}
-
-/// Zone 2: Custom forwarded credential metadata (plaintext value stays strictly in client vault).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CustomCredentialMetadata {
-    pub id: CredentialId,
-    pub name: String,
-    pub enabled: bool,
-    pub mode: ForwardingMode,
-    pub domain_allowlist: Vec<String>,
-    pub header_name: String,
-    pub header_prefix: String,
-    pub provider_clients: Vec<String>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl Default for CustomCredentialMetadata {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            enabled: true,
-            mode: ForwardingMode::HttpProxyHeader,
-            domain_allowlist: Vec::new(),
-            header_name: "Authorization".to_string(),
-            header_prefix: "Bearer ".to_string(),
-            provider_clients: Vec::new(),
-            updated_at: Utc::now(),
         }
     }
 }

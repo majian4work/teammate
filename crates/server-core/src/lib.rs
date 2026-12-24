@@ -17,16 +17,13 @@ use thiserror::Error;
 use tmate_agent_adapters::resolve_launch_command;
 use tmate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
 use tmate_credentials::{
-    CredentialForwardingProxy, CredentialProxyStore, CredentialRemoteRelay, LocalSecretVault,
-    RelayHttpRequest, RelayHttpResponse, detect_default_dynamic_credentials,
-    execute_outbound_http_with_default_client,
+    CredentialForwardingProxy, CredentialProxyStore, detect_default_dynamic_credentials,
 };
 use tmate_devcontainer::inspect_workspace_devcontainer;
 use tmate_domain::{
-    ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger,
-    CustomCredentialMetadata, HindsightConfig, LocalVenv, MemoryKind, PathAlias, ServerRecord,
-    ServerSource, ServerStatus, SessionRecord, SessionStatus, SshEndpoint, WorkspaceOwnership,
-    new_id,
+    ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger, HindsightConfig,
+    LocalVenv, MemoryKind, PathAlias, ServerRecord, ServerSource, ServerStatus, SessionRecord,
+    SessionStatus, SshEndpoint, WorkspaceOwnership, new_id,
 };
 use tmate_forge::{
     ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
@@ -526,75 +523,6 @@ fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
     servers
 }
 
-/// Relays domain-allowlisted HTTP requests from a remote server's loopback proxy to the
-/// trusted Mesh peer holding the local `0600` secret vault so plaintext tokens NEVER leave
-/// the trusted client machine.
-struct MeshCredentialRelay {
-    local_node_id: String,
-    store: Store,
-    mesh: MeshSyncEngine,
-}
-
-impl CredentialRemoteRelay for MeshCredentialRelay {
-    fn relay<'a>(
-        &'a self,
-        provider_node_id: &'a str,
-        req: RelayHttpRequest,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<RelayHttpResponse, String>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let peer_addr = self
-                .store
-                .list_servers()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|s| {
-                    s.node_id.as_deref() == Some(provider_node_id)
-                        && s.status == ServerStatus::Online
-                        && s.mesh_addr.is_some()
-                })
-                .and_then(|s| s.mesh_addr)
-                .ok_or_else(|| {
-                    format!(
-                        "credential provider client '{provider_node_id}' is offline or unreachable"
-                    )
-                })?;
-
-            let frame = MeshFrame::CredentialProxyRelay {
-                origin_node_id: self.local_node_id.clone(),
-                method: req.method,
-                target_url: req.target_url,
-                headers: req.headers,
-                body: req.body,
-            };
-            match self.mesh.send_frame(&peer_addr, &frame).await {
-                Ok(MeshFrame::CredentialProxyReply {
-                    status,
-                    headers,
-                    body,
-                    error,
-                }) => {
-                    if let Some(err) = error {
-                        Err(err)
-                    } else {
-                        Ok(RelayHttpResponse {
-                            status,
-                            headers,
-                            body,
-                        })
-                    }
-                }
-                Ok(MeshFrame::Reject { reason }) => {
-                    Err(format!("provider rejected relay: {reason}"))
-                }
-                Ok(other) => Err(format!("unexpected credential relay reply: {other:?}")),
-                Err(e) => Err(format!("mesh credential relay transport failed: {e}")),
-            }
-        })
-    }
-}
-
 pub struct TmatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
@@ -603,14 +531,13 @@ pub struct TmatedEngine {
     pub mesh: MeshSyncEngine,
     pub cred_proxy_state: Arc<RwLock<CredentialProxyStore>>,
     pub cred_proxy: Option<CredentialForwardingProxy>,
-    vault_path: PathBuf,
     pub started_at: DateTime<Utc>,
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
     event_seq: AtomicU64,
     /// Fallback in-process PTY hosts used only when external `tmate-runner` binary is absent.
     inline_hosts: Arc<Mutex<BTreeMap<String, Arc<PtySessionHost>>>>,
-    /// Active interactive approval waiters (e.g. Dynamic Credential `ConfirmEveryUse` gates).
+    /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -639,11 +566,7 @@ impl TmatedEngine {
             store.clone(),
         )?;
 
-        // Client-local 0600 secret vault (NEVER synced over Mesh) + loopback HTTP proxy with
-        // transparent cross-machine Mesh relay to trusted credential-provider clients.
-        let vault_path = config.data_dir.join("secrets.vault.json");
-        let vault = LocalSecretVault::load_file(&vault_path).unwrap_or_default();
-        let initial_custom_creds = store.list_custom_credentials().unwrap_or_default();
+        // Loopback HTTP server for live Login Shell `.env` hook refresh (`GET /_tmate/env.sh`).
         let initial_dotenv: tmate_domain::DotenvConfig = store
             .get_meta("dotenv_config")
             .ok()
@@ -651,8 +574,6 @@ impl TmatedEngine {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
         let mut initial_proxy_store = CredentialProxyStore {
-            vault,
-            metadata: initial_custom_creds,
             dotenv_enabled: initial_dotenv.is_enabled_for_server("local"),
             ..CredentialProxyStore::default()
         };
@@ -665,26 +586,14 @@ impl TmatedEngine {
         let _ = write_dotenv_gen_file(&config.data_dir, initial_dotenv.generation);
         let _ = ensure_shell_env_hooks(&config.data_dir);
         let cred_proxy_state = Arc::new(RwLock::new(initial_proxy_store));
-        let remote_relay: Arc<dyn CredentialRemoteRelay> = Arc::new(MeshCredentialRelay {
-            local_node_id: identity.node_id.clone(),
-            store: store.clone(),
-            mesh: mesh.clone(),
-        });
-        let cred_proxy = match CredentialForwardingProxy::start_with_relay(
-            Arc::clone(&cred_proxy_state),
-            Some(remote_relay),
-        )
-        .await
+        let cred_proxy = match CredentialForwardingProxy::start(Arc::clone(&cred_proxy_state)).await
         {
             Ok(proxy) => {
-                tracing::info!(
-                    "credential forwarding proxy listening at {}",
-                    proxy.proxy_url()
-                );
+                tracing::info!("dotenv hook server listening at {}", proxy.proxy_url());
                 Some(proxy)
             }
             Err(e) => {
-                tracing::warn!("credential forwarding proxy unavailable: {e}");
+                tracing::warn!("dotenv hook server unavailable: {e}");
                 None
             }
         };
@@ -700,7 +609,6 @@ impl TmatedEngine {
             mesh,
             cred_proxy_state,
             cred_proxy,
-            vault_path,
             started_at: Utc::now(),
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
@@ -868,7 +776,6 @@ impl TmatedEngine {
                 && let Some(prev) = existing_list.into_iter().find(|c| c.id == dyn_cred.id)
             {
                 dyn_cred.enabled = prev.enabled;
-                dyn_cred.policy = prev.policy;
             }
             self.store.upsert_dynamic_credential(&dyn_cred)?;
         }
@@ -1167,56 +1074,6 @@ impl TmatedEngine {
                     read_only_slot,
                 )
             }
-            MeshFrame::CredentialProxyRelay {
-                origin_node_id,
-                method,
-                target_url,
-                headers,
-                body,
-            } => {
-                if let Some(auth_id) = authenticated_peer_node_id {
-                    if auth_id != origin_node_id {
-                        return MeshFrame::Reject {
-                            reason: format!(
-                                "mTLS peer '{auth_id}' cannot spoof credential relay origin '{origin_node_id}'"
-                            ),
-                        };
-                    }
-                    if !self.mesh.is_paired_peer_node(auth_id) {
-                        return MeshFrame::Reject {
-                            reason: format!(
-                                "unpaired mTLS peer '{auth_id}' rejected for credential relay"
-                            ),
-                        };
-                    }
-                }
-                self.record_audit(
-                    &origin_node_id,
-                    "credential.mesh_relay",
-                    &target_url,
-                    "Executed zero-plaintext credential relay from local 0600 vault",
-                );
-                let req = RelayHttpRequest {
-                    method,
-                    target_url,
-                    headers,
-                    body,
-                };
-                match execute_outbound_http_with_default_client(&self.cred_proxy_state, req).await {
-                    Ok(resp) => MeshFrame::CredentialProxyReply {
-                        status: resp.status,
-                        headers: resp.headers,
-                        body: resp.body,
-                        error: None,
-                    },
-                    Err(err) => MeshFrame::CredentialProxyReply {
-                        status: 502,
-                        headers: Vec::new(),
-                        body: Vec::new(),
-                        error: Some(err),
-                    },
-                }
-            }
             MeshFrame::StageBinaryChunk {
                 transfer_id,
                 binary_name,
@@ -1253,22 +1110,11 @@ impl TmatedEngine {
                 .mesh
                 .handle_incoming_authenticated(other, authenticated_peer_node_id)
             {
-                Ok(reply) => {
-                    self.refresh_credential_proxy_metadata();
-                    reply
-                }
+                Ok(reply) => reply,
                 Err(e) => MeshFrame::Reject {
                     reason: e.to_string(),
                 },
             },
-        }
-    }
-
-    pub fn refresh_credential_proxy_metadata(&self) {
-        if let Ok(metas) = self.store.list_custom_credentials()
-            && let Ok(mut guard) = self.cred_proxy_state.write()
-        {
-            guard.metadata = metas;
         }
     }
 
@@ -1278,7 +1124,6 @@ impl TmatedEngine {
             .sync_all_peers()
             .await
             .map_err(|e| e.to_string())?;
-        self.refresh_credential_proxy_metadata();
         let report = MeshSyncReport {
             peers_checked: sum.peers_checked,
             peers_online: sum.peers_online,
@@ -1804,11 +1649,9 @@ impl TmatedEngine {
                     Ok(view) => ClientResponse::Credentials(view),
                     Err(e) => err_resp("storage", e),
                 },
-                ClientRequest::ToggleDynamicCredential {
-                    kind,
-                    enabled,
-                    policy,
-                } => self.handle_toggle_dynamic_cred(kind, enabled, policy),
+                ClientRequest::ToggleDynamicCredential { kind, enabled } => {
+                    self.handle_toggle_dynamic_cred(kind, enabled)
+                }
                 ClientRequest::RequestDynamicCredentialUse {
                     kind,
                     reason,
@@ -1822,59 +1665,6 @@ impl TmatedEngine {
                         timeout_secs.unwrap_or(60),
                     )
                     .await
-                }
-                ClientRequest::UpsertCustomCredential {
-                    name,
-                    enabled,
-                    mode,
-                    domain_allowlist,
-                    header_name,
-                    header_prefix,
-                    secret_value,
-                } => self.handle_upsert_custom_cred(
-                    name,
-                    enabled,
-                    mode,
-                    domain_allowlist,
-                    header_name,
-                    header_prefix,
-                    secret_value,
-                ),
-                ClientRequest::DeleteCustomCredential { name } => {
-                    match self.store.delete_custom_credential(&name) {
-                        Ok(removed) => {
-                            {
-                                let mut guard = self
-                                    .cred_proxy_state
-                                    .write()
-                                    .expect("cred proxy state lock");
-                                guard.vault.remove(&name);
-                                guard.metadata =
-                                    self.store.list_custom_credentials().unwrap_or_default();
-                                let _ = guard.vault.save_file(&self.vault_path);
-                            }
-                            self.record_audit(
-                                "client",
-                                "credential.delete",
-                                &name,
-                                "Deleted custom credential metadata & local secret",
-                            );
-                            self.emit_event(
-                                "credential.deleted",
-                                &name,
-                                format!("Removed custom credential {name}"),
-                                serde_json::json!({ "removed": removed }),
-                            );
-                            ClientResponse::Ok {
-                                message: if removed {
-                                    format!("Deleted custom credential {name}")
-                                } else {
-                                    format!("Credential {name} did not exist")
-                                },
-                            }
-                        }
-                        Err(e) => err_resp("storage", e),
-                    }
                 }
                 ClientRequest::ListBots => {
                     match (self.store.list_bot_rules(), self.store.list_bot_runs(50)) {
@@ -2147,7 +1937,6 @@ impl TmatedEngine {
             ipc_endpoint: self.config.ipc_endpoint.clone(),
             mesh_listen_addr: self.mesh.mesh_addr(),
             mesh_tls: self.mesh.mesh_addr().is_some(),
-            cred_proxy_url: self.cred_proxy.as_ref().map(|p| p.proxy_url()),
             online_servers,
             total_servers: servers.len(),
             active_sessions,
@@ -3630,7 +3419,14 @@ impl TmatedEngine {
         name: Option<String>,
     ) -> ClientResponse {
         match scan_workspace(&server_id, &root_path, name) {
-            Ok(ws) => {
+            Ok(mut ws) => {
+                if let Ok(Some(existing)) = self
+                    .store
+                    .find_workspace_by_server_and_path(&server_id, &ws.root_path)
+                {
+                    ws.id = existing.id;
+                    ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
+                }
                 if let Err(e) = self.store.upsert_workspace(&ws) {
                     return err_resp("storage", e);
                 }
@@ -3800,12 +3596,8 @@ impl TmatedEngine {
         let mut launch_args = launch.args.clone();
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
-        if let Some(proxy) = &self.cred_proxy {
-            env_vars.insert("TMATE_CRED_PROXY_URL".to_string(), proxy.proxy_url());
-        }
         let (dotenv_active_here, dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
-            env_vars.extend(guard.vault.ephemeral_env_vars(&guard.metadata));
             let active = guard.dotenv_enabled;
             if active {
                 env_vars.extend(guard.dotenv_vars.clone());
@@ -4078,17 +3870,11 @@ impl TmatedEngine {
                             tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                             continue;
                         }
-                        let scrubbed = self
-                            .cred_proxy_state
-                            .read()
-                            .expect("cred proxy state lock")
-                            .vault
-                            .redact_bytes(&data);
-                        self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
+                        self.auto_link_prs_from_terminal_output(&sess, &data);
                         return ClientResponse::Terminal(TerminalChunk {
                             session_id,
                             next_offset,
-                            data: scrubbed,
+                            data,
                             exited,
                             exit_code,
                         });
@@ -4138,17 +3924,11 @@ impl TmatedEngine {
                         tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                         continue;
                     }
-                    let scrubbed = self
-                        .cred_proxy_state
-                        .read()
-                        .expect("cred proxy state lock")
-                        .vault
-                        .redact_bytes(&data);
-                    self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
+                    self.auto_link_prs_from_terminal_output(&sess, &data);
                     return ClientResponse::Terminal(TerminalChunk {
                         session_id,
                         next_offset,
-                        data: scrubbed,
+                        data,
                         exited,
                         exit_code,
                     });
@@ -4492,28 +4272,13 @@ impl TmatedEngine {
         &self,
     ) -> Result<CredentialCatalogView, tmate_storage::StorageError> {
         let dynamic = self.store.list_dynamic_credentials()?;
-        let custom = self.store.list_custom_credentials()?;
-        let secret_stored_locally = {
-            let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
-            custom
-                .iter()
-                .filter(|c| guard.vault.has_secret(&c.name))
-                .map(|c| c.name.clone())
-                .collect()
-        };
-        Ok(CredentialCatalogView {
-            dynamic,
-            custom,
-            secret_stored_locally,
-            proxy_url: self.cred_proxy.as_ref().map(|p| p.proxy_url()),
-        })
+        Ok(CredentialCatalogView { dynamic })
     }
 
     fn handle_toggle_dynamic_cred(
         &self,
         kind: tmate_domain::DynamicCredentialKind,
         enabled: bool,
-        policy: Option<tmate_domain::ConfirmationPolicy>,
     ) -> ClientResponse {
         let Ok(mut list) = self.store.list_dynamic_credentials() else {
             return ClientResponse::Error {
@@ -4528,9 +4293,6 @@ impl TmatedEngine {
             };
         };
         cred.enabled = enabled;
-        if let Some(p) = policy {
-            cred.policy = p;
-        }
         if let Err(e) = self.store.upsert_dynamic_credential(cred) {
             return err_resp("storage", e);
         }
@@ -4613,12 +4375,12 @@ impl TmatedEngine {
         kind: tmate_domain::DynamicCredentialKind,
         reason: String,
         target_host: Option<String>,
-        timeout_secs: u64,
+        _timeout_secs: u64,
     ) -> ClientResponse {
         let Ok(list) = self.store.list_dynamic_credentials() else {
             return ClientResponse::Error {
                 code: "storage".into(),
-                message: "failed to read dynamic credential policy".into(),
+                message: "failed to read dynamic credential state".into(),
             };
         };
         let Some(cred) = list.into_iter().find(|c| c.kind == kind) else {
@@ -4644,135 +4406,14 @@ impl TmatedEngine {
             };
         }
 
-        match cred.policy {
-            tmate_domain::ConfirmationPolicy::AllowForSession => {
-                self.record_audit(
-                    "client",
-                    "credential.dynamic_use",
-                    &cred.id,
-                    &format!("AllowForSession granted: {reason} (host={host_label})"),
-                );
-                ClientResponse::Ok {
-                    message: format!("Allowed {} (AllowForSession)", cred.display_name),
-                }
-            }
-            tmate_domain::ConfirmationPolicy::ConfirmEveryUse => {
-                let summary = format!(
-                    "Allow {} for '{}' (target: {})?",
-                    cred.display_name, reason, host_label
-                );
-                match self
-                    .request_interactive_approval(
-                        "local",
-                        "dynamic_credential_use",
-                        summary,
-                        std::time::Duration::from_secs(timeout_secs.clamp(1, 300)),
-                    )
-                    .await
-                {
-                    Ok(true) => {
-                        self.record_audit(
-                            "client",
-                            "credential.dynamic_use",
-                            &cred.id,
-                            &format!("ConfirmEveryUse APPROVED: {reason} (host={host_label})"),
-                        );
-                        ClientResponse::Ok {
-                            message: format!(
-                                "Approved {} use via Needs You confirmation",
-                                cred.display_name
-                            ),
-                        }
-                    }
-                    Ok(false) => {
-                        self.record_audit(
-                            "client",
-                            "credential.dynamic_denied",
-                            &cred.id,
-                            &format!("ConfirmEveryUse REJECTED: {reason} (host={host_label})"),
-                        );
-                        ClientResponse::Error {
-                            code: "approval_denied".into(),
-                            message: format!("User rejected {} use request", cred.display_name),
-                        }
-                    }
-                    Err(e) => {
-                        self.record_audit(
-                            "client",
-                            "credential.dynamic_denied",
-                            &cred.id,
-                            &format!("ConfirmEveryUse failed ({e}): {reason}"),
-                        );
-                        ClientResponse::Error {
-                            code: "approval_timeout".into(),
-                            message: e,
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_upsert_custom_cred(
-        &self,
-        name: String,
-        enabled: bool,
-        mode: tmate_domain::ForwardingMode,
-        domain_allowlist: Vec<String>,
-        header_name: String,
-        header_prefix: String,
-        secret_value: Option<String>,
-    ) -> ClientResponse {
-        let cred = CustomCredentialMetadata {
-            id: format!("custom-{}", name.to_ascii_lowercase()),
-            name: name.clone(),
-            enabled,
-            mode,
-            domain_allowlist,
-            header_name,
-            header_prefix,
-            provider_clients: vec![self.node_id.clone()],
-            updated_at: Utc::now(),
-        };
-        if let Err(e) = self.store.upsert_custom_credential(&cred) {
-            return err_resp("storage", e);
-        }
-        // Persist plaintext secret ONLY in the client-local `0600` vault file (NEVER SQLite/Mesh!).
-        {
-            let mut guard = self
-                .cred_proxy_state
-                .write()
-                .expect("cred proxy state lock");
-            if let Some(sec) = secret_value
-                && !sec.trim().is_empty()
-            {
-                guard.vault.set(&name, sec.trim());
-                let _ = guard.vault.save_file(&self.vault_path);
-            }
-            guard.metadata = self.store.list_custom_credentials().unwrap_or_default();
-        }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "custom_credential",
-            &cred.name,
-            &serde_json::to_string(&cred).unwrap_or_default(),
-        );
         self.record_audit(
             "client",
-            "credential.upsert_custom",
-            &cred.name,
-            "Synced custom credential metadata (secret isolated to client 0600 vault)",
+            "credential.dynamic_use",
+            &cred.id,
+            &format!("Granted: {reason} (host={host_label})"),
         );
-        self.emit_event(
-            "credential.updated",
-            &cred.name,
-            format!("Updated custom credential {}", cred.name),
-            serde_json::json!({ "enabled": cred.enabled }),
-        );
-        match self.credential_catalog_view() {
-            Ok(view) => ClientResponse::Credentials(view),
-            Err(e) => err_resp("storage", e),
+        ClientResponse::Ok {
+            message: format!("Allowed {}", cred.display_name),
         }
     }
 

@@ -98,6 +98,7 @@ pub enum TextKey {
     PathAliasesAndVenvs,
     DynamicCredentialsTitle,
     DynamicCredentialsNote,
+    CredentialNotDetected,
     DotenvTitle,
     DotenvSaveAndRefresh,
     DotenvEnabledAll,
@@ -121,6 +122,8 @@ pub enum TextKey {
     HindsightSettingTitle,
     ActionRemember,
     ActionSave,
+    ActionAdd,
+    ActionRemove,
     LanguageSetting,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
@@ -173,11 +176,19 @@ pub enum TextKey {
     ActionPairMesh,
     ActionGenerateJoinToken,
     ActionJoinPeer,
+    PairMeshTabInvite,
+    PairMeshTabJoin,
+    PairMeshInviteHint,
+    PairMeshJoinHint,
+    PairMeshPeerAddrLabel,
+    PairMeshTokenLabel,
     AuditLogTitle,
     AuditLogNote,
     EmptyNoAuditLog,
     TabServerNodes,
     TabServerUpdates,
+    TabMemory,
+    TabSync,
     EmptyNoSessions,
     EmptyNoWorkspaces,
     EmptyNoFiles,
@@ -400,6 +411,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::DynamicCredentialsTitle) => "Dynamic / External Credentials",
         (Locale::ZhCn, TextKey::DynamicCredentialsTitle) => "动态 / 外部凭据",
 
+        (Locale::En, TextKey::CredentialNotDetected) => "Not detected",
+        (Locale::ZhCn, TextKey::CredentialNotDetected) => "未检测到",
+
         (Locale::En, TextKey::DynamicCredentialsNote) => {
             "Toggle On/Off and confirmation policy only. Key/token contents are never read or stored."
         }
@@ -407,11 +421,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "仅管理转发开关与确认策略，不读取、不展示、不存储凭据内容。"
         }
 
-        (Locale::En, TextKey::DotenvTitle) => "Shell Environment (.env)",
-        (Locale::ZhCn, TextKey::DotenvTitle) => "Shell 环境变量 (.env)",
+        (Locale::En, TextKey::DotenvTitle) => "Environment",
+        (Locale::ZhCn, TextKey::DotenvTitle) => "环境变量",
 
-        (Locale::En, TextKey::DotenvSaveAndRefresh) => "Save & Refresh Shells",
-        (Locale::ZhCn, TextKey::DotenvSaveAndRefresh) => "保存并刷新所有 Shell",
+        (Locale::En, TextKey::DotenvSaveAndRefresh) => "Save & Refresh",
+        (Locale::ZhCn, TextKey::DotenvSaveAndRefresh) => "保存并刷新",
 
         (Locale::En, TextKey::DotenvEnabledAll) => "Enabled",
         (Locale::ZhCn, TextKey::DotenvEnabledAll) => "已启用",
@@ -488,6 +502,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionSave) => "Save",
         (Locale::ZhCn, TextKey::ActionSave) => "保存",
 
+        (Locale::En, TextKey::ActionAdd) => "Add",
+        (Locale::ZhCn, TextKey::ActionAdd) => "添加",
+
+        (Locale::En, TextKey::ActionRemove) => "Remove",
+        (Locale::ZhCn, TextKey::ActionRemove) => "移除",
+
         (Locale::En, TextKey::LanguageSetting) => "Interface Language",
         (Locale::ZhCn, TextKey::LanguageSetting) => "界面语言",
 
@@ -499,8 +519,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
 
-        (Locale::En, TextKey::UpdatesTitle) => "Component Updates (Local & Mesh)",
-        (Locale::ZhCn, TextKey::UpdatesTitle) => "一键更新组件（本地与远端节点）",
+        (Locale::En, TextKey::UpdatesTitle) => "Component Updates",
+        (Locale::ZhCn, TextKey::UpdatesTitle) => "组件更新",
 
         (Locale::En, TextKey::UpdatesNote) => {
             "Same-platform nodes transfer binaries directly over mTLS Mesh; cross-platform nodes use GitHub Release."
@@ -648,11 +668,35 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionPairMesh) => "Pair / Join Mesh",
         (Locale::ZhCn, TextKey::ActionPairMesh) => "配对 / 加入 Mesh",
 
-        (Locale::En, TextKey::ActionGenerateJoinToken) => "Generate Join Token",
-        (Locale::ZhCn, TextKey::ActionGenerateJoinToken) => "生成配对令牌",
+        (Locale::En, TextKey::ActionGenerateJoinToken) => "Generate token",
+        (Locale::ZhCn, TextKey::ActionGenerateJoinToken) => "生成令牌",
 
-        (Locale::En, TextKey::ActionJoinPeer) => "Join Peer",
-        (Locale::ZhCn, TextKey::ActionJoinPeer) => "加入节点",
+        (Locale::En, TextKey::ActionJoinPeer) => "Join",
+        (Locale::ZhCn, TextKey::ActionJoinPeer) => "加入",
+
+        (Locale::En, TextKey::PairMeshTabInvite) => "Invite others",
+        (Locale::ZhCn, TextKey::PairMeshTabInvite) => "邀请其他机器",
+
+        (Locale::En, TextKey::PairMeshTabJoin) => "Join others",
+        (Locale::ZhCn, TextKey::PairMeshTabJoin) => "加入其他机器",
+
+        (Locale::En, TextKey::PairMeshInviteHint) => {
+            "Generate a one-time token and run or paste it on the other machine."
+        }
+        (Locale::ZhCn, TextKey::PairMeshInviteHint) => {
+            "生成一次性令牌，在另一台机器上运行或粘贴即可加入。"
+        }
+
+        (Locale::En, TextKey::PairMeshJoinHint) => {
+            "Enter the address and one-time token from the other machine."
+        }
+        (Locale::ZhCn, TextKey::PairMeshJoinHint) => "输入另一台机器的地址和一次性令牌。",
+
+        (Locale::En, TextKey::PairMeshPeerAddrLabel) => "Peer Mesh Address (host:port)",
+        (Locale::ZhCn, TextKey::PairMeshPeerAddrLabel) => "对端 Mesh 地址 (host:port)",
+
+        (Locale::En, TextKey::PairMeshTokenLabel) => "One-time Join Token",
+        (Locale::ZhCn, TextKey::PairMeshTokenLabel) => "一次性配对令牌",
 
         (Locale::En, TextKey::AuditLogTitle) => "Security Audit Log",
         (Locale::ZhCn, TextKey::AuditLogTitle) => "安全审计日志",
@@ -670,8 +714,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TabServerNodes) => "Nodes",
         (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",
 
-        (Locale::En, TextKey::TabServerUpdates) => "Versions & Updates",
-        (Locale::ZhCn, TextKey::TabServerUpdates) => "版本与更新",
+        (Locale::En, TextKey::TabServerUpdates) => "Version",
+        (Locale::ZhCn, TextKey::TabServerUpdates) => "版本",
+
+        (Locale::En, TextKey::TabMemory) => "Memory",
+        (Locale::ZhCn, TextKey::TabMemory) => "记忆",
+
+        (Locale::En, TextKey::TabSync) => "Sync",
+        (Locale::ZhCn, TextKey::TabSync) => "同步",
 
         (Locale::En, TextKey::EmptyNoSessions) => {
             "No sessions yet. Click New session to launch a persistent Login Shell or live-probed Agent."

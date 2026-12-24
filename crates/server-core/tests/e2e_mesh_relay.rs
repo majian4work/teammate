@@ -12,11 +12,9 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tmate_client::{ClientOptions, TmateClient};
 use tmate_domain::{
-    BotRule, BotTrigger, ForwardingMode, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
+    BotRule, BotTrigger, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
 };
 use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
@@ -366,68 +364,6 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
             .any(|a| a.bot_run_id.as_deref() == Some(bot_run.id.as_str())),
         "expected Needs You approval to replicate to server-b, got: {approvals_on_b:?}"
     );
-
-    // 5b. Cross-machine zero-plaintext Credential Forwarding Relay over Mesh:
-    //     `server-a` stores `HF_TOKEN` strictly in its local 0600 vault.
-    //     `server-b` receives ONLY metadata (ZERO plaintext on disk), yet an HTTP request sent to
-    //     `server-b`'s loopback credential proxy transparently relays via Mesh to `server-a`,
-    //     which injects the Authorization header strictly in memory!
-    client_a
-        .upsert_custom_credential(
-            "HF_TOKEN".into(),
-            true,
-            ForwardingMode::HttpProxyHeader,
-            vec!["127.0.0.1".into()],
-            "Authorization".into(),
-            "Bearer ".into(),
-            Some("hf_mesh_zero_plaintext_secret_99".into()),
-        )
-        .await
-        .unwrap();
-    client_a.sync_mesh_now().await.unwrap();
-
-    // Confirm `server-b` received metadata ONLY and has ZERO local secret vault file.
-    let creds_b = client_b.list_credentials().await.unwrap();
-    assert!(creds_b.custom.iter().any(|c| c.name == "HF_TOKEN"));
-    assert!(creds_b.secret_stored_locally.is_empty());
-    assert!(!data_b.join("secrets.vault.json").exists());
-
-    // Start a mock upstream server echoing back its incoming Authorization header.
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream.local_addr().unwrap();
-    let upstream_task = tokio::spawn(async move {
-        let (mut sock, _) = upstream.accept().await.unwrap();
-        let mut buf = [0u8; 4096];
-        let n = sock.read(&mut buf).await.unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let auth = req
-            .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-            .unwrap_or("NO_AUTH")
-            .to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            auth.len(),
-            auth
-        );
-        sock.write_all(resp.as_bytes()).await.unwrap();
-    });
-
-    let proxy_url_b = creds_b.proxy_url.expect("server-b proxy running");
-    let proxy_host_port = proxy_url_b.strip_prefix("http://").unwrap();
-    let mut proxy_sock = TcpStream::connect(proxy_host_port).await.unwrap();
-    let http_req = format!(
-        "GET /v1/models HTTP/1.1\r\nHost: {proxy_host_port}\r\nX-Tmate-Target: http://{upstream_addr}/v1/models\r\nConnection: close\r\n\r\n"
-    );
-    proxy_sock.write_all(http_req.as_bytes()).await.unwrap();
-    let mut raw_resp = Vec::new();
-    proxy_sock.read_to_end(&mut raw_resp).await.unwrap();
-    let resp_text = String::from_utf8_lossy(&raw_resp);
-    assert!(
-        resp_text.contains("Bearer hf_mesh_zero_plaintext_secret_99"),
-        "expected remote Mesh credential relay to inject secret from server-a, got: {resp_text}"
-    );
-    upstream_task.await.unwrap();
 
     // 5b. Mesh OTA binary upgrade: stream multi-chunk (>1 MiB) binaries over mTLS from
     //     `server-a` to `server-b`, verify SHA-256 and atomic installation into `data_b/bin`.

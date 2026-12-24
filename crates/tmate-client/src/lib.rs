@@ -15,10 +15,9 @@ fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
 }
 use thiserror::Error;
 use tmate_domain::{
-    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, ConfirmationPolicy,
-    DynamicCredentialKind, ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind,
-    PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, SessionId, SessionRecord,
-    WorkspaceId, WorkspaceRecord,
+    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, DynamicCredentialKind,
+    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, PathAlias, PrRecord, RuntimeKind,
+    ServerId, ServerRecord, SessionId, SessionRecord, WorkspaceId, WorkspaceRecord,
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
@@ -738,15 +737,10 @@ impl TmateClient {
         &self,
         kind: DynamicCredentialKind,
         enabled: bool,
-        policy: Option<ConfirmationPolicy>,
     ) -> Result<CredentialCatalogView, ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::ToggleDynamicCredential {
-                kind,
-                enabled,
-                policy,
-            })
+            .send(ClientRequest::ToggleDynamicCredential { kind, enabled })
             .await?
         {
             ClientResponse::Credentials(c) => Ok(c),
@@ -769,46 +763,6 @@ impl TmateClient {
                 target_host,
                 timeout_secs,
             })
-            .await?
-        {
-            ClientResponse::Ok { message } => Ok(message),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn upsert_custom_credential(
-        &self,
-        name: String,
-        enabled: bool,
-        mode: ForwardingMode,
-        domain_allowlist: Vec<String>,
-        header_name: String,
-        header_prefix: String,
-        secret_value: Option<String>,
-    ) -> Result<CredentialCatalogView, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::UpsertCustomCredential {
-                name,
-                enabled,
-                mode,
-                domain_allowlist,
-                header_name,
-                header_prefix,
-                secret_value,
-            })
-            .await?
-        {
-            ClientResponse::Credentials(c) => Ok(c),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn delete_custom_credential(&self, name: String) -> Result<String, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::DeleteCustomCredential { name })
             .await?
         {
             ClientResponse::Ok { message } => Ok(message),

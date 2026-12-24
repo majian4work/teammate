@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_domain::{
-    ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent,
-    CustomCredentialMetadata, DynamicCredentialState, HlcTimestamp, PrRecord, ServerRecord,
-    SessionRecord, VersionVector, WorkspaceRecord,
+    ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent, DynamicCredentialState,
+    HlcTimestamp, PrRecord, ServerRecord, SessionRecord, VersionVector, WorkspaceRecord,
 };
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -50,6 +49,7 @@ impl Store {
             db_path: Some(path),
         };
         store.configure_and_migrate()?;
+        let _ = store.deduplicate_workspaces()?;
         Ok(store)
     }
 
@@ -60,6 +60,7 @@ impl Store {
             db_path: None,
         };
         store.configure_and_migrate()?;
+        let _ = store.deduplicate_workspaces()?;
         Ok(store)
     }
 
@@ -248,8 +249,122 @@ impl Store {
     }
 
     // --- Workspaces ---
+    fn normalize_workspace_path(path: &str) -> String {
+        let trimmed = path.trim();
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() && !trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        }
+    }
+
+    pub fn find_workspace_by_server_and_path(
+        &self,
+        server_id: &str,
+        root_path: &str,
+    ) -> Result<Option<WorkspaceRecord>, StorageError> {
+        let target = Self::normalize_workspace_path(root_path);
+        let workspaces = self.list_workspaces()?;
+        Ok(workspaces.into_iter().find(|w| {
+            w.primary_server_id == server_id
+                && Self::normalize_workspace_path(&w.root_path) == target
+        }))
+    }
+
+    pub fn deduplicate_workspaces(&self) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM workspaces ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut all = Vec::new();
+        for row in rows {
+            all.push(serde_json::from_str::<WorkspaceRecord>(&row?)?);
+        }
+        drop(stmt);
+
+        let mut kept: std::collections::HashMap<(String, String), WorkspaceRecord> =
+            std::collections::HashMap::new();
+        let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut removed = 0usize;
+
+        for ws in all {
+            let key = (
+                ws.primary_server_id.clone(),
+                Self::normalize_workspace_path(&ws.root_path),
+            );
+            if let Some(primary) = kept.get_mut(&key) {
+                if ws.auto_checkpoint_enabled && !primary.auto_checkpoint_enabled {
+                    primary.auto_checkpoint_enabled = true;
+                }
+                remap.insert(ws.id.clone(), primary.id.clone());
+                conn.execute("DELETE FROM workspaces WHERE id = ?1", params![ws.id])?;
+                removed += 1;
+            } else {
+                kept.insert(key, ws);
+            }
+        }
+
+        if removed > 0 {
+            for primary in kept.values() {
+                let json = serde_json::to_string(primary)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![primary.id, json, primary.updated_at.to_rfc3339()],
+                )?;
+            }
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut sessions_to_update = Vec::new();
+            for row in sess_rows {
+                let mut sess: SessionRecord = serde_json::from_str(&row?)?;
+                if let Some(wid) = sess.workspace_id.as_deref()
+                    && let Some(new_wid) = remap.get(wid)
+                {
+                    sess.workspace_id = Some(new_wid.clone());
+                    sessions_to_update.push(sess);
+                }
+            }
+            drop(sess_stmt);
+            for sess in sessions_to_update {
+                let json = serde_json::to_string(&sess)?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![sess.id, json, sess.updated_at.to_rfc3339()],
+                )?;
+            }
+        }
+
+        Ok(removed)
+    }
+
     pub fn upsert_workspace(&self, ws: &WorkspaceRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        let target_key = (
+            ws.primary_server_id.clone(),
+            Self::normalize_workspace_path(&ws.root_path),
+        );
+        let mut stmt = conn.prepare("SELECT id, payload_json FROM workspaces")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut stale_ids = Vec::new();
+        for row in rows {
+            let (id, raw) = row?;
+            if id != ws.id
+                && let Ok(existing) = serde_json::from_str::<WorkspaceRecord>(&raw)
+                && (
+                    existing.primary_server_id,
+                    Self::normalize_workspace_path(&existing.root_path),
+                ) == target_key
+            {
+                stale_ids.push(id);
+            }
+        }
+        drop(stmt);
+        for stale_id in stale_ids {
+            conn.execute("DELETE FROM workspaces WHERE id = ?1", params![stale_id])?;
+        }
         let json = serde_json::to_string(ws)?;
         conn.execute(
             "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
@@ -447,40 +562,6 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt =
             conn.prepare("SELECT payload_json FROM dynamic_credentials ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(serde_json::from_str(&row?)?);
-        }
-        Ok(out)
-    }
-
-    pub fn upsert_custom_credential(
-        &self,
-        cred: &CustomCredentialMetadata,
-    ) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let json = serde_json::to_string(cred)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO custom_credentials (name, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-            params![cred.name, json, cred.updated_at.to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_custom_credential(&self, name: &str) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let changed = conn.execute(
-            "DELETE FROM custom_credentials WHERE name = ?1",
-            params![name],
-        )?;
-        Ok(changed > 0)
-    }
-
-    pub fn list_custom_credentials(&self) -> Result<Vec<CustomCredentialMetadata>, StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt =
-            conn.prepare("SELECT payload_json FROM custom_credentials ORDER BY name ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -782,6 +863,39 @@ mod tests {
         assert_eq!(
             restored.get_meta("node_id").unwrap().as_deref(),
             Some("node-test")
+        );
+    }
+
+    #[test]
+    fn workspaces_deduplicate_by_server_and_normalized_path() {
+        let store = Store::open_in_memory().unwrap();
+        let ws1 = WorkspaceRecord {
+            id: "ws-old".to_string(),
+            name: "teammate".to_string(),
+            primary_server_id: "local".to_string(),
+            root_path: "/home/dev/teammate/".to_string(),
+            auto_checkpoint_enabled: true,
+            ..Default::default()
+        };
+        let ws2 = WorkspaceRecord {
+            id: "ws-new".to_string(),
+            name: "teammate".to_string(),
+            primary_server_id: "local".to_string(),
+            root_path: "/home/dev/teammate".to_string(),
+            auto_checkpoint_enabled: false,
+            ..Default::default()
+        };
+        store.upsert_workspace(&ws1).unwrap();
+        store.upsert_workspace(&ws2).unwrap();
+
+        let list = store.list_workspaces().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "ws-new");
+        assert!(
+            store
+                .find_workspace_by_server_and_path("local", "/home/dev/teammate/")
+                .unwrap()
+                .is_some()
         );
     }
 }

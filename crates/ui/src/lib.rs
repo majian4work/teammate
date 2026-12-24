@@ -18,7 +18,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{InputEvent, InputState, TextareaState},
+    input::{InputEvent, InputState},
     spinner::Spinner,
     theme::{Theme, ThemeMode},
     v_flex,
@@ -35,9 +35,9 @@ use term::{
 };
 use tmate_client::TmateClient;
 use tmate_domain::{
-    ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, ConfirmationPolicy,
-    DynamicCredentialKind, ForwardingMode, MemoryEntry, MemoryKind, PrRecord, RuntimeKind,
-    ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
+    ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, MemoryEntry,
+    MemoryKind, PrRecord, RuntimeKind, ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord,
+    new_id,
 };
 use tmate_i18n::{Locale, TextKey, t};
 use tmate_protocol::{
@@ -72,6 +72,12 @@ pub enum ServerSubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncSubTab {
+    Memory,
+    Sync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchMode {
     Handoff,
     RemoteVerify,
@@ -81,6 +87,12 @@ pub enum SwitchMode {
 pub enum SelfImproveSubTab {
     SelfImprove,
     Debug,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairMeshTab {
+    Invite,
+    Join,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +721,13 @@ pub(crate) enum NodeUpdateUiStatus {
     Failed(String),
 }
 
+pub(crate) struct EnvRowInputs {
+    pub(crate) original_key: String,
+    pub(crate) key_input: Entity<InputState>,
+    pub(crate) val_input: Entity<InputState>,
+    pub(crate) _subs: Vec<Subscription>,
+}
+
 pub struct TmateApp {
     pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
@@ -717,6 +736,7 @@ pub struct TmateApp {
     pub(crate) right_tab: RightInspectorTab,
     pub(crate) right_panel_open: bool,
     pub(crate) server_sub_tab: ServerSubTab,
+    pub(crate) sync_sub_tab: SyncSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) selected_session_id: Option<String>,
     pub(crate) open_terminal_tabs: Vec<String>,
@@ -810,16 +830,13 @@ pub struct TmateApp {
     pub(crate) evolve_idea_input: Entity<InputState>,
     pub(crate) last_evolve_plan: Option<SelfEvolvePlanView>,
 
-    // Credentials -> Custom secret, Dotenv & Audit filter state
-    pub(crate) dotenv_input: Entity<TextareaState>,
+    // Environment -> Global & per-server env inputs
+    pub(crate) env_key_input: Entity<InputState>,
+    pub(crate) env_val_input: Entity<InputState>,
+    pub(crate) env_row_inputs: Vec<EnvRowInputs>,
+    pub(crate) env_rows_synced_raw: Option<String>,
     pub(crate) server_env_key_input: Entity<InputState>,
     pub(crate) server_env_val_input: Entity<InputState>,
-    pub(crate) dotenv_input_loaded: bool,
-    pub(crate) cred_name_input: Entity<InputState>,
-    pub(crate) cred_domains_input: Entity<InputState>,
-    pub(crate) cred_secret_input: Entity<InputState>,
-    pub(crate) audit_filter_input: Entity<InputState>,
-    pub(crate) cred_new_mode: ForwardingMode,
 
     // PRs -> Quick link & filter state
     pub(crate) pr_repo_input: Entity<InputState>,
@@ -838,6 +855,7 @@ pub struct TmateApp {
     pub(crate) bot_precheck_input: Entity<InputState>,
 
     // Pair / Join Mesh modal state
+    pub(crate) pair_mesh_tab: PairMeshTab,
     pub(crate) mesh_generated_token: Option<(String, String)>,
     pub(crate) mesh_peer_addr_input: Entity<InputState>,
     pub(crate) mesh_peer_token_input: Entity<InputState>,
@@ -892,29 +910,12 @@ impl TmateApp {
                 .placeholder("e.g. Add a filter in the PR panel to hide Draft PRs")
         });
 
-        let dotenv_input = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(6, 14).placeholder(
-                "HTTP_PROXY=http://127.0.0.1:7890\nOPENAI_BASE_URL=https://api.example.com\nHF_TOKEN=hf_token",
-            )
-        });
+        let env_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("KEY (e.g. HTTP_PROXY)"));
+        let env_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
         let server_env_key_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("KEY (e.g. HTTP_PROXY)"));
         let server_env_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
-        let cred_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Name (e.g. HF_TOKEN)"));
-        let cred_domains_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Allowlist domains (comma-separated, e.g. huggingface.co)")
-        });
-        let cred_secret_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Secret value (stored only in local 0600 vault)")
-                .masked(true)
-        });
-        let audit_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter audit log (action, actor, target, detail)")
-        });
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let pr_number_input = cx.new(|cx| InputState::new(window, cx).placeholder("#"));
@@ -1471,6 +1472,7 @@ impl TmateApp {
             right_tab: RightInspectorTab::Files,
             right_panel_open: false,
             server_sub_tab: ServerSubTab::Nodes,
+            sync_sub_tab: SyncSubTab::Memory,
             active_modal: None,
             selected_session_id: None,
             open_terminal_tabs: Vec::new(),
@@ -1540,15 +1542,12 @@ impl TmateApp {
             self_evolve_agent_id: "copilot".to_string(),
             evolve_idea_input,
             last_evolve_plan: None,
-            dotenv_input,
+            env_key_input,
+            env_val_input,
+            env_row_inputs: Vec::new(),
+            env_rows_synced_raw: None,
             server_env_key_input,
             server_env_val_input,
-            dotenv_input_loaded: false,
-            cred_name_input,
-            cred_domains_input,
-            cred_secret_input,
-            audit_filter_input,
-            cred_new_mode: ForwardingMode::HttpProxyHeader,
             pr_repo_input,
             pr_number_input,
             pr_title_input,
@@ -1556,6 +1555,7 @@ impl TmateApp {
             bot_name_input,
             bot_cron_input,
             bot_precheck_input,
+            pair_mesh_tab: PairMeshTab::Invite,
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
@@ -4708,49 +4708,158 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn reprobe_local_server(&mut self, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.probe_local_server().await });
-        self.banner_message = Some("Re-probed local server capabilities.".into());
-        self.refresh_sync();
-        cx.notify();
-    }
-
     pub(crate) fn toggle_dynamic_cred(
         &mut self,
         kind: DynamicCredentialKind,
         enabled: bool,
-        policy: Option<ConfirmationPolicy>,
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let _ = self.runtime.block_on(async move {
-            client
-                .toggle_dynamic_credential(kind, enabled, policy)
-                .await
-        });
+        let _ = self
+            .runtime
+            .block_on(async move { client.toggle_dynamic_credential(kind, enabled).await });
         self.refresh_sync();
         cx.notify();
     }
 
-    pub(crate) fn save_dotenv_config(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_global_env_row_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.env_rows_synced_raw.as_deref()
+            == Some(self.snapshot.dotenv_config.raw_dotenv.as_str())
+        {
+            return;
+        }
+        let vars = tmate_domain::parse_dotenv(&self.snapshot.dotenv_config.raw_dotenv);
+        let mut rows = Vec::with_capacity(vars.len());
+        for (key, val) in vars {
+            let key_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("KEY")
+                    .default_value(key.clone())
+            });
+            let val_input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("value")
+                    .default_value(val.clone())
+            });
+            let key_sub = cx.subscribe_in(
+                &key_input,
+                window,
+                |this, entity, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        this.commit_global_env_row(entity.entity_id(), window, cx);
+                    }
+                },
+            );
+            let val_sub = cx.subscribe_in(
+                &val_input,
+                window,
+                |this, entity, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        this.commit_global_env_row(entity.entity_id(), window, cx);
+                    }
+                },
+            );
+            rows.push(EnvRowInputs {
+                original_key: key,
+                key_input,
+                val_input,
+                _subs: vec![key_sub, val_sub],
+            });
+        }
+        self.env_row_inputs = rows;
+        self.env_rows_synced_raw = Some(self.snapshot.dotenv_config.raw_dotenv.clone());
+    }
+
+    pub(crate) fn commit_global_env_row(
+        &mut self,
+        entity_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.env_row_inputs.iter().position(|r| {
+            r.key_input.entity_id() == entity_id || r.val_input.entity_id() == entity_id
+        }) else {
+            return;
+        };
+        let old_key = self.env_row_inputs[idx].original_key.clone();
+        let new_key = self.env_row_inputs[idx]
+            .key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let new_val = self.env_row_inputs[idx]
+            .val_input
+            .read(cx)
+            .value()
+            .to_string();
+
+        if !tmate_domain::is_valid_env_key(&new_key) {
+            self.snapshot.last_error = Some(format!("Invalid env key: '{new_key}'"));
+            let key_input = self.env_row_inputs[idx].key_input.clone();
+            key_input.update(cx, |s, cx| s.set_value(old_key, window, cx));
+            cx.notify();
+            return;
+        }
+
         let mut config = self.snapshot.dotenv_config.clone();
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
+        let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
+        if new_key == old_key && vars.get(&old_key).map(String::as_str) == Some(new_val.as_str()) {
+            return;
+        }
+
+        let key_changed = new_key != old_key;
+        if key_changed {
+            vars.remove(&old_key);
+        }
+        vars.insert(new_key.clone(), new_val);
+        config.raw_dotenv = tmate_domain::format_dotenv(&vars);
+        self.env_row_inputs[idx].original_key = new_key;
+        self.apply_dotenv_config(config, cx);
+        if !key_changed {
+            self.env_rows_synced_raw = Some(self.snapshot.dotenv_config.raw_dotenv.clone());
+        }
+    }
+
+    pub(crate) fn upsert_global_env_var(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.env_key_input.read(cx).value().trim().to_string();
+        let val = self.env_val_input.read(cx).value().to_string();
+        if !tmate_domain::is_valid_env_key(&key) {
+            self.snapshot.last_error = Some(format!("Invalid env key: '{key}'"));
+            cx.notify();
+            return;
+        }
+        let mut config = self.snapshot.dotenv_config.clone();
+        let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
+        vars.insert(key, val);
+        config.raw_dotenv = tmate_domain::format_dotenv(&vars);
+        self.env_key_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.env_val_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.apply_dotenv_config(config, cx);
+    }
+
+    pub(crate) fn remove_global_env_var(&mut self, key: String, cx: &mut Context<Self>) {
+        let mut config = self.snapshot.dotenv_config.clone();
+        let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
+        vars.remove(&key);
+        config.raw_dotenv = tmate_domain::format_dotenv(&vars);
         self.apply_dotenv_config(config, cx);
     }
 
     pub(crate) fn toggle_dotenv_global(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut config = self.snapshot.dotenv_config.clone();
         config.enabled = enabled;
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
         self.apply_dotenv_config(config, cx);
     }
 
     pub(crate) fn toggle_dotenv_server(&mut self, server_id: String, cx: &mut Context<Self>) {
         let mut config = self.snapshot.dotenv_config.clone();
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
         if let Some(pos) = config
             .disabled_servers
             .iter()
@@ -4819,7 +4928,6 @@ impl TmateApp {
             return;
         }
         let mut config = self.snapshot.dotenv_config.clone();
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
         let global_vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
         let mut overrides = config
             .server_overrides
@@ -4859,7 +4967,6 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let mut config = self.snapshot.dotenv_config.clone();
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
         let is_global = tmate_domain::parse_dotenv(&config.raw_dotenv).contains_key(&key);
         let mut overrides = config
             .server_overrides
@@ -4890,7 +4997,6 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let mut config = self.snapshot.dotenv_config.clone();
-        config.raw_dotenv = self.dotenv_input.read(cx).value().to_string();
         let entry = config
             .server_disabled_keys
             .entry(server_id.clone())
@@ -4930,7 +5036,6 @@ impl TmateApp {
                         Ok(Ok((st, snap))) => {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
-                            this.dotenv_input_loaded = false;
                             this.banner_message = Some(format!(
                                 "Local tmated restarted (v{}, pid {})",
                                 st.daemon_version, st.pid
@@ -4970,65 +5075,6 @@ impl TmateApp {
                 self.snapshot.last_error = Some(err.to_string());
             }
         }
-        cx.notify();
-    }
-
-    pub(crate) fn submit_add_custom_credential(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = self.cred_name_input.read(cx).value().trim().to_string();
-        let domains_raw = self.cred_domains_input.read(cx).value().trim().to_string();
-        let secret_raw = self.cred_secret_input.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        let secret_value = if secret_raw.is_empty() {
-            None
-        } else {
-            Some(secret_raw)
-        };
-        let domains: Vec<String> = domains_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mode = self.cred_new_mode;
-        let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .upsert_custom_credential(
-                    name.clone(),
-                    true,
-                    mode,
-                    domains,
-                    "Authorization".into(),
-                    "Bearer ".into(),
-                    secret_value,
-                )
-                .await
-        });
-        if res.is_ok() {
-            self.cred_name_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.cred_domains_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.cred_secret_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.banner_message =
-                Some("Saved custom credential (secret isolated to client 0600 vault).".into());
-            self.refresh_sync();
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn delete_custom_credential(&mut self, name: String, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.delete_custom_credential(name).await });
-        self.refresh_sync();
         cx.notify();
     }
 
@@ -5967,18 +6013,11 @@ impl TmateApp {
 
 impl Render for TmateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.dotenv_input_loaded && self.snapshot.status.is_some() {
-            let raw = self.snapshot.dotenv_config.raw_dotenv.clone();
-            self.dotenv_input.update(cx, |state, cx| {
-                state.set_value(raw, window, cx);
-            });
-            self.dotenv_input_loaded = true;
-        }
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
             ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
             ActiveView::Bots => self.render_bots_view(cx).into_any_element(),
-            ActiveView::Servers => self.render_servers_view(cx).into_any_element(),
+            ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
             ActiveView::Sync => self.render_sync_view(cx).into_any_element(),
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
@@ -6253,9 +6292,8 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
 mod tests {
     use super::{ParsedSshTarget, WorkbenchSnapshot, parse_ssh_command};
     use tmate_domain::{
-        CiStatus, ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind,
-        DynamicCredentialState, ForwardingMode, PrRecord, PrState, ReviewDecision, RuntimeKind,
-        ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
+        CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
+        RuntimeKind, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
     };
     use tmate_i18n::{Locale, TextKey, t};
     use tmate_protocol::CredentialCatalogView;
@@ -6313,19 +6351,8 @@ mod tests {
                     display_name: "Local SSH Agent".into(),
                     enabled: true,
                     detected_locally: true,
-                    policy: ConfirmationPolicy::ConfirmEveryUse,
                     provider_clients: vec!["local".into()],
                 }],
-                custom: vec![CustomCredentialMetadata {
-                    id: "custom-hf_token".into(),
-                    name: "HF_TOKEN".into(),
-                    enabled: true,
-                    mode: ForwardingMode::HttpProxyHeader,
-                    domain_allowlist: vec!["huggingface.co".into()],
-                    ..Default::default()
-                }],
-                secret_stored_locally: vec!["HF_TOKEN".into()],
-                proxy_url: Some("http://127.0.0.1:45555".into()),
             }),
             bot_rules: Vec::new(),
             bot_runs: Vec::new(),
@@ -6339,7 +6366,6 @@ mod tests {
         assert_eq!(snap.servers.len(), 2);
         assert_eq!(snap.prs[0].repo, "majian4work/teammate");
         assert_eq!(snap.credentials.as_ref().unwrap().dynamic.len(), 1);
-        assert_eq!(snap.credentials.as_ref().unwrap().custom.len(), 1);
         assert_eq!(t(Locale::En, TextKey::NavSessions), "Sessions");
         assert_eq!(t(Locale::ZhCn, TextKey::NavSessions), "会话");
     }

@@ -5,8 +5,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tmate_client::{ClientOptions, TmateClient, default_client_ipc_endpoint};
 use tmate_domain::{
-    BotRule, BotTrigger, ConfirmationPolicy, DynamicCredentialKind, ForwardingMode, LocalVenv,
-    MemoryKind, PathAlias, RuntimeKind, new_id,
+    BotRule, BotTrigger, DynamicCredentialKind, LocalVenv, MemoryKind, PathAlias, RuntimeKind,
+    new_id,
 };
 
 #[derive(Debug, Parser)]
@@ -346,31 +346,8 @@ enum CredCmd {
         kind: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
-        #[arg(long, value_parser = ["confirm", "session"])]
-        policy: Option<String>,
     },
-    /// Create or update a Custom forwarded credential's metadata (and optionally store its secret in the client-local 0600 vault).
-    Set {
-        name: String,
-        #[arg(long = "domain")]
-        domains: Vec<String>,
-        #[arg(long, default_value_t = true)]
-        enabled: bool,
-        #[arg(long, default_value_t = false)]
-        ephemeral_env: bool,
-        /// Optional plaintext secret stored strictly in local 0600 vault (never replicated over Mesh).
-        #[arg(long)]
-        secret: Option<String>,
-        /// Read the secret from a local environment variable name instead of passing it on the CLI.
-        #[arg(long)]
-        secret_env: Option<String>,
-    },
-    /// Delete a Custom forwarded credential.
-    Rm {
-        name: String,
-    },
-    /// Request permission to use a Dynamic credential (`ssh` or `gh`), blocking on Needs You
-    /// when configured with `ConfirmEveryUse`.
+    /// Request permission to use a Dynamic credential (`ssh` or `gh`).
     RequestUse {
         #[arg(value_parser = ["ssh", "gh"])]
         kind: String,
@@ -887,62 +864,16 @@ async fn main() -> anyhow::Result<()> {
                 let catalog = client.list_credentials().await?;
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
             }
-            CredCmd::Toggle {
-                kind,
-                state,
-                policy,
-            } => {
+            CredCmd::Toggle { kind, state } => {
                 let dyn_kind = if kind == "ssh" {
                     DynamicCredentialKind::SshAgent
                 } else {
                     DynamicCredentialKind::GithubCli
                 };
-                let pol = policy.map(|p| {
-                    if p == "session" {
-                        ConfirmationPolicy::AllowForSession
-                    } else {
-                        ConfirmationPolicy::ConfirmEveryUse
-                    }
-                });
                 let catalog = client
-                    .toggle_dynamic_credential(dyn_kind, state == "on", pol)
+                    .toggle_dynamic_credential(dyn_kind, state == "on")
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&catalog)?);
-            }
-            CredCmd::Set {
-                name,
-                domains,
-                enabled,
-                ephemeral_env,
-                secret,
-                secret_env,
-            } => {
-                let mode = if ephemeral_env {
-                    ForwardingMode::EphemeralEnvMemory
-                } else {
-                    ForwardingMode::HttpProxyHeader
-                };
-                let resolved_secret = secret.or_else(|| {
-                    secret_env
-                        .as_deref()
-                        .and_then(|var| std::env::var(var).ok())
-                });
-                let catalog = client
-                    .upsert_custom_credential(
-                        name,
-                        enabled,
-                        mode,
-                        domains,
-                        "Authorization".to_string(),
-                        "Bearer ".to_string(),
-                        resolved_secret,
-                    )
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&catalog)?);
-            }
-            CredCmd::Rm { name } => {
-                let msg = client.delete_custom_credential(name).await?;
-                println!("{msg}");
             }
             CredCmd::RequestUse {
                 kind,

@@ -251,8 +251,6 @@ impl MeshSyncEngine {
             | MeshFrame::ForwardResponse { .. }
             | MeshFrame::ApplyWorkspaceDelta { .. }
             | MeshFrame::ApplyWorkspaceDeltaAck { .. }
-            | MeshFrame::CredentialProxyRelay { .. }
-            | MeshFrame::CredentialProxyReply { .. }
             | MeshFrame::StageBinaryChunk { .. }
             | MeshFrame::StageBinaryChunkAck { .. }
             | MeshFrame::CommitBinaryUpgrade { .. }
@@ -522,11 +520,6 @@ impl MeshSyncEngine {
                     "pr" => {
                         if let Ok(pr) = serde_json::from_str(&ev.payload_json) {
                             let _ = self.store.upsert_pr(&pr);
-                        }
-                    }
-                    "custom_credential" => {
-                        if let Ok(cred) = serde_json::from_str(&ev.payload_json) {
-                            let _ = self.store.upsert_custom_credential(&cred);
                         }
                     }
                     "bot_rule" => {

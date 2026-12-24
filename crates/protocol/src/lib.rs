@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
-    ConfirmationPolicy, CustomCredentialMetadata, DynamicCredentialKind, DynamicCredentialState,
-    ForwardingMode, HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, NodeId, PathAlias,
-    PrRecord, RuntimeKind, ServerCapabilities, ServerId, ServerRecord, SessionId, SessionRecord,
-    VersionVector, WorkspaceId, WorkspaceRecord,
+    DynamicCredentialKind, DynamicCredentialState, HindsightConfig, LocalVenv, MemoryEntry,
+    MemoryKind, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities, ServerId,
+    ServerRecord, SessionId, SessionRecord, VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -238,11 +237,8 @@ pub enum ClientRequest {
     ToggleDynamicCredential {
         kind: DynamicCredentialKind,
         enabled: bool,
-        policy: Option<ConfirmationPolicy>,
     },
     /// Request permission to use a Dynamic credential (`Local SSH Agent` or `GitHub CLI (gh)`).
-    /// When the credential's policy is `ConfirmEveryUse`, suspends until the user approves or
-    /// rejects the generated **Needs You** card (never exposes secret contents).
     RequestDynamicCredentialUse {
         kind: DynamicCredentialKind,
         reason: String,
@@ -250,19 +246,6 @@ pub enum ClientRequest {
         target_host: Option<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
-    },
-    UpsertCustomCredential {
-        name: String,
-        enabled: bool,
-        mode: ForwardingMode,
-        domain_allowlist: Vec<String>,
-        header_name: String,
-        header_prefix: String,
-        #[serde(default)]
-        secret_value: Option<String>,
-    },
-    DeleteCustomCredential {
-        name: String,
     },
     ListBots,
     UpsertBotRule {
@@ -360,8 +343,6 @@ pub struct DaemonStatus {
     pub mesh_listen_addr: Option<String>,
     #[serde(default)]
     pub mesh_tls: bool,
-    #[serde(default)]
-    pub cred_proxy_url: Option<String>,
     pub online_servers: usize,
     pub total_servers: usize,
     pub active_sessions: usize,
@@ -457,11 +438,6 @@ pub struct TerminalChunk {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialCatalogView {
     pub dynamic: Vec<DynamicCredentialState>,
-    pub custom: Vec<CustomCredentialMetadata>,
-    #[serde(default)]
-    pub secret_stored_locally: Vec<String>,
-    #[serde(default)]
-    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,22 +646,6 @@ pub enum MeshFrame {
         target_path: String,
         patches_applied: usize,
         workspace: Option<WorkspaceRecord>,
-    },
-    /// Zero-plaintext remote HTTP credential relay: executed on the trusted client node holding
-    /// the local `0600` secret vault so plaintext tokens NEVER leave the client machine!
-    CredentialProxyRelay {
-        origin_node_id: NodeId,
-        method: String,
-        target_url: String,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    },
-    CredentialProxyReply {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-        #[serde(default)]
-        error: Option<String>,
     },
     /// Stream a binary chunk over mTLS Mesh for OTA node upgrade.
     StageBinaryChunk {
