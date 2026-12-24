@@ -39,11 +39,15 @@ Each GitHub Release ships two bundle types per platform (plus SHA-256 checksums 
 
 ### Linux & macOS (One-Line Install)
 
-```bash
-# Full Desktop + Local Daemon (Linux x86_64/aarch64, macOS Apple Silicon/Intel)
-curl -fsSL https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.sh | bash
+**Full Desktop + Local Daemon** (Linux `x86_64`/`aarch64`, macOS Apple Silicon):
 
-# Headless Server only (for remote Linux/macOS machines)
+```bash
+curl -fsSL https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.sh | bash
+```
+
+**Headless Server only** (for remote Linux/macOS machines):
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.sh | bash -s -- --server
 ```
 
@@ -57,11 +61,15 @@ sudo apt install ./tmate-desktop-latest-linux-x86_64.deb
 
 ### Windows (x86_64)
 
-```powershell
-# Full Desktop + Local Daemon (PowerShell)
-irm https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.ps1 | iex
+**Full Desktop + Local Daemon** (PowerShell):
 
-# Headless Server only (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.ps1 | iex
+```
+
+**Headless Server only** (PowerShell):
+
+```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.ps1))) -Server
 ```
 
@@ -106,7 +114,7 @@ cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
     libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1
   cargo run --release -p tmate-desktop
   ```
-- **macOS (Apple Silicon / Intel)**:
+- **macOS (Apple Silicon)**:
   ```bash
   cargo run --release -p tmate-desktop
   ```
@@ -114,4 +122,4 @@ cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
 ### CI & Cross-Platform GitHub Releases
 
 - `.github/workflows/ci.yml` runs formatting, Clippy (`-D warnings`), full workspace tests (Linux headless, Linux desktop, Windows MSVC), and verifies zero WebView/Chromium dependencies.
-- `.github/workflows/release.yml` builds signed-checksum (`SHA256SUMS.txt`) Server & Desktop bundles (`.tar.gz`, `.zip`, `.deb`, `.msi`, plus `install.sh` / `install.ps1`) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`) on every `v*` tag, directly powering the in-app **Setup Server** auto-installer.
+- `.github/workflows/release.yml` builds signed-checksum (`SHA256SUMS.txt`) Server & Desktop bundles (`.tar.gz`, `.zip`, `.deb`, `.msi`, plus `install.sh` / `install.ps1`) for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`) on every `v*` tag, directly powering the in-app **Setup Server** auto-installer.
