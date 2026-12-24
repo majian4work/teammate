@@ -26,6 +26,7 @@ impl TmateApp {
         let modal = self.active_modal.clone()?;
         let modal_width = match modal {
             ActiveModal::NewSession => px(480.0),
+            ActiveModal::RenameSession { .. } => px(400.0),
             _ => px(640.0),
         };
         let body = match modal {
@@ -37,6 +38,9 @@ impl TmateApp {
             ActiveModal::PairMesh => self.render_pair_mesh_modal(cx).into_any_element(),
             ActiveModal::SwitchServer { mode } => {
                 self.render_switch_server_modal(mode, cx).into_any_element()
+            }
+            ActiveModal::RenameSession { .. } => {
+                self.render_rename_session_modal(cx).into_any_element()
             }
         };
 
@@ -124,7 +128,7 @@ impl TmateApp {
             if srv.is_local_alias {
                 format!("{} {}", srv.id, t(loc, TextKey::ServerLocalAliasSuffix))
             } else if srv.id == "local" {
-                "local".to_string()
+                "Local".to_string()
             } else {
                 srv.display_name.clone()
             }
@@ -1013,7 +1017,7 @@ impl TmateApp {
         for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
             let sid = srv.id.clone();
             let label = if srv.id == "local" {
-                "local".to_string()
+                "Local".to_string()
             } else {
                 srv.display_name.clone()
             };
@@ -1113,6 +1117,47 @@ impl TmateApp {
                             this.execute_server_switch(mode, cx);
                         }),
                     )),
+            )
+    }
+
+    fn render_rename_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        v_flex()
+            .size_full()
+            .child(self.render_modal_header(t(loc, TextKey::RenameSession), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(Input::new(&self.rename_session_input).small()),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("rename-sess-cancel")
+                            .ghost()
+                            .small()
+                            .label(t(loc, TextKey::ActionCancel))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-sess-save")
+                            .primary()
+                            .small()
+                            .label(t(loc, TextKey::ActionSave))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_rename_session(cx);
+                            })),
+                    ),
             )
     }
 

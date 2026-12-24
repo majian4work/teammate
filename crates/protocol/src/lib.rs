@@ -184,6 +184,10 @@ pub enum ClientRequest {
         extra_args: Vec<String>,
         #[serde(default)]
         session_group_id: Option<String>,
+        #[serde(default)]
+        cols: Option<u16>,
+        #[serde(default)]
+        rows: Option<u16>,
     },
     StopSession {
         session_id: SessionId,

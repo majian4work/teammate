@@ -69,6 +69,133 @@ impl TmateApp {
     /// Compact unified TitleBar (Herdr / Chrome style): combines window dragging &
     /// native minimize/maximize/close controls with the active session's terminal tab strip
     /// on a single 36px top row.
+    pub(crate) fn render_session_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.session_context_menu.clone()?;
+        let loc = self.locale;
+        let switch_sid = menu.target_sid.clone();
+        let rename_gid = menu.group_id.clone();
+        let close_gid = menu.group_id.clone();
+
+        Some(
+            div()
+                .id("session-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.session_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.session_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("session-ctx-menu")
+                        .absolute()
+                        .left(menu.position.x)
+                        .top(menu.position.y)
+                        .w(px(184.0))
+                        .p_1()
+                        .gap(px(2.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new("ctx-sess-switch")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(gpui_kit::assets::IconName::Server)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div().text_xs().child(t(loc, TextKey::SwitchServer)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.session_context_menu = None;
+                                    this.select_session(switch_sid.clone(), cx);
+                                    this.open_switch_server_modal(SwitchMode::Handoff, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("ctx-sess-rename")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div().text_xs().child(t(loc, TextKey::RenameSession)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_rename_session_modal(rename_gid.clone(), window, cx);
+                                })),
+                        )
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            Button::new("ctx-sess-close")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().red),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().red)
+                                                .child(t(loc, TextKey::CloseSession)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_session_group(close_gid.clone(), cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let title_bar_left_pad = if cfg!(target_os = "macos") {
@@ -318,15 +445,6 @@ impl TmateApp {
                     cx.stop_propagation();
                 })
                 .child(
-                    Button::new("btn-switch-srv")
-                        .ghost()
-                        .xsmall()
-                        .label(t(loc, TextKey::SwitchServer))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_switch_server_modal(SwitchMode::Handoff, cx);
-                        })),
-                )
-                .child(
                     Button::new("btn-toggle-inspector")
                         .ghost()
                         .xsmall()
@@ -346,7 +464,6 @@ impl TmateApp {
         } else {
             let section_label = match self.active_view {
                 ActiveView::Sessions => "",
-                ActiveView::NeedsYou => t(loc, TextKey::NavNeedsYou),
                 ActiveView::PullRequests => t(loc, TextKey::NavPullRequests),
                 ActiveView::Bots => t(loc, TextKey::NavBots),
                 ActiveView::Servers => t(loc, TextKey::NavServers),
@@ -731,7 +848,7 @@ impl TmateApp {
                     if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
                         format!("{server_id} {}", t(loc, TextKey::ServerLocalAliasSuffix))
                     } else {
-                        "local".to_string()
+                        "Local".to_string()
                     }
                 } else {
                     srv_rec
@@ -880,47 +997,73 @@ impl TmateApp {
                         cx.theme().muted_foreground
                     };
                     let session_name = self.session_group_display_name(first_tab);
+                    let ctx_group_id = first_tab.group_id().to_string();
+                    let ctx_target_sid = target_sid.clone();
 
                     let mut session_block = v_flex().pl_3().gap(px(2.0)).child(
-                        Button::new(("sess-row", first_idx))
-                            .ghost()
-                            .small()
+                        div()
                             .w_full()
-                            .selected(selected)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session_context_menu = Some(crate::SessionContextMenu {
+                                        group_id: ctx_group_id.clone(),
+                                        target_sid: ctx_target_sid.clone(),
+                                        position: ev.position,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
                             .child(
-                                h_flex()
+                                Button::new(("sess-row", first_idx))
+                                    .ghost()
+                                    .small()
                                     .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1p5()
+                                    .selected(selected)
                                     .child(
                                         h_flex()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w_full()
                                             .items_center()
+                                            .justify_between()
                                             .gap_1p5()
-                                            .overflow_hidden()
                                             .child(
-                                                Icon::new(gpui_kit::assets::IconName::Terminal)
-                                                    .size(px(12.0))
-                                                    .text_color(term_icon_color),
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        Icon::new(
+                                                            gpui_kit::assets::IconName::Terminal,
+                                                        )
+                                                        .size(px(12.0))
+                                                        .text_color(term_icon_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(session_name),
+                                                    ),
                                             )
-                                            .child(div().text_xs().truncate().child(session_name)),
+                                            .when(tab_count > 1, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{tab_count}")),
+                                                )
+                                            }),
                                     )
-                                    .when(tab_count > 1, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!("{tab_count}")),
-                                        )
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_session(target_sid.clone(), cx);
-                                window.focus(&this.term_focus_handle, cx);
-                            })),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.session_context_menu = None;
+                                        this.select_session(target_sid.clone(), cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    })),
+                            ),
                     );
 
                     if !agent_entries.is_empty() {
@@ -1836,26 +1979,34 @@ impl TmateApp {
             .child(body)
     }
 
-    pub(crate) fn render_needs_you_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_notifications_popover(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.notifications_open {
+            return None;
+        }
         let loc = self.locale;
-        let mut col = v_flex()
+        let pending_count = self
+            .snapshot
+            .approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count();
+
+        let mut list = v_flex()
             .flex_1()
-            .w_full()
-            .min_w_0()
             .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                div()
-                    .text_base()
-                    .font_semibold()
-                    .child(t(loc, TextKey::NavNeedsYou)),
-            );
+            .p_3()
+            .pr_4()
+            .gap_2()
+            .overflow_y_scrollbar();
 
         if self.snapshot.approvals.is_empty() {
-            col = col.child(
+            list = list.child(
                 div()
+                    .py_6()
+                    .text_center()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(t(loc, TextKey::EmptyNoApprovals)),
@@ -1866,25 +2017,29 @@ impl TmateApp {
                 let id_no = item.id.clone();
                 let ver = item.version;
                 let pending = item.status == ApprovalStatus::Pending;
+                let srv_label = if item.server_id == "local" {
+                    "Local"
+                } else {
+                    item.server_id.as_str()
+                };
 
-                let mut row = h_flex()
-                    .p_3()
-                    .justify_between()
-                    .items_center()
+                let mut row = v_flex()
+                    .p_2p5()
+                    .gap_2()
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(div().text_sm().font_semibold().child(item.summary.clone()))
+                            .child(div().text_xs().font_semibold().child(item.summary.clone()))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
-                                        "{} · {} · {:?} (v{})",
-                                        item.server_id, item.kind, item.status, item.version
+                                        "{srv_label} · {} · {:?} (v{})",
+                                        item.kind, item.status, item.version
                                     )),
                             ),
                     );
@@ -1892,16 +2047,8 @@ impl TmateApp {
                 if pending {
                     row = row.child(
                         h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(("apr-ok", idx))
-                                    .primary()
-                                    .xsmall()
-                                    .label(t(loc, TextKey::ActionApprove))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve_approval_item(id_ok.clone(), true, ver, cx);
-                                    })),
-                            )
+                            .justify_end()
+                            .gap_1p5()
                             .child(
                                 Button::new(("apr-no", idx))
                                     .danger()
@@ -1910,13 +2057,102 @@ impl TmateApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.resolve_approval_item(id_no.clone(), false, ver, cx);
                                     })),
+                            )
+                            .child(
+                                Button::new(("apr-ok", idx))
+                                    .primary()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ActionApprove))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_approval_item(id_ok.clone(), true, ver, cx);
+                                    })),
                             ),
                     );
                 }
-                col = col.child(row);
+                list = list.child(row);
             }
         }
-        col
+
+        let header = h_flex()
+            .px_3()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Bell)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(t(loc, TextKey::NavNeedsYou)),
+                    )
+                    .when(pending_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .text_xs()
+                                .child(format!("{pending_count}")),
+                        )
+                    }),
+            )
+            .child(
+                Button::new("notif-popover-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notifications_open = false;
+                        cx.notify();
+                    })),
+            );
+
+        Some(
+            div()
+                .id("notifications-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.notifications_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("notifications-popover-card")
+                        .absolute()
+                        .bottom(px(34.0))
+                        .right(px(12.0))
+                        .w(px(380.0))
+                        .max_h(px(420.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(header)
+                        .child(list),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_prs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2491,7 +2727,9 @@ impl TmateApp {
                                             v_flex()
                                                 .gap_0p5()
                                                 .child(div().text_sm().font_semibold().child(
-                                                    if srv.is_local_alias {
+                                                    if srv.id == "local" {
+                                                        "Local".to_string()
+                                                    } else if srv.is_local_alias {
                                                         format!(
                                                             "{} {}",
                                                             srv.display_name,
@@ -2547,7 +2785,7 @@ impl TmateApp {
                 for (idx, srv) in self.snapshot.servers.iter().take(12).enumerate() {
                     let sid = srv.id.clone();
                     let label = if srv.id == "local" {
-                        "local".to_string()
+                        "Local".to_string()
                     } else {
                         srv.display_name.clone()
                     };

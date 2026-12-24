@@ -529,6 +529,39 @@ impl TmateClient {
         extra_args: Vec<String>,
         session_group_id: Option<String>,
     ) -> Result<SessionRecord, ClientError> {
+        self.create_session_with_size(
+            server_id,
+            working_dir,
+            workspace_name,
+            title,
+            runtime,
+            use_devcontainer,
+            aliases,
+            venv,
+            extra_args,
+            session_group_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_size(
+        &self,
+        server_id: ServerId,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        extra_args: Vec<String>,
+        session_group_id: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    ) -> Result<SessionRecord, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::CreateSession {
@@ -542,6 +575,8 @@ impl TmateClient {
                 venv,
                 extra_args,
                 session_group_id,
+                cols,
+                rows,
             })
             .await?
         {

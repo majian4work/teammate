@@ -69,6 +69,9 @@ pub enum TextKey {
     TabEnv,
     TerminalDrawer,
     SwitchServer,
+    RenameSession,
+    RenameSessionPlaceholder,
+    CloseSession,
     RemoteVerify,
     AddServer,
     AddMachine,
@@ -265,6 +268,15 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::SwitchServer) => "Switch server…",
         (Locale::ZhCn, TextKey::SwitchServer) => "切换服务器…",
+
+        (Locale::En, TextKey::RenameSession) => "Rename…",
+        (Locale::ZhCn, TextKey::RenameSession) => "重命名…",
+
+        (Locale::En, TextKey::RenameSessionPlaceholder) => "Session name",
+        (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "会话名称",
+
+        (Locale::En, TextKey::CloseSession) => "Close session",
+        (Locale::ZhCn, TextKey::CloseSession) => "关闭会话",
 
         (Locale::En, TextKey::RemoteVerify) => "Remote verify…",
         (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证…",

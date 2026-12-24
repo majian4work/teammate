@@ -1453,6 +1453,8 @@ impl TmatedEngine {
                     venv,
                     extra_args,
                     session_group_id,
+                    cols,
+                    rows,
                 } => {
                     self.handle_create_session(
                         server_id,
@@ -1465,6 +1467,8 @@ impl TmatedEngine {
                         venv,
                         extra_args,
                         session_group_id,
+                        cols,
+                        rows,
                         is_forwarded,
                     )
                     .await
@@ -2395,6 +2399,8 @@ impl TmatedEngine {
         venv: Option<String>,
         extra_args: Vec<String>,
         session_group_id: Option<String>,
+        cols: Option<u16>,
+        rows: Option<u16>,
         is_forwarded: bool,
     ) -> ClientResponse {
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
@@ -2412,6 +2418,8 @@ impl TmatedEngine {
                         venv,
                         extra_args,
                         session_group_id,
+                        cols,
+                        rows,
                     },
                 )
                 .await;
@@ -2532,6 +2540,9 @@ impl TmatedEngine {
             .join("runners")
             .join(format!("{runner_id}.json"));
 
+        let initial_cols = cols.unwrap_or(120).max(20);
+        let initial_rows = rows.unwrap_or(32).max(8);
+
         // Prefer spawning a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades!
         let spawned_external = if let Some(runner_bin) = &self.config.runner_binary {
             match spawn_detached_runner(
@@ -2544,6 +2555,8 @@ impl TmatedEngine {
                 &launch.program,
                 &launch.args,
                 &env_vars,
+                initial_cols,
+                initial_rows,
             ) {
                 Ok(()) => wait_for_runner_ready(&runner_endpoint).await,
                 Err(e) => {
@@ -2565,8 +2578,8 @@ impl TmatedEngine {
                 args: launch.args.clone(),
                 working_dir: work_path.clone(),
                 env: env_vars,
-                cols: 120,
-                rows: 32,
+                cols: initial_cols,
+                rows: initial_rows,
             }) {
                 Ok(h) => Arc::new(h),
                 Err(e) => return err_resp("pty_spawn", e),
@@ -3884,6 +3897,8 @@ impl TmatedEngine {
                 None,
                 extra_args,
                 None,
+                None,
+                None,
                 false,
             )
             .await;
@@ -4060,6 +4075,8 @@ fn spawn_detached_runner(
     program: &str,
     args: &[String],
     env_vars: &BTreeMap<String, String>,
+    cols: u16,
+    rows: u16,
 ) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(runner_bin);
     cmd.arg("--runner-id")
@@ -4073,7 +4090,11 @@ fn spawn_detached_runner(
         .arg("--cwd")
         .arg(working_dir)
         .arg("--program")
-        .arg(program);
+        .arg(program)
+        .arg("--cols")
+        .arg(cols.to_string())
+        .arg("--rows")
+        .arg(rows.to_string());
     for a in args {
         cmd.arg(format!("--arg={a}"));
     }

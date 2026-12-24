@@ -49,7 +49,6 @@ use tmate_protocol::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
     Sessions,
-    NeedsYou,
     PullRequests,
     Bots,
     Servers,
@@ -90,6 +89,14 @@ pub enum ActiveModal {
     SetupServer { server_id: String },
     PairMesh,
     SwitchServer { mode: SwitchMode },
+    RenameSession { group_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionContextMenu {
+    pub(crate) group_id: String,
+    pub(crate) target_sid: String,
+    pub(crate) position: Point<Pixels>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,28 +153,59 @@ fn ui_prefs_path() -> Option<std::path::PathBuf> {
     None
 }
 
-fn load_terminal_font_size() -> f32 {
-    let Some(path) = ui_prefs_path() else {
-        return DEFAULT_TERMINAL_FONT_SIZE;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return DEFAULT_TERMINAL_FONT_SIZE;
-    };
-    raw.lines()
-        .find_map(|line| line.strip_prefix("terminal_font_size="))
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .map(|v| v.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE))
-        .unwrap_or(DEFAULT_TERMINAL_FONT_SIZE)
+struct UiPrefs {
+    terminal_font_size: f32,
+    session_group_aliases: BTreeMap<String, String>,
 }
 
-fn save_terminal_font_size(size: f32) {
+fn load_ui_prefs() -> UiPrefs {
+    let mut prefs = UiPrefs {
+        terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+        session_group_aliases: BTreeMap::new(),
+    };
+    let Some(path) = ui_prefs_path() else {
+        return prefs;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return prefs;
+    };
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("terminal_font_size=") {
+            if let Ok(parsed) = v.trim().parse::<f32>() {
+                prefs.terminal_font_size =
+                    parsed.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+            }
+        } else if let Some(rest) = line.strip_prefix("session_name.")
+            && let Some((gid, name)) = rest.split_once('=')
+        {
+            let gid = gid.trim();
+            let name = name.trim();
+            if !gid.is_empty() && !name.is_empty() {
+                prefs
+                    .session_group_aliases
+                    .insert(gid.to_string(), name.to_string());
+            }
+        }
+    }
+    prefs
+}
+
+fn save_ui_prefs(font_size: f32, aliases: &BTreeMap<String, String>) {
     let Some(path) = ui_prefs_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format!("terminal_font_size={size}\n"));
+    let mut out = format!("terminal_font_size={font_size}\n");
+    for (gid, name) in aliases {
+        let clean = name.replace(['\r', '\n'], " ");
+        let trimmed = clean.trim();
+        if !gid.is_empty() && !trimmed.is_empty() {
+            out.push_str(&format!("session_name.{gid}={trimmed}\n"));
+        }
+    }
+    let _ = std::fs::write(path, out);
 }
 
 pub(crate) fn open_external_url(url: &str) {
@@ -247,8 +285,25 @@ impl SessionTerminalBuffer {
             next_offset: 0,
             exited: false,
             grid: TermGrid::new(DEFAULT_COLS, DEFAULT_ROWS),
-            negotiated_cols: DEFAULT_COLS as u16,
-            negotiated_rows: DEFAULT_ROWS as u16,
+            negotiated_cols: 0,
+            negotiated_rows: 0,
+            layout: Rc::new(Cell::new(TerminalLayout::default())),
+            selection: None,
+            selecting: false,
+            selection_anchor: None,
+            hovered_link: None,
+        }
+    }
+
+    fn with_size(cols: u16, rows: u16) -> Self {
+        let cols = cols.max(20);
+        let rows = rows.max(8);
+        Self {
+            next_offset: 0,
+            exited: false,
+            grid: TermGrid::new(cols as usize, rows as usize),
+            negotiated_cols: cols,
+            negotiated_rows: rows,
             layout: Rc::new(Cell::new(TerminalLayout::default())),
             selection: None,
             selecting: false,
@@ -299,6 +354,10 @@ pub struct TmateApp {
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
+    pub(crate) session_context_menu: Option<SessionContextMenu>,
+    pub(crate) notifications_open: bool,
+    pub(crate) session_group_aliases: BTreeMap<String, String>,
+    pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
@@ -491,7 +550,8 @@ impl TmateApp {
             cx.theme().mono_font_family.clone(),
             &installed_fonts,
         );
-        let terminal_font_size = load_terminal_font_size();
+        let ui_prefs = load_ui_prefs();
+        let terminal_font_size = ui_prefs.terminal_font_size;
 
         let client = Arc::new(client);
         let poll_boost = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -841,6 +901,21 @@ impl TmateApp {
             },
         );
 
+        let rename_session_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::RenameSessionPlaceholder))
+        });
+
+        let rename_sub = cx.subscribe_in(
+            &rename_session_input,
+            window,
+            |this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_rename_session(cx);
+                }
+            },
+        );
+
         let weak_self = cx.entity().downgrade();
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             if event.keystroke.key != "escape" {
@@ -848,7 +923,15 @@ impl TmateApp {
             }
             let closed = weak_self
                 .update(cx, |this, cx| {
-                    if this.active_modal.is_some() {
+                    if this.session_context_menu.is_some() {
+                        this.session_context_menu = None;
+                        cx.notify();
+                        true
+                    } else if this.notifications_open {
+                        this.notifications_open = false;
+                        cx.notify();
+                        true
+                    } else if this.active_modal.is_some() {
                         this.active_modal = None;
                         cx.notify();
                         true
@@ -886,6 +969,10 @@ impl TmateApp {
             term_search_input,
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,
+            session_context_menu: None,
+            notifications_open: false,
+            session_group_aliases: ui_prefs.session_group_aliases,
+            rename_session_input,
             poll_boost,
             current_files_dir: String::new(),
             workspace_files: Vec::new(),
@@ -941,7 +1028,7 @@ impl TmateApp {
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
-            _subscriptions: vec![search_sub],
+            _subscriptions: vec![search_sub, rename_sub],
             _poll_task: poll_task,
             _event_task: event_task,
             _keystroke_sub: keystroke_sub,
@@ -1079,13 +1166,122 @@ impl TmateApp {
     }
 
     pub(crate) fn open_session_tab(&mut self, sid: String) {
+        self.open_session_tab_with_size(sid, None);
+    }
+
+    pub(crate) fn open_session_tab_with_size(&mut self, sid: String, size: Option<(u16, u16)>) {
         if !self.open_terminal_tabs.contains(&sid) {
             self.open_terminal_tabs.push(sid.clone());
         }
         self.terminal_buffers
             .entry(sid.clone())
-            .or_insert_with(SessionTerminalBuffer::new);
+            .or_insert_with(|| match size {
+                Some((cols, rows)) => SessionTerminalBuffer::with_size(cols, rows),
+                None => SessionTerminalBuffer::new(),
+            });
         self.selected_session_id = Some(sid);
+    }
+
+    pub(crate) fn close_session_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.session_context_menu = None;
+        let group_tabs: Vec<(String, String, bool)> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| !Self::is_self_evolve_session(s) && s.group_id() == group_id)
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.server_id.clone(),
+                    matches!(s.status, SessionStatus::Running | SessionStatus::Starting),
+                )
+            })
+            .collect();
+
+        let closed_server_id = group_tabs.first().map(|(_, srv, _)| srv.clone());
+        let mut closed_selected = false;
+
+        for (sid, _, is_running) in group_tabs {
+            if self.selected_session_id.as_deref() == Some(sid.as_str()) {
+                closed_selected = true;
+            }
+            self.open_terminal_tabs.retain(|id| id != &sid);
+            self.terminal_buffers.remove(&sid);
+            if is_running {
+                let client = Arc::clone(&self.client);
+                let stop_id = sid.clone();
+                if let Err(e) = self
+                    .runtime
+                    .block_on(async move { client.stop_session(stop_id).await })
+                {
+                    self.banner_message = Some(format!("Close session error: {e}"));
+                }
+            }
+        }
+
+        if self.session_group_aliases.remove(&group_id).is_some() {
+            save_ui_prefs(self.terminal_font_size, &self.session_group_aliases);
+        }
+
+        if closed_selected {
+            let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.server_id == srv_id)
+                    })
+                    .cloned()
+            });
+            self.selected_session_id =
+                same_server_next.or_else(|| self.open_terminal_tabs.first().cloned());
+        }
+
+        self.refresh_sync();
+        self.refresh_workspace_inspector();
+        cx.notify();
+    }
+
+    pub(crate) fn open_rename_session_modal(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        let current_name = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| !Self::is_self_evolve_session(s) && s.group_id() == group_id)
+            .map(|s| self.session_group_display_name(s))
+            .unwrap_or_default();
+        self.rename_session_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+            input.focus(window, cx);
+        });
+        self.active_modal = Some(ActiveModal::RenameSession { group_id });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_rename_session(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenameSession { group_id }) = self.active_modal.clone() else {
+            return;
+        };
+        let next_name = self.rename_session_input.read(cx).value().to_string();
+        let trimmed = next_name.trim();
+        if trimmed.is_empty() {
+            self.session_group_aliases.remove(&group_id);
+        } else {
+            self.session_group_aliases
+                .insert(group_id, trimmed.to_string());
+        }
+        save_ui_prefs(self.terminal_font_size, &self.session_group_aliases);
+        self.active_modal = None;
+        cx.notify();
     }
 
     pub(crate) fn close_terminal_tab(&mut self, sid: String, cx: &mut Context<Self>) {
@@ -1180,6 +1376,11 @@ impl TmateApp {
     }
 
     pub(crate) fn session_group_display_name(&self, first_tab: &SessionRecord) -> String {
+        if let Some(custom) = self.session_group_aliases.get(first_tab.group_id())
+            && !custom.trim().is_empty()
+        {
+            return custom.clone();
+        }
         let cwd = self.session_display_cwd(first_tab);
         let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
         if trimmed.is_empty() || trimmed == "~" {
@@ -1328,7 +1529,7 @@ impl TmateApp {
             return;
         }
         self.terminal_font_size = clamped;
-        save_terminal_font_size(clamped);
+        save_ui_prefs(clamped, &self.session_group_aliases);
         cx.notify();
     }
 
@@ -2071,10 +2272,15 @@ impl TmateApp {
         let use_devcontainer = self.ns_use_devcontainer;
         let aliases = self.ns_selected_aliases.clone();
 
+        let viewport_size = self.last_viewport_size;
+        let (cols, rows) = match viewport_size {
+            Some((c, r)) => (Some(c), Some(r)),
+            None => (None, None),
+        };
         let client = Arc::clone(&self.client);
         let res = self.runtime.block_on(async move {
             client
-                .create_session(
+                .create_session_with_size(
                     server_id,
                     if cwd.is_empty() { ".".into() } else { cwd },
                     None,
@@ -2084,13 +2290,16 @@ impl TmateApp {
                     aliases,
                     None,
                     Vec::new(),
+                    None,
+                    cols,
+                    rows,
                 )
                 .await
         });
 
         match res {
             Ok(sess) => {
-                self.open_session_tab(sess.id.clone());
+                self.open_session_tab_with_size(sess.id.clone(), viewport_size);
                 self.active_modal = None;
                 self.ns_title_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2133,10 +2342,15 @@ impl TmateApp {
         session_group_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let viewport_size = self.last_viewport_size;
+        let (cols, rows) = match viewport_size {
+            Some((c, r)) => (Some(c), Some(r)),
+            None => (None, None),
+        };
         let client = Arc::clone(&self.client);
         let res = self.runtime.block_on(async move {
             client
-                .create_session_in_group(
+                .create_session_with_size(
                     server_id,
                     "~".to_string(),
                     None,
@@ -2147,13 +2361,15 @@ impl TmateApp {
                     None,
                     Vec::new(),
                     session_group_id,
+                    cols,
+                    rows,
                 )
                 .await
         });
 
         match res {
             Ok(sess) => {
-                self.open_session_tab(sess.id.clone());
+                self.open_session_tab_with_size(sess.id.clone(), viewport_size);
                 self.banner_message = None;
                 self.refresh_sync();
                 self.refresh_workspace_inspector();
@@ -2479,6 +2695,11 @@ impl TmateApp {
         let dir = self.active_working_dir();
         let target_server = self.switch_target_server.clone();
         let verify_cmd = self.verify_cmd_input.read(cx).value().trim().to_string();
+        let viewport_size = self.last_viewport_size;
+        let (init_cols, init_rows) = match viewport_size {
+            Some((c, r)) => (Some(c), Some(r)),
+            None => (None, None),
+        };
         let target_cwd = self.default_cwd_for_server(&target_server);
         let client = Arc::clone(&self.client);
 
@@ -2509,7 +2730,7 @@ impl TmateApp {
             // virtual workspace name so both servers appear grouped under Linked Workspaces.
             let linked_session = if mode == SwitchMode::Handoff {
                 client
-                    .create_session(
+                    .create_session_with_size(
                         target_server,
                         target_cwd,
                         Some(ws_name.clone()),
@@ -2519,6 +2740,9 @@ impl TmateApp {
                         Vec::new(),
                         None,
                         Vec::new(),
+                        None,
+                        init_cols,
+                        init_rows,
                     )
                     .await
                     .ok()
@@ -2531,7 +2755,7 @@ impl TmateApp {
         match res {
             Ok((report, linked_session)) => {
                 if let Some(sess) = linked_session {
-                    self.open_session_tab(sess.id);
+                    self.open_session_tab_with_size(sess.id, viewport_size);
                 }
                 self.banner_message = Some(format!(
                     "Packaged {} patch(es) ({} bytes) -> {}",
@@ -3245,11 +3469,6 @@ impl TmateApp {
                 t(loc, TextKey::NavSessions),
             ),
             (
-                ActiveView::NeedsYou,
-                IconName::Bell,
-                t(loc, TextKey::NavNeedsYou),
-            ),
-            (
                 ActiveView::PullRequests,
                 IconName::Github,
                 t(loc, TextKey::NavPullRequests),
@@ -3524,6 +3743,14 @@ impl TmateApp {
             .or(self.banner_message.as_deref());
         let is_error = self.snapshot.last_error.is_some();
 
+        let loc = self.locale;
+        let pending_approvals = self
+            .snapshot
+            .approvals
+            .iter()
+            .filter(|a| a.status == tmate_domain::ApprovalStatus::Pending)
+            .count();
+
         let mut right = h_flex().items_center().gap_2();
         if let Some(msg) = notice {
             right = right.child(
@@ -3538,22 +3765,58 @@ impl TmateApp {
                     .child(msg.to_string()),
             );
         }
-        right = right.child(
-            div()
-                .id("window-resize-grip")
-                .flex()
+        let mut bell_content =
+            h_flex()
                 .items_center()
-                .justify_center()
-                .w_5()
-                .h_5()
-                .cursor(CursorStyle::ResizeUpLeftDownRight)
-                .text_color(cx.theme().muted_foreground)
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    cx.stop_propagation();
-                    window.start_window_resize(ResizeEdge::BottomRight);
-                })
-                .child(Icon::new(IconName::ResizeCorner).xsmall()),
-        );
+                .gap_1()
+                .child(
+                    Icon::new(IconName::Bell)
+                        .xsmall()
+                        .text_color(if pending_approvals > 0 {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        }),
+                );
+        if pending_approvals > 0 {
+            bell_content = bell_content.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().primary)
+                    .child(format!("{pending_approvals}")),
+            );
+        }
+
+        right = right
+            .child(
+                Button::new("btn-notifications")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.notifications_open)
+                    .tooltip(t(loc, TextKey::NavNeedsYou))
+                    .child(bell_content)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notifications_open = !this.notifications_open;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("window-resize-grip")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_5()
+                    .h_5()
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .text_color(cx.theme().muted_foreground)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::BottomRight);
+                    })
+                    .child(Icon::new(IconName::ResizeCorner).xsmall()),
+            );
 
         h_flex()
             .h_7()
@@ -3581,7 +3844,6 @@ impl Render for TmateApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
-            ActiveView::NeedsYou => self.render_needs_you_view(cx).into_any_element(),
             ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
             ActiveView::Bots => self.render_bots_view(cx).into_any_element(),
             ActiveView::Servers => self.render_servers_view(cx).into_any_element(),
@@ -3594,6 +3856,8 @@ impl Render for TmateApp {
 
         let modal = self.render_active_modal(cx);
         let connect_toast = self.render_connect_toast(cx);
+        let session_ctx_menu = self.render_session_context_menu(cx);
+        let notifications_popover = self.render_notifications_popover(cx);
 
         div()
             .relative()
@@ -3627,6 +3891,8 @@ impl Render for TmateApp {
                     .child(self.render_status_bar(cx)),
             )
             .children(connect_toast)
+            .children(notifications_popover)
+            .children(session_ctx_menu)
             .children(modal)
     }
 }
