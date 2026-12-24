@@ -9,6 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+  TMATE_BUILD_TIME: ci
 
 jobs:
   linux-headless:
@@ -20,6 +22,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy headless crates
@@ -32,19 +36,23 @@ jobs:
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
       - name: Install GPUI Linux system headers (zero WebView/WebKitGTK)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang libfontconfig-dev libwayland-dev libxkbcommon-dev \
+            clang lld libfontconfig-dev libwayland-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
             libzstd-dev libvulkan1 libvulkan-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Clippy entire workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test entire workspace
@@ -53,7 +61,7 @@ jobs:
         run: cargo build --workspace --bins
       - name: Verify zero Electron / Chromium / WebView dynamic dependencies
         run: |
-          if ldd target/debug/tmate-desktop | grep -iE 'webkit|chromium|electron|cef'; then
+          if ldd target/debug/tmate-desktop | awk '{print $1}' | grep -iE 'webkit|chromium|electron|libcef'; then
             echo "ERROR: unexpected WebView/Chromium dependency detected!"
             exit 1
           fi
@@ -61,12 +69,16 @@ jobs:
   windows-full:
     name: Windows MSVC Full Workspace (incl. Native Desktop)
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C linker=lld-link"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Clippy entire workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test entire workspace
