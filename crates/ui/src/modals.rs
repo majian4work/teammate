@@ -69,27 +69,16 @@ impl TmateApp {
     fn render_modal_header(
         &self,
         title: impl Into<SharedString>,
-        subtitle: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
             .px_4()
-            .py_3()
+            .py_2p5()
             .justify_between()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(div().text_sm().font_semibold().child(title.into()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subtitle.into()),
-                    ),
-            )
+            .child(div().text_sm().font_semibold().child(title.into()))
             .child(
                 Button::new("modal-close-x")
                     .ghost()
@@ -350,11 +339,7 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(
-                t(loc, TextKey::NewSession),
-                "Start a persistent shell session on an online machine.",
-                cx,
-            ))
+            .child(self.render_modal_header(t(loc, TextKey::NewSession), cx))
             .child(content)
             .child(
                 h_flex()
@@ -414,7 +399,12 @@ impl TmateApp {
             .filter(|(_, s)| s.status != ServerStatus::Online)
             .collect();
 
-        let mut offline_list = v_flex().w_full().gap_1p5();
+        const ROW_H: f32 = 48.0;
+        const ROW_GAP: f32 = 6.0;
+        const ROW_STEP: f32 = ROW_H + ROW_GAP;
+        const MAX_VISIBLE_ROWS: usize = 5;
+
+        let mut offline_list = v_flex().w_full().pr_3().gap(px(ROW_GAP));
 
         if offline_servers.is_empty() {
             offline_list = offline_list.child(
@@ -422,22 +412,12 @@ impl TmateApp {
                     .py_3()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No offline or ~/.ssh/config machines discovered."),
+                    .child("No unconnected machines found in ~/.ssh/config."),
             );
         } else {
             for (idx, srv) in &offline_servers {
                 let sid_setup = srv.id.clone();
                 let sid_rm = srv.id.clone();
-                let status_txt = match srv.status {
-                    ServerStatus::NotInitialized => t(loc, TextKey::StatusNotInitialized),
-                    ServerStatus::Offline => t(loc, TextKey::StatusOffline),
-                    _ => t(loc, TextKey::StatusOnline),
-                };
-                let dot_color = match srv.status {
-                    ServerStatus::NotInitialized => cx.theme().yellow,
-                    ServerStatus::Offline => cx.theme().red,
-                    _ => cx.theme().muted_foreground,
-                };
                 let ssh_detail = if let Some(ssh) = &srv.ssh {
                     let user_prefix = ssh
                         .user
@@ -447,16 +427,16 @@ impl TmateApp {
                     let port_suffix = ssh.port.map(|p| format!(" -p {p}")).unwrap_or_default();
                     format!("ssh {user_prefix}{}{port_suffix}", ssh.hostname)
                 } else {
-                    status_txt.to_string()
+                    srv.id.clone()
                 };
 
                 let mut actions = h_flex().items_center().gap_1().flex_shrink_0().child(
                     Button::new(("add-m-setup", *idx))
-                        .ghost()
-                        .xsmall()
+                        .primary()
+                        .small()
                         .label(t(loc, TextKey::SetupServer))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_setup_server_modal(sid_setup.clone(), cx);
+                            this.connect_server(sid_setup.clone(), cx);
                         })),
                 );
                 if srv.source == ServerSource::Custom {
@@ -474,8 +454,9 @@ impl TmateApp {
 
                 offline_list = offline_list.child(
                     h_flex()
+                        .h(px(ROW_H))
+                        .flex_shrink_0()
                         .px_2p5()
-                        .py_1p5()
                         .justify_between()
                         .items_center()
                         .gap_2()
@@ -498,26 +479,18 @@ impl TmateApp {
                                         .flex_1()
                                         .min_w_0()
                                         .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .child(srv.display_name.clone()),
-                                                )
-                                                .child(
-                                                    div().size_1p5().rounded_full().bg(dot_color),
-                                                ),
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .truncate()
+                                                .child(srv.display_name.clone()),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .truncate()
                                                 .text_color(cx.theme().muted_foreground)
-                                                .child(format!("{ssh_detail} · {status_txt}")),
+                                                .child(ssh_detail),
                                         ),
                                 ),
                         )
@@ -529,10 +502,37 @@ impl TmateApp {
         let offline_scroll = if offline_servers.is_empty() {
             div().w_full().child(offline_list).into_any_element()
         } else {
+            let total_rows = offline_servers.len();
+            let visible_rows = total_rows.min(MAX_VISIBLE_ROWS);
+            let viewport_h =
+                (visible_rows as f32) * ROW_H + ((visible_rows.saturating_sub(1)) as f32) * ROW_GAP;
+            let max_row = total_rows.saturating_sub(visible_rows);
+            let scroll_handle = self.add_srv_scroll_handle.clone();
             div()
+                .id("add-srv-offline-scroll")
                 .w_full()
-                .h(px(260.0))
-                .overflow_y_scrollbar()
+                .h(px(viewport_h))
+                .overflow_y_scroll()
+                .track_scroll(&self.add_srv_scroll_handle)
+                .vertical_scrollbar(&self.add_srv_scroll_handle)
+                .on_scroll(move |ev: &ScrollEvent, _, cx| {
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y,
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    if dy == 0.0 || max_row == 0 {
+                        return;
+                    }
+                    let cur_y = -f32::from(scroll_handle.offset().y);
+                    let cur_row = (cur_y / ROW_STEP).round().max(0.0) as usize;
+                    let next_row = if dy < 0.0 {
+                        (cur_row + 1).min(max_row)
+                    } else {
+                        cur_row.saturating_sub(1)
+                    };
+                    scroll_handle.set_offset(point(px(0.0), px(-(next_row as f32) * ROW_STEP)));
+                    cx.stop_propagation();
+                })
                 .child(offline_list)
                 .into_any_element()
         };
@@ -540,54 +540,40 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(
-                t(loc, TextKey::AddMachine),
-                "Paste an SSH command to add a custom machine (saved to servers.toml), or pick a host from ~/.ssh/config.",
-                cx,
-            ))
+            .child(self.render_modal_header(t(loc, TextKey::AddMachine), cx))
             .child(
                 v_flex()
                     .p_4()
-                    .gap_2()
+                    .gap_1p5()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(t(loc, TextKey::SshCommandLabel)),
-                    )
-                    .child(Input::new(&self.add_srv_ssh_cmd_input).small())
-                    .children(parsed_preview.map(|preview| {
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().primary)
-                            .child(preview)
-                    }))
-                    .child(
                         h_flex()
-                            .pt_1()
-                            .justify_end()
+                            .w_full()
+                            .items_center()
                             .gap_2()
                             .child(
-                                Button::new("add-srv-save-only")
-                                    .ghost()
-                                    .small()
-                                    .label(t(loc, TextKey::SaveOnly))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_add_custom_server(false, window, cx);
-                                    })),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.add_srv_ssh_cmd_input).small()),
                             )
                             .child(
                                 Button::new("add-srv-setup")
                                     .primary()
                                     .small()
-                                    .label(t(loc, TextKey::AddAndSetup))
+                                    .label(t(loc, TextKey::SetupServer))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_add_custom_server(true, window, cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .children(parsed_preview.map(|preview| {
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().primary)
+                            .child(preview)
+                    })),
             )
             .child(
                 v_flex()
@@ -719,6 +705,7 @@ impl TmateApp {
                             Button::new("setup-ssh-probe")
                                 .ghost()
                                 .xsmall()
+                                .disabled(self.bootstrap_busy.is_some())
                                 .icon(IconName::RefreshCw)
                                 .label("Probe over SSH")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -729,13 +716,32 @@ impl TmateApp {
                             Button::new("setup-auto-exec")
                                 .primary()
                                 .xsmall()
-                                .label("Connect")
+                                .disabled(self.bootstrap_busy.is_some())
+                                .label(if self.bootstrap_busy.is_some() {
+                                    "Connecting…"
+                                } else {
+                                    "Connect"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_remote_github_bootstrap(sid_exec.clone(), cx);
                                 })),
                         ),
                 ),
         );
+
+        if let Some(busy_msg) = &self.bootstrap_busy {
+            body = body.child(
+                div()
+                    .p_2()
+                    .text_xs()
+                    .text_color(cx.theme().primary)
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(busy_msg.clone()),
+            );
+        }
 
         if let Some(probe) = &self.bootstrap_probe {
             let color = if probe.reachable {
@@ -962,11 +968,7 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(
-                format!("Setup / Connect: {server_id}"),
-                "Downloads verified tmated, tmate-runner, tmate-supervisor & tmate-ctl from GitHub Releases.",
-                cx,
-            ))
+            .child(self.render_modal_header(format!("Manual Setup: {server_id}"), cx))
             .child(
                 div()
                     .w_full()
@@ -1000,17 +1002,11 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let loc = self.locale;
-        let (title, subtitle, cta) = match mode {
-            SwitchMode::Handoff => (
-                t(loc, TextKey::SwitchServer),
-                "Packages modified Git refs, uncommitted patches & root files; marks source Read-Only Archive.",
-                "Run Handoff",
-            ),
-            SwitchMode::RemoteVerify => (
-                t(loc, TextKey::RemoteVerify),
-                "Pushes a one-way read-only delta slot to borrow another server/GPU without moving ownership.",
-                "Prepare Remote Verify Slot",
-            ),
+        let (title, cta) = match mode {
+            SwitchMode::Handoff => (t(loc, TextKey::SwitchServer), "Run Handoff"),
+            SwitchMode::RemoteVerify => {
+                (t(loc, TextKey::RemoteVerify), "Prepare Remote Verify Slot")
+            }
         };
 
         let mut target_row = h_flex().flex_wrap().gap_1();
@@ -1092,7 +1088,7 @@ impl TmateApp {
 
         v_flex()
             .size_full()
-            .child(self.render_modal_header(title, subtitle, cx))
+            .child(self.render_modal_header(title, cx))
             .child(body)
             .child(
                 h_flex()
@@ -1249,11 +1245,7 @@ impl TmateApp {
 
         v_flex()
             .size_full()
-            .child(self.render_modal_header(
-                t(loc, TextKey::ActionPairMesh),
-                "Generate a one-time pairing token or connect this node to an online Mesh peer.",
-                cx,
-            ))
+            .child(self.render_modal_header(t(loc, TextKey::ActionPairMesh), cx))
             .child(body)
             .child(
                 h_flex()

@@ -19,6 +19,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::InputState,
+    spinner::Spinner,
     theme::{Theme, ThemeMode},
     v_flex,
 };
@@ -84,6 +85,13 @@ pub enum ActiveModal {
     SetupServer { server_id: String },
     PairMesh,
     SwitchServer { mode: SwitchMode },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServerConnectNotice {
+    Connecting { server_id: String },
+    Connected { server_id: String },
+    Failed { server_id: String, detail: String },
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +289,7 @@ pub struct TmateApp {
     // Add Custom Server modal state
     // Add machine modal input (accepts full `ssh ...` command or `user@host`)
     pub(crate) add_srv_ssh_cmd_input: Entity<InputState>,
+    pub(crate) add_srv_scroll_handle: ScrollHandle,
 
     // Setup Server (GitHub Releases + manual fallback) modal state
     pub(crate) bootstrap_os: String,
@@ -288,7 +297,9 @@ pub struct TmateApp {
     pub(crate) bootstrap_plan: Option<BootstrapPlanSummary>,
     pub(crate) bootstrap_probe: Option<RemoteSshProbeResult>,
     pub(crate) bootstrap_outcome: Option<RemoteBootstrapOutcome>,
+    pub(crate) bootstrap_busy: Option<String>,
     pub(crate) bootstrap_commands_expanded: bool,
+    pub(crate) connect_notice: Option<ServerConnectNotice>,
 
     // Switch Server / Remote Verify modal state
     pub(crate) switch_target_server: String,
@@ -339,6 +350,7 @@ pub struct TmateApp {
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
     _event_task: Task<()>,
+    _keystroke_sub: Subscription,
 }
 
 impl TmateApp {
@@ -778,6 +790,27 @@ impl TmateApp {
             }
         });
 
+        let weak_self = cx.entity().downgrade();
+        let keystroke_sub = cx.intercept_keystrokes(move |event, _window, cx| {
+            if event.keystroke.key != "escape" {
+                return;
+            }
+            let closed = weak_self
+                .update(cx, |this, cx| {
+                    if this.active_modal.is_some() {
+                        this.active_modal = None;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if closed {
+                cx.stop_propagation();
+            }
+        });
+
         let mut app = Self {
             client,
             runtime,
@@ -812,12 +845,15 @@ impl TmateApp {
             ns_selected_aliases: Vec::new(),
             ns_advanced_expanded: false,
             add_srv_ssh_cmd_input,
+            add_srv_scroll_handle: ScrollHandle::new(),
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
             bootstrap_plan: None,
             bootstrap_probe: None,
             bootstrap_outcome: None,
+            bootstrap_busy: None,
             bootstrap_commands_expanded: false,
+            connect_notice: None,
             switch_target_server: "local".to_string(),
             verify_cmd_input,
             memory_note_input,
@@ -850,6 +886,7 @@ impl TmateApp {
             _subscriptions: Vec::new(),
             _poll_task: poll_task,
             _event_task: event_task,
+            _keystroke_sub: keystroke_sub,
         };
 
         app.refresh_sync();
@@ -1679,6 +1716,8 @@ impl TmateApp {
     pub(crate) fn open_add_machine_modal(&mut self, cx: &mut Context<Self>) {
         // Trigger a fresh `ListServers` call so `tmated` rescans `~/.ssh/config` live.
         self.refresh_sync();
+        self.add_srv_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
         self.active_modal = Some(ActiveModal::AddServer);
         cx.notify();
     }
@@ -1714,7 +1753,7 @@ impl TmateApp {
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.refresh_sync();
                 if open_setup {
-                    self.open_setup_server_modal(srv.id, cx);
+                    self.connect_server(srv.id, cx);
                     return;
                 }
                 self.active_modal = None;
@@ -1725,11 +1764,143 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
+    /// Direct one-click server connection: closes any open modal, shows a non-blocking
+    /// animated connecting toast, probes remote OS/arch over SSH, and bootstraps/connects
+    /// in the background. On failure, surfaces a notification with Retry & Manual Setup actions.
+    pub(crate) fn connect_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if matches!(
+            &self.connect_notice,
+            Some(ServerConnectNotice::Connecting { server_id: cur }) if cur == &server_id
+        ) {
+            self.active_modal = None;
+            cx.notify();
+            return;
+        }
+        self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
-        self.bootstrap_commands_expanded = false;
-        self.refresh_bootstrap_plan(&server_id);
+        self.bootstrap_busy = Some(format!("Connecting to {server_id}…"));
+        self.connect_notice = Some(ServerConnectNotice::Connecting {
+            server_id: server_id.clone(),
+        });
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = server_id.clone();
+        let default_os = self.bootstrap_os.clone();
+        let default_arch = self.bootstrap_arch.clone();
+
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let probe = client.probe_remote_ssh(sid.clone()).await.ok();
+                        let os = probe
+                            .as_ref()
+                            .and_then(|p| p.detected_os.clone())
+                            .unwrap_or(default_os);
+                        let arch = probe
+                            .as_ref()
+                            .and_then(|p| p.detected_arch.clone())
+                            .unwrap_or(default_arch);
+
+                        if let Some(ref p) = probe
+                            && !p.reachable
+                        {
+                            let err = p.detail.clone();
+                            let plan = client
+                                .build_bootstrap_plan(sid.clone(), os.clone(), arch.clone(), None)
+                                .await
+                                .ok();
+                            return (probe, os, arch, plan, Err(err));
+                        }
+
+                        let outcome_res = client
+                            .execute_remote_bootstrap(sid.clone(), os.clone(), arch.clone(), None)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let plan = match &outcome_res {
+                            Ok(o) => Some(o.plan.clone()),
+                            Err(_) => client
+                                .build_bootstrap_plan(sid, os.clone(), arch.clone(), None)
+                                .await
+                                .ok(),
+                        };
+                        (probe, os, arch, plan, outcome_res)
+                    })
+                })
+                .await;
+
+            let mut succeeded_sid: Option<String> = None;
+            let _ = weak.update(cx, |this, cx| {
+                let (probe, os, arch, plan, outcome_res) = result;
+                this.bootstrap_busy = None;
+                this.bootstrap_os = os;
+                this.bootstrap_arch = arch;
+                this.bootstrap_probe = probe;
+                if let Some(p) = plan {
+                    this.bootstrap_plan = Some(p);
+                }
+
+                match outcome_res {
+                    Ok(outcome) if outcome.succeeded => {
+                        this.bootstrap_outcome = Some(outcome);
+                        this.connect_notice = Some(ServerConnectNotice::Connected {
+                            server_id: server_id.clone(),
+                        });
+                        this.refresh_sync();
+                        succeeded_sid = Some(server_id.clone());
+                    }
+                    Ok(outcome) => {
+                        let first_err = outcome
+                            .stderr
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Remote setup failed — try Manual Setup.")
+                            .trim()
+                            .to_string();
+                        this.bootstrap_outcome = Some(outcome);
+                        this.connect_notice = Some(ServerConnectNotice::Failed {
+                            server_id: server_id.clone(),
+                            detail: first_err,
+                        });
+                    }
+                    Err(detail) => {
+                        this.connect_notice = Some(ServerConnectNotice::Failed {
+                            server_id: server_id.clone(),
+                            detail,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+
+            if let Some(done_sid) = succeeded_sid {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if matches!(
+                        &this.connect_notice,
+                        Some(ServerConnectNotice::Connected { server_id }) if server_id == &done_sid
+                    ) {
+                        this.connect_notice = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if self.bootstrap_plan.as_ref().map(|p| p.server_id.as_str()) != Some(server_id.as_str()) {
+            self.bootstrap_probe = None;
+            self.bootstrap_outcome = None;
+            self.refresh_bootstrap_plan(&server_id);
+        }
+        self.bootstrap_busy = None;
+        self.bootstrap_commands_expanded = true;
         self.active_modal = Some(ActiveModal::SetupServer { server_id });
         cx.notify();
     }
@@ -1746,28 +1917,45 @@ impl TmateApp {
     }
 
     pub(crate) fn run_remote_ssh_probe(&mut self, server_id: String, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let sid = server_id.clone();
-        match self
-            .runtime
-            .block_on(async move { client.probe_remote_ssh(sid).await })
-        {
-            Ok(probe) => {
-                if let Some(os) = &probe.detected_os {
-                    self.bootstrap_os = os.clone();
-                }
-                if let Some(arch) = &probe.detected_arch {
-                    self.bootstrap_arch = arch.clone();
-                }
-                self.banner_message = Some(probe.detail.clone());
-                self.bootstrap_probe = Some(probe);
-                self.refresh_bootstrap_plan(&server_id);
-            }
-            Err(e) => {
-                self.banner_message = Some(format!("SSH probe error: {e}"));
-            }
+        if self.bootstrap_busy.is_some() {
+            return;
         }
+        self.bootstrap_busy = Some(format!("Probing {server_id} over SSH…"));
+        self.bootstrap_probe = None;
         cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = server_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { rt.block_on(async move { client.probe_remote_ssh(sid).await }) },
+                )
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bootstrap_busy = None;
+                match res {
+                    Ok(probe) => {
+                        if let Some(os) = &probe.detected_os {
+                            this.bootstrap_os = os.clone();
+                        }
+                        if let Some(arch) = &probe.detected_arch {
+                            this.bootstrap_arch = arch.clone();
+                        }
+                        this.banner_message = Some(probe.detail.clone());
+                        this.bootstrap_probe = Some(probe);
+                        this.refresh_bootstrap_plan(&server_id);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("SSH probe error: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn run_remote_github_bootstrap(
@@ -1775,35 +1963,55 @@ impl TmateApp {
         server_id: String,
         cx: &mut Context<Self>,
     ) {
+        if self.bootstrap_busy.is_some() {
+            return;
+        }
+        self.bootstrap_busy = Some(format!("Connecting & bootstrapping {server_id} over SSH…"));
+        self.bootstrap_outcome = None;
+        cx.notify();
+
         let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
         let os = self.bootstrap_os.clone();
         let arch = self.bootstrap_arch.clone();
-        match self.runtime.block_on(async move {
-            client
-                .execute_remote_bootstrap(server_id, os, arch, None)
-                .await
-        }) {
-            Ok(outcome) => {
-                self.bootstrap_plan = Some(outcome.plan.clone());
-                self.banner_message = Some(if outcome.succeeded {
-                    format!(
-                        "Bootstrapped {} from GitHub Releases.",
-                        outcome.plan.server_id
-                    )
-                } else {
-                    format!(
-                        "Auto-download failed for {} — copy manual fallback commands.",
-                        outcome.plan.server_id
-                    )
-                });
-                self.bootstrap_outcome = Some(outcome);
-                self.refresh_sync();
-            }
-            Err(e) => {
-                self.banner_message = Some(format!("Bootstrap error: {e}"));
-            }
-        }
-        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        client
+                            .execute_remote_bootstrap(server_id, os, arch, None)
+                            .await
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bootstrap_busy = None;
+                match res {
+                    Ok(outcome) => {
+                        this.bootstrap_plan = Some(outcome.plan.clone());
+                        this.banner_message = Some(if outcome.succeeded {
+                            format!(
+                                "Bootstrapped {} from GitHub Releases.",
+                                outcome.plan.server_id
+                            )
+                        } else {
+                            format!(
+                                "Auto-download failed for {} — copy manual fallback commands.",
+                                outcome.plan.server_id
+                            )
+                        });
+                        this.bootstrap_outcome = Some(outcome);
+                        this.refresh_sync();
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Bootstrap error: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_switch_server_modal(&mut self, mode: SwitchMode, cx: &mut Context<Self>) {
@@ -2678,6 +2886,179 @@ impl TmateApp {
         bar
     }
 
+    fn render_connect_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.connect_notice.as_ref()?;
+        let loc = self.locale;
+
+        let card = match notice {
+            ServerConnectNotice::Connecting { server_id } => h_flex()
+                .items_center()
+                .gap_2p5()
+                .px_3()
+                .py_2p5()
+                .w(px(320.0))
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius_lg)
+                .shadow_md()
+                .child(Spinner::new().small().color(cx.theme().primary))
+                .child(
+                    v_flex().flex_1().min_w_0().child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(format!(
+                                "{} {server_id}…",
+                                t(loc, TextKey::ConnectingToServer)
+                            )),
+                    ),
+                )
+                .into_any_element(),
+            ServerConnectNotice::Connected { server_id } => h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .w(px(320.0))
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().green)
+                .rounded(cx.theme().radius_lg)
+                .shadow_md()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .small()
+                                .text_color(cx.theme().green),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(cx.theme().foreground)
+                                .truncate()
+                                .child(format!(
+                                    "{} {server_id}",
+                                    t(loc, TextKey::ConnectedToServer)
+                                )),
+                        ),
+                )
+                .child(
+                    Button::new("toast-connect-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.connect_notice = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            ServerConnectNotice::Failed { server_id, detail } => {
+                let sid_retry = server_id.clone();
+                let sid_manual = server_id.clone();
+                v_flex()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .w(px(360.0))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().red)
+                    .rounded(cx.theme().radius_lg)
+                    .shadow_md()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .small()
+                                            .text_color(cx.theme().red),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .truncate()
+                                            .child(format!(
+                                                "{}: {server_id}",
+                                                t(loc, TextKey::ConnectFailed)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("toast-connect-err-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.connect_notice = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_1p5()
+                            .child(
+                                Button::new("toast-connect-retry")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::RetryAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_server(sid_retry.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("toast-connect-manual")
+                                    .primary()
+                                    .xsmall()
+                                    .label(t(loc, TextKey::ManualSetupAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_notice = None;
+                                        this.open_setup_server_modal(sid_manual.clone(), cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .absolute()
+                .right_4()
+                .bottom_10()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let left = if self.snapshot.status.is_none() {
             "Connecting…"
@@ -2760,22 +3141,18 @@ impl Render for TmateApp {
         };
 
         let modal = self.render_active_modal(cx);
+        let connect_toast = self.render_connect_toast(cx);
 
         div()
             .relative()
             .size_full()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.active_modal.is_some() {
-                    this.active_modal = None;
-                    cx.notify();
-                }
-            }))
             .child(
                 v_flex()
                     .size_full()
                     .overflow_hidden()
                     .bg(cx.theme().background)
                     .text_color(cx.theme().foreground)
+                    .child(self.render_title_bar(cx))
                     .child(
                         h_flex()
                             .flex_1()
@@ -2797,6 +3174,7 @@ impl Render for TmateApp {
                     )
                     .child(self.render_status_bar(cx)),
             )
+            .children(connect_toast)
             .children(modal)
     }
 }

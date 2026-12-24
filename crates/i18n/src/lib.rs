@@ -78,6 +78,11 @@ pub enum TextKey {
     RescanSshConfig,
     OfflineAndSshMachines,
     SetupServer,
+    ConnectingToServer,
+    ConnectedToServer,
+    ConnectFailed,
+    ManualSetupAction,
+    RetryAction,
     PathAliasesAndVenvs,
     DynamicCredentialsTitle,
     DynamicCredentialsNote,
@@ -269,8 +274,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::SshCommandLabel) => "SSH command or target",
         (Locale::ZhCn, TextKey::SshCommandLabel) => "SSH 指令或目标主机",
 
-        (Locale::En, TextKey::AddAndSetup) => "Add & Setup",
-        (Locale::ZhCn, TextKey::AddAndSetup) => "添加并初始化",
+        (Locale::En, TextKey::AddAndSetup) => "Add & Connect",
+        (Locale::ZhCn, TextKey::AddAndSetup) => "添加并连接",
 
         (Locale::En, TextKey::SaveOnly) => "Save only",
         (Locale::ZhCn, TextKey::SaveOnly) => "仅保存",
@@ -278,11 +283,26 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::RescanSshConfig) => "Rescan ~/.ssh/config",
         (Locale::ZhCn, TextKey::RescanSshConfig) => "重扫 ~/.ssh/config",
 
-        (Locale::En, TextKey::OfflineAndSshMachines) => "Offline & ~/.ssh/config machines",
-        (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "未在线与 ~/.ssh/config 机器",
+        (Locale::En, TextKey::OfflineAndSshMachines) => "SSH Config & Saved Machines",
+        (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "SSH 配置与已保存机器",
 
-        (Locale::En, TextKey::SetupServer) => "Setup / Connect…",
-        (Locale::ZhCn, TextKey::SetupServer) => "安装 / 连接…",
+        (Locale::En, TextKey::SetupServer) => "Connect",
+        (Locale::ZhCn, TextKey::SetupServer) => "连接",
+
+        (Locale::En, TextKey::ConnectingToServer) => "Connecting to",
+        (Locale::ZhCn, TextKey::ConnectingToServer) => "正在连接",
+
+        (Locale::En, TextKey::ConnectedToServer) => "Connected to",
+        (Locale::ZhCn, TextKey::ConnectedToServer) => "已连接",
+
+        (Locale::En, TextKey::ConnectFailed) => "Failed to connect",
+        (Locale::ZhCn, TextKey::ConnectFailed) => "连接失败",
+
+        (Locale::En, TextKey::ManualSetupAction) => "Manual Setup…",
+        (Locale::ZhCn, TextKey::ManualSetupAction) => "手动操作…",
+
+        (Locale::En, TextKey::RetryAction) => "Retry",
+        (Locale::ZhCn, TextKey::RetryAction) => "重试",
 
         (Locale::En, TextKey::PathAliasesAndVenvs) => "Path Aliases & Local Venvs",
         (Locale::ZhCn, TextKey::PathAliasesAndVenvs) => "本地路径别名与虚拟环境",

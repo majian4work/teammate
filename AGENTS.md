@@ -35,6 +35,12 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
 - **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip).
+- **Modal & scroll polish**:
+  - Keep modal headers concise (title + close button only; avoid redundant explanatory subtitle paragraphs).
+  - Every modal MUST be dismissible with `Esc` regardless of focus.
+  - Keep peer action buttons the same size within a modal/panel.
+  - Reserve right padding (at least `pr_3` / `p_4`) on scrollable containers so overlay scrollbars never obscure buttons or right-aligned content; prefer exact integer-row heights & row-step scrolling on fixed-height list modals so rows are not sliced in half.
+- **First-class terminal emulator**: Treat `crates/ui/src/term/` as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
 
 ## 4. Verification Commands
 

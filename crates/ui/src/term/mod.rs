@@ -4,6 +4,7 @@
 //! "strip ANSI and append text" scrollback (see `crates/ui/src/ansi.rs` for the old approach,
 //! still used for simpler non-interactive log buffers elsewhere).
 mod element;
+mod glyphs;
 mod grid;
 mod keys;
 mod palette;

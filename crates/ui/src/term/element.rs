@@ -8,6 +8,7 @@ use gpui::{
     SharedString, Styled, TextAlign, TextRun, Window, fill, point, px, size,
 };
 
+use super::glyphs::{is_geometric_cell_glyph, paint_geometric_cell_glyph};
 use super::grid::{GridCursor, RenderRow, TermGrid};
 
 /// Pick the best monospace terminal font from the system's installed fonts.
@@ -204,6 +205,7 @@ fn paint_terminal(
 
         let mut text = String::new();
         let mut runs = Vec::with_capacity(row.runs.len());
+        let mut powerline_glyphs: Vec<(usize, char, Hsla)> = Vec::new();
         for run in &row.runs {
             let fg = rgb_to_hsla(run.fg);
             let bg = rgb_to_hsla(run.bg);
@@ -228,15 +230,31 @@ fn paint_terminal(
                 thickness: px(1.0),
                 color: Some(fg),
             });
+
+            let run_start = text.len();
+            if run.text.chars().any(is_geometric_cell_glyph) {
+                for ch in run.text.chars() {
+                    if is_geometric_cell_glyph(ch) {
+                        powerline_glyphs.push((text.len(), ch, fg));
+                        // Reserve an exact single-cell advance so background fills and subsequent
+                        // columns align cleanly, while the symbol itself is drawn geometrically.
+                        text.push(' ');
+                    } else {
+                        text.push(ch);
+                    }
+                }
+            } else {
+                text.push_str(&run.text);
+            }
+            let run_len = text.len() - run_start;
             runs.push(TextRun {
-                len: run.text.len(),
+                len: run_len,
                 font,
                 color: fg,
                 background_color,
                 underline,
                 strikethrough,
             });
-            text.push_str(&run.text);
         }
 
         if text.is_empty() {
@@ -261,6 +279,13 @@ fn paint_terminal(
             window,
             cx,
         );
+
+        for (byte_idx, ch, fg) in powerline_glyphs {
+            let x0 = origin_x + shaped.x_for_index(byte_idx);
+            let x1 = origin_x + shaped.x_for_index(byte_idx + 1);
+            let w = (x1 - x0).max(cell_width);
+            paint_geometric_cell_glyph(ch, x0, y, w, line_height, fg, window);
+        }
     }
 
     if snapshot.cursor.visible && snapshot.cursor.row < snapshot.rows.len() {
