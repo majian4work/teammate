@@ -284,6 +284,28 @@ pub struct TermGrid {
     rows: usize,
     exited: bool,
     live_cwd: Option<String>,
+    /// DEC Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized-output buffering state so
+    /// full-screen TUIs (Copilot, Claude, vim) paint atomically without mid-redraw tearing.
+    sync_updating: bool,
+    sync_started_at: Option<std::time::Instant>,
+    sync_buf: Vec<u8>,
+    /// Mosh-style speculative local echo cells `(viewport_row, col, ch)` awaiting confirmation
+    /// from the remote PTY (only used on the primary screen, never in alternate-screen TUIs).
+    predicted_echo: Vec<(usize, usize, char)>,
+    predicted_started_at: Option<std::time::Instant>,
+}
+
+const DEC_SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const DEC_SYNC_END: &[u8] = b"\x1b[?2026l";
+const DEC_SYNC_MAX_BYTES: usize = 256 * 1024;
+const DEC_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(120);
+const PREDICT_ECHO_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 impl TermGrid {
@@ -308,6 +330,11 @@ impl TermGrid {
             rows,
             exited: false,
             live_cwd: None,
+            sync_updating: false,
+            sync_started_at: None,
+            sync_buf: Vec::new(),
+            predicted_echo: Vec::new(),
+            predicted_started_at: None,
         }
     }
 
@@ -335,6 +362,157 @@ impl TermGrid {
 
     pub fn bracketed_paste(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// True when a full-screen TUI (`vim`, `copilot`, `htop`, `less`) is using the alternate
+    /// screen buffer. Speculative local echo is always disabled on the alternate screen.
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// True while inside a DEC Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized update.
+    pub fn is_sync_updating(&self) -> bool {
+        self.sync_updating
+    }
+
+    /// Flush buffered DEC 2026 synchronized output if the safety timeout elapsed without a
+    /// closing `\x1b[?2026l`, returning `true` if bytes were flushed.
+    pub fn flush_stale_sync_update(&mut self) -> bool {
+        if self.sync_updating
+            && self
+                .sync_started_at
+                .is_some_and(|t| t.elapsed() >= DEC_SYNC_TIMEOUT)
+        {
+            self.flush_sync_buf();
+            return true;
+        }
+        false
+    }
+
+    /// Clear any unconfirmed speculative local-echo predictions (e.g. on timeout or cancel).
+    pub fn clear_predictions(&mut self) {
+        self.predicted_echo.clear();
+        self.predicted_started_at = None;
+    }
+
+    /// Expire unconfirmed local-echo predictions if the remote PTY has not confirmed them
+    /// (e.g. password prompt with `ECHO` disabled). Returns `true` if any were cleared.
+    pub fn expire_stale_predictions(&mut self) -> bool {
+        if !self.predicted_echo.is_empty()
+            && self
+                .predicted_started_at
+                .is_some_and(|t| t.elapsed() >= PREDICT_ECHO_TIMEOUT)
+        {
+            self.clear_predictions();
+            return true;
+        }
+        false
+    }
+
+    /// Mosh-style speculative local echo for remote interactive typing.
+    /// Safely predicts printable ASCII characters and Backspace on the primary screen only;
+    /// automatically clears predictions on control keys, Enter, Tab, or alternate-screen TUIs.
+    pub fn predict_local_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.exited || self.is_alt_screen() || self.display_offset() != 0 {
+            self.clear_predictions();
+            return;
+        }
+
+        // Backspace / DEL pops the last unconfirmed predicted character if any.
+        if bytes == b"\x7f" || bytes == b"\x08" {
+            self.predicted_echo.pop();
+            if self.predicted_echo.is_empty() {
+                self.predicted_started_at = None;
+            }
+            return;
+        }
+
+        // Only predict pure printable ASCII runs; any control byte (Enter, Tab, Ctrl-C, Esc,
+        // arrow sequences) cancels speculation immediately.
+        if !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            self.clear_predictions();
+            return;
+        }
+
+        let (mut row, mut col) = if let Some(&(r, c, _)) = self.predicted_echo.last() {
+            (r, c + 1)
+        } else {
+            let content = self.term.renderable_content();
+            let r = (content.cursor.point.line.0 + content.display_offset as i32).max(0) as usize;
+            let c = content.cursor.point.column.0;
+            (r, c)
+        };
+
+        for &b in bytes {
+            if row >= self.rows || col >= self.cols {
+                break;
+            }
+            self.predicted_echo.push((row, col, b as char));
+            col += 1;
+            if col >= self.cols {
+                row += 1;
+                col = 0;
+            }
+        }
+        if !self.predicted_echo.is_empty() {
+            self.predicted_started_at = Some(std::time::Instant::now());
+        }
+    }
+
+    fn flush_sync_buf(&mut self) {
+        if !self.sync_buf.is_empty() {
+            let pending = std::mem::take(&mut self.sync_buf);
+            self.parser.advance(&mut self.term, &pending);
+        }
+        self.sync_updating = false;
+        self.sync_started_at = None;
+    }
+
+    fn reconcile_predictions(&mut self) {
+        if self.predicted_echo.is_empty() {
+            return;
+        }
+        if self.is_alt_screen() || self.exited || self.display_offset() != 0 {
+            self.clear_predictions();
+            return;
+        }
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset as i32;
+        let mut cell_map: std::collections::HashMap<(usize, usize), char> =
+            std::collections::HashMap::new();
+        for indexed in content.display_iter {
+            let r = indexed.point.line.0 + display_offset;
+            if r >= 0 && (r as usize) < self.rows {
+                let ch = if indexed.cell.c == '\0' {
+                    ' '
+                } else {
+                    indexed.cell.c
+                };
+                cell_map.insert((r as usize, indexed.point.column.0), ch);
+            }
+        }
+
+        // Confirm any leading predicted characters that now match the authoritative remote grid.
+        let mut confirmed = 0usize;
+        for &(r, c, expected) in &self.predicted_echo {
+            if cell_map.get(&(r, c)).copied() == Some(expected) {
+                confirmed += 1;
+            } else {
+                break;
+            }
+        }
+        if confirmed > 0 {
+            self.predicted_echo.drain(0..confirmed);
+            if self.predicted_echo.is_empty() {
+                self.predicted_started_at = None;
+            } else {
+                self.predicted_started_at = Some(std::time::Instant::now());
+            }
+        } else {
+            // Remote PTY produced output that didn't confirm our prediction (e.g. password prompt,
+            // shell completion, or async background print) — drop speculation immediately.
+            self.clear_predictions();
+        }
     }
 
     pub fn display_offset(&self) -> usize {
@@ -658,6 +836,8 @@ impl TermGrid {
     }
 
     /// Feed a chunk of raw PTY output bytes through the VT100 parser, mutating the grid.
+    /// Supports DEC Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized output and
+    /// reconciles any active Mosh-style speculative local-echo predictions.
     /// Returns any answerback bytes the terminal itself wants written back to the PTY (cursor
     /// position reports, DA/DSR replies, OSC color queries, …) — the caller should forward
     /// these to `write_terminal` immediately.
@@ -665,7 +845,47 @@ impl TermGrid {
         if let Some(cwd) = extract_last_osc7_path(bytes) {
             self.live_cwd = Some(cwd);
         }
-        self.parser.advance(&mut self.term, bytes);
+
+        let mut rest = bytes;
+        let mut advanced_grid = false;
+        while !rest.is_empty() {
+            if self.sync_updating {
+                if let Some(end_idx) = find_subslice(rest, DEC_SYNC_END) {
+                    self.sync_buf.extend_from_slice(&rest[..end_idx]);
+                    self.flush_sync_buf();
+                    advanced_grid = true;
+                    rest = &rest[end_idx + DEC_SYNC_END.len()..];
+                } else {
+                    self.sync_buf.extend_from_slice(rest);
+                    if self.sync_buf.len() >= DEC_SYNC_MAX_BYTES
+                        || self
+                            .sync_started_at
+                            .is_some_and(|t| t.elapsed() >= DEC_SYNC_TIMEOUT)
+                    {
+                        self.flush_sync_buf();
+                        advanced_grid = true;
+                    }
+                    break;
+                }
+            } else if let Some(begin_idx) = find_subslice(rest, DEC_SYNC_BEGIN) {
+                if begin_idx > 0 {
+                    self.parser.advance(&mut self.term, &rest[..begin_idx]);
+                    advanced_grid = true;
+                }
+                self.sync_updating = true;
+                self.sync_started_at = Some(std::time::Instant::now());
+                rest = &rest[begin_idx + DEC_SYNC_BEGIN.len()..];
+            } else {
+                self.parser.advance(&mut self.term, rest);
+                advanced_grid = true;
+                break;
+            }
+        }
+
+        if advanced_grid {
+            self.reconcile_predictions();
+        }
+
         let mut state = self.sink.0.borrow_mut();
         if state.exited {
             self.exited = true;
@@ -786,6 +1006,17 @@ impl TermGrid {
             }
         };
 
+        let show_predictions =
+            !self.predicted_echo.is_empty() && content.display_offset == 0 && !self.is_alt_screen();
+        let pred_map: std::collections::HashMap<(usize, usize), char> = if show_predictions {
+            self.predicted_echo
+                .iter()
+                .map(|&(r, c, ch)| ((r, c), ch))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
         for indexed in content.display_iter {
             let line = indexed.point.line.0 + content.display_offset as i32;
             if line < 0 {
@@ -819,15 +1050,22 @@ impl TermGrid {
                 row_cols[r] = col;
             }
 
-            let bold = cell.flags.contains(CellFlags::BOLD);
-            let dim = cell.flags.contains(CellFlags::DIM);
-            let inverse = cell.flags.contains(CellFlags::INVERSE);
+            let pred_ch = pred_map.get(&(r, col)).copied();
+            let bold = if pred_ch.is_some() {
+                false
+            } else {
+                cell.flags.contains(CellFlags::BOLD)
+            };
+            let dim = pred_ch.is_some() || cell.flags.contains(CellFlags::DIM);
+            let inverse = pred_ch.is_none() && cell.flags.contains(CellFlags::INVERSE);
             let (mut fg, mut bg) = (self.resolve(cell.fg, bold), self.resolve(cell.bg, false));
             if inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            let italic = cell.flags.contains(CellFlags::ITALIC);
-            let underline = if cell.flags.contains(CellFlags::UNDERCURL) {
+            let italic = pred_ch.is_none() && cell.flags.contains(CellFlags::ITALIC);
+            let underline = if pred_ch.is_some() {
+                UnderlineKind::Single
+            } else if cell.flags.contains(CellFlags::UNDERCURL) {
                 UnderlineKind::Wavy
             } else if cell.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
                 UnderlineKind::Double
@@ -836,9 +1074,9 @@ impl TermGrid {
             } else {
                 UnderlineKind::None
             };
-            let strikethrough = cell.flags.contains(CellFlags::STRIKEOUT);
+            let strikethrough = pred_ch.is_none() && cell.flags.contains(CellFlags::STRIKEOUT);
 
-            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let ch = pred_ch.unwrap_or(if cell.c == '\0' { ' ' } else { cell.c });
             let mut ch_buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut ch_buf);
             push_styled(
@@ -867,12 +1105,19 @@ impl TermGrid {
             CursorShape::HollowBlock => TermCursorShape::HollowBlock,
             CursorShape::Hidden => TermCursorShape::Hidden,
         };
-        let cursor = GridCursor {
+        let mut cursor = GridCursor {
             row: (content.cursor.point.line.0 + content.display_offset as i32).max(0) as usize,
             col: content.cursor.point.column.0,
             visible: shape != TermCursorShape::Hidden,
             shape,
         };
+
+        // Advance the visual cursor immediately past any active speculative local-echo chars.
+        if show_predictions && let Some(&(pr, pc, _)) = self.predicted_echo.last() {
+            cursor.row = pr.min(self.rows.saturating_sub(1));
+            cursor.col = (pc + 1).min(self.cols.saturating_sub(1));
+        }
+
         (rows, cursor)
     }
 
@@ -1163,5 +1408,64 @@ mod tests {
             false,
         );
         assert_eq!(x10, Some(vec![0x1b, b'[', b'M', 32, 33, 33]));
+    }
+
+    #[test]
+    fn dec_mode_2026_buffers_synchronized_frame_until_end_marker() {
+        let mut grid = TermGrid::new(40, 5);
+        grid.feed(b"old");
+        assert!(!grid.is_sync_updating());
+
+        // Start a synchronized TUI redraw without closing it yet — grid must still show "old".
+        grid.feed(b"\x1b[?2026h\x1b[2J\x1b[Hnew frame");
+        assert!(grid.is_sync_updating());
+        let (rows, _) = grid.snapshot_rows();
+        assert_eq!(rows[0].runs[0].text.trim_end(), "old");
+
+        // Closing marker atomically applies the entire buffered redraw.
+        grid.feed(b" ready\x1b[?2026l");
+        assert!(!grid.is_sync_updating());
+        let (rows, _) = grid.snapshot_rows();
+        assert_eq!(rows[0].runs[0].text.trim_end(), "new frame ready");
+    }
+
+    #[test]
+    fn speculative_local_echo_renders_confirms_backspaces_and_disables_in_alt_screen() {
+        let mut grid = TermGrid::new(40, 5);
+        grid.feed(b"$ ");
+
+        // Predict "ls" locally on primary screen -> dim + single underline + cursor advances.
+        grid.predict_local_input(b"ls");
+        let (rows, cursor) = grid.snapshot_rows();
+        assert_eq!(cursor.col, 4);
+        let pred_run = rows[0].runs.iter().find(|r| r.dim).expect("predicted run");
+        assert_eq!(pred_run.text, "ls");
+        assert_eq!(pred_run.underline, UnderlineKind::Single);
+
+        // Backspace pops last predicted char.
+        grid.predict_local_input(b"\x7f");
+        let (rows, cursor) = grid.snapshot_rows();
+        assert_eq!(cursor.col, 3);
+        let pred_run = rows[0].runs.iter().find(|r| r.dim).expect("predicted run");
+        assert_eq!(pred_run.text, "l");
+
+        // Matching remote PTY echo confirms prediction -> turns into normal non-dim text.
+        grid.feed(b"l");
+        let (rows, cursor) = grid.snapshot_rows();
+        assert_eq!(cursor.col, 3);
+        assert!(!rows[0].runs.iter().any(|r| r.dim));
+
+        // Mismatched remote output (e.g. password prompt) drops predictions immediately.
+        grid.predict_local_input(b"secret");
+        grid.feed(b"\r\n");
+        let (rows, _) = grid.snapshot_rows();
+        assert!(!rows.iter().flat_map(|r| r.runs.iter()).any(|r| r.dim));
+
+        // Alternate screen (full-screen TUI like vim/copilot) never predicts.
+        grid.feed(b"\x1b[?1049h");
+        assert!(grid.is_alt_screen());
+        grid.predict_local_input(b"abc");
+        let (rows, _) = grid.snapshot_rows();
+        assert!(!rows.iter().flat_map(|r| r.runs.iter()).any(|r| r.dim));
     }
 }

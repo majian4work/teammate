@@ -26,9 +26,14 @@ use std::sync::Arc;
 use thiserror::Error;
 use tmate_protocol::{MeshFrame, read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream as ServerTlsStream};
+use tokio_rustls::{
+    TlsAcceptor, TlsConnector, client::TlsStream as ClientTlsStream,
+    server::TlsStream as ServerTlsStream,
+};
 
 const MESH_TLS_SNI: &str = "tmate.mesh.local";
+const MAX_IDLE_CONNS_PER_PEER: usize = 4;
+const IDLE_CONN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum MeshTransportError {
@@ -344,13 +349,23 @@ fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
+struct PooledMeshConn {
+    tls: ClientTlsStream<TcpStream>,
+    peer_node_id: String,
+    last_used: std::time::Instant,
+}
+
+type ConnPoolKey = (String, Option<String>);
+type ConnPoolMap = std::collections::HashMap<ConnPoolKey, Vec<PooledMeshConn>>;
+
 /// Mutual-TLS encrypted Mesh transport (TLS 1.3 + mandatory client certificates + optional peer
-/// `NodeId` fingerprint pinning).
+/// `NodeId` fingerprint pinning + persistent keep-alive connection pool).
 #[derive(Clone)]
 pub struct TlsMeshTransport {
     identity: NodeIdentity,
     default_connector: TlsConnector,
     pinned_connectors: Arc<std::sync::Mutex<std::collections::HashMap<String, TlsConnector>>>,
+    conn_pool: Arc<std::sync::Mutex<ConnPoolMap>>,
 }
 
 impl TlsMeshTransport {
@@ -360,17 +375,58 @@ impl TlsMeshTransport {
             identity,
             default_connector: TlsConnector::from(cfg),
             pinned_connectors: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            conn_pool: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
 
-    /// Connect via mTLS, optionally pinning the server certificate to `expected_node_id`,
-    /// exchange one length-prefixed `MeshFrame`, and return `(reply, verified_server_node_id)`.
-    pub async fn send_and_recv_pinned(
+    fn pop_pooled_conn(
         &self,
         peer_addr: &str,
         expected_node_id: Option<&str>,
-        frame: &MeshFrame,
-    ) -> Result<(MeshFrame, String), MeshTransportError> {
+    ) -> Option<PooledMeshConn> {
+        let key = (
+            peer_addr.to_string(),
+            expected_node_id.map(ToString::to_string),
+        );
+        let mut pool = self.conn_pool.lock().ok()?;
+        let entries = pool.get_mut(&key)?;
+        while let Some(conn) = entries.pop() {
+            if conn.last_used.elapsed() < IDLE_CONN_TTL {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn push_pooled_conn(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+        tls: ClientTlsStream<TcpStream>,
+        peer_node_id: String,
+    ) {
+        let key = (
+            peer_addr.to_string(),
+            expected_node_id.map(ToString::to_string),
+        );
+        if let Ok(mut pool) = self.conn_pool.lock() {
+            let entries = pool.entry(key).or_default();
+            entries.retain(|c| c.last_used.elapsed() < IDLE_CONN_TTL);
+            if entries.len() < MAX_IDLE_CONNS_PER_PEER {
+                entries.push(PooledMeshConn {
+                    tls,
+                    peer_node_id,
+                    last_used: std::time::Instant::now(),
+                });
+            }
+        }
+    }
+
+    async fn connect_fresh(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+    ) -> Result<(ClientTlsStream<TcpStream>, String), MeshTransportError> {
         let connector = match expected_node_id {
             Some(pin) => {
                 if let Some(cached) = self
@@ -396,7 +452,7 @@ impl TlsMeshTransport {
         let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(MESH_TLS_SNI.to_string())
             .map_err(|e| MeshTransportError::Tls(e.to_string()))?;
-        let mut tls = connector
+        let tls = connector
             .connect(sni, tcp)
             .await
             .map_err(|e| MeshTransportError::Tls(format!("mTLS handshake failed: {e}")))?;
@@ -411,9 +467,36 @@ impl TlsMeshTransport {
                 MeshTransportError::Tls("server presented no TLS certificate".to_string())
             })?;
 
+        Ok((tls, peer_node_id))
+    }
+
+    /// Connect via mTLS (reusing a pooled persistent keep-alive stream when available),
+    /// optionally pinning the server certificate to `expected_node_id`, exchange one
+    /// length-prefixed `MeshFrame`, and return `(reply, verified_server_node_id)`.
+    pub async fn send_and_recv_pinned(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+        frame: &MeshFrame,
+    ) -> Result<(MeshFrame, String), MeshTransportError> {
+        // Fast path: reuse an idle persistent mTLS stream (0 TCP/TLS handshake RTTs).
+        // If the remote peer closed the idle stream (e.g. older N-1 daemon that closes after
+        // 1 frame, or NAT timeout), transparently fall back to dialing a fresh stream once.
+        if let Some(mut pooled) = self.pop_pooled_conn(peer_addr, expected_node_id)
+            && write_frame(&mut pooled.tls, frame).await.is_ok()
+            && let Ok(reply) = read_frame::<_, MeshFrame>(&mut pooled.tls).await
+        {
+            let verified_id = pooled.peer_node_id.clone();
+            self.push_pooled_conn(peer_addr, expected_node_id, pooled.tls, pooled.peer_node_id);
+            return Ok((reply, verified_id));
+        }
+
+        let (mut tls, peer_node_id) = self.connect_fresh(peer_addr, expected_node_id).await?;
         write_frame(&mut tls, frame).await?;
         let reply: MeshFrame = read_frame(&mut tls).await?;
-        Ok((reply, peer_node_id))
+        let verified_id = peer_node_id.clone();
+        self.push_pooled_conn(peer_addr, expected_node_id, tls, peer_node_id);
+        Ok((reply, verified_id))
     }
 }
 
@@ -575,6 +658,88 @@ mod tests {
         )
         .await;
         drop(raw_tcp);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistent_pool_reuses_mtls_stream_and_recovers_from_n_minus_1_close() {
+        let srv_id = NodeIdentity::generate_ephemeral().unwrap();
+        let cli_id = NodeIdentity::generate_ephemeral().unwrap();
+        let (listener, addr) = bind_tls_mesh_listener("127.0.0.1:0", &srv_id)
+            .await
+            .unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv_node = srv_id.node_id.clone();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: serve 3 frames on the same keep-alive stream, then close (simulating
+            // idle drop or N-1 single-frame server).
+            let (mut tls, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let frame: MeshFrame = read_frame(&mut tls).await.unwrap();
+                assert!(matches!(frame, MeshFrame::Heartbeat { .. }));
+                write_frame(
+                    &mut tls,
+                    &MeshFrame::Heartbeat {
+                        node_id: srv_node.clone(),
+                        timestamp: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            drop(tls);
+
+            // Connection 2: client must transparently reconnect after Connection 1 closed.
+            let (mut tls2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let frame: MeshFrame = read_frame(&mut tls2).await.unwrap();
+            assert!(matches!(frame, MeshFrame::Heartbeat { .. }));
+            write_frame(
+                &mut tls2,
+                &MeshFrame::Heartbeat {
+                    node_id: srv_node,
+                    timestamp: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let transport = TlsMeshTransport::new(cli_id.clone()).unwrap();
+        for _ in 0..3 {
+            let (reply, _) = transport
+                .send_and_recv_pinned(
+                    &addr.to_string(),
+                    Some(&srv_id.node_id),
+                    &MeshFrame::Heartbeat {
+                        node_id: cli_id.node_id.clone(),
+                        timestamp: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(reply, MeshFrame::Heartbeat { .. }));
+        }
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4th request sees EOF on the closed pooled stream and seamlessly reconnects once.
+        let (reply, _) = transport
+            .send_and_recv_pinned(
+                &addr.to_string(),
+                Some(&srv_id.node_id),
+                &MeshFrame::Heartbeat {
+                    node_id: cli_id.node_id.clone(),
+                    timestamp: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, MeshFrame::Heartbeat { .. }));
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         server_task.await.unwrap();
     }

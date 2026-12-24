@@ -713,6 +713,9 @@ pub struct TmateApp {
     pub(crate) open_terminal_tabs: Vec<String>,
     pub(crate) tabs_initialized: bool,
     pub(crate) terminal_buffers: BTreeMap<String, SessionTerminalBuffer>,
+    /// Per-session ordered FIFO input queues so rapid keystrokes never race out-of-order
+    /// across concurrent Mesh RPCs and back-to-back bytes automatically coalesce.
+    pub(crate) input_txs: BTreeMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     pub(crate) last_viewport_size: Option<(u16, u16)>,
     /// Shared keyboard focus target for the center-pane terminal canvas element (there's only
     /// ever one visible at a time, so a single handle is enough — click-to-focus via
@@ -950,17 +953,25 @@ impl TmateApp {
             let mut active_ticks: u8 = 20;
             let mut poll_tick: u64 = 0;
             let mut bg_cursor: usize = 0;
+            let mut last_was_long_poll = false;
+            let mut last_had_data = false;
             loop {
                 poll_tick = poll_tick.wrapping_add(1);
                 if poll_boost_bg.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     active_ticks = 20;
                 }
-                let delay = if active_ticks > 0 {
+                let delay = if last_had_data {
+                    Duration::from_millis(2)
+                } else if last_was_long_poll {
+                    Duration::from_millis(6)
+                } else if active_ticks > 0 {
                     active_ticks -= 1;
                     Duration::from_millis(12)
                 } else {
                     Duration::from_millis(100)
                 };
+                last_was_long_poll = false;
+                last_had_data = false;
                 cx.background_executor().timer(delay).await;
 
                 let maybe_reqs = weak
@@ -1052,6 +1063,8 @@ impl TmateApp {
                     bg_cursor = bg_cursor.wrapping_add(1);
                 }
 
+                let use_long_poll = targets.len() == 1;
+                last_was_long_poll = use_long_poll;
                 let chunks = cx
                     .background_executor()
                     .spawn(async move {
@@ -1060,8 +1073,17 @@ impl TmateApp {
                             for (sid, offset, is_local) in targets {
                                 let client = Arc::clone(&client);
                                 join_set.spawn(async move {
-                                    let Ok(mut chunk) =
-                                        client.read_terminal(sid.clone(), offset).await
+                                    // For the focused tab, use server-side long-poll (up to 180ms
+                                    // on remote Mesh sessions, 60ms on local) so PTY bytes return
+                                    // immediately like a push stream with zero idle polling waste.
+                                    let wait_ms = if use_long_poll {
+                                        Some(if is_local { 60 } else { 180 })
+                                    } else {
+                                        None
+                                    };
+                                    let Ok(mut chunk) = client
+                                        .read_terminal_wait(sid.clone(), offset, wait_ms)
+                                        .await
                                     else {
                                         return None;
                                     };
@@ -1109,6 +1131,7 @@ impl TmateApp {
 
                 if !chunks.is_empty() {
                     active_ticks = 20;
+                    last_had_data = true;
                     let answerbacks = weak.update(cx, |this, cx| {
                         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
                         let viewport_size = this.last_viewport_size;
@@ -1190,12 +1213,28 @@ impl TmateApp {
                                 .detach();
                         }
                     }
-                } else if poll_tick.is_multiple_of(10) {
+                } else {
                     let _ = weak.update(cx, |this, cx| {
-                        let before = this.warming_tabs.len();
-                        this.warming_tabs
-                            .retain(|_, w| w.started_at.elapsed() < Duration::from_secs(20));
-                        if this.warming_tabs.len() != before {
+                        let mut changed = false;
+                        if let Some(sid) = this.selected_session_id.clone()
+                            && let Some(buf) = this.terminal_buffers.get_mut(&sid)
+                        {
+                            if buf.grid.flush_stale_sync_update() {
+                                changed = true;
+                            }
+                            if buf.grid.expire_stale_predictions() {
+                                changed = true;
+                            }
+                        }
+                        if poll_tick.is_multiple_of(10) {
+                            let before = this.warming_tabs.len();
+                            this.warming_tabs
+                                .retain(|_, w| w.started_at.elapsed() < Duration::from_secs(20));
+                            if this.warming_tabs.len() != before {
+                                changed = true;
+                            }
+                        }
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -1425,6 +1464,7 @@ impl TmateApp {
             open_terminal_tabs: Vec::new(),
             tabs_initialized: false,
             terminal_buffers: BTreeMap::new(),
+            input_txs: BTreeMap::new(),
             last_viewport_size: None,
             term_focus_handle,
             terminal_font,
@@ -1727,6 +1767,7 @@ impl TmateApp {
             }
             self.open_terminal_tabs.retain(|id| id != &sid);
             self.terminal_buffers.remove(&sid);
+            self.input_txs.remove(&sid);
             self.tab_cwd_warnings.remove(&sid);
             self.warming_tabs.remove(&sid);
             // Optimistically mark completed so the sidebar & tabs update immediately without
@@ -1864,6 +1905,7 @@ impl TmateApp {
         }
         self.tab_cwd_warnings.remove(&sid);
         self.warming_tabs.remove(&sid);
+        self.input_txs.remove(&sid);
 
         let closed_group_id = self
             .snapshot
@@ -2651,19 +2693,50 @@ impl TmateApp {
                 cx.notify();
             }
         }
+        let is_remote = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .is_some_and(|s| s.server_id != "local");
+
         if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
             buf.grid.scroll_to_bottom();
+            // Mosh-style speculative local echo on remote sessions (safe: primary screen only,
+            // auto-reconciles on PTY echo and auto-clears on mismatch/password/alt-screen).
+            if is_remote {
+                buf.grid.predict_local_input(&bytes);
+                cx.notify();
+            }
         }
         self.poll_boost
             .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // Route through a per-session ordered FIFO sender that coalesces any back-to-back
+        // queued bytes into a single RPC and guarantees strict keystroke ordering.
+        if let Some(tx) = self.input_txs.get(session_id)
+            && tx.send(bytes.clone()).is_ok()
+        {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let _ = tx.send(bytes);
+        self.input_txs.insert(session_id.to_string(), tx);
         let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
         let sid = session_id.to_string();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = rt.block_on(async move { client.write_terminal(sid, bytes).await });
-            })
-            .detach();
+        self.runtime.spawn(async move {
+            while let Some(mut batch) = rx.recv().await {
+                // Coalesce any additional keystrokes already queued while the previous RPC was
+                // in flight (0ms extra delay for single keystrokes, huge speedup for fast typing).
+                while let Ok(more) = rx.try_recv() {
+                    batch.extend_from_slice(&more);
+                    if batch.len() >= 4096 {
+                        break;
+                    }
+                }
+                let _ = client.write_terminal(sid.clone(), batch).await;
+            }
+        });
     }
 
     /// Called (cheaply) from every paint of the terminal canvas with the just-measured

@@ -1526,8 +1526,9 @@ impl TmatedEngine {
                 ClientRequest::ReadTerminal {
                     session_id,
                     since_offset,
+                    wait_ms,
                 } => {
-                    self.handle_read_terminal(session_id, since_offset, is_forwarded)
+                    self.handle_read_terminal(session_id, since_offset, wait_ms, is_forwarded)
                         .await
                 }
                 ClientRequest::WriteTerminal { session_id, data } => {
@@ -2802,6 +2803,7 @@ impl TmatedEngine {
         &self,
         session_id: String,
         since_offset: u64,
+        wait_ms: Option<u64>,
         is_forwarded: bool,
     ) -> ClientResponse {
         let Ok(Some(sess)) = self.store.get_session(&session_id) else {
@@ -2817,46 +2819,65 @@ impl TmatedEngine {
                     ClientRequest::ReadTerminal {
                         session_id,
                         since_offset,
+                        wait_ms,
                     },
                 )
                 .await;
         }
 
+        let wait_deadline = wait_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.min(1000)));
+
         if let Some(endpoint) = sess.runner_socket.as_deref() {
-            return match send_runner_request(endpoint, &RunnerRequest::ReadOutput { since_offset })
-                .await
-            {
-                Ok(RunnerResponse::Output {
-                    next_offset,
-                    data,
-                    exited,
-                    exit_code,
-                }) => {
-                    let scrubbed = self
-                        .cred_proxy_state
-                        .read()
-                        .expect("cred proxy state lock")
-                        .vault
-                        .redact_bytes(&data);
-                    self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
-                    ClientResponse::Terminal(TerminalChunk {
-                        session_id,
+            loop {
+                match send_runner_request(endpoint, &RunnerRequest::ReadOutput { since_offset })
+                    .await
+                {
+                    Ok(RunnerResponse::Output {
                         next_offset,
-                        data: scrubbed,
+                        data,
                         exited,
                         exit_code,
-                    })
+                    }) => {
+                        if data.is_empty()
+                            && !exited
+                            && let Some(deadline) = wait_deadline
+                            && std::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                            continue;
+                        }
+                        let scrubbed = self
+                            .cred_proxy_state
+                            .read()
+                            .expect("cred proxy state lock")
+                            .vault
+                            .redact_bytes(&data);
+                        self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
+                        return ClientResponse::Terminal(TerminalChunk {
+                            session_id,
+                            next_offset,
+                            data: scrubbed,
+                            exited,
+                            exit_code,
+                        });
+                    }
+                    Ok(RunnerResponse::Error { message }) => {
+                        return ClientResponse::Error {
+                            code: "runner_error".into(),
+                            message,
+                        };
+                    }
+                    Err(e) => return err_resp("runner_unreachable", e),
+                    _ => {
+                        return ClientResponse::Error {
+                            code: "runner_protocol".into(),
+                            message: "unexpected runner response".into(),
+                        };
+                    }
                 }
-                Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
-                    code: "runner_error".into(),
-                    message,
-                },
-                Err(e) => err_resp("runner_unreachable", e),
-                _ => ClientResponse::Error {
-                    code: "runner_protocol".into(),
-                    message: "unexpected runner response".into(),
-                },
-            };
+            }
         }
 
         let host = self
@@ -2871,32 +2892,44 @@ impl TmatedEngine {
                 message: format!("session {session_id} has no live runner"),
             };
         };
-        match host.read_output(since_offset) {
-            RunnerResponse::Output {
-                next_offset,
-                data,
-                exited,
-                exit_code,
-            } => {
-                let scrubbed = self
-                    .cred_proxy_state
-                    .read()
-                    .expect("cred proxy state lock")
-                    .vault
-                    .redact_bytes(&data);
-                self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
-                ClientResponse::Terminal(TerminalChunk {
-                    session_id,
+        loop {
+            match host.read_output(since_offset) {
+                RunnerResponse::Output {
                     next_offset,
-                    data: scrubbed,
+                    data,
                     exited,
                     exit_code,
-                })
+                } => {
+                    if data.is_empty()
+                        && !exited
+                        && let Some(deadline) = wait_deadline
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+                        continue;
+                    }
+                    let scrubbed = self
+                        .cred_proxy_state
+                        .read()
+                        .expect("cred proxy state lock")
+                        .vault
+                        .redact_bytes(&data);
+                    self.auto_link_prs_from_terminal_output(&sess, &scrubbed);
+                    return ClientResponse::Terminal(TerminalChunk {
+                        session_id,
+                        next_offset,
+                        data: scrubbed,
+                        exited,
+                        exit_code,
+                    });
+                }
+                _ => {
+                    return ClientResponse::Error {
+                        code: "runner_protocol".into(),
+                        message: "unexpected inline response".into(),
+                    };
+                }
             }
-            _ => ClientResponse::Error {
-                code: "runner_protocol".into(),
-                message: "unexpected inline response".into(),
-            },
         }
     }
 
@@ -4556,12 +4589,29 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                         match res {
                             Ok((mut sock, peer_node_id)) => {
                                 let eng = Arc::clone(&mesh_daemon);
+                                let mut conn_shutdown = eng.subscribe_shutdown();
                                 tokio::spawn(async move {
-                                    if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                                    loop {
+                                        let frame = tokio::select! {
+                                            res = read_frame::<_, MeshFrame>(&mut sock) => {
+                                                match res {
+                                                    Ok(f) => f,
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            _ = conn_shutdown.changed() => {
+                                                if *conn_shutdown.borrow() {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                        };
                                         let reply = eng
                                             .handle_mesh_frame(frame, Some(&peer_node_id))
                                             .await;
-                                        let _ = write_frame(&mut sock, &reply).await;
+                                        if write_frame(&mut sock, &reply).await.is_err() {
+                                            break;
+                                        }
                                     }
                                 });
                             }

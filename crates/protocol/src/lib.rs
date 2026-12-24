@@ -195,6 +195,11 @@ pub enum ClientRequest {
     ReadTerminal {
         session_id: SessionId,
         since_offset: u64,
+        /// Optional server-side long-poll wait budget in milliseconds (capped at 1000ms).
+        /// When set, the owning `tmated` returns immediately once PTY bytes arrive, giving
+        /// push-like remote terminal latency without polling empty buffers over the network.
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     WriteTerminal {
         session_id: SessionId,

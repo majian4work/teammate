@@ -598,11 +598,22 @@ impl TmateClient {
         session_id: SessionId,
         since_offset: u64,
     ) -> Result<TerminalChunk, ClientError> {
+        self.read_terminal_wait(session_id, since_offset, None)
+            .await
+    }
+
+    pub async fn read_terminal_wait(
+        &self,
+        session_id: SessionId,
+        since_offset: u64,
+        wait_ms: Option<u64>,
+    ) -> Result<TerminalChunk, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ReadTerminal {
                 session_id,
                 since_offset,
+                wait_ms,
             })
             .await?
         {
