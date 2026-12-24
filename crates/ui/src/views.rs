@@ -26,6 +26,39 @@ use tmate_domain::{
 };
 use tmate_i18n::{TextKey, t};
 
+/// Convert any embedded UTC build timestamp (`YYYY-MM-DD HH:MMZ`) in a version
+/// string into the viewer's local timezone (`YYYY-MM-DD HH:MM`) for display,
+/// while keeping the underlying canonical UTC string untouched for comparisons.
+pub(crate) fn format_version_for_display(ver: &str) -> String {
+    let bytes = ver.as_bytes();
+    if bytes.len() < 17 {
+        return ver.to_string();
+    }
+    for i in 0..=bytes.len() - 17 {
+        let slice = &bytes[i..i + 17];
+        if slice[4] == b'-'
+            && slice[7] == b'-'
+            && slice[10] == b' '
+            && slice[13] == b':'
+            && slice[16] == b'Z'
+            && let Ok(ts_str) = std::str::from_utf8(&slice[..16])
+            && let Ok(naive) = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M")
+        {
+            let local = naive
+                .and_utc()
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+            let mut out = String::with_capacity(ver.len());
+            out.push_str(&ver[..i]);
+            out.push_str(&local);
+            out.push_str(&ver[i + 17..]);
+            return out;
+        }
+    }
+    ver.to_string()
+}
+
 /// Pick a distinct semantic theme color for a detected coding agent tab.
 ///
 /// The first instance of each known agent gets its signature accent color; if multiple tabs
@@ -3255,7 +3288,7 @@ impl TmateApp {
                             let ver_prefix = srv
                                 .daemon_version
                                 .as_deref()
-                                .map(|v| format!("v{v} · "))
+                                .map(|v| format!("v{} · ", format_version_for_display(v)))
                                 .unwrap_or_default();
                             format!(
                                 "{ver_prefix}{}/{} · copilot={} · opencode={} · docker={} · aliases={}",
@@ -3539,7 +3572,7 @@ impl TmateApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "Desktop UI: v{} · protocol v{} · pid={}",
-                        tmate_domain::FULL_VERSION,
+                        format_version_for_display(tmate_domain::FULL_VERSION),
                         tmate_protocol::PROTOCOL_VERSION,
                         std::process::id(),
                     )),
@@ -3553,7 +3586,7 @@ impl TmateApp {
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "Local tmated: v{} (protocol v{}) · node={} · pid={} · mesh={} (mTLS={}) · proxy={}",
-                        st.daemon_version,
+                        format_version_for_display(&st.daemon_version),
                         st.protocol_version,
                         st.node_id,
                         st.pid,
@@ -3567,6 +3600,8 @@ impl TmateApp {
 
         // 2. One-Click Component Updates (Local + All Initialized/Mesh Remote Nodes)
         let mut nodes_list = v_flex().gap_1p5();
+        let local_daemon_disp = format_version_for_display(&local_daemon_ver);
+        let desktop_disp = format_version_for_display(&desktop_ver);
         let mut all_nodes: Vec<(String, String, String, Option<bool>, String)> = vec![(
             "local".to_string(),
             format!(
@@ -3575,9 +3610,9 @@ impl TmateApp {
                 std::env::consts::ARCH
             ),
             if local_outdated {
-                format!("tmated v{local_daemon_ver} · UI v{desktop_ver}")
+                format!("tmated v{local_daemon_disp} · UI v{desktop_disp}")
             } else {
-                format!("v{local_daemon_ver}")
+                format!("v{local_daemon_disp}")
             },
             Some(!local_outdated),
             "local".to_string(),
@@ -3597,7 +3632,10 @@ impl TmateApp {
                 "ssh".to_string()
             };
             let (ver_text, up_to_date) = match &srv.daemon_version {
-                Some(v) => (format!("v{v}"), Some(v == &ref_ver)),
+                Some(v) => (
+                    format!("v{}", format_version_for_display(v)),
+                    Some(v == &ref_ver),
+                ),
                 None => ("not initialized".to_string(), None),
             };
             all_nodes.push((
@@ -4868,9 +4906,8 @@ impl TmateApp {
                                     .font_family(mono.clone())
                                     .text_color(cx.theme().primary)
                                     .child(format!(
-                                        "v{} ({}) · proto v{} · pid {}",
-                                        tmate_domain::BUILD_VERSION,
-                                        tmate_domain::BUILD_PROFILE,
+                                        "v{} · proto v{} · pid {}",
+                                        format_version_for_display(tmate_domain::FULL_VERSION),
                                         tmate_protocol::PROTOCOL_VERSION,
                                         std::process::id()
                                     )),
@@ -4951,7 +4988,9 @@ impl TmateApp {
                                             .text_color(cx.theme().green)
                                             .child(format!(
                                                 "v{} · proto v{} · pid {}",
-                                                st.daemon_version, st.protocol_version, st.pid
+                                                format_version_for_display(&st.daemon_version),
+                                                st.protocol_version,
+                                                st.pid
                                             )),
                                     )
                                     .child(

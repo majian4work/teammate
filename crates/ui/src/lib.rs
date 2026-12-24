@@ -6481,4 +6481,29 @@ mod tests {
         assert_eq!(vg.members.len(), 2);
         assert_eq!(vg.active_group_id, "g-c");
     }
+
+    #[test]
+    fn format_version_for_display_converts_utc_timestamp_to_local_and_preserves_legacy() {
+        use crate::views::format_version_for_display;
+        let expected_local =
+            chrono::NaiveDateTime::parse_from_str("2026-12-24 07:24", "%Y-%m-%d %H:%M")
+                .unwrap()
+                .and_utc()
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+
+        assert_eq!(
+            format_version_for_display("0.1.1+d4d8f42 (2026-12-24 07:24Z)"),
+            format!("0.1.1+d4d8f42 ({expected_local})")
+        );
+        assert_eq!(
+            format_version_for_display("0.1.1+d4d8f42 (release, 2026-12-24 07:24Z)"),
+            format!("0.1.1+d4d8f42 (release, {expected_local})")
+        );
+        assert_eq!(
+            format_version_for_display("0.1.1+57cb0ee-dirty"),
+            "0.1.1+57cb0ee-dirty"
+        );
+    }
 }
