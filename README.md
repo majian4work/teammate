@@ -84,7 +84,7 @@ Or download and run the per-user **`.msi` installer** (`tmate-desktop-latest-win
 - **`apps/supervisor`** (`tmate-supervisor`) — Versioned directory switcher, SHA-256 verifier, rollback-protected online upgrade & Self-Evolve trial launcher.
 - **`crates/*`** — Core libraries (`domain`, `protocol`, `i18n`, `storage`, `memory`, `ssh-bootstrap`, `workspace-sync`, `credentials`, `devcontainer`, `mesh-transport`, `mesh-sync`, `forge`, `automation`, `self-evolve`, `runner-core`, `agent-adapters`, `server-core`, `tmate-client`, `ui`).
 - **`AGENTS.md` & `.agents/skills/self-evolve/`** — Architecture guardrails and built-in Self-Evolve instructions.
-- **`PROJECT_PLAN.md` & `docs/design/`** — Master architecture plan, UI design spec, and interactive HTML prototype.
+- **`docs/design/`** — Master architecture plan (`PROJECT_PLAN.md`), Teams & Team Chat design (`TEAMS_CHAT_DESIGN.md`), UI design spec (`UI_DESIGN_SPEC.md`), and interactive HTML prototype.
 
 ## Quick Start (Build from Source)
 

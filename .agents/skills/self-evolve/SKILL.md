@@ -8,7 +8,7 @@ description: Built-in Teammate self-improvement workflow. Guides agents through 
 When invoked from **Improve Teammate…** (or `tmate evolve "<idea>"`), follow this workflow strictly:
 
 1. **Read Repository Rules First**
-   - Read root `AGENTS.md` and `PROJECT_PLAN.md` to confirm crate boundaries, protocol `N`/`N-1` compatibility, and UI guidelines.
+   - Read root `AGENTS.md` and `docs/design/PROJECT_PLAN.md` to confirm crate boundaries, protocol `N`/`N-1` compatibility, and UI guidelines.
    - Confirm you are operating inside an isolated worktree on branch `self-evolve/<slug>` — never edit an installed binary or the primary `main` checkout directly.
 
 2. **Classify the Change Scope**
