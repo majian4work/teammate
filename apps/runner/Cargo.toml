@@ -10,9 +10,17 @@ name = "tmate-runner"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = "0.25"
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
+portable-pty.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tmate-domain.workspace = true
-tmate-runner-core.workspace = true
+tmate-protocol.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

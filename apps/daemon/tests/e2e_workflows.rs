@@ -8,7 +8,7 @@ use tmate_domain::{
     BotRule, BotTrigger, DynamicCredentialKind, PathAlias, RuntimeKind, ServerStatus,
     WorkspaceOwnership,
 };
-use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
 async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
@@ -46,7 +46,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         mesh_listen_addr: "127.0.0.1:0".into(),
         sandbox_mode: true,
         node_name: None,
-        runner_binary: None, // exercise inline PTY host in crate integration test
+        runner_binary: tmated::find_sibling_runner_binary(),
         repo_root_hint: Some(self_repo.clone()),
     };
 

@@ -7117,6 +7117,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tmate"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "tmate-client",
+ "tmate-domain",
+ "tmate-protocol",
+ "tokio",
+]
+
+[[package]]
 name = "tmate-agent-adapters"
 version = "0.2.2"
 dependencies = [
@@ -7161,25 +7174,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "tmate-ctl"
-version = "0.2.2"
-dependencies = [
- "anyhow",
- "clap",
- "serde_json",
- "tmate-client",
- "tmate-domain",
- "tmate-protocol",
- "tokio",
-]
-
-[[package]]
 name = "tmate-desktop"
 version = "0.2.2"
 dependencies = [
+ "alacritty_terminal",
+ "chrono",
  "gpui-kit",
  "tmate-client",
- "tmate-ui",
+ "tmate-domain",
+ "tmate-i18n",
+ "tmate-protocol",
+ "tokio",
  "winresource",
 ]
 
@@ -7288,29 +7293,18 @@ dependencies = [
 name = "tmate-runner"
 version = "0.2.2"
 dependencies = [
- "anyhow",
- "clap",
- "tmate-domain",
- "tmate-runner-core",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "tmate-runner-core"
-version = "0.2.2"
-dependencies = [
  "alacritty_terminal",
+ "anyhow",
  "chrono",
+ "clap",
  "portable-pty",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tmate-domain",
  "tmate-protocol",
  "tokio",
- "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -7320,38 +7314,6 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tmate-server-core"
-version = "0.2.2"
-dependencies = [
- "chrono",
- "dirs 6.0.0",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tmate-agent-adapters",
- "tmate-automation",
- "tmate-client",
- "tmate-credentials",
- "tmate-devcontainer",
- "tmate-domain",
- "tmate-forge",
- "tmate-memory",
- "tmate-mesh-sync",
- "tmate-mesh-transport",
- "tmate-protocol",
- "tmate-runner-core",
- "tmate-self-evolve",
- "tmate-ssh-bootstrap",
- "tmate-storage",
- "tmate-workspace-sync",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7401,20 +7363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tmate-ui"
-version = "0.2.2"
-dependencies = [
- "alacritty_terminal",
- "chrono",
- "gpui-kit",
- "tmate-client",
- "tmate-domain",
- "tmate-i18n",
- "tmate-protocol",
- "tokio",
-]
-
-[[package]]
 name = "tmate-workspace-sync"
 version = "0.2.2"
 dependencies = [
@@ -7430,9 +7378,30 @@ name = "tmated"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "dirs 6.0.0",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tmate-agent-adapters",
+ "tmate-automation",
+ "tmate-client",
+ "tmate-credentials",
+ "tmate-devcontainer",
  "tmate-domain",
- "tmate-server-core",
+ "tmate-forge",
+ "tmate-memory",
+ "tmate-mesh-sync",
+ "tmate-mesh-transport",
+ "tmate-protocol",
+ "tmate-self-evolve",
+ "tmate-ssh-bootstrap",
+ "tmate-storage",
+ "tmate-workspace-sync",
  "tokio",
  "tracing",
  "tracing-subscriber",

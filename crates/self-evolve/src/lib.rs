@@ -82,10 +82,9 @@ pub fn slugify_idea(idea: &str) -> String {
 pub fn classify_trial_mode(changed_paths: &[&str]) -> TrialMode {
     for p in changed_paths {
         let norm = p.replace('\\', "/");
-        let is_ui_or_cli = norm.starts_with("crates/ui/")
-            || norm.starts_with("apps/desktop/")
+        let is_ui_or_cli = norm.starts_with("apps/desktop/")
             || norm.starts_with("crates/i18n/")
-            || norm.starts_with("apps/ctl/")
+            || norm.starts_with("apps/cli/")
             || norm.starts_with("docs/");
         if !is_ui_or_cli {
             return TrialMode::IsolatedSandboxDaemon;
@@ -255,11 +254,11 @@ mod tests {
     #[test]
     fn classifies_ui_only_vs_daemon_changes_safely() {
         assert_eq!(
-            classify_trial_mode(&["crates/ui/src/lib.rs", "crates/i18n/src/lib.rs"]),
+            classify_trial_mode(&["apps/desktop/src/lib.rs", "crates/i18n/src/lib.rs"]),
             TrialMode::PreviewBuild
         );
         assert_eq!(
-            classify_trial_mode(&["crates/ui/src/lib.rs", "crates/protocol/src/lib.rs"]),
+            classify_trial_mode(&["apps/desktop/src/lib.rs", "crates/protocol/src/lib.rs"]),
             TrialMode::IsolatedSandboxDaemon
         );
     }
@@ -277,10 +276,10 @@ mod tests {
         let tmp = tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let worktrees = tmp.path().join("worktrees");
-        std::fs::create_dir_all(repo.join("crates/ui/src")).unwrap();
+        std::fs::create_dir_all(repo.join("apps/desktop/src")).unwrap();
         std::fs::create_dir_all(repo.join("crates/protocol/src")).unwrap();
         std::fs::write(repo.join("AGENTS.md"), "# AGENTS rules\n").unwrap();
-        std::fs::write(repo.join("crates/ui/src/lib.rs"), "// ui\n").unwrap();
+        std::fs::write(repo.join("apps/desktop/src/lib.rs"), "// ui\n").unwrap();
         std::fs::write(repo.join("crates/protocol/src/lib.rs"), "// proto\n").unwrap();
 
         let git = |args: &[&str]| {
@@ -311,7 +310,7 @@ mod tests {
 
         // UI-only change -> PreviewBuild
         std::fs::write(
-            provisioned.worktree_path.join("crates/ui/src/lib.rs"),
+            provisioned.worktree_path.join("apps/desktop/src/lib.rs"),
             "// ui updated\n",
         )
         .unwrap();

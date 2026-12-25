@@ -1,4 +1,4 @@
-//! Standalone `tmate` CLI — shares `crates/tmate-client` with the GPUI desktop app
+//! Standalone `tmate` CLI — shares `crates/client` with the GPUI desktop app
 //! and talks strictly to the local auto-spawned `tmated`.
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -11,7 +11,7 @@ use tmate_domain::{
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "tmate-ctl",
+    name = "tmate",
     version = tmate_domain::FULL_VERSION,
     about = "Teammate CLI — lightweight multi-machine coding-agent workbench"
 )]
@@ -723,7 +723,7 @@ async fn main() -> anyhow::Result<()> {
                     );
                     println!("  hostname:  {:?}", res.hostname);
                     println!(
-                        "  binaries:  tmated={} tmate-ctl={}",
+                        "  binaries:  tmated={} tmate={}",
                         res.tmated_installed, res.tmate_installed
                     );
                     println!("  detail:    {}", res.detail);
@@ -1132,7 +1132,7 @@ async fn main() -> anyhow::Result<()> {
                 );
             } else {
                 println!("Join command for another server:");
-                println!("  tmate-ctl join {mesh_addr} --token {token}");
+                println!("  tmate join {mesh_addr} --token {token}");
             }
         }
         Commands::Join { peer_addr, token } => {
@@ -1182,7 +1182,7 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&teams)?);
                 } else if teams.is_empty() {
-                    println!("No teams yet. Create one with `tmate-ctl team create <name>`.");
+                    println!("No teams yet. Create one with `tmate team create <name>`.");
                 } else {
                     for t in teams {
                         println!("{}\t{}\t({} member(s))", t.id, t.name, t.members.len());

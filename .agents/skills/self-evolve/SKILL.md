@@ -12,18 +12,18 @@ When invoked from **Improve Teammate…** (or `tmate evolve "<idea>"`), follow t
    - Confirm you are operating inside an isolated worktree on branch `self-evolve/<slug>` — never edit an installed binary or the primary `main` checkout directly.
 
 2. **Classify the Change Scope**
-   - **UI / CLI-only (`crates/ui`, `apps/desktop`, `crates/i18n`, `apps/tmate`)**: Safe to trial as a **Preview Build** connected to the live local `teammated`.
-   - **Protocol / Daemon / Storage (`crates/protocol`, `crates/storage`, `crates/server-core`, `crates/mesh-*`, `apps/teammated`, `apps/runner`)**: MUST trial against an **Isolated Sandbox `teammated`** (`teammated --sandbox --data-dir <tmp>`) so live sessions and SQLite state can never be corrupted.
+   - **UI / CLI-only (`apps/desktop`, `crates/i18n`, `apps/cli`)**: Safe to trial as a **Preview Build** connected to the live local `tmated`.
+   - **Protocol / Daemon / Storage (`crates/protocol`, `crates/storage`, `crates/mesh-*`, `apps/daemon`, `apps/runner`)**: MUST trial against an **Isolated Sandbox `tmated`** (`tmated --sandbox --data-dir <tmp>`) so live sessions and SQLite state can never be corrupted.
 
 3. **Implement Cleanly**
    - Keep `crates/domain` pure and free of IO/UI dependencies.
    - Add all new user-facing copy to `crates/i18n` (`en` default + `zh-CN`).
-   - In `crates/ui`, use only `cx.theme()` semantic tokens and `gpui-kit` components (zero raw hex colors, zero WebView/Chromium).
+   - In `apps/desktop`, use only `cx.theme()` semantic tokens and `gpui-kit` components (zero raw hex colors, zero WebView/Chromium).
    - Add unit or integration tests covering the new behavior.
 
 4. **Verify Before Trial**
    - Run `cargo fmt --all -- --check`.
-   - Run `cargo test --workspace --exclude teammate-ui --exclude teammate-desktop` (and `cargo test -p teammate-ui` when GUI headers are available).
+   - Run `cargo test --workspace --exclude tmate-desktop` (and `cargo test -p tmate-desktop` when GUI headers are available).
    - Run `cargo clippy` on touched crates with zero warnings.
 
 5. **Safe Trial & Crash Feedback Loop**

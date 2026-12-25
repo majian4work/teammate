@@ -17,7 +17,7 @@ VGroup (Virtual Group)            — links Workspaces across different Servers 
 
 ### Hierarchical Addressing (`server_id/wx/ty/pz`)
 
-Every level has a short, stable, human- and agent-readable address displayed directly in the UI and accepted by `tmate-ctl` and cross-machine agent tools:
+Every level has a short, stable, human- and agent-readable address displayed directly in the UI and accepted by `tmate` and cross-machine agent tools:
 
 | Address | Meaning |
 | --- | --- |
@@ -34,8 +34,8 @@ Every level has a short, stable, human- and agent-readable address displayed dir
 
 Each GitHub Release ships two bundle types per platform (plus SHA-256 checksums in `SHA256SUMS.txt`):
 
-- **Full Desktop Bundle (`tmate-desktop-*`, `.deb`, `.msi`)**: `tmate-desktop` + `tmated` + `tmate-runner` + `tmate-supervisor` + `tmate-ctl`.
-- **Headless Server Bundle (`tmate-server-*`)**: `tmated` + `tmate-runner` + `tmate-supervisor` + `tmate-ctl` (no GUI — also used by Desktop's built-in **Setup Server** auto-installer).
+- **Full Desktop Bundle (`tmate-desktop-*`, `.deb`, `.msi`)**: `tmate-desktop` + `tmated` + `tmate-runner` + `tmate-supervisor` + `tmate`.
+- **Headless Server Bundle (`tmate-server-*`)**: `tmated` + `tmate-runner` + `tmate-supervisor` + `tmate` (no GUI — also used by Desktop's built-in **Setup Server** auto-installer).
 
 ### Linux & macOS (One-Line Install)
 
@@ -78,11 +78,11 @@ Or download and run the per-user **`.msi` installer** (`tmate-desktop-latest-win
 ## Workspace Structure
 
 - **`apps/desktop`** (`tmate-desktop`) — Native dark-first GPUI + `gpui-kit` desktop app (zero Electron/Chromium/WebView).
-- **`apps/ctl`** (`tmate-ctl`) — Standalone CLI sharing `crates/tmate-client` with the desktop app.
+- **`apps/cli`** (`tmate`) — Standalone CLI sharing `crates/client` with the desktop app.
 - **`apps/daemon`** (`tmated`) — Persistent local daemon & peer-to-peer Mesh node (auto-spawned detached by clients).
 - **`apps/runner`** (`tmate-runner`) — Minimal detached PTY/ConPTY session host surviving online `tmated` upgrades.
 - **`apps/supervisor`** (`tmate-supervisor`) — Versioned directory switcher, SHA-256 verifier, rollback-protected online upgrade & Self-Evolve trial launcher.
-- **`crates/*`** — Core libraries (`domain`, `protocol`, `i18n`, `storage`, `memory`, `ssh-bootstrap`, `workspace-sync`, `credentials`, `devcontainer`, `mesh-transport`, `mesh-sync`, `forge`, `automation`, `self-evolve`, `runner-core`, `agent-adapters`, `server-core`, `tmate-client`, `ui`).
+- **`crates/*`** — Shared libraries (`domain`, `protocol`, `i18n`, `storage`, `memory`, `ssh-bootstrap`, `workspace-sync`, `credentials`, `devcontainer`, `mesh-transport`, `mesh-sync`, `forge`, `automation`, `self-evolve`, `agent-adapters`, `client`).
 - **`AGENTS.md` & `.agents/skills/self-evolve/`** — Architecture guardrails and built-in Self-Evolve instructions.
 - **`docs/design/`** — Master architecture plan (`PROJECT_PLAN.md`), Teams & Team Chat design (`TEAMS_CHAT_DESIGN.md`), UI design spec (`UI_DESIGN_SPEC.md`), and interactive HTML prototype.
 
@@ -93,11 +93,11 @@ Requires **Rust 1.100+** (edition 2024).
 ### Build & Test Core Daemon + CLI (Linux / macOS / Windows, No GUI Headers Needed)
 
 ```bash
-cargo test --workspace --exclude tmate-ui --exclude tmate-desktop
-cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
-./target/debug/tmate-ctl status
-./target/debug/tmate-ctl servers ls
-./target/debug/tmate-ctl servers probe
+cargo test --workspace --exclude tmate-desktop
+cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate
+./target/debug/tmate status
+./target/debug/tmate servers ls
+./target/debug/tmate servers probe
 ```
 
 ### Build Full Desktop App (`tmate-desktop`)
@@ -106,7 +106,7 @@ cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
   ```powershell
   cargo run --release -p tmate-desktop
   ```
-  Then pair with any Linux server over the Peer-to-Peer Mesh (`tmate-ctl token` on Linux, `tmate-ctl join <addr> --token <token>` on Windows).
+  Then pair with any Linux server over the Peer-to-Peer Mesh (`tmate token` on Linux, `tmate join <addr> --token <token>` on Windows).
 - **Linux (Ubuntu/Debian Wayland or X11)**: Install GPUI system dev packages (no WebKitGTK needed):
   ```bash
   sudo apt update && sudo apt install -y \

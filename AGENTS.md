@@ -17,10 +17,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
     - `server_id/w1/t2/p1` → Pane #1 in Tab #2
     - Indices `x`, `y`, `z` are **1-based** and **monotonically increasing per parent** (never reused after deletion within the parent's lifetime) so cross-machine agents and CLI automation never hit a recycled target. UI displays these numbers directly.
 - **Single Cargo Workspace**: all daemons, binaries, shared libraries, and UI live under `apps/*` and `crates/*`.
-- **Shared Client Control Crate (`crates/tmate-client`)**:
-  - `apps/desktop` (`tmate-desktop`) and `apps/ctl` (`tmate-ctl`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/tmate-client`.
-  - Neither `apps/desktop`, `crates/ui`, nor `apps/ctl` may depend on `tmate-server-core`, `tmate-storage`, or `tmate-mesh-sync`.
-- **Minimal Session Host (`apps/runner` / `crates/runner-core`)**:
+- **Shared Client Control Crate (`crates/client`)**:
+  - `apps/desktop` (`tmate-desktop`) and `apps/cli` (`tmate`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/client`.
+  - Neither `apps/desktop` nor `apps/cli` may depend on `tmated`, `tmate-storage`, or `tmate-mesh-sync`.
+- **Minimal Session Host (`apps/runner`)**:
   - `tmate-runner` directly holds PTY/ConPTY, Login Shells, agent subprocesses, and Dev Container `exec` sessions so `tmated` can upgrade online with zero disruption.
   - `apps/runner` MUST NOT depend on SQLite, Mesh networking, or GUI crates.
 - **No Electron / Chromium / WebView**:
@@ -52,7 +52,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Every modal MUST be dismissible with `Esc` regardless of focus.
   - Keep peer action buttons the same size within a modal/panel.
   - Reserve right padding (at least `pr_3` / `p_4`) on scrollable containers so overlay scrollbars never obscure buttons or right-aligned content; prefer exact integer-row heights & row-step scrolling on fixed-height list modals so rows are not sliced in half.
-- **First-class terminal emulator**: Treat `crates/ui/src/term/` as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
+- **First-class terminal emulator**: Treat `apps/desktop/src/term/` as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
 
 ## 4. Verification Commands
 
@@ -60,8 +60,8 @@ Headless server / CI (no GUI dev headers required):
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace --exclude tmate-ui --exclude tmate-desktop
-cargo clippy --workspace --exclude tmate-ui --exclude tmate-desktop --all-targets
+cargo test --workspace --exclude tmate-desktop
+cargo clippy --workspace --exclude tmate-desktop --all-targets
 ```
 
 Full desktop build (Windows MSVC or Linux with `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`):
@@ -74,6 +74,6 @@ cargo test --workspace
 ## 5. Self-Evolve Safety Rules
 
 - Always work in an isolated worktree on branch `self-evolve/<slug>`.
-- UI-only changes (`crates/ui`, `apps/desktop`, `crates/i18n`, `apps/ctl`) trial via a Preview Build binary connecting to the live local `tmated` when protocol-compatible.
+- UI-only changes (`apps/desktop`, `crates/i18n`, `apps/cli`) trial via a Preview Build binary connecting to the live local `tmated` when protocol-compatible.
 - Protocol / `tmated` / `storage` changes MUST trial inside an isolated `--sandbox` `tmated` instance (dedicated IPC socket & temporary SQLite copy) before promotion.
 - Never auto-push or auto-merge PRs without explicit user confirmation.

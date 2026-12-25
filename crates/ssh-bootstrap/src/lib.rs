@@ -557,7 +557,7 @@ pub fn build_github_release_plan(
         == "windows"
     {
         let remote_ps = format!(
-            "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\tmate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe join {join_peer_addr} --token {join_token}\""
+            "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\tmate\\bin | Out-Null; Invoke-WebRequest '{archive_url}' -OutFile $env:TEMP\\{archive_filename}; Expand-Archive -Force $env:TEMP\\{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\""
         );
         (
                 format!("ssh {ssh_target} {remote_ps}"),
@@ -566,18 +566,18 @@ pub fn build_github_release_plan(
                     format!("curl -fL \"{archive_url}\" -o \"{archive_filename}\""),
                     format!("curl -fL \"{checksums_url}\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt"),
                     format!("scp \"{archive_filename}\" {ssh_target}:~/{archive_filename}"),
-                    format!("ssh {ssh_target} \"powershell -NoProfile -Command \\\"Expand-Archive -Force ~/{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe join {join_peer_addr} --token {join_token}\\\"\""),
+                    format!("ssh {ssh_target} \"powershell -NoProfile -Command \\\"Expand-Archive -Force ~/{archive_filename} $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate.exe join {join_peer_addr} --token {join_token}\\\"\""),
                 ],
                 vec![
                     format!("# Option B (run directly on {server_id} PowerShell)"),
                     format!("Invoke-WebRequest \"{archive_url}\" -OutFile \"$env:TEMP\\{archive_filename}\""),
                     format!("Expand-Archive -Force \"$env:TEMP\\{archive_filename}\" \"$env:LOCALAPPDATA\\tmate\\bin\""),
-                    format!("& \"$env:LOCALAPPDATA\\tmate\\bin\\tmate-ctl.exe\" join {join_peer_addr} --token {join_token}"),
+                    format!("& \"$env:LOCALAPPDATA\\tmate\\bin\\tmate.exe\" join {join_peer_addr} --token {join_token}"),
                 ],
             )
     } else {
         let remote_sh = format!(
-            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'"
+            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"
         );
         (
             format!(
@@ -594,7 +594,7 @@ pub fn build_github_release_plan(
                 ),
                 format!("scp \"{archive_filename}\" {ssh_target}:/tmp/{archive_filename}"),
                 format!(
-                    "ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'\""
+                    "ssh {ssh_target} \"mkdir -p ~/.local/bin && tar -xzf /tmp/{archive_filename} -C ~/.local/bin && ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'\""
                 ),
             ],
             vec![
@@ -605,7 +605,7 @@ pub fn build_github_release_plan(
                     "curl -fL \"{checksums_url}\" -o /tmp/SHA256SUMS.txt && (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS.txt)"
                 ),
                 format!("tar -xzf /tmp/{archive_filename} -C ~/.local/bin"),
-                format!("~/.local/bin/tmate-ctl join '{join_peer_addr}' --token '{join_token}'"),
+                format!("~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"),
             ],
         )
     };
@@ -754,7 +754,7 @@ pub fn parse_remote_probe_output(
     }
 
     let detail = format!(
-        "SSH reachable: os={} arch={} host={} tmated={} tmate-ctl={}",
+        "SSH reachable: os={} arch={} host={} tmated={} tmate={}",
         os.as_deref().unwrap_or("unknown"),
         arch.as_deref().unwrap_or("unknown"),
         hostname.as_deref().unwrap_or(ssh_target),
@@ -787,7 +787,7 @@ pub fn probe_remote_ssh_host(
         \"$(uname -m 2>/dev/null || echo unknown)\" \
         \"$(hostname 2>/dev/null || echo unknown)\" \
         \"$(command -v tmated || ls ~/.local/bin/tmated 2>/dev/null || true)\" \
-        \"$(command -v tmate-ctl || ls ~/.local/bin/tmate-ctl 2>/dev/null || true)\"";
+        \"$(command -v tmate || ls ~/.local/bin/tmate 2>/dev/null || command -v tmate-ctl || ls ~/.local/bin/tmate-ctl 2>/dev/null || true)\"";
     args.push(remote_probe.to_string());
 
     match hidden_command("ssh").args(&args).output() {
@@ -846,7 +846,7 @@ pub fn execute_remote_github_bootstrap(
     } else {
         let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
             format!(
-                "; ~/.local/bin/tmate-ctl join '{}' --token '{}'",
+                "; ~/.local/bin/tmate join '{}' --token '{}'",
                 plan.join_peer_addr, plan.join_token
             )
         } else {
@@ -911,8 +911,8 @@ pub fn execute_remote_github_bootstrap(
     }
 }
 
-/// Attempt to connect/join a remote host that already has `tmated` and `tmate-ctl` installed,
-/// without downloading or replacing any binaries. Ensures `tmated` is running and runs `tmate-ctl join`.
+/// Attempt to connect/join a remote host that already has `tmated` and `tmate` (or legacy `tmate-ctl`) installed,
+/// without downloading or replacing any binaries. Ensures `tmated` is running and runs `tmate join`.
 pub fn execute_remote_existing_join(
     ssh: Option<&SshEndpoint>,
     plan: ReleaseBootstrapPlan,
@@ -930,10 +930,12 @@ pub fn execute_remote_existing_join(
         };
         format!(
             "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
-             $bin = Join-Path $env:LOCALAPPDATA 'Teammate\\bin'; \
+             $bin = Join-Path $env:LOCALAPPDATA 'tmate\\bin'; \
              $tmated = (Get-Command tmated -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
              if (-not $tmated) {{ $tmated = Join-Path $bin 'tmated.exe' }}; \
-             $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+             $ctl = (Get-Command tmate -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+             if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate.exe' }}; \
+             if (-not (Test-Path $ctl)) {{ $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source) }}; \
              if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate-ctl.exe' }}; \
              if (-not (Test-Path $tmated) -or -not (Test-Path $ctl)) {{ throw 'existing binaries not found' }}; \
              $running = Get-Process -Name tmated -ErrorAction SilentlyContinue; \
@@ -954,7 +956,7 @@ pub fn execute_remote_existing_join(
             "set -euo pipefail; \
              mkdir -p ~/.local/share/tmate; \
              tmated=$(command -v tmated 2>/dev/null || ls ~/.local/bin/tmated 2>/dev/null || true); \
-             ctl=$(command -v tmate-ctl 2>/dev/null || ls ~/.local/bin/tmate-ctl 2>/dev/null || true); \
+             ctl=$(command -v tmate 2>/dev/null || ls ~/.local/bin/tmate 2>/dev/null || command -v tmate-ctl 2>/dev/null || ls ~/.local/bin/tmate-ctl 2>/dev/null || true); \
              if [ -z \"$tmated\" ] || [ -z \"$ctl\" ]; then echo 'existing binaries not found' >&2; exit 1; fi; \
              if ! \"$ctl\" --ipc ~/.local/share/tmate/tmated.sock status >/dev/null 2>&1; then \
                rm -f ~/.local/share/tmate/tmated.sock; \
@@ -1156,7 +1158,7 @@ pub fn execute_remote_local_binary_bootstrap(
            tail -n 20 ~/.local/share/tmate/tmated.log >&2 || true; \
            exit 1; \
          fi; \
-         ~/.local/bin/tmate-ctl join '{}' --token '{}'",
+         ~/.local/bin/tmate join '{}' --token '{}'",
         peer_mesh_addr, join_token
     );
     start_args.push(remote_start);
@@ -1345,7 +1347,7 @@ Host gpu-02 gpu-03 *.internal
         assert!(
             plan.manual_direct_commands
                 .iter()
-                .any(|l| l.contains("tmate-ctl join"))
+                .any(|l| l.contains("tmate join"))
         );
     }
 

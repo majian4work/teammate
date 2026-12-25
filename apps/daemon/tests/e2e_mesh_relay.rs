@@ -14,7 +14,7 @@ use tmate_client::{ClientOptions, TmateClient};
 use tmate_domain::{
     BotRule, BotTrigger, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
 };
-use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
 async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
@@ -36,7 +36,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         mesh_listen_addr: "127.0.0.1:0".into(),
         sandbox_mode: true,
         node_name: Some("server-a".into()),
-        runner_binary: None,
+        runner_binary: tmated::find_sibling_runner_binary(),
         repo_root_hint: None,
     })
     .await
@@ -49,7 +49,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         mesh_listen_addr: "127.0.0.1:0".into(),
         sandbox_mode: true,
         node_name: Some("server-b".into()),
-        runner_binary: None,
+        runner_binary: tmated::find_sibling_runner_binary(),
         repo_root_hint: None,
     })
     .await

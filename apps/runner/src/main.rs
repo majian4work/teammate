@@ -4,7 +4,7 @@ use clap::Parser;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tmate_runner_core::{PtySessionHost, SpawnSpec, run_runner_ipc_server};
+use tmate_runner::{PtySessionHost, SpawnSpec, run_runner_ipc_server};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]

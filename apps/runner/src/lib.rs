@@ -8,15 +8,14 @@
 mod vt_snapshot;
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_protocol::{
-    PROTOCOL_VERSION, RunnerInfo, RunnerRequest, RunnerResponse, is_compatible_version, read_frame,
-    write_frame,
+    PROTOCOL_VERSION, RunnerDescriptor, RunnerInfo, RunnerRequest, RunnerResponse,
+    is_compatible_version, read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use vt_snapshot::RunnerVtScreen;
@@ -34,18 +33,6 @@ pub enum RunnerError {
     Protocol(#[from] tmate_protocol::ProtocolError),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
-}
-
-/// Metadata written to `<runners_dir>/<runner_id>.json` so a restarted or upgraded `tmated`
-/// can rediscover and re-attach every live `tmate-runner` seamlessly.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunnerDescriptor {
-    pub runner_id: String,
-    pub session_id: String,
-    pub endpoint: String,
-    pub pid: u32,
-    pub command: String,
-    pub working_dir: String,
 }
 
 /// Bounded ring buffer tracking a monotonic stream byte offset for lossless reconnect/re-attach.
@@ -730,29 +717,6 @@ pub async fn run_runner_ipc_server(
         let _ = std::fs::remove_file(desc_path);
     }
     Ok(())
-}
-
-/// Client helper used by `tmated` to send a single request to a live `tmate-runner`
-/// (works seamlessly both for newly spawned runners and re-attached runners after online upgrade!).
-pub async fn send_runner_request(
-    endpoint: &str,
-    req: &RunnerRequest,
-) -> Result<RunnerResponse, RunnerError> {
-    #[cfg(unix)]
-    {
-        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
-        write_frame(&mut stream, req).await?;
-        let resp: RunnerResponse = read_frame(&mut stream).await?;
-        Ok(resp)
-    }
-    #[cfg(windows)]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        let mut stream = ClientOptions::new().open(endpoint)?;
-        write_frame(&mut stream, req).await?;
-        let resp: RunnerResponse = read_frame(&mut stream).await?;
-        Ok(resp)
-    }
 }
 
 #[cfg(test)]

@@ -27,11 +27,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy headless crates
-        run: cargo clippy --workspace --exclude tmate-ui --exclude tmate-desktop --all-targets -- -D warnings
-      - name: Test headless crates & E2E Mesh workflows
-        run: cargo test --workspace --exclude tmate-ui --exclude tmate-desktop
+        run: cargo clippy --workspace --exclude tmate-desktop --all-targets -- -D warnings
       - name: Build server & CLI binaries
-        run: cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate-ctl
+        run: cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate
+      - name: Test headless crates & E2E Mesh workflows
+        run: cargo test --workspace --exclude tmate-desktop
 
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)
@@ -55,10 +55,10 @@ jobs:
           cache-on-failure: true
       - name: Clippy entire workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test entire workspace
-        run: cargo test --workspace
       - name: Build all binaries
         run: cargo build --workspace --bins
+      - name: Test entire workspace
+        run: cargo test --workspace
 
   windows-full:
     name: Windows MSVC Full Workspace (incl. Native Desktop)
@@ -75,7 +75,7 @@ jobs:
           cache-on-failure: true
       - name: Clippy entire workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test entire workspace
-        run: cargo test --workspace
       - name: Build all binaries
         run: cargo build --workspace --bins
+      - name: Test entire workspace
+        run: cargo test --workspace

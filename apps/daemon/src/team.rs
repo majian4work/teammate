@@ -738,7 +738,7 @@ pub fn parse_mentions_from_body(
         let Some(rest) = raw_tok.strip_prefix('@') else {
             continue;
         };
-        let tok = rest.trim_end_matches(|c: char| matches!(c, ',' | ':' | ';' | '.' | '!' | '?'));
+        let tok = rest.trim_end_matches([',', ':', ';', '.', '!', '?']);
         if tok.is_empty() {
             continue;
         }
@@ -750,62 +750,59 @@ pub fn parse_mentions_from_body(
         }
 
         // Handle `<prefix>/tY` or `<prefix>/pZ`
-        if let Some((head, tail)) = tok.split_once('/') {
-            if let Some(member) = find_member_by_token(head, team, sessions, workspaces) {
-                if let Some(tab_num) = parse_numbered(tail, 't') {
-                    out.push(MentionTarget::Tab {
-                        server_id: member.server_id.clone(),
-                        workspace_id: member.workspace_id.clone(),
-                        tab_id: format!("t{tab_num}"),
-                        label: format!("@{tok}"),
-                    });
-                    continue;
-                }
-                if let Some(pane_num) = parse_numbered(tail, 'p') {
-                    if let Some(sess) = find_live_session_for_member(member, sessions)
-                        .into_iter()
-                        .find(|s| s.pane_num == pane_num)
-                    {
-                        out.push(MentionTarget::Pane {
-                            server_id: sess.server_id.clone(),
-                            session_id: sess.id.clone(),
-                            label: format!("@{tok}"),
-                        });
-                        continue;
-                    }
-                }
+        if let Some((head, tail)) = tok.split_once('/')
+            && let Some(member) = find_member_by_token(head, team, sessions, workspaces)
+        {
+            if let Some(tab_num) = parse_numbered(tail, 't') {
+                out.push(MentionTarget::Tab {
+                    server_id: member.server_id.clone(),
+                    workspace_id: member.workspace_id.clone(),
+                    tab_id: format!("t{tab_num}"),
+                    label: format!("@{tok}"),
+                });
+                continue;
             }
-        }
-
-        // Direct `@pZ` (match across team member panes)
-        if let Some(pane_num) = parse_numbered(tok, 'p') {
-            if let Some(sess) = team_live_sessions(team, sessions)
-                .into_iter()
-                .find(|s| s.pane_num == pane_num)
+            if let Some(pane_num) = parse_numbered(tail, 'p')
+                && let Some(sess) = find_live_session_for_member(member, sessions)
+                    .into_iter()
+                    .find(|s| s.pane_num == pane_num)
             {
                 out.push(MentionTarget::Pane {
                     server_id: sess.server_id.clone(),
                     session_id: sess.id.clone(),
-                    label: format!("@p{pane_num}"),
+                    label: format!("@{tok}"),
                 });
                 continue;
             }
         }
 
+        // Direct `@pZ` (match across team member panes)
+        if let Some(pane_num) = parse_numbered(tok, 'p')
+            && let Some(sess) = team_live_sessions(team, sessions)
+                .into_iter()
+                .find(|s| s.pane_num == pane_num)
+        {
+            out.push(MentionTarget::Pane {
+                server_id: sess.server_id.clone(),
+                session_id: sess.id.clone(),
+                label: format!("@p{pane_num}"),
+            });
+            continue;
+        }
+
         // Direct `@tY` (match across team member tabs)
-        if let Some(tab_num) = parse_numbered(tok, 't') {
-            if let Some(sess) = team_live_sessions(team, sessions)
+        if let Some(tab_num) = parse_numbered(tok, 't')
+            && let Some(sess) = team_live_sessions(team, sessions)
                 .into_iter()
                 .find(|s| s.tab_num == tab_num)
-            {
-                out.push(MentionTarget::Tab {
-                    server_id: sess.server_id.clone(),
-                    workspace_id: sess.workspace_key().to_string(),
-                    tab_id: format!("t{tab_num}"),
-                    label: format!("@t{tab_num}"),
-                });
-                continue;
-            }
+        {
+            out.push(MentionTarget::Tab {
+                server_id: sess.server_id.clone(),
+                workspace_id: sess.workspace_key().to_string(),
+                tab_id: format!("t{tab_num}"),
+                label: format!("@t{tab_num}"),
+            });
+            continue;
         }
 
         // Workspace alias / name / `wX`
@@ -925,7 +922,7 @@ fn find_live_session_for_member<'a>(
         .iter()
         .filter(|s| is_live_session(s) && s.workspace_key() == member.workspace_id)
         .collect();
-    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     rows
 }
 
@@ -944,17 +941,17 @@ fn find_member_by_token<'a>(
         return Some(m);
     }
     // 2. `wX` workspace number match
-    if let Some(w_num) = parse_numbered(tok, 'w') {
-        if let Some(m) = team.members.iter().find(|m| {
+    if let Some(w_num) = parse_numbered(tok, 'w')
+        && let Some(m) = team.members.iter().find(|m| {
             workspaces
                 .iter()
                 .any(|w| w.id == m.workspace_id && w.workspace_num == w_num)
                 || sessions
                     .iter()
                     .any(|s| s.workspace_key() == m.workspace_id && s.workspace_num == w_num)
-        }) {
-            return Some(m);
-        }
+        })
+    {
+        return Some(m);
     }
     // 3. Workspace name match
     team.members.iter().find(|m| {
@@ -1125,7 +1122,7 @@ mod tests {
         let mentions = parse_mentions_from_body(
             "@backend @backend/t2 @p3 fix bug",
             &team,
-            &[sess.clone()],
+            std::slice::from_ref(&sess),
             &[],
         );
         assert_eq!(mentions.len(), 3);

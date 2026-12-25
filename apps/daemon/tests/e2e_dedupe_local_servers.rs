@@ -4,7 +4,7 @@
 use std::time::Duration;
 use tempfile::tempdir;
 use tmate_client::{ClientOptions, TmateClient};
-use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
 async fn ssh_alias_pointing_at_localhost_is_merged_into_local_entry() {

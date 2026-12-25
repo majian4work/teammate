@@ -1,6 +1,6 @@
 //! Wraps `alacritty_terminal::Term` to turn a live PTY byte stream into a real, color-aware
 //! VT100 terminal grid instead of the flat "strip all escapes" scrollback text we had before
-//! (see `crates/ui/src/ansi.rs`, still used for non-interactive log-style buffers elsewhere).
+//! (see `apps/desktop/src/ansi.rs`, still used for non-interactive log-style buffers elsewhere).
 use std::cell::RefCell;
 use std::rc::Rc;
 

@@ -6,7 +6,7 @@ use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use tmate_client::TmateClient;
-use tmate_ui::TmateApp;
+use tmate_desktop::TmateApp;
 
 icon_assets!(ExtraIcons, [Laptop, Server, Terminal, Link2]);
 
@@ -40,7 +40,7 @@ fn main() {
         .with_assets(TmateAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            tmate_ui::theme::init_tmate_theme(cx);
+            tmate_desktop::theme::init_tmate_theme(cx);
             cx.set_app_identity("dev.tmate.desktop", "Teammate");
             cx.activate(true);
 

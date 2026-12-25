@@ -14,8 +14,8 @@ Usage:
   install.sh [--desktop | --server] [--version <tag>] [--bin-dir <dir>]
 
 Options:
-  --desktop         Install full Desktop bundle (tmate-desktop + tmated + tmate-runner + tmate-supervisor + tmate-ctl) [default]
-  --server          Install headless Server bundle (tmated + tmate-runner + tmate-supervisor + tmate-ctl)
+  --desktop         Install full Desktop bundle (tmate-desktop + tmated + tmate-runner + tmate-supervisor + tmate) [default]
+  --server          Install headless Server bundle (tmated + tmate-runner + tmate-supervisor + tmate)
   --version <tag>   Release tag to install (e.g. v0.1.0), default: latest
   --bin-dir <dir>   Target installation directory, default: ~/.local/bin
   -h, --help        Show this help

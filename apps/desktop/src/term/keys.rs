@@ -1,5 +1,5 @@
 //! Pure keystroke → PTY-bytes encoder. Kept free of GPUI window/app state so it is trivially
-//! unit-testable; `crates/ui/src/term/element.rs` is the only caller.
+//! unit-testable; `apps/desktop/src/term/element.rs` is the only caller.
 use gpui::Keystroke;
 
 /// Encode a GPUI `Keystroke` into the raw bytes a real terminal/shell would receive for it.

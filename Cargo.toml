@@ -15,15 +15,12 @@ members = [
     "crates/forge",
     "crates/automation",
     "crates/self-evolve",
-    "crates/runner-core",
     "crates/agent-adapters",
-    "crates/server-core",
-    "crates/tmate-client",
-    "crates/ui",
+    "crates/client",
     "apps/daemon",
     "apps/runner",
     "apps/supervisor",
-    "apps/ctl",
+    "apps/cli",
     "apps/desktop",
 ]
 
@@ -49,11 +46,8 @@ tmate-memory = { path = "crates/memory" }
 tmate-forge = { path = "crates/forge" }
 tmate-automation = { path = "crates/automation" }
 tmate-self-evolve = { path = "crates/self-evolve" }
-tmate-runner-core = { path = "crates/runner-core" }
 tmate-agent-adapters = { path = "crates/agent-adapters" }
-tmate-server-core = { path = "crates/server-core" }
-tmate-client = { path = "crates/tmate-client" }
-tmate-ui = { path = "crates/ui" }
+tmate-client = { path = "crates/client" }
 
 # Core async & serialization
 tokio = { version = "1", features = ["full"] }

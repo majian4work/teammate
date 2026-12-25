@@ -10,9 +10,14 @@ name = "tmate-desktop"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = "0.25"
+chrono.workspace = true
 gpui-kit.workspace = true
 tmate-client.workspace = true
-tmate-ui.workspace = true
+tmate-domain.workspace = true
+tmate-i18n.workspace = true
+tmate-protocol.workspace = true
+tokio.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

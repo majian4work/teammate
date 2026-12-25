@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::path::PathBuf;
-use tmate_server_core::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]

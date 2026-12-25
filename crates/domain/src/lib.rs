@@ -1227,9 +1227,10 @@ pub enum MentionTarget {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TeamMessageAuthor {
+    #[default]
     User,
     Member {
         server_id: ServerId,
@@ -1238,12 +1239,6 @@ pub enum TeamMessageAuthor {
         label: String,
     },
     System,
-}
-
-impl Default for TeamMessageAuthor {
-    fn default() -> Self {
-        Self::User
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

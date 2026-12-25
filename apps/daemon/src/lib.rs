@@ -38,11 +38,11 @@ use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
     MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, RunnerRequest, RunnerResponse, SelfEvolveLaunchView,
-    SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource, WorkspaceFileContent,
-    WorkspaceFileEntry, is_compatible_version, read_frame, write_frame,
+    RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
+    SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource,
+    WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
+    send_runner_request, write_frame,
 };
-use tmate_runner_core::{PtySessionHost, RunnerDescriptor, SpawnSpec, send_runner_request};
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
@@ -151,25 +151,28 @@ pub fn default_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
 
 pub fn find_sibling_runner_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
     let name = if cfg!(windows) {
         "tmate-runner.exe"
     } else {
         "tmate-runner"
     };
-    let candidate = dir.join(name);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    // Check next to `current_exe()`, plus up to 4 ancestor directories to locate
+    // `target/<profile>/tmate-runner` when invoked from Cargo test executables
+    // (`target/<profile>/deps/` or `target/<profile>/build/<pkg>/<hash>/out/`).
+    for dir in exe.ancestors().skip(1).take(5) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 fn find_local_server_binaries() -> Vec<PathBuf> {
     let names = if cfg!(windows) {
-        ["tmated.exe", "tmate-runner.exe", "tmate-ctl.exe"]
+        ["tmated.exe", "tmate-runner.exe", "tmate.exe"]
     } else {
-        ["tmated", "tmate-runner", "tmate-ctl"]
+        ["tmated", "tmate-runner", "tmate"]
     };
     let mut search_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -204,11 +207,13 @@ fn is_allowed_upgrade_binary(name: &str) -> bool {
         name,
         "tmated"
             | "tmate-runner"
+            | "tmate"
             | "tmate-ctl"
             | "tmate-desktop"
             | "tmate-supervisor"
             | "tmated.exe"
             | "tmate-runner.exe"
+            | "tmate.exe"
             | "tmate-ctl.exe"
             | "tmate-desktop.exe"
             | "tmate-supervisor.exe"
@@ -315,7 +320,7 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .output();
     match curl_res {
-        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
             let curl_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             #[cfg(windows)]
@@ -335,13 +340,13 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
                 if ps_out.status.success() {
                     return Ok(());
                 }
-                return Err(format!(
+                Err(format!(
                     "Failed to download {url} (curl: {curl_err}; ps: {})",
                     String::from_utf8_lossy(&ps_out.stderr).trim()
-                ));
+                ))
             }
             #[cfg(not(windows))]
-            return Err(format!("Failed to download {url}: {curl_err}"));
+            Err(format!("Failed to download {url}: {curl_err}"))
         }
         Err(e) => {
             #[cfg(windows)]
@@ -360,13 +365,13 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
                 if ps_out.status.success() {
                     return Ok(());
                 }
-                return Err(format!(
+                Err(format!(
                     "Failed to download {url}: {}",
                     String::from_utf8_lossy(&ps_out.stderr).trim()
-                ));
+                ))
             }
             #[cfg(not(windows))]
-            return Err(format!("curl failed for {url}: {e}"));
+            Err(format!("curl failed for {url}: {e}"))
         }
     }
 }
@@ -646,8 +651,6 @@ pub struct TmatedEngine {
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
     event_seq: AtomicU64,
-    /// Fallback in-process PTY hosts used only when external `tmate-runner` binary is absent.
-    inline_hosts: Arc<Mutex<BTreeMap<String, Arc<PtySessionHost>>>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
@@ -727,7 +730,6 @@ impl TmatedEngine {
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
             event_seq: AtomicU64::new(0),
-            inline_hosts: Arc::new(Mutex::new(BTreeMap::new())),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
             self_weak: std::sync::OnceLock::new(),
@@ -1090,11 +1092,9 @@ impl TmatedEngine {
             }
         }
 
-        // Reconcile orphaned local sessions (e.g. legacy in-process PTYs or sessions whose
-        // runner exited before a reboot without leaving a descriptor) so they never linger as
-        // blank, unresponsive "Running" tabs.
+        // Reconcile orphaned local sessions (whose runner exited before a reboot without leaving
+        // a descriptor) so they never linger as blank, unresponsive "Running" tabs.
         if let Ok(sessions) = self.store.list_sessions() {
-            let in_proc = self.inline_hosts.lock().expect("inline_hosts lock");
             for mut sess in sessions {
                 if sess.server_id == "local"
                     && matches!(
@@ -1102,7 +1102,6 @@ impl TmatedEngine {
                         SessionStatus::Running | SessionStatus::Starting
                     )
                     && !live_session_ids.contains(&sess.id)
-                    && !in_proc.contains_key(&sess.id)
                 {
                     tracing::info!(
                         session_id = %sess.id,
@@ -1777,15 +1776,7 @@ impl TmatedEngine {
                             if sess.status != SessionStatus::Running || sess.server_id != "local" {
                                 continue;
                             }
-                            let live_info = if let Some(host) = self
-                                .inline_hosts
-                                .lock()
-                                .expect("inline_hosts lock")
-                                .get(&sess.id)
-                                .cloned()
-                            {
-                                Some(host.info())
-                            } else if let Some(sock) = sess.runner_socket.clone() {
+                            let live_info = if let Some(sock) = sess.runner_socket.clone() {
                                 match send_runner_request(&sock, &RunnerRequest::GetInfo).await {
                                     Ok(RunnerResponse::Info(info)) => Some(info),
                                     _ => None,
@@ -1801,13 +1792,8 @@ impl TmatedEngine {
                                     sess.working_dir = info.working_dir;
                                     dirty = true;
                                 }
-                                let live_agent = info.detected_agent.or_else(|| {
-                                    (info.pid > 0)
-                                        .then(|| tmate_runner_core::detect_live_agent(info.pid))
-                                        .flatten()
-                                });
-                                if live_agent != sess.detected_agent {
-                                    sess.detected_agent = live_agent;
+                                if info.detected_agent != sess.detected_agent {
+                                    sess.detected_agent = info.detected_agent;
                                     dirty = true;
                                 }
                                 // Populate transient runner diagnostics for the Self-Improve & Debug panel.
@@ -2536,15 +2522,6 @@ impl TmatedEngine {
             }
         }
 
-        let inline_drained: Vec<_> = {
-            let mut guard = self.inline_hosts.lock().expect("inline_hosts lock");
-            std::mem::take(&mut *guard).into_values().collect()
-        };
-        let stopped_inline = inline_drained.len();
-        for host in inline_drained {
-            host.terminate();
-        }
-
         // Remove any lingering runner descriptor files and sockets under <data_dir>/runners.
         let runners_dir = self.config.data_dir.join("runners");
         if runners_dir.exists() {
@@ -2557,8 +2534,8 @@ impl TmatedEngine {
             .unwrap_or((0, 0));
 
         let msg = format!(
-            "stopped {} runner(s) + {} inline host(s), purged {} workspaces & {} sessions; exiting",
-            stopped_runners, stopped_inline, ws_deleted, sess_deleted
+            "stopped {} runner(s), purged {} workspaces & {} sessions; exiting",
+            stopped_runners, ws_deleted, sess_deleted
         );
         tracing::info!(%msg, "received TeardownNode; scheduling daemon exit");
 
@@ -2714,7 +2691,7 @@ impl TmatedEngine {
         if local_bins.is_empty() {
             return err_resp(
                 "missing_binaries",
-                "Could not locate local tmated / tmate-runner / tmate-ctl binaries to push.",
+                "Could not locate local tmated / tmate-runner / tmate binaries to push.",
             );
         }
 
@@ -2800,11 +2777,11 @@ impl TmatedEngine {
             vec![
                 "tmated.exe",
                 "tmate-runner.exe",
-                "tmate-ctl.exe",
+                "tmate.exe",
                 "tmate-supervisor.exe",
             ]
         } else {
-            vec!["tmated", "tmate-runner", "tmate-ctl", "tmate-supervisor"]
+            vec!["tmated", "tmate-runner", "tmate", "tmate-supervisor"]
         };
         if include_desktop {
             names.push(if cfg!(windows) {
@@ -4525,51 +4502,35 @@ impl TmatedEngine {
         let initial_cols = cols.unwrap_or(120).max(20);
         let initial_rows = rows.unwrap_or(32).max(8);
 
-        // Prefer spawning a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades!
-        let spawned_external = if let Some(runner_bin) = &self.config.runner_binary {
-            match spawn_detached_runner(
-                runner_bin,
-                &runner_id,
-                &session_id,
-                &runner_endpoint,
-                &descriptor_path,
-                &work_path,
-                &launch.program,
-                &launch_args,
-                &env_vars,
-                initial_cols,
-                initial_rows,
-            ) {
-                Ok(()) => wait_for_runner_ready(&runner_endpoint).await,
-                Err(e) => {
-                    tracing::warn!(
-                        "failed to spawn detached tmate-runner ({e}); falling back to inline host"
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
-
-        if !spawned_external {
-            let host = match PtySessionHost::spawn(SpawnSpec {
-                runner_id: runner_id.clone(),
-                session_id: session_id.clone(),
-                program: launch.program.clone(),
-                args: launch_args,
-                working_dir: work_path.clone(),
-                env: env_vars,
-                cols: initial_cols,
-                rows: initial_rows,
-            }) {
-                Ok(h) => Arc::new(h),
-                Err(e) => return err_resp("pty_spawn", e),
+        // Always spawn a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades.
+        let Some(runner_bin) = &self.config.runner_binary else {
+            return ClientResponse::Error {
+                code: "runner_missing".into(),
+                message: "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".into(),
             };
-            self.inline_hosts
-                .lock()
-                .expect("inline_hosts lock")
-                .insert(session_id.clone(), host);
+        };
+        if let Err(e) = spawn_detached_runner(
+            runner_bin,
+            &runner_id,
+            &session_id,
+            &runner_endpoint,
+            &descriptor_path,
+            &work_path,
+            &launch.program,
+            &launch_args,
+            &env_vars,
+            initial_cols,
+            initial_rows,
+        ) {
+            return err_resp("runner_spawn", e);
+        }
+        if !wait_for_runner_ready(&runner_endpoint).await {
+            return ClientResponse::Error {
+                code: "runner_timeout".into(),
+                message: format!(
+                    "detached tmate-runner failed to become ready at {runner_endpoint}"
+                ),
+            };
         }
 
         let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
@@ -4592,11 +4553,7 @@ impl TmatedEngine {
             use_devcontainer,
             status: SessionStatus::Running,
             runner_id: Some(runner_id),
-            runner_socket: if spawned_external {
-                Some(runner_endpoint)
-            } else {
-                None
-            },
+            runner_socket: Some(runner_endpoint),
             attached_aliases: selected_aliases.into_iter().map(|a| a.name).collect(),
             selected_venv: selected_venv.map(|v| v.name),
             created_at: now,
@@ -4620,7 +4577,7 @@ impl TmatedEngine {
                 "Started {} ({}) on {}",
                 session.title, tmate_addr, session.server_id
             ),
-            serde_json::json!({ "detached_runner": spawned_external, "addr": tmate_addr }),
+            serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
         );
         ClientResponse::Session(session)
     }
@@ -4651,14 +4608,6 @@ impl TmatedEngine {
         }
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
-        }
-        if let Some(inline) = self
-            .inline_hosts
-            .lock()
-            .expect("inline_hosts lock")
-            .remove(&session_id)
-        {
-            inline.terminate();
         }
         sess.status = SessionStatus::Completed;
         sess.updated_at = Utc::now();
@@ -4748,50 +4697,9 @@ impl TmatedEngine {
             }
         }
 
-        let host = self
-            .inline_hosts
-            .lock()
-            .expect("inline_hosts lock")
-            .get(&session_id)
-            .cloned();
-        let Some(host) = host else {
-            return ClientResponse::Error {
-                code: "session_inactive".into(),
-                message: format!("session {session_id} has no live runner"),
-            };
-        };
-        loop {
-            match host.read_output(since_offset) {
-                RunnerResponse::Output {
-                    next_offset,
-                    data,
-                    exited,
-                    exit_code,
-                } => {
-                    if data.is_empty()
-                        && !exited
-                        && let Some(deadline) = wait_deadline
-                        && std::time::Instant::now() < deadline
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-                        continue;
-                    }
-                    self.auto_link_prs_from_terminal_output(&sess, &data);
-                    return ClientResponse::Terminal(TerminalChunk {
-                        session_id,
-                        next_offset,
-                        data,
-                        exited,
-                        exit_code,
-                    });
-                }
-                _ => {
-                    return ClientResponse::Error {
-                        code: "runner_protocol".into(),
-                        message: "unexpected inline response".into(),
-                    };
-                }
-            }
+        ClientResponse::Error {
+            code: "session_inactive".into(),
+            message: format!("session {session_id} has no live runner"),
         }
     }
 
@@ -4815,37 +4723,23 @@ impl TmatedEngine {
                 )
                 .await;
         }
-        if let Some(endpoint) = sess.runner_socket.as_deref() {
-            return match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
-                Ok(RunnerResponse::Ok) => ClientResponse::Ok {
-                    message: "written".into(),
-                },
-                Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
-                    code: "runner_error".into(),
-                    message,
-                },
-                Err(e) => err_resp("runner_unreachable", e),
-                _ => ClientResponse::Ok {
-                    message: "written".into(),
-                },
-            };
-        }
-        let host = self
-            .inline_hosts
-            .lock()
-            .expect("inline_hosts lock")
-            .get(&session_id)
-            .cloned();
-        match host {
-            Some(h) => match h.write_input(&data) {
-                Ok(()) => ClientResponse::Ok {
-                    message: "written".into(),
-                },
-                Err(e) => err_resp("pty_write", e),
-            },
-            None => ClientResponse::Error {
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
                 code: "session_inactive".into(),
                 message: format!("session {session_id} has no live runner"),
+            };
+        };
+        match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
+            Ok(RunnerResponse::Ok) => ClientResponse::Ok {
+                message: "written".into(),
+            },
+            Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
+                code: "runner_error".into(),
+                message,
+            },
+            Err(e) => err_resp("runner_unreachable", e),
+            _ => ClientResponse::Ok {
+                message: "written".into(),
             },
         }
     }
@@ -4875,32 +4769,17 @@ impl TmatedEngine {
                 )
                 .await;
         }
-        if let Some(endpoint) = sess.runner_socket.as_deref() {
-            return match send_runner_request(endpoint, &RunnerRequest::Resize { cols, rows }).await
-            {
-                Ok(_) => ClientResponse::Ok {
-                    message: "resized".into(),
-                },
-                Err(e) => err_resp("runner_unreachable", e),
-            };
-        }
-        let host = self
-            .inline_hosts
-            .lock()
-            .expect("inline_hosts lock")
-            .get(&session_id)
-            .cloned();
-        match host {
-            Some(h) => match h.resize(cols, rows) {
-                Ok(()) => ClientResponse::Ok {
-                    message: "resized".into(),
-                },
-                Err(e) => err_resp("pty_resize", e),
-            },
-            None => ClientResponse::Error {
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
                 code: "session_inactive".into(),
                 message: format!("session {session_id} has no live runner"),
+            };
+        };
+        match send_runner_request(endpoint, &RunnerRequest::Resize { cols, rows }).await {
+            Ok(_) => ClientResponse::Ok {
+                message: "resized".into(),
             },
+            Err(e) => err_resp("runner_unreachable", e),
         }
     }
 

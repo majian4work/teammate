@@ -58,7 +58,7 @@ try {
     if (-not $Server) {
         Write-Host "Run 'tmate-desktop' to launch Teammate."
     } else {
-        Write-Host "Run 'tmate-ctl status' to start and verify tmated."
+        Write-Host "Run 'tmate status' to start and verify tmated."
     }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir

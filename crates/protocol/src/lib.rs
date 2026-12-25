@@ -820,6 +820,41 @@ pub enum RunnerResponse {
     },
 }
 
+/// Metadata written to `<runners_dir>/<runner_id>.json` so a restarted or upgraded `tmated`
+/// can rediscover and re-attach every live `tmate-runner` seamlessly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerDescriptor {
+    pub runner_id: String,
+    pub session_id: String,
+    pub endpoint: String,
+    pub pid: u32,
+    pub command: String,
+    pub working_dir: String,
+}
+
+/// Client helper used by `tmated` to send a single request to a live `tmate-runner`
+/// (works seamlessly both for newly spawned runners and re-attached runners after online upgrade).
+pub async fn send_runner_request(
+    endpoint: &str,
+    req: &RunnerRequest,
+) -> Result<RunnerResponse, ProtocolError> {
+    #[cfg(unix)]
+    {
+        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
+        write_frame(&mut stream, req).await?;
+        let resp: RunnerResponse = read_frame(&mut stream).await?;
+        Ok(resp)
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let mut stream = ClientOptions::new().open(endpoint)?;
+        write_frame(&mut stream, req).await?;
+        let resp: RunnerResponse = read_frame(&mut stream).await?;
+        Ok(resp)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
