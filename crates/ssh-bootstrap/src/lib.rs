@@ -50,6 +50,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Result<Vec<ServerRecord>, Bootstrap
             id: tmate_domain::normalize_server_id(&ssh.host_alias),
             node_id: None,
             display_name: ssh.host_alias.clone(),
+            custom_display_name: None,
             source: ServerSource::SshConfig,
             status: ServerStatus::NotInitialized,
             ssh: Some(ssh),
@@ -218,6 +219,7 @@ impl CustomServerEntry {
             id: tmate_domain::normalize_server_id(&self.id),
             node_id: None,
             display_name: self.display_name,
+            custom_display_name: None,
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: Some(SshEndpoint {

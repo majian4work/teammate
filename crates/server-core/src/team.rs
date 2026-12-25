@@ -1,0 +1,1137 @@
+//! Daemon-managed Teams, Team Chat `@mention` resolution, per-pane FIFO dispatch queue,
+//! bracketed-paste PTY injection (local & Mesh-relayed), and ANSI-stripped output capture.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use tmate_domain::{
+    DispatchStatus, MentionTarget, SessionRecord, SessionStatus, Team, TeamDispatch, TeamId,
+    TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, new_id,
+};
+use tmate_protocol::ClientResponse;
+use tokio::sync::watch;
+
+use crate::{TmatedEngine, err_resp};
+
+/// Maximum agent-to-agent `@mention` hop depth before fan-out is halted to prevent loops.
+pub const MAX_TEAM_HOP_DEPTH: u32 = 3;
+
+const MAX_EXCERPT_LINES: usize = 40;
+const MAX_EXCERPT_BYTES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDispatch {
+    pub dispatch: TeamDispatch,
+    pub prompt_body: String,
+}
+
+#[derive(Default)]
+pub(crate) struct TeamDispatchRuntime {
+    /// Currently running dispatch per `session_id` -> `(dispatch_id, cancel_tx)`.
+    active: BTreeMap<String, (String, watch::Sender<bool>)>,
+    /// FIFO queue of waiting dispatches per `session_id`.
+    queues: BTreeMap<String, VecDeque<PendingDispatch>>,
+}
+
+impl TmatedEngine {
+    /// Resolve `"local"` or the daemon's own `node_id` to a stored `ServerRecord`,
+    /// update its user-facing `custom_display_name`, and replicate over Mesh.
+    pub(crate) fn handle_rename_server(
+        &self,
+        server_id: String,
+        display_name: String,
+    ) -> ClientResponse {
+        let trimmed = display_name.trim().to_string();
+        if trimmed.is_empty() {
+            return ClientResponse::Error {
+                code: "invalid_display_name".into(),
+                message: "Server display name cannot be empty".into(),
+            };
+        }
+        let target_id = if server_id == self.node_id {
+            "local".to_string()
+        } else {
+            server_id
+        };
+        let Some(mut srv) = self.store.get_server(&target_id).ok().flatten() else {
+            return ClientResponse::Error {
+                code: "server_not_found".into(),
+                message: format!("Server '{target_id}' not found"),
+            };
+        };
+        srv.custom_display_name = Some(trimmed.clone());
+        srv.display_name = trimmed.clone();
+        if let Err(e) = self.store.upsert_server(&srv) {
+            return err_resp("rename_server", e);
+        }
+        if let Ok(json) = serde_json::to_string(&srv) {
+            let _ = self
+                .store
+                .append_local_causal_event(&self.node_id, "server", &srv.id, &json);
+        }
+        self.record_audit(
+            "client",
+            "server.rename",
+            &srv.id,
+            &format!("renamed to '{trimmed}'"),
+        );
+        self.emit_event(
+            "server.updated",
+            &srv.id,
+            format!("Renamed server {} to {}", srv.id, trimmed),
+            serde_json::json!({ "server_id": srv.id, "display_name": trimmed }),
+        );
+        ClientResponse::Server(Box::new(srv))
+    }
+
+    pub(crate) fn handle_list_teams(&self) -> ClientResponse {
+        match self.store.list_teams() {
+            Ok(teams) => ClientResponse::Teams(teams),
+            Err(e) => err_resp("list_teams", e),
+        }
+    }
+
+    pub(crate) fn handle_create_team(
+        &self,
+        name: String,
+        description: String,
+        members: Vec<TeamMember>,
+    ) -> ClientResponse {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return ClientResponse::Error {
+                code: "invalid_team_name".into(),
+                message: "Team name cannot be empty".into(),
+            };
+        }
+        let now = Utc::now().timestamp_millis();
+        let mut normalized_members = Vec::with_capacity(members.len());
+        for mut m in members {
+            if m.id.trim().is_empty() {
+                m.id = new_id("tm");
+            }
+            if m.server_id == "local" {
+                m.server_id = self.node_id.clone();
+            }
+            // Enforce 1:N membership: remove this workspace from any other team first.
+            let _ = self.detach_workspace_from_other_teams(&m.workspace_id, "");
+            if !normalized_members
+                .iter()
+                .any(|x: &TeamMember| x.workspace_id == m.workspace_id)
+            {
+                normalized_members.push(m);
+            }
+        }
+        let team = Team {
+            id: new_id("team"),
+            name,
+            description: description.trim().to_string(),
+            members: normalized_members,
+            handoff_generation: 0,
+            active_group_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        if let Err(e) = self.store.upsert_team(&team) {
+            return err_resp("create_team", e);
+        }
+        self.replicate_team(&team, "team.updated");
+        ClientResponse::Team(Box::new(team))
+    }
+
+    pub(crate) fn handle_update_team(
+        &self,
+        team_id: TeamId,
+        name: Option<String>,
+        description: Option<String>,
+        handoff_generation: Option<u64>,
+        active_group_id: Option<String>,
+    ) -> ClientResponse {
+        let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
+            return ClientResponse::Error {
+                code: "team_not_found".into(),
+                message: format!("Team '{team_id}' not found"),
+            };
+        };
+        if let Some(n) = name {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                team.name = trimmed.to_string();
+            }
+        }
+        if let Some(d) = description {
+            team.description = d.trim().to_string();
+        }
+        if let Some(generation) = handoff_generation {
+            team.handoff_generation = generation;
+        }
+        if let Some(active) = active_group_id {
+            team.active_group_id = if active.trim().is_empty() {
+                None
+            } else {
+                Some(active)
+            };
+        }
+        team.updated_at_ms = Utc::now().timestamp_millis();
+        if let Err(e) = self.store.upsert_team(&team) {
+            return err_resp("update_team", e);
+        }
+        self.replicate_team(&team, "team.updated");
+        ClientResponse::Team(Box::new(team))
+    }
+
+    pub(crate) fn handle_delete_team(&self, team_id: TeamId) -> ClientResponse {
+        match self.store.delete_team(&team_id) {
+            Ok(_) => {
+                let _ = self.store.append_local_causal_event(
+                    &self.node_id,
+                    "team_deleted",
+                    &team_id,
+                    "{}",
+                );
+                self.emit_event(
+                    "team.deleted",
+                    &team_id,
+                    format!("Deleted team {team_id}"),
+                    serde_json::json!({ "team_id": team_id }),
+                );
+                ClientResponse::Ok {
+                    message: format!("Deleted team {team_id}"),
+                }
+            }
+            Err(e) => err_resp("delete_team", e),
+        }
+    }
+
+    pub(crate) fn handle_add_team_member(
+        &self,
+        team_id: TeamId,
+        mut member: TeamMember,
+    ) -> ClientResponse {
+        let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
+            return ClientResponse::Error {
+                code: "team_not_found".into(),
+                message: format!("Team '{team_id}' not found"),
+            };
+        };
+        if member.id.trim().is_empty() {
+            member.id = new_id("tm");
+        }
+        if member.server_id == "local" {
+            member.server_id = self.node_id.clone();
+        }
+        // 1:N invariant: detach workspace from any other team.
+        let _ = self.detach_workspace_from_other_teams(&member.workspace_id, &team_id);
+
+        if let Some(existing) = team
+            .members
+            .iter_mut()
+            .find(|m| m.workspace_id == member.workspace_id)
+        {
+            if !member.alias.trim().is_empty() {
+                existing.alias = member.alias;
+            }
+            if !member.role_label.trim().is_empty() {
+                existing.role_label = member.role_label;
+            }
+            existing.server_id = member.server_id;
+        } else {
+            team.members.push(member);
+        }
+        team.updated_at_ms = Utc::now().timestamp_millis();
+        if let Err(e) = self.store.upsert_team(&team) {
+            return err_resp("add_team_member", e);
+        }
+        self.replicate_team(&team, "team.updated");
+        ClientResponse::Team(Box::new(team))
+    }
+
+    pub(crate) fn handle_remove_team_member(
+        &self,
+        team_id: TeamId,
+        workspace_id: WorkspaceId,
+    ) -> ClientResponse {
+        let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
+            return ClientResponse::Error {
+                code: "team_not_found".into(),
+                message: format!("Team '{team_id}' not found"),
+            };
+        };
+        team.members.retain(|m| m.workspace_id != workspace_id);
+        if team.active_group_id.as_deref() == Some(workspace_id.as_str()) {
+            team.active_group_id = team.members.first().map(|m| m.workspace_id.clone());
+        }
+        team.updated_at_ms = Utc::now().timestamp_millis();
+        if let Err(e) = self.store.upsert_team(&team) {
+            return err_resp("remove_team_member", e);
+        }
+        self.replicate_team(&team, "team.updated");
+        ClientResponse::Team(Box::new(team))
+    }
+
+    pub(crate) fn handle_list_team_messages(
+        &self,
+        team_id: TeamId,
+        limit: Option<usize>,
+        before_ms: Option<i64>,
+    ) -> ClientResponse {
+        match self
+            .store
+            .list_team_messages(&team_id, limit.unwrap_or(100), before_ms)
+        {
+            Ok(msgs) => ClientResponse::TeamMessages(msgs),
+            Err(e) => err_resp("list_team_messages", e),
+        }
+    }
+
+    pub(crate) async fn handle_send_team_message(
+        &self,
+        team_id: TeamId,
+        body: String,
+        explicit_mentions: Vec<MentionTarget>,
+        author: Option<TeamMessageAuthor>,
+        reply_to_message_id: Option<String>,
+        hop_depth: u32,
+    ) -> ClientResponse {
+        let Some(team) = self.store.get_team(&team_id).ok().flatten() else {
+            return ClientResponse::Error {
+                code: "team_not_found".into(),
+                message: format!("Team '{team_id}' not found"),
+            };
+        };
+        let body_trimmed = body.trim().to_string();
+        if body_trimmed.is_empty() {
+            return ClientResponse::Error {
+                code: "empty_message".into(),
+                message: "Team message body cannot be empty".into(),
+            };
+        }
+
+        let now = Utc::now().timestamp_millis();
+        let msg_id = new_id("tmsg");
+        let msg_author = author.unwrap_or(TeamMessageAuthor::User);
+        let sessions = self.store.list_sessions().unwrap_or_default();
+        let workspaces = self.store.list_workspaces().unwrap_or_default();
+
+        // Parse `@mentions` from body if caller did not pass structured mentions.
+        let mentions = if explicit_mentions.is_empty() {
+            parse_mentions_from_body(&body_trimmed, &team, &sessions, &workspaces)
+        } else {
+            explicit_mentions
+        };
+
+        // Guard against infinite agent-to-agent mention loops.
+        let allow_dispatch = !matches!(msg_author, TeamMessageAuthor::Member { .. })
+            || hop_depth < MAX_TEAM_HOP_DEPTH;
+
+        let resolved_targets = if allow_dispatch {
+            resolve_mention_targets(&mentions, &team, &sessions)
+        } else {
+            Vec::new()
+        };
+
+        let mut dispatches = Vec::with_capacity(resolved_targets.len());
+        let mut to_enqueue = Vec::with_capacity(resolved_targets.len());
+        let clean_prompt = strip_leading_mentions(&body_trimmed);
+        let prompt_to_send = if clean_prompt.is_empty() {
+            body_trimmed.clone()
+        } else {
+            clean_prompt
+        };
+
+        for (target, sess) in resolved_targets {
+            let dispatch = TeamDispatch {
+                id: new_id("tdsp"),
+                message_id: msg_id.clone(),
+                target,
+                resolved_session_id: sess.id.clone(),
+                resolved_server_id: sess.server_id.clone(),
+                status: DispatchStatus::Queued,
+                output_excerpt: String::new(),
+                started_at_ms: now,
+                finished_at_ms: None,
+            };
+            to_enqueue.push(PendingDispatch {
+                dispatch: dispatch.clone(),
+                prompt_body: prompt_to_send.clone(),
+            });
+            dispatches.push(dispatch);
+        }
+
+        let msg = TeamMessage {
+            id: msg_id,
+            team_id: team_id.clone(),
+            author: msg_author,
+            body: body_trimmed,
+            mentions,
+            dispatches,
+            reply_to_message_id,
+            hop_depth,
+            created_at_ms: now,
+        };
+
+        if let Err(e) = self.store.upsert_team_message(&msg) {
+            return err_resp("send_team_message", e);
+        }
+        self.replicate_team_message(&msg);
+
+        // Enqueue each resolved dispatch into its per-pane FIFO queue.
+        for pending in to_enqueue {
+            self.enqueue_team_dispatch(pending);
+        }
+
+        ClientResponse::TeamMessage(Box::new(msg))
+    }
+
+    pub(crate) async fn handle_cancel_team_dispatch(
+        &self,
+        dispatch_id: String,
+        interrupt_and_send: bool,
+    ) -> ClientResponse {
+        let mut cancelled_session: Option<String> = None;
+        let mut removed_from_queue = false;
+
+        {
+            let mut rt = self
+                .team_dispatch_runtime
+                .lock()
+                .expect("team dispatch mutex poisoned");
+            // 1. Check queued dispatches first.
+            let mut matched_sess_id: Option<String> = None;
+            for (sess_id, q) in &mut rt.queues {
+                if let Some(pos) = q.iter().position(|p| p.dispatch.id == dispatch_id) {
+                    if !interrupt_and_send {
+                        q.remove(pos);
+                        removed_from_queue = true;
+                    } else {
+                        if let Some(item) = q.remove(pos) {
+                            q.push_front(item);
+                        }
+                        matched_sess_id = Some(sess_id.clone());
+                    }
+                    break;
+                }
+            }
+            if let Some(sess_id) = matched_sess_id
+                && let Some((_, cancel_tx)) = rt.active.get(&sess_id)
+            {
+                let _ = cancel_tx.send(true);
+                cancelled_session = Some(sess_id);
+            }
+            // 2. Check active running dispatches.
+            if !removed_from_queue && cancelled_session.is_none() {
+                for (sess_id, (active_id, cancel_tx)) in &rt.active {
+                    if active_id == &dispatch_id {
+                        let _ = cancel_tx.send(true);
+                        cancelled_session = Some(sess_id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        if interrupt_and_send && let Some(sid) = cancelled_session {
+            // Send Ctrl+C to interrupt current command on the pane.
+            let _ = self.handle_write_terminal(sid, vec![0x03], false).await;
+        }
+
+        let now = Utc::now().timestamp_millis();
+        match self.store.update_team_dispatch(
+            &dispatch_id,
+            DispatchStatus::Cancelled,
+            None,
+            Some(now),
+        ) {
+            Ok(Some((team_id, dispatch))) => {
+                self.emit_event(
+                    "team.dispatch_updated",
+                    &dispatch.id,
+                    format!("Cancelled dispatch {}", dispatch.id),
+                    serde_json::json!({ "team_id": team_id, "dispatch": dispatch }),
+                );
+                if let Ok(Some(msg)) = self.store.get_team_message(&dispatch.message_id) {
+                    self.replicate_team_message(&msg);
+                }
+                ClientResponse::TeamDispatch(Box::new(dispatch))
+            }
+            Ok(None) => ClientResponse::Error {
+                code: "dispatch_not_found".into(),
+                message: format!("Dispatch '{dispatch_id}' not found"),
+            },
+            Err(e) => err_resp("cancel_team_dispatch", e),
+        }
+    }
+
+    fn detach_workspace_from_other_teams(
+        &self,
+        workspace_id: &str,
+        keep_team_id: &str,
+    ) -> Result<(), tmate_storage::StorageError> {
+        for mut other in self.store.list_teams()? {
+            if other.id == keep_team_id {
+                continue;
+            }
+            let before = other.members.len();
+            other.members.retain(|m| m.workspace_id != workspace_id);
+            if other.members.len() != before {
+                other.updated_at_ms = Utc::now().timestamp_millis();
+                self.store.upsert_team(&other)?;
+                self.replicate_team(&other, "team.updated");
+            }
+        }
+        Ok(())
+    }
+
+    fn replicate_team(&self, team: &Team, event_type: &str) {
+        if let Ok(json) = serde_json::to_string(team) {
+            let _ = self
+                .store
+                .append_local_causal_event(&self.node_id, "team", &team.id, &json);
+        }
+        self.emit_event(
+            event_type,
+            &team.id,
+            format!(
+                "Team '{}' updated ({} members)",
+                team.name,
+                team.members.len()
+            ),
+            serde_json::json!({ "team": team }),
+        );
+    }
+
+    fn replicate_team_message(&self, msg: &TeamMessage) {
+        if let Ok(json) = serde_json::to_string(msg) {
+            let _ =
+                self.store
+                    .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json);
+        }
+        self.emit_event(
+            "team.message_created",
+            &msg.id,
+            format!("Team message in {}", msg.team_id),
+            serde_json::json!({ "team_id": msg.team_id, "message": msg }),
+        );
+    }
+
+    fn enqueue_team_dispatch(&self, pending: PendingDispatch) {
+        let session_id = pending.dispatch.resolved_session_id.clone();
+        let should_start = {
+            let mut rt = self
+                .team_dispatch_runtime
+                .lock()
+                .expect("team dispatch mutex poisoned");
+            rt.queues
+                .entry(session_id.clone())
+                .or_default()
+                .push_back(pending);
+            !rt.active.contains_key(&session_id)
+        };
+        if should_start {
+            self.start_next_dispatch_for_session(session_id);
+        }
+    }
+
+    fn start_next_dispatch_for_session(&self, session_id: String) {
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let next = {
+            let mut rt = self
+                .team_dispatch_runtime
+                .lock()
+                .expect("team dispatch mutex poisoned");
+            if rt.active.contains_key(&session_id) {
+                return;
+            }
+            let Some(item) = rt.queues.get_mut(&session_id).and_then(|q| q.pop_front()) else {
+                rt.queues.remove(&session_id);
+                return;
+            };
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            rt.active
+                .insert(session_id.clone(), (item.dispatch.id.clone(), cancel_tx));
+            (item, cancel_rx)
+        };
+
+        tokio::spawn(async move {
+            let (pending, cancel_rx) = next;
+            engine.run_single_dispatch(pending, cancel_rx).await;
+
+            // Mark slot free and drain next queued item for this pane.
+            {
+                let mut rt = engine
+                    .team_dispatch_runtime
+                    .lock()
+                    .expect("team dispatch mutex poisoned");
+                rt.active.remove(&session_id);
+            }
+            engine.start_next_dispatch_for_session(session_id);
+        });
+    }
+
+    async fn run_single_dispatch(
+        self: &Arc<Self>,
+        pending: PendingDispatch,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let session_id = pending.dispatch.resolved_session_id.clone();
+        let dispatch_id = pending.dispatch.id.clone();
+
+        // Transition Queued -> Running.
+        if let Ok(Some((team_id, d))) =
+            self.store
+                .update_team_dispatch(&dispatch_id, DispatchStatus::Running, None, None)
+        {
+            self.emit_event(
+                "team.dispatch_updated",
+                &d.id,
+                format!("Dispatch {} running on {}", d.id, session_id),
+                serde_json::json!({ "team_id": team_id, "dispatch": d }),
+            );
+        }
+
+        // Capture current PTY cursor before writing so we only collect output from this turn.
+        let mut cursor = match self
+            .handle_read_terminal(session_id.clone(), u64::MAX, Some(0), false)
+            .await
+        {
+            ClientResponse::Terminal(chunk) => chunk.next_offset,
+            _ => 0,
+        };
+
+        // Format payload: bracketed paste for multiline prompts so CLI agents treat it as one turn.
+        let payload = format_prompt_for_pty(&pending.prompt_body);
+        let write_res = self
+            .handle_write_terminal(session_id.clone(), payload, false)
+            .await;
+        if let ClientResponse::Error { message, .. } = write_res {
+            let now = Utc::now().timestamp_millis();
+            if let Ok(Some((team_id, d))) = self.store.update_team_dispatch(
+                &dispatch_id,
+                DispatchStatus::Failed,
+                Some(format!("Dispatch write failed: {message}")),
+                Some(now),
+            ) {
+                self.emit_event(
+                    "team.dispatch_updated",
+                    &d.id,
+                    format!("Dispatch {} failed", d.id),
+                    serde_json::json!({ "team_id": team_id, "dispatch": d }),
+                );
+                if let Ok(Some(msg)) = self.store.get_team_message(&d.message_id) {
+                    self.replicate_team_message(&msg);
+                }
+            }
+            return;
+        }
+
+        // Collect output delta until quiet timeout, exit, cancellation, or max cap.
+        let started = Instant::now();
+        let mut last_output = Instant::now();
+        let mut received_any = false;
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let max_wait = Duration::from_secs(60);
+        let quiet_after_output = Duration::from_millis(2000);
+        let quiet_no_output = Duration::from_secs(5);
+
+        let mut final_status = DispatchStatus::Done;
+
+        loop {
+            if *cancel_rx.borrow() {
+                final_status = DispatchStatus::Cancelled;
+                break;
+            }
+            if started.elapsed() >= max_wait {
+                break;
+            }
+            let quiet_limit = if received_any {
+                quiet_after_output
+            } else {
+                quiet_no_output
+            };
+            if last_output.elapsed() >= quiet_limit {
+                break;
+            }
+
+            let read_fut = self.handle_read_terminal(session_id.clone(), cursor, Some(350), false);
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        final_status = DispatchStatus::Cancelled;
+                        break;
+                    }
+                }
+                resp = read_fut => {
+                    match resp {
+                        ClientResponse::Terminal(chunk) => {
+                            if !chunk.data.is_empty() {
+                                received_any = true;
+                                last_output = Instant::now();
+                                if raw_buf.len() < 64 * 1024 {
+                                    raw_buf.extend_from_slice(&chunk.data);
+                                }
+                            }
+                            cursor = chunk.next_offset;
+                            if chunk.exited {
+                                break;
+                            }
+                        }
+                        ClientResponse::Error { .. } => {
+                            final_status = DispatchStatus::Failed;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let excerpt = clean_output_excerpt(&raw_buf, &pending.prompt_body);
+        let now = Utc::now().timestamp_millis();
+        if let Ok(Some((team_id, d))) =
+            self.store
+                .update_team_dispatch(&dispatch_id, final_status, Some(excerpt), Some(now))
+        {
+            self.emit_event(
+                "team.dispatch_updated",
+                &d.id,
+                format!("Dispatch {} {:?}", d.id, d.status),
+                serde_json::json!({ "team_id": team_id, "dispatch": d }),
+            );
+            if let Ok(Some(msg)) = self.store.get_team_message(&d.message_id) {
+                self.replicate_team_message(&msg);
+            }
+        }
+    }
+}
+
+/// Format a prompt for PTY injection: uses bracketed paste (`\x1b[200~...\x1b[201~` + `\r`)
+/// for multiline prompts so coding agents treat the entire prompt as a single turn.
+pub fn format_prompt_for_pty(prompt: &str) -> Vec<u8> {
+    let normalized = prompt.replace("\r\n", "\n");
+    if normalized.contains('\n') {
+        let mut out = Vec::with_capacity(normalized.len() + 16);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(normalized.as_bytes());
+        out.extend_from_slice(b"\x1b[201~\r");
+        out
+    } else {
+        let mut out = Vec::with_capacity(normalized.len() + 1);
+        out.extend_from_slice(normalized.as_bytes());
+        out.push(b'\r');
+        out
+    }
+}
+
+/// Parse `@mention` tokens from a raw Team Chat message body scoped to `team`.
+pub fn parse_mentions_from_body(
+    body: &str,
+    team: &Team,
+    sessions: &[SessionRecord],
+    workspaces: &[tmate_domain::WorkspaceRecord],
+) -> Vec<MentionTarget> {
+    let mut out = Vec::new();
+    for raw_tok in body.split_whitespace() {
+        let Some(rest) = raw_tok.strip_prefix('@') else {
+            continue;
+        };
+        let tok = rest.trim_end_matches(|c: char| matches!(c, ',' | ':' | ';' | '.' | '!' | '?'));
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("all") {
+            if !out.iter().any(|m| matches!(m, MentionTarget::All)) {
+                out.push(MentionTarget::All);
+            }
+            continue;
+        }
+
+        // Handle `<prefix>/tY` or `<prefix>/pZ`
+        if let Some((head, tail)) = tok.split_once('/') {
+            if let Some(member) = find_member_by_token(head, team, sessions, workspaces) {
+                if let Some(tab_num) = parse_numbered(tail, 't') {
+                    out.push(MentionTarget::Tab {
+                        server_id: member.server_id.clone(),
+                        workspace_id: member.workspace_id.clone(),
+                        tab_id: format!("t{tab_num}"),
+                        label: format!("@{tok}"),
+                    });
+                    continue;
+                }
+                if let Some(pane_num) = parse_numbered(tail, 'p') {
+                    if let Some(sess) = find_live_session_for_member(member, sessions)
+                        .into_iter()
+                        .find(|s| s.pane_num == pane_num)
+                    {
+                        out.push(MentionTarget::Pane {
+                            server_id: sess.server_id.clone(),
+                            session_id: sess.id.clone(),
+                            label: format!("@{tok}"),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Direct `@pZ` (match across team member panes)
+        if let Some(pane_num) = parse_numbered(tok, 'p') {
+            if let Some(sess) = team_live_sessions(team, sessions)
+                .into_iter()
+                .find(|s| s.pane_num == pane_num)
+            {
+                out.push(MentionTarget::Pane {
+                    server_id: sess.server_id.clone(),
+                    session_id: sess.id.clone(),
+                    label: format!("@p{pane_num}"),
+                });
+                continue;
+            }
+        }
+
+        // Direct `@tY` (match across team member tabs)
+        if let Some(tab_num) = parse_numbered(tok, 't') {
+            if let Some(sess) = team_live_sessions(team, sessions)
+                .into_iter()
+                .find(|s| s.tab_num == tab_num)
+            {
+                out.push(MentionTarget::Tab {
+                    server_id: sess.server_id.clone(),
+                    workspace_id: sess.workspace_key().to_string(),
+                    tab_id: format!("t{tab_num}"),
+                    label: format!("@t{tab_num}"),
+                });
+                continue;
+            }
+        }
+
+        // Workspace alias / name / `wX`
+        if let Some(member) = find_member_by_token(tok, team, sessions, workspaces) {
+            out.push(MentionTarget::Workspace {
+                server_id: member.server_id.clone(),
+                workspace_id: member.workspace_id.clone(),
+                label: if !member.alias.is_empty() {
+                    format!("@{}", member.alias)
+                } else {
+                    format!("@{tok}")
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Resolve structured `MentionTarget`s to concrete live `SessionRecord`s (deduplicated by `session_id`).
+pub fn resolve_mention_targets(
+    mentions: &[MentionTarget],
+    team: &Team,
+    sessions: &[SessionRecord],
+) -> Vec<(MentionTarget, SessionRecord)> {
+    let mut resolved: Vec<(MentionTarget, SessionRecord)> = Vec::new();
+    let mut seen_sessions = std::collections::BTreeSet::new();
+
+    for mention in mentions {
+        match mention {
+            MentionTarget::All => {
+                for member in &team.members {
+                    if let Some(sess) = find_live_session_for_member(member, sessions)
+                        .into_iter()
+                        .next()
+                        && seen_sessions.insert(sess.id.clone())
+                    {
+                        resolved.push((
+                            MentionTarget::Workspace {
+                                server_id: sess.server_id.clone(),
+                                workspace_id: member.workspace_id.clone(),
+                                label: if !member.alias.is_empty() {
+                                    format!("@{}", member.alias)
+                                } else {
+                                    format!("@{}", sess.workspace_name)
+                                },
+                            },
+                            sess.clone(),
+                        ));
+                    }
+                }
+            }
+            MentionTarget::Workspace { workspace_id, .. } => {
+                if let Some(sess) = sessions
+                    .iter()
+                    .filter(|s| is_live_session(s) && s.workspace_key() == workspace_id)
+                    .max_by_key(|s| s.updated_at)
+                    && seen_sessions.insert(sess.id.clone())
+                {
+                    resolved.push((mention.clone(), sess.clone()));
+                }
+            }
+            MentionTarget::Tab {
+                workspace_id,
+                tab_id,
+                ..
+            } => {
+                let tab_num = parse_numbered(tab_id, 't').unwrap_or(1);
+                if let Some(sess) = sessions
+                    .iter()
+                    .filter(|s| {
+                        is_live_session(s)
+                            && s.workspace_key() == workspace_id
+                            && s.tab_num == tab_num
+                    })
+                    .max_by_key(|s| s.updated_at)
+                    && seen_sessions.insert(sess.id.clone())
+                {
+                    resolved.push((mention.clone(), sess.clone()));
+                }
+            }
+            MentionTarget::Pane { session_id, .. } => {
+                if let Some(sess) = sessions
+                    .iter()
+                    .find(|s| is_live_session(s) && s.id == *session_id)
+                    && seen_sessions.insert(sess.id.clone())
+                {
+                    resolved.push((mention.clone(), sess.clone()));
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn is_live_session(s: &SessionRecord) -> bool {
+    matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+}
+
+fn team_live_sessions<'a>(team: &Team, sessions: &'a [SessionRecord]) -> Vec<&'a SessionRecord> {
+    sessions
+        .iter()
+        .filter(|s| {
+            is_live_session(s)
+                && team
+                    .members
+                    .iter()
+                    .any(|m| m.workspace_id == s.workspace_key())
+        })
+        .collect()
+}
+
+fn find_live_session_for_member<'a>(
+    member: &TeamMember,
+    sessions: &'a [SessionRecord],
+) -> Vec<&'a SessionRecord> {
+    let mut rows: Vec<&SessionRecord> = sessions
+        .iter()
+        .filter(|s| is_live_session(s) && s.workspace_key() == member.workspace_id)
+        .collect();
+    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    rows
+}
+
+fn find_member_by_token<'a>(
+    tok: &str,
+    team: &'a Team,
+    sessions: &[SessionRecord],
+    workspaces: &[tmate_domain::WorkspaceRecord],
+) -> Option<&'a TeamMember> {
+    // 1. Exact alias match (case-insensitive)
+    if let Some(m) = team
+        .members
+        .iter()
+        .find(|m| !m.alias.is_empty() && m.alias.eq_ignore_ascii_case(tok))
+    {
+        return Some(m);
+    }
+    // 2. `wX` workspace number match
+    if let Some(w_num) = parse_numbered(tok, 'w') {
+        if let Some(m) = team.members.iter().find(|m| {
+            workspaces
+                .iter()
+                .any(|w| w.id == m.workspace_id && w.workspace_num == w_num)
+                || sessions
+                    .iter()
+                    .any(|s| s.workspace_key() == m.workspace_id && s.workspace_num == w_num)
+        }) {
+            return Some(m);
+        }
+    }
+    // 3. Workspace name match
+    team.members.iter().find(|m| {
+        workspaces
+            .iter()
+            .any(|w| w.id == m.workspace_id && w.name.eq_ignore_ascii_case(tok))
+            || sessions.iter().any(|s| {
+                s.workspace_key() == m.workspace_id && s.workspace_name.eq_ignore_ascii_case(tok)
+            })
+    })
+}
+
+fn parse_numbered(tok: &str, prefix: char) -> Option<u32> {
+    let mut chars = tok.chars();
+    let first = chars.next()?;
+    if !first.eq_ignore_ascii_case(&prefix) {
+        return None;
+    }
+    chars.as_str().parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn strip_leading_mentions(body: &str) -> String {
+    let mut rest = body.trim();
+    while rest.starts_with('@') {
+        match rest.find(char::is_whitespace) {
+            Some(idx) => rest = rest[idx..].trim_start(),
+            None => return String::new(),
+        }
+    }
+    rest.to_string()
+}
+
+/// Strip ANSI CSI/OSC escape sequences and carriage-return spinner overwrites,
+/// returning a clean tail excerpt bounded by `MAX_EXCERPT_LINES` and `MAX_EXCERPT_BYTES`.
+pub fn clean_output_excerpt(raw: &[u8], echoed_prompt: &str) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let stripped = strip_ansi_escapes(&text);
+
+    // Resolve `\r` carriage-return overwrites per line (spinner cleanup).
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in stripped.split('\n') {
+        let final_segment = raw_line
+            .rsplit('\r')
+            .find(|seg| !seg.trim().is_empty())
+            .unwrap_or("")
+            .trim_end();
+        if !final_segment.is_empty() {
+            lines.push(final_segment.to_string());
+        }
+    }
+
+    // Drop the first line if it's purely the echoed prompt.
+    let first_prompt_line = echoed_prompt.lines().next().unwrap_or("").trim();
+    if !first_prompt_line.is_empty() && lines.first().is_some_and(|l| l.trim() == first_prompt_line)
+    {
+        lines.remove(0);
+    }
+
+    if lines.len() > MAX_EXCERPT_LINES {
+        lines = lines.split_off(lines.len() - MAX_EXCERPT_LINES);
+    }
+    let mut joined = lines.join("\n");
+    if joined.len() > MAX_EXCERPT_BYTES {
+        let mut cut = joined.len() - MAX_EXCERPT_BYTES;
+        while cut < joined.len() && !joined.is_char_boundary(cut) {
+            cut += 1;
+        }
+        joined = joined[cut..].to_string();
+    }
+    joined
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_and_spinners_produces_clean_excerpt() {
+        let raw = b"cargo test\r\n\x1b[32mCompiling\x1b[0m foo\rRunning 1/2\rRunning 2/2\n\x1b]0;title\x07test result: ok. 2 passed\n";
+        let clean = clean_output_excerpt(raw, "cargo test");
+        assert!(clean.contains("Running 2/2"));
+        assert!(clean.contains("test result: ok. 2 passed"));
+        assert!(!clean.contains("\x1b["));
+        assert!(!clean.contains("Running 1/2"));
+    }
+
+    #[test]
+    fn format_prompt_uses_bracketed_paste_for_multiline() {
+        let single = format_prompt_for_pty("git status");
+        assert_eq!(single, b"git status\r");
+        let multi = format_prompt_for_pty("line 1\nline 2");
+        assert_eq!(multi, b"\x1b[200~line 1\nline 2\x1b[201~\r");
+    }
+
+    #[test]
+    fn parses_all_alias_and_numbered_mentions() {
+        let team = Team {
+            id: "team-1".into(),
+            name: "core".into(),
+            members: vec![TeamMember {
+                id: "tm-1".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-1".into(),
+                alias: "backend".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sess = SessionRecord {
+            id: "sess-1".into(),
+            server_id: "node-a".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "api".into(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 3,
+            status: SessionStatus::Running,
+            ..Default::default()
+        };
+        let mentions = parse_mentions_from_body(
+            "@backend @backend/t2 @p3 fix bug",
+            &team,
+            &[sess.clone()],
+            &[],
+        );
+        assert_eq!(mentions.len(), 3);
+        let resolved = resolve_mention_targets(&mentions, &team, &[sess]);
+        // Deduplicated to the single matching live session.
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].1.id, "sess-1");
+    }
+}

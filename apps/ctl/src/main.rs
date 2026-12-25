@@ -186,6 +186,65 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonCmd,
     },
+    /// Manage cross-machine Teams and Team Chat (`@mention` dispatch & agent replies).
+    Team {
+        #[command(subcommand)]
+        action: TeamCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TeamCmd {
+    /// List all Teams and their member workspaces.
+    Ls,
+    /// Create a new Team.
+    Create {
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Delete a Team by ID.
+    Delete { team_id: String },
+    /// Add a workspace member to a Team (1:N membership; detaches from any prior Team).
+    AddMember {
+        team_id: String,
+        workspace_id: String,
+        #[arg(long, default_value = "local")]
+        server_id: String,
+        #[arg(long, default_value = "")]
+        alias: String,
+        #[arg(long, default_value = "")]
+        role: String,
+    },
+    /// Remove a workspace member from a Team.
+    RemoveMember {
+        team_id: String,
+        workspace_id: String,
+    },
+    /// Send a message to a Team Chat (supports `@all`, `@alias`, `@wX`, `@tY`, `@pZ`).
+    Send { team_id: String, message: String },
+    /// Post an agent reply back into a Team Chat (auto-reads `TMATE_TEAM_ID` if omitted).
+    Post {
+        message: String,
+        #[arg(long)]
+        team_id: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        hop_depth: u32,
+    },
+    /// List recent messages in a Team Chat.
+    Messages {
+        team_id: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Cancel a queued or running Team dispatch (optionally interrupting the pane with Ctrl+C).
+    Cancel {
+        dispatch_id: String,
+        #[arg(long, default_value_t = false)]
+        interrupt: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -242,6 +301,11 @@ enum ServerCmd {
     /// Remove (forget) a server record — e.g. a stale self-identity Mesh peer ghost, or a
     /// no-longer-wanted custom/SSH-discovered entry. The `local` server cannot be removed.
     Rm { server_id: String },
+    /// Set a custom display name for a server (replicates over Mesh, never touches ~/.ssh/config).
+    Rename {
+        server_id: String,
+        display_name: String,
+    },
     /// Configure server-local Path Aliases (`name=path`) and Local Venvs (`name=path`) — never synced.
     Aliases {
         server_id: String,
@@ -570,6 +634,17 @@ async fn main() -> anyhow::Result<()> {
             ServerCmd::Rm { server_id } => {
                 let msg = client.remove_server(server_id).await?;
                 println!("{msg}");
+            }
+            ServerCmd::Rename {
+                server_id,
+                display_name,
+            } => {
+                let srv = client.rename_server(server_id, display_name).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&srv)?);
+                } else {
+                    println!("Renamed {} -> {}", srv.id, srv.display_name);
+                }
             }
             ServerCmd::Aliases {
                 server_id,
@@ -1099,6 +1174,182 @@ async fn main() -> anyhow::Result<()> {
             DaemonCmd::Stop => {
                 let msg = client.shutdown_daemon().await?;
                 println!("{msg}");
+            }
+        },
+        Commands::Team { action } => match action {
+            TeamCmd::Ls => {
+                let teams = client.list_teams().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&teams)?);
+                } else if teams.is_empty() {
+                    println!("No teams yet. Create one with `tmate-ctl team create <name>`.");
+                } else {
+                    for t in teams {
+                        println!("{}\t{}\t({} member(s))", t.id, t.name, t.members.len());
+                        for m in &t.members {
+                            let alias = if m.alias.is_empty() {
+                                m.workspace_id.as_str()
+                            } else {
+                                m.alias.as_str()
+                            };
+                            println!("  - @{}  [{}:{}]", alias, m.server_id, m.workspace_id);
+                        }
+                    }
+                }
+            }
+            TeamCmd::Create { name, description } => {
+                let team = client.create_team(name, description, Vec::new()).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&team)?);
+                } else {
+                    println!("Created team {} ({})", team.name, team.id);
+                }
+            }
+            TeamCmd::Delete { team_id } => {
+                let msg = client.delete_team(team_id).await?;
+                println!("{msg}");
+            }
+            TeamCmd::AddMember {
+                team_id,
+                workspace_id,
+                server_id,
+                alias,
+                role,
+            } => {
+                let member = tmate_domain::TeamMember {
+                    id: new_id("tm"),
+                    server_id,
+                    workspace_id,
+                    alias,
+                    role_label: role,
+                    ..Default::default()
+                };
+                let team = client.add_team_member(team_id, member).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&team)?);
+                } else {
+                    println!(
+                        "Team '{}' now has {} member(s)",
+                        team.name,
+                        team.members.len()
+                    );
+                }
+            }
+            TeamCmd::RemoveMember {
+                team_id,
+                workspace_id,
+            } => {
+                let team = client.remove_team_member(team_id, workspace_id).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&team)?);
+                } else {
+                    println!(
+                        "Team '{}' now has {} member(s)",
+                        team.name,
+                        team.members.len()
+                    );
+                }
+            }
+            TeamCmd::Send { team_id, message } => {
+                let msg = client
+                    .send_team_message(team_id, message, Vec::new(), None, None, 0)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&msg)?);
+                } else {
+                    println!("Sent {} ({} dispatch(es))", msg.id, msg.dispatches.len());
+                    for d in &msg.dispatches {
+                        println!(
+                            "  -> {} [{}] status={:?}",
+                            d.resolved_session_id, d.resolved_server_id, d.status
+                        );
+                    }
+                }
+            }
+            TeamCmd::Post {
+                message,
+                team_id,
+                alias,
+                hop_depth,
+            } => {
+                let resolved_team_id = team_id
+                    .or_else(|| std::env::var("TMATE_TEAM_ID").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing --team-id (or TMATE_TEAM_ID environment variable)")
+                    })?;
+                let server_id = std::env::var("TMATE_SERVER_ID").unwrap_or_else(|_| "local".into());
+                let session_id = std::env::var("TMATE_SESSION_ID").unwrap_or_default();
+                let author = tmate_domain::TeamMessageAuthor::Member {
+                    server_id,
+                    session_id,
+                    label: alias.unwrap_or_else(|| "agent".into()),
+                };
+                let effective_hop = if hop_depth > 0 {
+                    hop_depth
+                } else {
+                    std::env::var("TMATE_TEAM_HOP_DEPTH")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(0)
+                        + 1
+                };
+                let msg = client
+                    .send_team_message(
+                        resolved_team_id,
+                        message,
+                        Vec::new(),
+                        Some(author),
+                        None,
+                        effective_hop,
+                    )
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&msg)?);
+                } else {
+                    println!("Posted {} ({} dispatch(es))", msg.id, msg.dispatches.len());
+                }
+            }
+            TeamCmd::Messages { team_id, limit } => {
+                let msgs = client
+                    .list_team_messages(team_id, Some(limit), None)
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&msgs)?);
+                } else {
+                    for m in msgs {
+                        let who = match &m.author {
+                            tmate_domain::TeamMessageAuthor::User => "You".to_string(),
+                            tmate_domain::TeamMessageAuthor::Member { label, .. } => {
+                                format!("@{label}")
+                            }
+                            tmate_domain::TeamMessageAuthor::System => "System".to_string(),
+                        };
+                        println!("[{}] {}: {}", m.id, who, m.body);
+                        for d in &m.dispatches {
+                            println!(
+                                "    dispatch {} ({}) [{:?}]",
+                                d.id, d.resolved_session_id, d.status
+                            );
+                            if !d.output_excerpt.is_empty() {
+                                for line in d.output_excerpt.lines().take(5) {
+                                    println!("      | {line}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TeamCmd::Cancel {
+                dispatch_id,
+                interrupt,
+            } => {
+                let d = client.cancel_team_dispatch(dispatch_id, interrupt).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&d)?);
+                } else {
+                    println!("Dispatch {} -> {:?}", d.id, d.status);
+                }
             }
         },
     }

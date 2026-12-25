@@ -31,6 +31,7 @@ impl TmateApp {
         let modal = self.active_modal.clone()?;
         let modal_width = match modal {
             ActiveModal::NewSession => px(480.0),
+            ActiveModal::CreateTeam => px(420.0),
             ActiveModal::RenameSession { .. } => px(400.0),
             ActiveModal::ResolveDivergence { .. } => px(460.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
@@ -38,6 +39,7 @@ impl TmateApp {
         };
         let body = match modal {
             ActiveModal::NewSession => self.render_new_session_modal(cx).into_any_element(),
+            ActiveModal::CreateTeam => self.render_create_team_modal(cx).into_any_element(),
             ActiveModal::AddServer => self.render_add_server_modal(cx).into_any_element(),
             ActiveModal::SetupServer { server_id } => self
                 .render_setup_server_modal(&server_id, cx)

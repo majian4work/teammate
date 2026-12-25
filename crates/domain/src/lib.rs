@@ -241,6 +241,10 @@ pub struct ServerRecord {
     pub id: ServerId,
     pub node_id: Option<NodeId>,
     pub display_name: String,
+    /// Optional user-defined display name that takes precedence over `display_name` / hostname,
+    /// synced across the Mesh without modifying `~/.ssh/config`.
+    #[serde(default)]
+    pub custom_display_name: Option<String>,
     pub source: ServerSource,
     pub status: ServerStatus,
     pub ssh: Option<SshEndpoint>,
@@ -264,6 +268,7 @@ impl Default for ServerRecord {
             id: String::new(),
             node_id: None,
             display_name: String::new(),
+            custom_display_name: None,
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: None,
@@ -1160,6 +1165,142 @@ pub fn shell_single_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+pub type TeamId = String;
+
+/// First-class, daemon-managed Team entity synced across the Mesh.
+/// Evolves UI-only VirtualSessionGroup into a collaborative multi-machine Team with Team Chat
+/// and optional Handoff replica tracking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Team {
+    pub id: TeamId,
+    pub name: String,
+    pub description: String,
+    pub members: Vec<TeamMember>,
+    /// Optional handoff replica generation (replaces UI-only VirtualSessionGroup).
+    pub handoff_generation: u64,
+    pub active_group_id: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamMember {
+    pub id: String,
+    /// Canonical server identifier (`node_id` preferred, or server slug).
+    pub server_id: ServerId,
+    pub workspace_id: WorkspaceId,
+    /// Optional handle alias for `@mentions` (e.g. `"backend"`, `"gpu-test"`).
+    pub alias: String,
+    /// Optional role hint (e.g. `"Coder"`, `"Reviewer"`, `"Test Runner"`).
+    pub role_label: String,
+    /// Handoff replica state (only used when linked via Handoff).
+    pub synced_generation: u64,
+    pub local_dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MentionTarget {
+    All,
+    Workspace {
+        server_id: ServerId,
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        label: String,
+    },
+    Tab {
+        server_id: ServerId,
+        workspace_id: WorkspaceId,
+        tab_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    Pane {
+        server_id: ServerId,
+        session_id: SessionId,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamMessageAuthor {
+    User,
+    Member {
+        server_id: ServerId,
+        session_id: SessionId,
+        #[serde(default)]
+        label: String,
+    },
+    System,
+}
+
+impl Default for TeamMessageAuthor {
+    fn default() -> Self {
+        Self::User
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchStatus {
+    #[default]
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamDispatch {
+    pub id: String,
+    pub message_id: String,
+    pub target: MentionTarget,
+    pub resolved_session_id: SessionId,
+    pub resolved_server_id: ServerId,
+    pub status: DispatchStatus,
+    pub output_excerpt: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+impl Default for TeamDispatch {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            message_id: String::new(),
+            target: MentionTarget::All,
+            resolved_session_id: String::new(),
+            resolved_server_id: String::new(),
+            status: DispatchStatus::Queued,
+            output_excerpt: String::new(),
+            started_at_ms: 0,
+            finished_at_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamMessage {
+    pub id: String,
+    pub team_id: TeamId,
+    pub author: TeamMessageAuthor,
+    pub body: String,
+    pub mentions: Vec<MentionTarget>,
+    pub dispatches: Vec<TeamDispatch>,
+    /// Optional parent message ID for agent replies.
+    pub reply_to_message_id: Option<String>,
+    /// Hop counter for agent-to-agent `@mention` loop prevention.
+    pub hop_depth: u32,
+    pub created_at_ms: i64,
 }
 
 #[cfg(test)]

@@ -581,6 +581,7 @@ impl TmateApp {
         } else {
             let section_label = match self.active_view {
                 ActiveView::Sessions => "",
+                ActiveView::TeamChat => t(loc, TextKey::TeamChatTitle),
                 ActiveView::PullRequests => t(loc, TextKey::NavPullRequests),
                 ActiveView::Bots => t(loc, TextKey::NavBots),
                 ActiveView::Servers => t(loc, TextKey::NavServers),
@@ -769,6 +770,90 @@ impl TmateApp {
             .pr_3()
             .gap_1()
             .overflow_y_scrollbar();
+
+        // Daemon-backed Teams section (click to open Team Chat, '+' to create a new Team).
+        {
+            let mut teams_box = v_flex()
+                .gap_0p5()
+                .pb_2()
+                .mb_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .px_1()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::TeamsSectionTitle)),
+                        )
+                        .child(
+                            Button::new("sidebar-new-team-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_modal = Some(crate::ActiveModal::CreateTeam);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            for team in &self.snapshot.teams {
+                let team_id = team.id.clone();
+                let is_active = self.active_view == ActiveView::TeamChat
+                    && self.active_team_id.as_deref() == Some(team.id.as_str());
+                teams_box = teams_box.child(
+                    h_flex()
+                        .id(gpui::SharedString::from(format!(
+                            "sidebar-team-{}",
+                            team.id
+                        )))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .when(is_active, |el| el.bg(cx.theme().secondary))
+                        .hover(|el| el.bg(cx.theme().secondary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_team_chat(team_id.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::Link2)
+                                        .size(px(12.0))
+                                        .text_color(cx.theme().primary),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(team.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}", team.members.len())),
+                        ),
+                );
+            }
+            session_list = session_list.child(teams_box);
+        }
         let mut linked_split_panel: Option<AnyElement> = None;
         {
             let active_group_id = self.active_session_group_id();

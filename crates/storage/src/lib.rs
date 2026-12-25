@@ -161,6 +161,22 @@ impl Store {
                 payload_json TEXT NOT NULL,
                 PRIMARY KEY (origin_node_id, origin_seq)
             );
+
+            CREATE TABLE IF NOT EXISTS teams (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS team_messages (
+                id TEXT PRIMARY KEY,
+                team_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_team_messages_team_created
+                ON team_messages (team_id, created_at DESC);
             "#,
         )?;
 
@@ -1390,6 +1406,175 @@ impl Store {
         }
         Ok(missing)
     }
+
+    pub fn upsert_team(&self, team: &tmate_domain::Team) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let json = serde_json::to_string(team)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO teams (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![team.id, json, team.updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_team(&self, team_id: &str) -> Result<Option<tmate_domain::Team>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM teams WHERE id = ?1",
+                params![team_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn list_teams(&self) -> Result<Vec<tmate_domain::Team>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT payload_json FROM teams ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_team(&self, team_id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM team_messages WHERE team_id = ?1",
+            params![team_id],
+        )?;
+        let changed = conn.execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn find_team_by_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<tmate_domain::Team>, StorageError> {
+        let teams = self.list_teams()?;
+        Ok(teams
+            .into_iter()
+            .find(|t| t.members.iter().any(|m| m.workspace_id == workspace_id)))
+    }
+
+    pub fn upsert_team_message(&self, msg: &tmate_domain::TeamMessage) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let json = serde_json::to_string(msg)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO team_messages (id, team_id, created_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![msg.id, msg.team_id, msg.created_at_ms, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_team_message(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<tmate_domain::TeamMessage>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM team_messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn list_team_messages(
+        &self,
+        team_id: &str,
+        limit: usize,
+        before_ms: Option<i64>,
+    ) -> Result<Vec<tmate_domain::TeamMessage>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let cap = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        if let Some(before) = before_ms {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM team_messages
+                 WHERE team_id = ?1 AND created_at < ?2
+                 ORDER BY created_at DESC LIMIT ?3",
+            )?;
+            let rows =
+                stmt.query_map(params![team_id, before, cap], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(serde_json::from_str(&row?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM team_messages
+                 WHERE team_id = ?1
+                 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![team_id, cap], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                out.push(serde_json::from_str(&row?)?);
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Update a single `TeamDispatch` inside its parent `TeamMessage`, returning the updated
+    /// `(team_id, TeamDispatch)` if found.
+    pub fn update_team_dispatch(
+        &self,
+        dispatch_id: &str,
+        status: tmate_domain::DispatchStatus,
+        output_excerpt: Option<String>,
+        finished_at_ms: Option<i64>,
+    ) -> Result<Option<(String, tmate_domain::TeamDispatch)>, StorageError> {
+        let target_msg: Option<tmate_domain::TeamMessage> = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM team_messages WHERE payload_json LIKE ?1 ORDER BY created_at DESC LIMIT 5",
+            )?;
+            let pattern = format!("%{dispatch_id}%");
+            let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+            let mut found = None;
+            for row in rows {
+                if let Ok(msg) = serde_json::from_str::<tmate_domain::TeamMessage>(&row?)
+                    && msg.dispatches.iter().any(|d| d.id == dispatch_id)
+                {
+                    found = Some(msg);
+                    break;
+                }
+            }
+            found
+        };
+
+        let Some(mut msg) = target_msg else {
+            return Ok(None);
+        };
+        let mut updated_dispatch = None;
+        for d in &mut msg.dispatches {
+            if d.id == dispatch_id {
+                d.status = status;
+                if let Some(excerpt) = output_excerpt.clone() {
+                    d.output_excerpt = excerpt;
+                }
+                if let Some(fin) = finished_at_ms {
+                    d.finished_at_ms = Some(fin);
+                }
+                updated_dispatch = Some(d.clone());
+                break;
+            }
+        }
+        if let Some(d) = updated_dispatch {
+            self.upsert_team_message(&msg)?;
+            Ok(Some((msg.team_id, d)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1604,6 +1789,89 @@ mod tests {
         assert_eq!(updated.addr().to_string(), "local/w1/t1/p1");
         // Next allocation on local must be w2.
         assert_eq!(store.alloc_workspace_num("local").unwrap(), 2);
+    }
+
+    #[test]
+    fn team_and_team_message_crud_roundtrip() {
+        let store = Store::open_in_memory().unwrap();
+        let team = tmate_domain::Team {
+            id: "team-01".into(),
+            name: "payments-v2".into(),
+            description: "Backend + GPU test".into(),
+            members: vec![tmate_domain::TeamMember {
+                id: "tm-1".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-1".into(),
+                alias: "backend".into(),
+                role_label: "Coder".into(),
+                synced_generation: 0,
+                local_dirty: false,
+            }],
+            handoff_generation: 1,
+            active_group_id: Some("ws-1".into()),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_team(&team).unwrap();
+        assert_eq!(store.list_teams().unwrap().len(), 1);
+        assert_eq!(
+            store.find_team_by_workspace("ws-1").unwrap().map(|t| t.id),
+            Some("team-01".into())
+        );
+
+        let msg = tmate_domain::TeamMessage {
+            id: "tmsg-1".into(),
+            team_id: "team-01".into(),
+            author: tmate_domain::TeamMessageAuthor::User,
+            body: "@backend cargo test".into(),
+            mentions: vec![tmate_domain::MentionTarget::Workspace {
+                server_id: "node-a".into(),
+                workspace_id: "ws-1".into(),
+                label: "backend".into(),
+            }],
+            dispatches: vec![tmate_domain::TeamDispatch {
+                id: "tdsp-1".into(),
+                message_id: "tmsg-1".into(),
+                target: tmate_domain::MentionTarget::Pane {
+                    server_id: "node-a".into(),
+                    session_id: "sess-1".into(),
+                    label: "p1".into(),
+                },
+                resolved_session_id: "sess-1".into(),
+                resolved_server_id: "node-a".into(),
+                status: tmate_domain::DispatchStatus::Running,
+                output_excerpt: String::new(),
+                started_at_ms: 1_010,
+                finished_at_ms: None,
+            }],
+            reply_to_message_id: None,
+            hop_depth: 0,
+            created_at_ms: 1_010,
+        };
+        store.upsert_team_message(&msg).unwrap();
+        let msgs = store.list_team_messages("team-01", 20, None).unwrap();
+        assert_eq!(msgs.len(), 1);
+
+        let updated = store
+            .update_team_dispatch(
+                "tdsp-1",
+                tmate_domain::DispatchStatus::Done,
+                Some("all tests passed".into()),
+                Some(1_500),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.0, "team-01");
+        assert_eq!(updated.1.status, tmate_domain::DispatchStatus::Done);
+        assert_eq!(updated.1.output_excerpt, "all tests passed");
+
+        assert!(store.delete_team("team-01").unwrap());
+        assert!(
+            store
+                .list_team_messages("team-01", 20, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //! - Multi-Repo Workspaces, Server-Local Path Aliases/Venvs, on-demand Handoff & Remote Verify
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
+pub mod team;
+
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -648,6 +650,9 @@ pub struct TmatedEngine {
     inline_hosts: Arc<Mutex<BTreeMap<String, Arc<PtySessionHost>>>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    /// Per-pane FIFO Team Chat dispatch runtime.
+    pub(crate) team_dispatch_runtime: Arc<Mutex<team::TeamDispatchRuntime>>,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -724,8 +729,11 @@ impl TmatedEngine {
             event_seq: AtomicU64::new(0),
             inline_hosts: Arc::new(Mutex::new(BTreeMap::new())),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
+            self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
+        let _ = engine.self_weak.set(Arc::downgrade(&engine));
 
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
@@ -792,10 +800,17 @@ impl TmatedEngine {
             }
             _ => caps,
         };
+        let existing_custom_name = existing_local
+            .as_ref()
+            .and_then(|s| s.custom_display_name.clone())
+            .filter(|s| !s.trim().is_empty());
         let local_server = ServerRecord {
             id: "local".to_string(),
             node_id: Some(self.node_id.clone()),
-            display_name: format!("local ({})", effective_caps.hostname),
+            display_name: existing_custom_name
+                .clone()
+                .unwrap_or_else(|| format!("local ({})", effective_caps.hostname)),
+            custom_display_name: existing_custom_name,
             source: ServerSource::Local,
             status: ServerStatus::Online,
             ssh: None,
@@ -2109,6 +2124,67 @@ impl TmatedEngine {
                     Ok(report) => ClientResponse::MeshSync(report),
                     Err(e) => err_resp("mesh_sync", e),
                 },
+                ClientRequest::RenameServer {
+                    server_id,
+                    display_name,
+                } => self.handle_rename_server(server_id, display_name),
+                ClientRequest::ListTeams => self.handle_list_teams(),
+                ClientRequest::CreateTeam {
+                    name,
+                    description,
+                    members,
+                } => self.handle_create_team(name, description, members),
+                ClientRequest::UpdateTeam {
+                    team_id,
+                    name,
+                    description,
+                    handoff_generation,
+                    active_group_id,
+                } => self.handle_update_team(
+                    team_id,
+                    name,
+                    description,
+                    handoff_generation,
+                    active_group_id,
+                ),
+                ClientRequest::DeleteTeam { team_id } => self.handle_delete_team(team_id),
+                ClientRequest::AddTeamMember { team_id, member } => {
+                    self.handle_add_team_member(team_id, member)
+                }
+                ClientRequest::RemoveTeamMember {
+                    team_id,
+                    workspace_id,
+                } => self.handle_remove_team_member(team_id, workspace_id),
+                ClientRequest::ListTeamMessages {
+                    team_id,
+                    limit,
+                    before_ms,
+                } => self.handle_list_team_messages(team_id, limit, before_ms),
+                ClientRequest::SendTeamMessage {
+                    team_id,
+                    body,
+                    mentions,
+                    author,
+                    reply_to_message_id,
+                    hop_depth,
+                } => {
+                    self.handle_send_team_message(
+                        team_id,
+                        body,
+                        mentions,
+                        author,
+                        reply_to_message_id,
+                        hop_depth,
+                    )
+                    .await
+                }
+                ClientRequest::CancelTeamDispatch {
+                    dispatch_id,
+                    interrupt_and_send,
+                } => {
+                    self.handle_cancel_team_dispatch(dispatch_id, interrupt_and_send)
+                        .await
+                }
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),
@@ -2229,6 +2305,7 @@ impl TmatedEngine {
             id: entry.id.clone(),
             node_id: None,
             display_name: entry.display_name,
+            custom_display_name: None,
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: Some(SshEndpoint {
@@ -4368,6 +4445,12 @@ impl TmatedEngine {
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
         env_vars.insert("TMATE_ADDR".to_string(), tmate_addr.clone());
+        env_vars.insert("TMATE_SERVER_ID".to_string(), server_id.clone());
+        env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace.id.clone());
+        env_vars.insert("TMATE_SESSION_ID".to_string(), session_id.clone());
+        if let Ok(Some(team)) = self.store.find_team_by_workspace(&workspace.id) {
+            env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
+        }
         let (dotenv_active_here, dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
             let active = guard.dotenv_enabled;

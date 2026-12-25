@@ -16,8 +16,9 @@ fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
 use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, DynamicCredentialKind,
-    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, PathAlias, PrRecord, RuntimeKind,
-    ServerId, ServerRecord, SessionId, SessionRecord, WorkspaceId, WorkspaceRecord,
+    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, PathAlias, PrRecord,
+    RuntimeKind, ServerId, ServerRecord, SessionId, SessionRecord, Team, TeamDispatch, TeamId,
+    TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
@@ -1041,6 +1042,181 @@ impl TmateClient {
         self.ensure_connected().await?;
         match self.send(ClientRequest::ListAuditLog { limit }).await? {
             ClientResponse::AuditLog(entries) => Ok(entries),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn rename_server(
+        &self,
+        server_id: ServerId,
+        display_name: String,
+    ) -> Result<ServerRecord, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RenameServer {
+                server_id,
+                display_name,
+            })
+            .await?
+        {
+            ClientResponse::Server(s) => Ok(*s),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_teams(&self) -> Result<Vec<Team>, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::ListTeams).await? {
+            ClientResponse::Teams(teams) => Ok(teams),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn create_team(
+        &self,
+        name: String,
+        description: String,
+        members: Vec<TeamMember>,
+    ) -> Result<Team, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::CreateTeam {
+                name,
+                description,
+                members,
+            })
+            .await?
+        {
+            ClientResponse::Team(t) => Ok(*t),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn update_team(
+        &self,
+        team_id: TeamId,
+        name: Option<String>,
+        description: Option<String>,
+        handoff_generation: Option<u64>,
+        active_group_id: Option<String>,
+    ) -> Result<Team, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::UpdateTeam {
+                team_id,
+                name,
+                description,
+                handoff_generation,
+                active_group_id,
+            })
+            .await?
+        {
+            ClientResponse::Team(t) => Ok(*t),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn delete_team(&self, team_id: TeamId) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::DeleteTeam { team_id }).await? {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn add_team_member(
+        &self,
+        team_id: TeamId,
+        member: TeamMember,
+    ) -> Result<Team, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::AddTeamMember { team_id, member })
+            .await?
+        {
+            ClientResponse::Team(t) => Ok(*t),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn remove_team_member(
+        &self,
+        team_id: TeamId,
+        workspace_id: WorkspaceId,
+    ) -> Result<Team, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RemoveTeamMember {
+                team_id,
+                workspace_id,
+            })
+            .await?
+        {
+            ClientResponse::Team(t) => Ok(*t),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_team_messages(
+        &self,
+        team_id: TeamId,
+        limit: Option<usize>,
+        before_ms: Option<i64>,
+    ) -> Result<Vec<TeamMessage>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListTeamMessages {
+                team_id,
+                limit,
+                before_ms,
+            })
+            .await?
+        {
+            ClientResponse::TeamMessages(msgs) => Ok(msgs),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn send_team_message(
+        &self,
+        team_id: TeamId,
+        body: String,
+        mentions: Vec<MentionTarget>,
+        author: Option<TeamMessageAuthor>,
+        reply_to_message_id: Option<String>,
+        hop_depth: u32,
+    ) -> Result<TeamMessage, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SendTeamMessage {
+                team_id,
+                body,
+                mentions,
+                author,
+                reply_to_message_id,
+                hop_depth,
+            })
+            .await?
+        {
+            ClientResponse::TeamMessage(msg) => Ok(*msg),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn cancel_team_dispatch(
+        &self,
+        dispatch_id: String,
+        interrupt_and_send: bool,
+    ) -> Result<TeamDispatch, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::CancelTeamDispatch {
+                dispatch_id,
+                interrupt_and_send,
+            })
+            .await?
+        {
+            ClientResponse::TeamDispatch(d) => Ok(*d),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

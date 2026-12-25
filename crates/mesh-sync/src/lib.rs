@@ -373,6 +373,16 @@ impl MeshSyncEngine {
             if peer.ssh.is_none() {
                 peer.ssh = prev.ssh.clone();
             }
+            if peer.custom_display_name.is_none() && prev.custom_display_name.is_some() {
+                peer.custom_display_name = prev.custom_display_name.clone();
+            }
+            if let Some(custom) = peer
+                .custom_display_name
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                peer.display_name = custom.clone();
+            }
             if peer.default_workspace_root.is_none() {
                 peer.default_workspace_root = prev.default_workspace_root.clone();
             }
@@ -446,6 +456,7 @@ impl MeshSyncEngine {
                     id: peer_id,
                     node_id: Some(node_id.clone()),
                     display_name,
+                    custom_display_name: None,
                     source: ServerSource::MeshPeer,
                     status: ServerStatus::Online,
                     ssh: None,
@@ -949,6 +960,31 @@ impl MeshSyncEngine {
                             if apr.version >= current_ver {
                                 let _ = self.store.upsert_approval(&apr);
                             }
+                        }
+                    }
+                    "team" => {
+                        if let Ok(team) =
+                            serde_json::from_str::<tmate_domain::Team>(&ev.payload_json)
+                        {
+                            let should_apply = self
+                                .store
+                                .get_team(&team.id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|cur| team.updated_at_ms >= cur.updated_at_ms);
+                            if should_apply {
+                                let _ = self.store.upsert_team(&team);
+                            }
+                        }
+                    }
+                    "team_deleted" => {
+                        let _ = self.store.delete_team(&ev.entity_id);
+                    }
+                    "team_message" => {
+                        if let Ok(msg) =
+                            serde_json::from_str::<tmate_domain::TeamMessage>(&ev.payload_json)
+                        {
+                            let _ = self.store.upsert_team_message(&msg);
                         }
                     }
                     _ => {}

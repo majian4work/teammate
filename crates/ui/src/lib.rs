@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 pub mod ansi;
 mod modals;
+mod team_chat;
 pub mod term;
 pub mod theme;
 mod views;
@@ -49,6 +50,7 @@ use tmate_protocol::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
     Sessions,
+    TeamChat,
     PullRequests,
     Bots,
     Servers,
@@ -98,6 +100,7 @@ pub enum PairMeshTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     NewSession,
+    CreateTeam,
     AddServer,
     SetupServer {
         server_id: String,
@@ -773,6 +776,7 @@ pub struct WorkbenchSnapshot {
     pub servers: Vec<ServerRecord>,
     pub workspaces: Vec<WorkspaceRecord>,
     pub sessions: Vec<SessionRecord>,
+    pub teams: Vec<tmate_domain::Team>,
     pub prs: Vec<PrRecord>,
     pub credentials: Option<CredentialCatalogView>,
     pub dotenv_config: tmate_domain::DotenvConfig,
@@ -931,6 +935,14 @@ pub struct TmateApp {
     pub(crate) mesh_generated_token: Option<(String, String)>,
     pub(crate) mesh_peer_addr_input: Entity<InputState>,
     pub(crate) mesh_peer_token_input: Entity<InputState>,
+
+    // Teams & Team Chat state
+    pub(crate) active_team_id: Option<String>,
+    pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
+    pub(crate) team_chat_input: Entity<InputState>,
+    pub(crate) team_new_name_input: Entity<InputState>,
+    pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
+    pub(crate) team_add_member_picker_open: bool,
 
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -1467,6 +1479,9 @@ impl TmateApp {
                     let _ = weak.update(cx, |this, cx| {
                         this.sync_tabs_with_snapshot(&snap);
                         this.snapshot = snap;
+                        if this.active_view == ActiveView::TeamChat {
+                            this.refresh_active_team_messages(cx);
+                        }
                         if let Some(msg) = latest_banner {
                             this.banner_message = Some(msg);
                         }
@@ -1497,6 +1512,30 @@ impl TmateApp {
             InputState::new(window, cx)
                 .placeholder(t(Locale::En, TextKey::RenameSessionPlaceholder))
         });
+
+        let team_chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::TeamChatPlaceholder))
+        });
+        let team_chat_sub = cx.subscribe_in(
+            &team_chat_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send_team_chat_message(window, cx);
+                }
+            },
+        );
+        let team_new_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(Locale::En, TextKey::NewTeam)));
+        let team_new_name_sub = cx.subscribe_in(
+            &team_new_name_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_team_from_modal(window, cx);
+                }
+            },
+        );
 
         let rename_sub = cx.subscribe_in(
             &rename_session_input,
@@ -1648,7 +1687,19 @@ impl TmateApp {
             mesh_generated_token: None,
             mesh_peer_addr_input,
             mesh_peer_token_input,
-            _subscriptions: vec![search_sub, rename_sub, add_srv_search_sub],
+            active_team_id: None,
+            team_messages: Vec::new(),
+            team_chat_input,
+            team_new_name_input,
+            expanded_dispatch_ids: std::collections::BTreeSet::new(),
+            team_add_member_picker_open: false,
+            _subscriptions: vec![
+                search_sub,
+                rename_sub,
+                add_srv_search_sub,
+                team_chat_sub,
+                team_new_name_sub,
+            ],
             _poll_task: poll_task,
             _event_task: event_task,
             _keystroke_sub: keystroke_sub,
@@ -1720,6 +1771,12 @@ impl TmateApp {
     /// such as `dvt02` instead of exposing raw Mesh peer IDs like `jf-aifw2`).
     pub(crate) fn server_display_label(&self, server_id: &str) -> String {
         let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
+        if let Some(custom) = srv_rec
+            .and_then(|s| s.custom_display_name.as_ref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return custom.clone();
+        }
         let is_local = server_id == "local" || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
         if is_local {
             if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
@@ -1727,6 +1784,11 @@ impl TmateApp {
                     "{server_id} {}",
                     t(self.locale, TextKey::ServerLocalAliasSuffix)
                 )
+            } else if let Some(host) = srv_rec
+                .map(|s| s.capabilities.hostname.as_str())
+                .filter(|h| !h.trim().is_empty())
+            {
+                format!("{host} ({})", t(self.locale, TextKey::ThisDeviceBadge))
             } else {
                 "Local".to_string()
             }
@@ -5645,6 +5707,11 @@ impl TmateApp {
                 t(loc, TextKey::NavSessions),
             ),
             (
+                ActiveView::TeamChat,
+                IconName::LayoutDashboard,
+                t(loc, TextKey::NavTeams),
+            ),
+            (
                 ActiveView::PullRequests,
                 IconName::Github,
                 t(loc, TextKey::NavPullRequests),
@@ -6227,6 +6294,7 @@ impl Render for TmateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
+            ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
             ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
             ActiveView::Bots => self.render_bots_view(cx).into_any_element(),
             ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
@@ -6287,6 +6355,7 @@ async fn fetch_snapshot(
     let servers = client.list_servers().await.unwrap_or_default();
     let workspaces = client.list_workspaces().await.unwrap_or_default();
     let sessions = client.list_sessions().await.unwrap_or_default();
+    let teams = client.list_teams().await.unwrap_or_default();
     let prs = client.list_prs().await.unwrap_or_default();
     let credentials = client.list_credentials().await.ok();
     let dotenv_config = client.get_dotenv_config().await.unwrap_or_default();
@@ -6303,6 +6372,7 @@ async fn fetch_snapshot(
         servers,
         workspaces,
         sessions,
+        teams,
         prs,
         credentials,
         dotenv_config,
@@ -6560,6 +6630,7 @@ mod tests {
                 status: SessionStatus::Running,
                 ..Default::default()
             }],
+            teams: Vec::new(),
             prs: vec![PrRecord {
                 id: "majian4work/teammate#1".into(),
                 repo: "majian4work/teammate".into(),

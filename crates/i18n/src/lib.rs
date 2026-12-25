@@ -211,6 +211,30 @@ pub enum TextKey {
     ReusedSessionDetail,
     PromotedAsActive,
     UnlinkedSession,
+    NavTeams,
+    TeamsSectionTitle,
+    NewTeam,
+    TeamChatTitle,
+    TeamChatEmpty,
+    TeamChatPlaceholder,
+    TeamMembers,
+    TeamAddMember,
+    TeamRemoveMember,
+    TeamRename,
+    TeamDelete,
+    TeamSend,
+    TeamDispatchQueued,
+    TeamDispatchRunning,
+    TeamDispatchDone,
+    TeamDispatchFailed,
+    TeamDispatchCancelled,
+    TeamOpenPane,
+    TeamCancelDispatch,
+    TeamInterruptAndSend,
+    TeamShowOutput,
+    TeamHideOutput,
+    ThisDeviceBadge,
+    RenameServerAction,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -808,8 +832,88 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::PromotedAsActive) => "Promoted as Active",
         (Locale::ZhCn, TextKey::PromotedAsActive) => "已设为主写端",
 
-        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from VGroup",
-        (Locale::ZhCn, TextKey::UnlinkedSession) => "已解除 VGroup 关联",
+        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from Team",
+        (Locale::ZhCn, TextKey::UnlinkedSession) => "已移出团队",
+
+        (Locale::En, TextKey::NavTeams) => "Teams",
+        (Locale::ZhCn, TextKey::NavTeams) => "团队",
+
+        (Locale::En, TextKey::TeamsSectionTitle) => "TEAMS",
+        (Locale::ZhCn, TextKey::TeamsSectionTitle) => "团队",
+
+        (Locale::En, TextKey::NewTeam) => "New Team",
+        (Locale::ZhCn, TextKey::NewTeam) => "新建团队",
+
+        (Locale::En, TextKey::TeamChatTitle) => "Team Chat",
+        (Locale::ZhCn, TextKey::TeamChatTitle) => "团队群聊",
+
+        (Locale::En, TextKey::TeamChatEmpty) => {
+            "No messages yet. Type @all or @member to dispatch prompts to workspaces across your Mesh."
+        }
+        (Locale::ZhCn, TextKey::TeamChatEmpty) => {
+            "暂无消息。输入 @all 或 @成员名，即可跨机器向对应工作区派发指令。"
+        }
+
+        (Locale::En, TextKey::TeamChatPlaceholder) => {
+            "Message team… use @all or @alias to dispatch"
+        }
+        (Locale::ZhCn, TextKey::TeamChatPlaceholder) => {
+            "发送团队消息… 使用 @all 或 @别名 派发给工作区"
+        }
+
+        (Locale::En, TextKey::TeamMembers) => "Members",
+        (Locale::ZhCn, TextKey::TeamMembers) => "成员",
+
+        (Locale::En, TextKey::TeamAddMember) => "Add Workspace",
+        (Locale::ZhCn, TextKey::TeamAddMember) => "添加工作区",
+
+        (Locale::En, TextKey::TeamRemoveMember) => "Remove",
+        (Locale::ZhCn, TextKey::TeamRemoveMember) => "移除",
+
+        (Locale::En, TextKey::TeamRename) => "Rename Team",
+        (Locale::ZhCn, TextKey::TeamRename) => "重命名团队",
+
+        (Locale::En, TextKey::TeamDelete) => "Delete Team",
+        (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
+
+        (Locale::En, TextKey::TeamSend) => "Send",
+        (Locale::ZhCn, TextKey::TeamSend) => "发送",
+
+        (Locale::En, TextKey::TeamDispatchQueued) => "Queued",
+        (Locale::ZhCn, TextKey::TeamDispatchQueued) => "排队中",
+
+        (Locale::En, TextKey::TeamDispatchRunning) => "Running",
+        (Locale::ZhCn, TextKey::TeamDispatchRunning) => "执行中",
+
+        (Locale::En, TextKey::TeamDispatchDone) => "Done",
+        (Locale::ZhCn, TextKey::TeamDispatchDone) => "已完成",
+
+        (Locale::En, TextKey::TeamDispatchFailed) => "Failed",
+        (Locale::ZhCn, TextKey::TeamDispatchFailed) => "失败",
+
+        (Locale::En, TextKey::TeamDispatchCancelled) => "Cancelled",
+        (Locale::ZhCn, TextKey::TeamDispatchCancelled) => "已取消",
+
+        (Locale::En, TextKey::TeamOpenPane) => "Open Pane",
+        (Locale::ZhCn, TextKey::TeamOpenPane) => "打开终端",
+
+        (Locale::En, TextKey::TeamCancelDispatch) => "Cancel",
+        (Locale::ZhCn, TextKey::TeamCancelDispatch) => "取消",
+
+        (Locale::En, TextKey::TeamInterruptAndSend) => "Interrupt & Send",
+        (Locale::ZhCn, TextKey::TeamInterruptAndSend) => "中断并发送",
+
+        (Locale::En, TextKey::TeamShowOutput) => "Show output",
+        (Locale::ZhCn, TextKey::TeamShowOutput) => "展开输出",
+
+        (Locale::En, TextKey::TeamHideOutput) => "Hide output",
+        (Locale::ZhCn, TextKey::TeamHideOutput) => "收起输出",
+
+        (Locale::En, TextKey::ThisDeviceBadge) => "This device",
+        (Locale::ZhCn, TextKey::ThisDeviceBadge) => "本机",
+
+        (Locale::En, TextKey::RenameServerAction) => "Rename Server",
+        (Locale::ZhCn, TextKey::RenameServerAction) => "重命名服务器",
     }
 }
 

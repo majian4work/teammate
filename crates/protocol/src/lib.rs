@@ -9,8 +9,9 @@ use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
     DynamicCredentialKind, DynamicCredentialState, HindsightConfig, LocalVenv, MemoryEntry,
-    MemoryKind, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities, ServerId,
-    ServerRecord, SessionId, SessionRecord, VersionVector, WorkspaceId, WorkspaceRecord,
+    MemoryKind, MentionTarget, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities,
+    ServerId, ServerRecord, SessionId, SessionRecord, Team, TeamDispatch, TeamId, TeamMember,
+    TeamMessage, TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -334,6 +335,65 @@ pub enum ClientRequest {
     SubscribeEvents {
         since_seq: u64,
     },
+    /// Rename any server's user-facing display name (synced across Mesh without modifying `~/.ssh/config`).
+    RenameServer {
+        server_id: ServerId,
+        display_name: String,
+    },
+    ListTeams,
+    CreateTeam {
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        members: Vec<TeamMember>,
+    },
+    UpdateTeam {
+        team_id: TeamId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        handoff_generation: Option<u64>,
+        #[serde(default)]
+        active_group_id: Option<String>,
+    },
+    DeleteTeam {
+        team_id: TeamId,
+    },
+    AddTeamMember {
+        team_id: TeamId,
+        member: TeamMember,
+    },
+    RemoveTeamMember {
+        team_id: TeamId,
+        workspace_id: WorkspaceId,
+    },
+    ListTeamMessages {
+        team_id: TeamId,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        before_ms: Option<i64>,
+    },
+    SendTeamMessage {
+        team_id: TeamId,
+        body: String,
+        #[serde(default)]
+        mentions: Vec<MentionTarget>,
+        #[serde(default)]
+        author: Option<TeamMessageAuthor>,
+        #[serde(default)]
+        reply_to_message_id: Option<String>,
+        #[serde(default)]
+        hop_depth: u32,
+    },
+    CancelTeamDispatch {
+        dispatch_id: String,
+        #[serde(default)]
+        interrupt_and_send: bool,
+    },
     ShutdownDaemon,
 }
 
@@ -591,6 +651,11 @@ pub enum ClientResponse {
         mesh_addr: String,
     },
     MeshSync(MeshSyncReport),
+    Teams(Vec<Team>),
+    Team(Box<Team>),
+    TeamMessages(Vec<TeamMessage>),
+    TeamMessage(Box<TeamMessage>),
+    TeamDispatch(Box<TeamDispatch>),
     Event(DaemonEvent),
     Ok {
         message: String,
