@@ -2304,12 +2304,17 @@ impl TmateApp {
             let sid = server_id.clone();
             let res = rt
                 .spawn(async move {
+                    let prev_pid = if sid == "local" {
+                        client.status().await.ok().map(|s| s.pid)
+                    } else {
+                        None
+                    };
                     let out = client.upgrade_node(sid.clone(), source, None, None).await;
                     if let Ok(ref o) = out
                         && sid == "local"
                         && o.restarted_daemon
                     {
-                        wait_for_local_daemon_ready(&client).await;
+                        wait_for_local_daemon_ready(&client, prev_pid).await;
                     }
                     out
                 })
@@ -2460,13 +2465,14 @@ impl TmateApp {
             // Step 2: Upgrade local tmated / tmate-runner / tmate-desktop & wait for daemon health.
             let local_res = rt
                 .spawn(async move {
+                    let prev_pid = client.status().await.ok().map(|s| s.pid);
                     let out = client
                         .upgrade_node("local".to_string(), source, None, None)
                         .await;
                     if let Ok(ref o) = out
                         && o.restarted_daemon
                     {
-                        wait_for_local_daemon_ready(&client).await;
+                        wait_for_local_daemon_ready(&client, prev_pid).await;
                     }
                     out
                 })
@@ -6450,10 +6456,12 @@ pub(crate) fn parse_ssh_command(raw: &str) -> Option<ParsedSshTarget> {
     })
 }
 
-async fn wait_for_local_daemon_ready(client: &TmateClient) {
-    tokio::time::sleep(Duration::from_millis(850)).await;
-    for _ in 0..20 {
-        if client.status().await.is_ok() {
+async fn wait_for_local_daemon_ready(client: &TmateClient, prev_pid: Option<u32>) {
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..25 {
+        if let Ok(st) = client.status().await
+            && prev_pid.is_none_or(|old| st.pid != old)
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -6464,9 +6472,12 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
     let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
+        let old_pid = std::process::id();
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c")
-            .arg("sleep 0.35; exec \"$0\" \"$@\"")
+            .arg(format!(
+                "i=0; while kill -0 {old_pid} 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec \"$0\" \"$@\""
+            ))
             .arg(bin_path);
         for a in &orig_args {
             cmd.arg(a);
@@ -6480,15 +6491,25 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = std::process::Command::new("cmd");
-        let joined = orig_args
-            .iter()
-            .map(|a| format!("\"{}\"", a.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        cmd.arg("/C").arg(format!(
-            "timeout /T 1 /NOBREAK >NUL & start \"\" \"{bin_path}\" {joined}"
-        ));
+        let old_pid = std::process::id();
+        let ps_bin = bin_path.replace('\'', "''");
+        let ps_args = if orig_args.is_empty() {
+            String::new()
+        } else {
+            let list = orig_args
+                .iter()
+                .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" -ArgumentList @({list})")
+        };
+        let script = format!(
+            "Wait-Process -Id {old_pid} -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 150; \
+             Start-Process -FilePath '{ps_bin}'{ps_args}"
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

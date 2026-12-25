@@ -235,6 +235,18 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -248,10 +260,21 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
+        // Best-effort cleanup of stale `.old` backups from earlier upgrades.
+        let old_prefix = format!(".{file_name}.old");
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with(&old_prefix)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         if dst.exists() {
-            let old = parent.join(format!(".{file_name}.old"));
+            let old = parent.join(format!(".{file_name}.old.{}", std::process::id()));
             let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(dst, &old);
+            std::fs::rename(dst, &old)?;
         }
     }
     if let Err(e) = std::fs::rename(&tmp, dst) {
@@ -262,7 +285,7 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 fn probe_binary_version(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
+    let out = hidden_command(bin)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -288,9 +311,10 @@ fn download_and_extract_github_release(
     let archive_path = tmp_dir.join(archive_name);
     let checksums_path = tmp_dir.join("SHA256SUMS.txt");
 
-    let dl_archive = std::process::Command::new("curl")
+    let dl_archive = hidden_command("curl")
         .args(["-fsSL", archive_url, "-o"])
         .arg(&archive_path)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("curl archive failed: {e}"))?;
     if !dl_archive.status.success() {
@@ -300,9 +324,10 @@ fn download_and_extract_github_release(
         ));
     }
 
-    let dl_sums = std::process::Command::new("curl")
+    let dl_sums = hidden_command("curl")
         .args(["-fsSL", checksums_url, "-o"])
         .arg(&checksums_path)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("curl SHA256SUMS.txt failed: {e}"))?;
     if !dl_sums.status.success() {
@@ -334,25 +359,60 @@ fn download_and_extract_github_release(
     let extract_dir = tmp_dir.join("extracted");
     std::fs::create_dir_all(&extract_dir).map_err(|e| format!("create extract dir: {e}"))?;
     if archive_name.ends_with(".zip") {
-        let out = std::process::Command::new("unzip")
-            .arg("-o")
-            .arg(&archive_path)
-            .arg("-d")
-            .arg(&extract_dir)
-            .output()
-            .map_err(|e| format!("unzip failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "unzip failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        #[cfg(windows)]
+        {
+            // Stock Windows 10/11 ships bsdtar (`tar -xf` handles `.zip`); fall back to PowerShell.
+            let tar_ok = hidden_command("tar")
+                .arg("-xf")
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&extract_dir)
+                .stdin(Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !tar_ok {
+                let ps_cmd = format!(
+                    "Expand-Archive -Force -LiteralPath '{}' -DestinationPath '{}'",
+                    archive_path.to_string_lossy().replace('\'', "''"),
+                    extract_dir.to_string_lossy().replace('\'', "''"),
+                );
+                let out = hidden_command("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Expand-Archive failed: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "Expand-Archive failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let out = hidden_command("unzip")
+                .arg("-o")
+                .arg(&archive_path)
+                .arg("-d")
+                .arg(&extract_dir)
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("unzip failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "unzip failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
         }
     } else {
-        let out = std::process::Command::new("tar")
+        let out = hidden_command("tar")
             .arg("-xzf")
             .arg(&archive_path)
             .arg("-C")
             .arg(&extract_dir)
+            .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("tar failed: {e}"))?;
         if !out.status.success() {
@@ -2715,9 +2775,12 @@ impl TmatedEngine {
             let bin_str = new_tmated_bin.to_string_lossy().to_string();
             #[cfg(unix)]
             {
+                let old_pid = std::process::id();
                 let mut cmd = std::process::Command::new("sh");
                 cmd.arg("-c")
-                    .arg("sleep 0.45; exec \"$0\" \"$@\"")
+                    .arg(format!(
+                        "i=0; while kill -0 {old_pid} 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec \"$0\" \"$@\""
+                    ))
                     .arg(&bin_str);
                 for a in &orig_args {
                     cmd.arg(a);
@@ -2732,16 +2795,29 @@ impl TmatedEngine {
             }
             #[cfg(windows)]
             {
-                let mut cmd = std::process::Command::new("cmd");
-                let joined_args = orig_args
-                    .iter()
-                    .map(|a| format!("\"{}\"", a.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                cmd.arg("/C").arg(format!(
-                    "timeout /T 1 /NOBREAK >NUL & start \"\" \"{bin_str}\" {joined_args}"
-                ));
-                cmd.stdin(Stdio::null())
+                // Wait deterministically for the current tmated PID to exit (releasing `tmated.lock`
+                // and the Named Pipe) before launching the upgraded binary invisibly.
+                // Note: `timeout /T` fails immediately in 0ms when stdin is redirected (`Stdio::null()`).
+                let old_pid = std::process::id();
+                let ps_bin = bin_str.replace('\'', "''");
+                let ps_args = if orig_args.is_empty() {
+                    String::new()
+                } else {
+                    let list = orig_args
+                        .iter()
+                        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(" -ArgumentList @({list})")
+                };
+                let script = format!(
+                    "Wait-Process -Id {old_pid} -ErrorAction SilentlyContinue; \
+                     Start-Sleep -Milliseconds 150; \
+                     Start-Process -WindowStyle Hidden -FilePath '{ps_bin}'{ps_args}"
+                );
+                let mut cmd = hidden_command("powershell");
+                cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                    .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 if let Err(e) = cmd.spawn() {
@@ -3384,7 +3460,19 @@ impl TmatedEngine {
                 &self.advertise_mesh_addr(),
                 "",
             );
-            let archive_url = plan.archive_url.clone();
+            // If `tmate-desktop` is co-installed in `install_dir`, download the `tmate-desktop-*`
+            // bundle (which includes both `tmate-desktop` and `tmated`/`tmate-runner`) so a single
+            // click upgrades both UI and daemon.
+            let desktop_bin = if cfg!(windows) {
+                "tmate-desktop.exe"
+            } else {
+                "tmate-desktop"
+            };
+            let archive_url = if install_dir.join(desktop_bin).is_file() {
+                plan.archive_url.replace("tmate-server-", "tmate-desktop-")
+            } else {
+                plan.archive_url.clone()
+            };
             let checksums_url = plan.checksums_url.clone();
             let tmp_dir = self
                 .config
@@ -3534,7 +3622,8 @@ impl TmatedEngine {
             .as_deref()
             .and_then(probe_binary_version)
             .or_else(|| Some(DAEMON_VERSION.to_string()));
-        let restarting = daemon_changed && !self.config.sandbox_mode;
+        let version_differs = new_version.as_deref().is_some_and(|v| v != DAEMON_VERSION);
+        let restarting = (daemon_changed || version_differs) && !self.config.sandbox_mode;
         if restarting && let Some(bin) = installed_tmated {
             self.schedule_detached_self_restart(bin);
         }
