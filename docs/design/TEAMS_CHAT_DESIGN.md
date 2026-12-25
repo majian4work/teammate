@@ -131,42 +131,34 @@ Respecting `AGENTS.md` strictly:
 - **`crates/protocol`** (`#[serde(default)]` on all new fields, additive enum variants):
   - `ClientRequest`: `ListTeams`, `CreateTeam`, `UpdateTeam`, `DeleteTeam`, `AddTeamMember`, `RemoveTeamMember`, `ListTeamMessages { team_id, limit, before_ms }`, `SendTeamMessage { team_id, body, mentions }`, `CancelTeamDispatch { dispatch_id }`.
   - `DaemonEvent` / `MeshSync`: `TeamUpdated`, `TeamMessageCreated`, `TeamDispatchUpdated`.
-- **`crates/tmate-client`**: Typed client methods mirroring the new `ClientRequest` variants (`apps/desktop` and `apps/tmate` never touch `server-core`/`storage`).
-- **`crates/server-core`**: Team CRUD, `@mention` parser & resolver, local/remote dispatch fan-out, VT delta watcher for `Running -> Done` excerpt capture, Mesh replication.
+- **`crates/client`** (`tmate-client`): Typed client methods mirroring the new `ClientRequest` variants (`apps/desktop` and `apps/cli` never touch `tmated`/`storage`).
+- **`apps/daemon`** (`tmated`): Team CRUD, `@mention` parser & resolver, local/remote dispatch fan-out, VT delta watcher for `Running -> Done` excerpt capture, Mesh replication (`apps/daemon/src/team.rs`).
 - **`crates/i18n`**: All new UI strings in both `en` and `zh-CN`.
-- **`crates/ui`**:
-  - Sidebar: Replace "Virtual Groups" section with **"Teams"** (each Team shows member count, live active indicator, and opens Team Chat on click; expanding a Team still lists its member workspaces/sessions or lets you jump to them).
-  - Main area: New **Team Chat** view (`crates/ui/src/team_chat.rs` or section in `views.rs`), using `cx.theme()` semantic tokens only:
+- **`apps/desktop`** (`tmate-desktop`):
+  - Sidebar: **"Teams"** section (each Team shows member count, live active indicator, and opens Team Chat on click; expanding a Team lists its member workspaces/sessions for direct jump).
+  - Main area: **Team Chat** view (`apps/desktop/src/team_chat.rs`), using `cx.theme()` semantic tokens only:
     - Header: Team name, member pills (clickable to jump to pane / see online status), `+ Add Member`, `Sync / Handoff` quick action when applicable.
-    - Message stream: User messages, Member reply / Dispatch Cards with status pill, collapsible ANSI-cleaned output, and `Open Pane` button.
-    - Composer: Multiline input + `@` autocomplete popover (`@all`, workspaces, tabs, panes) + `Enter` to send / `Shift+Enter` newline.
+    - Message stream: User messages, Member reply / Dispatch Cards with status pill, collapsible ANSI-cleaned output, and `Jump to Pane` button.
+    - Composer: Multiline input + clickable `@all` / `@member` quick-mention chips + `Enter` to send / `Shift+Enter` newline.
+- **`apps/cli`** (`tmate`): `tmate team ls | create | delete | add-member | remove-member | send | post | messages | cancel`.
 
 ---
 
-## 6. Phased Implementation Plan
+## 6. Implementation Status
 
-### Phase 1 — Backend Foundation (`Team` replaces `VirtualGroup` storage)
-- Add `Team`, `TeamMember`, `TeamMessage`, `TeamDispatch` to `crates/domain`.
-- Add `teams` and `team_messages` tables in `crates/storage` (Expand-Contract).
-- Add additive RPC variants in `crates/protocol` and `crates/tmate-client`.
-- Implement Team CRUD + one-time migration helper (UI imports existing `virtual_session_groups` into `tmated` Teams on first launch).
-- Unit tests in `storage` and `server-core`.
-
-### Phase 2 — Dispatch Engine & Turn Output Capture
-- Implement `@mention` resolver (`@all`, `@alias`, `@wX`, `@tY`, `@pZ`) in `crates/server-core`.
-- Implement local + Mesh-relayed PTY injection (bracketed paste for multiline).
-- Implement VT delta capture & ANSI/spinner stripping + idle/completion detection to populate `TeamDispatch.output_excerpt` and emit `TeamDispatchUpdated`.
-- E2E test in `crates/server-core/tests/` covering local & 2-node Mesh dispatch.
-
-### Phase 3 — Desktop Team Chat UI & Sidebar Evolution
-- Replace sidebar Virtual Group section with **Teams** (preserving Handoff badges & actions).
-- Build **Team Chat** view: header + member pills, message feed with live Dispatch Cards, `Jump to Pane` navigation, and `@` autocomplete composer.
-- Add `en` and `zh-CN` i18n strings in `crates/i18n`.
-- Add CLI support in `apps/tmate` (`tmate team list`, `tmate team send <team> "@p1 ..."`).
-
-### Phase 4 (V2) — Structured Agent Replies & Agent-to-Agent Handoff
-- Inject `TMATE_TEAM_ID` / `TMATE_DISPATCH_ID` into runner env.
-- Add `tmate team post` (and optional MCP bridge) so coding agents post clean markdown summaries and can `@mention` peer panes with configurable hop-limit & approval guard.
+- **Implemented (Phases 1–3)**:
+  - Domain models (`Team`, `TeamMember`, `TeamMessage`, `TeamDispatch`, `MentionTarget`, `DispatchStatus`) in `crates/domain`.
+  - Expand-Contract SQLite tables (`teams`, `team_messages`) in `crates/storage` + Mesh causal replication.
+  - Additive RPCs in `crates/protocol` and `crates/client` (`tmate-client`).
+  - `@mention` resolver (`@all`, `@alias`, `@wX`, `@tY`, `@pZ`), bracketed-paste local/Mesh PTY dispatch, and ANSI-stripped turn output capture in `apps/daemon/src/team.rs`.
+  - Sidebar **Teams** section & **Team Chat** view in `apps/desktop/src/team_chat.rs` with `en` / `zh-CN` localization.
+  - CLI commands in `apps/cli` (`tmate team ls | create | delete | add-member | remove-member | send | post | messages | cancel`) and custom server renaming (`tmate servers rename`).
+  - `TMATE_TEAM_ID` injected into member PTY environments.
+- **Pending Follow-ups** *(tracked in [docs/design/todo/TEAMS_CHAT_FOLLOWUPS.md](todo/TEAMS_CHAT_FOLLOWUPS.md))*:
+  - Inline keyboard `@` autocomplete popover in composer (currently quick-mention chips).
+  - True per-pane FIFO dispatch queue with `Interrupt & Send`.
+  - Agent-to-Agent `@mention` chains with `max_hops` loop guard & approval policy.
+  - Full `node_id` canonicalization across all legacy `"local"` / `server_id` paths.
 
 ---
 

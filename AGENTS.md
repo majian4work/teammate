@@ -4,12 +4,12 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 
 ## 1. Architecture & Strict Dependency Boundaries
 
-- **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `VGroup`)**:
+- **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `Team`)**:
   - **Server** (`server_id`, slug-safe `[a-zA-Z0-9._-]`, never contains `/`): a machine running `tmated` (`local` or a remote Mesh peer).
   - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, and its Tabs.
   - **Tab** (`t1`, `t2`, …): an interactive view inside a Workspace.
   - **Pane** (`p1`, `p2`, …): a single PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab (an unsplit Tab has one Pane `p1`).
-  - **VGroup** (Virtual Group): links 2+ Workspaces across different Servers for cross-machine sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`). Only `VGroup` members appear in Sync.
+  - **Team**: a daemon-managed, Mesh-synced group linking 1+ Workspaces across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch) and cross-machine sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`).
   - **Hierarchical Address (`server_id/wx/ty/pz`)**:
     - `server_id` → whole Server
     - `server_id/w1` → Workspace #1 on that Server
@@ -33,7 +33,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
   - User environment variables live in the `Environment` `.env` configuration (global + per-server overrides) with live Login Shell refresh.
 - **Background Auto-Checkpointing OFF by Default**:
-  - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing belongs strictly to `VGroup` members and stays opt-in and OFF by default.
+  - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing belongs strictly to `Team` members and stays opt-in and OFF by default.
 
 ## 2. Protocol & Migration Discipline
 
@@ -60,8 +60,9 @@ Headless server / CI (no GUI dev headers required):
 
 ```bash
 cargo fmt --all -- --check
+cargo clippy --workspace --exclude tmate-desktop --all-targets -- -D warnings
+cargo build -p tmate-runner
 cargo test --workspace --exclude tmate-desktop
-cargo clippy --workspace --exclude tmate-desktop --all-targets
 ```
 
 Full desktop build (Windows MSVC or Linux with `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`):
