@@ -740,92 +740,137 @@ impl TmateApp {
 
         let sid_exec = server_id.to_string();
 
-        let mut body = v_flex().w_full().p_4().gap_3().child(
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_xs().font_semibold().child("Target OS/Arch:"))
-                        .child(
-                            Button::new("setup-lin-x64")
-                                .ghost()
-                                .xsmall()
-                                .selected(
-                                    self.bootstrap_os == "linux" && self.bootstrap_arch == "x86_64",
-                                )
-                                .label("Linux x86_64")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bootstrap_os = "linux".into();
-                                    this.bootstrap_arch = "x86_64".into();
-                                    this.refresh_bootstrap_plan(&sid_lin64);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("setup-lin-arm64")
-                                .ghost()
-                                .xsmall()
-                                .selected(
-                                    self.bootstrap_os == "linux"
-                                        && self.bootstrap_arch == "aarch64",
-                                )
-                                .label("Linux aarch64")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bootstrap_os = "linux".into();
-                                    this.bootstrap_arch = "aarch64".into();
-                                    this.refresh_bootstrap_plan(&sid_arm64);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("setup-win-x64")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.bootstrap_os == "windows")
-                                .label("Windows x86_64")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.bootstrap_os = "windows".into();
-                                    this.bootstrap_arch = "x86_64".into();
-                                    this.refresh_bootstrap_plan(&sid_win64);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("setup-ssh-probe")
-                                .ghost()
-                                .xsmall()
-                                .disabled(self.bootstrap_busy.is_some())
-                                .icon(IconName::RefreshCw)
-                                .label("Probe over SSH")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_remote_ssh_probe(sid_probe.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("setup-auto-exec")
-                                .primary()
-                                .xsmall()
-                                .disabled(self.bootstrap_busy.is_some())
-                                .label(if self.bootstrap_busy.is_some() {
-                                    "Connecting"
-                                } else {
-                                    "Connect"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run_remote_github_bootstrap(sid_exec.clone(), cx);
-                                })),
-                        ),
-                ),
-        );
+        let is_lin64 = self.bootstrap_os == "linux" && self.bootstrap_arch == "x86_64";
+        let is_arm64 = self.bootstrap_os == "linux" && self.bootstrap_arch == "aarch64";
+        let is_win64 = self.bootstrap_os == "windows";
+
+        let os_tab_bar = h_flex()
+            .w_full()
+            .px_4()
+            .pt_2()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("setup-lin-x64")
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .font_medium()
+                            .border_b_2()
+                            .border_color(if is_lin64 {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .text_color(if is_lin64 {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bootstrap_os = "linux".into();
+                                this.bootstrap_arch = "x86_64".into();
+                                this.refresh_bootstrap_plan(&sid_lin64);
+                                cx.notify();
+                            }))
+                            .child("Linux x86_64"),
+                    )
+                    .child(
+                        div()
+                            .id("setup-lin-arm64")
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .font_medium()
+                            .border_b_2()
+                            .border_color(if is_arm64 {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .text_color(if is_arm64 {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bootstrap_os = "linux".into();
+                                this.bootstrap_arch = "aarch64".into();
+                                this.refresh_bootstrap_plan(&sid_arm64);
+                                cx.notify();
+                            }))
+                            .child("Linux aarch64"),
+                    )
+                    .child(
+                        div()
+                            .id("setup-win-x64")
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .font_medium()
+                            .border_b_2()
+                            .border_color(if is_win64 {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().transparent
+                            })
+                            .text_color(if is_win64 {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bootstrap_os = "windows".into();
+                                this.bootstrap_arch = "x86_64".into();
+                                this.refresh_bootstrap_plan(&sid_win64);
+                                cx.notify();
+                            }))
+                            .child("Windows x86_64"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .pb_1()
+                    .gap_1()
+                    .child(
+                        Button::new("setup-ssh-probe")
+                            .ghost()
+                            .xsmall()
+                            .disabled(self.bootstrap_busy.is_some())
+                            .icon(IconName::RefreshCw)
+                            .label("Probe over SSH")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_remote_ssh_probe(sid_probe.clone(), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("setup-auto-exec")
+                            .primary()
+                            .xsmall()
+                            .disabled(self.bootstrap_busy.is_some())
+                            .label(if self.bootstrap_busy.is_some() {
+                                "Connecting"
+                            } else {
+                                "Connect"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_remote_github_bootstrap(sid_exec.clone(), cx);
+                            })),
+                    ),
+            );
+
+        let mut body = v_flex().w_full().p_4().gap_3();
 
         if let Some(busy_msg) = &self.bootstrap_busy {
             body = body.child(
@@ -1067,6 +1112,7 @@ impl TmateApp {
             .w_full()
             .overflow_hidden()
             .child(self.render_modal_header(format!("Manual Setup: {server_id}"), cx))
+            .child(os_tab_bar)
             .child(
                 div()
                     .w_full()

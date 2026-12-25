@@ -1282,6 +1282,57 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Re-attribute any replicated workspaces/sessions originated by `origin_node_id` that were
+    /// stored under `"local"` (or raw `origin_node_id`) to the peer's canonical `peer_server_id`.
+    pub fn remap_remote_local_entities(
+        &self,
+        origin_node_id: &str,
+        peer_server_id: &str,
+    ) -> Result<usize, StorageError> {
+        if peer_server_id.is_empty() || peer_server_id == "local" {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        let (ws_ids, sess_ids): (Vec<String>, Vec<String>) = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            let mut ws_stmt = conn.prepare(
+                "SELECT DISTINCT entity_id FROM causal_events
+                 WHERE origin_node_id = ?1 AND entity_type = 'workspace'",
+            )?;
+            let ws_ids = ws_stmt
+                .query_map(params![origin_node_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut sess_stmt = conn.prepare(
+                "SELECT DISTINCT entity_id FROM causal_events
+                 WHERE origin_node_id = ?1 AND entity_type = 'session'",
+            )?;
+            let sess_ids = sess_stmt
+                .query_map(params![origin_node_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            (ws_ids, sess_ids)
+        };
+
+        for wid in ws_ids {
+            if let Some(mut ws) = self.get_workspace(&wid)?
+                && (ws.primary_server_id == "local" || ws.primary_server_id == origin_node_id)
+            {
+                ws.primary_server_id = peer_server_id.to_string();
+                self.upsert_workspace(&ws)?;
+                updated += 1;
+            }
+        }
+        for sid in sess_ids {
+            if let Some(mut sess) = self.get_session(&sid)?
+                && (sess.server_id == "local" || sess.server_id == origin_node_id)
+            {
+                sess.server_id = peer_server_id.to_string();
+                self.upsert_session(&sess)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
     pub fn version_vector(&self) -> Result<VersionVector, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(

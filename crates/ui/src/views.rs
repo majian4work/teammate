@@ -808,59 +808,9 @@ impl TmateApp {
                 }
             }
 
-            // Fallback auto-linking by non-empty `workspace_name` across 2+ distinct servers,
-            // excluding workspaces that the user explicitly unlinked.
-            let mut ws_groups: BTreeMap<String, Vec<(usize, &tmate_domain::SessionRecord)>> =
-                BTreeMap::new();
-            for &(idx, sess) in &active_sessions {
-                if !linked_group_ids.contains(sess.workspace_key())
-                    && !self.unlinked_group_ids.contains(sess.workspace_key())
-                    && !sess.workspace_name.trim().is_empty()
-                {
-                    ws_groups
-                        .entry(sess.workspace_name.clone())
-                        .or_default()
-                        .push((idx, sess));
-                }
-            }
-            for (ws_name, rows) in ws_groups {
-                let distinct_servers: std::collections::BTreeSet<&str> =
-                    rows.iter().map(|(_, s)| s.server_id.as_str()).collect();
-                if distinct_servers.len() >= 2 {
-                    let mut grouped_members: Vec<(
-                        String,
-                        Vec<(usize, &tmate_domain::SessionRecord)>,
-                    )> = Vec::new();
-                    for (idx, s) in rows {
-                        let gid = s.workspace_key().to_string();
-                        linked_group_ids.insert(gid.clone());
-                        if let Some((_, list)) = grouped_members.iter_mut().find(|(k, _)| k == &gid)
-                        {
-                            list.push((idx, s));
-                        } else {
-                            grouped_members.push((gid, vec![(idx, s)]));
-                        }
-                    }
-                    for (_, tabs) in &mut grouped_members {
-                        tabs.sort_by_key(|(_, s)| s.created_at);
-                    }
-                    grouped_members.sort_by_key(|(_, tabs)| tabs[0].1.created_at);
-                    let last_idx = grouped_members.len().saturating_sub(1);
-                    let typed_members: Vec<LinkedMember<'_>> = grouped_members
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (gid, tabs))| {
-                            let role = if i == last_idx {
-                                crate::VirtualMemberRole::Active
-                            } else {
-                                crate::VirtualMemberRole::Standby
-                            };
-                            (gid, role, tabs)
-                        })
-                        .collect();
-                    virtual_groups.push((ws_name, typed_members));
-                }
-            }
+            // Only explicitly linked VGroups (from `self.virtual_session_groups`) are shown
+            // as VGroups; workspaces on different servers that merely share a folder basename
+            // (such as home directories `C:\Users\majian` and `/home/majian`) stay separate.
 
             if !virtual_groups.is_empty() {
                 let vg_count = virtual_groups.len();

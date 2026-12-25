@@ -204,6 +204,7 @@ jobs:
           $MsiLat = "dist/tmate-desktop-latest-windows-${{ matrix.arch }}.msi"
           wix build packaging/windows/tmate-desktop.wxs `
             -arch x64 `
+            -pdbtype none `
             -d "ProductVersion=$MsiVer" `
             -d "BinDir=target\release" `
             -o $MsiOut

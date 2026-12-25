@@ -498,6 +498,10 @@ pub struct ReleaseBootstrapPlan {
     pub archive_filename: String,
     pub archive_url: String,
     pub checksums_url: String,
+    #[serde(default)]
+    pub join_peer_addr: String,
+    #[serde(default)]
+    pub join_token: String,
     pub auto_ssh_command: String,
     pub manual_desktop_scp_commands: Vec<String>,
     pub manual_direct_commands: Vec<String>,
@@ -613,6 +617,8 @@ pub fn build_github_release_plan(
         archive_filename,
         archive_url,
         checksums_url,
+        join_peer_addr: join_peer_addr.to_string(),
+        join_token: join_token.to_string(),
         auto_ssh_command,
         manual_desktop_scp_commands,
         manual_direct_commands,
@@ -836,14 +842,46 @@ pub fn execute_remote_github_bootstrap(
             .collect::<Vec<_>>()
             .join("; ")
     } else {
+        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+            format!(
+                "; ~/.local/bin/tmate-ctl join '{}' --token '{}'",
+                plan.join_peer_addr, plan.join_token
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
-             curl -fsSL '{}' -o \"$tmp/{}\"; \
-             curl -fsSL '{}' -o \"$tmp/SHA256SUMS.txt\"; \
+            "set -euo pipefail; mkdir -p ~/.local/bin ~/.local/share/tmate; \
+             tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+             curl -fsSL --connect-timeout 10 --max-time 60 '{}' -o \"$tmp/{}\"; \
+             curl -fsSL --connect-timeout 10 --max-time 30 '{}' -o \"$tmp/SHA256SUMS.txt\"; \
              (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); \
-             tar -xzf \"$tmp/{}\" -C ~/.local/bin; \
+             mkdir -p \"$tmp/bin\"; \
+             tar -xzf \"$tmp/{}\" -C \"$tmp/bin\"; \
+             chmod +x \"$tmp/bin/\"* 2>/dev/null || true; \
+             mv -f \"$tmp/bin/\"* ~/.local/bin/; \
+             pkill -x tmated 2>/dev/null || true; \
+             sleep 0.3; \
+             rm -f ~/.local/share/tmate/tmated.sock; \
+             if command -v setsid >/dev/null 2>&1; then \
+               setsid -f ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+                 </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
+             else \
+               nohup ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+                 </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
+             fi; \
+             for i in $(seq 1 75); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
+             if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
+               echo 'tmated socket did not become ready within 15s:' >&2; \
+               tail -n 20 ~/.local/share/tmate/tmated.log >&2 || true; \
+               exit 1; \
+             fi{}; \
              echo 'BOOTSTRAP_INSTALLED_OK'",
-            plan.archive_url, plan.archive_filename, plan.checksums_url, plan.archive_filename
+            plan.archive_url,
+            plan.archive_filename,
+            plan.checksums_url,
+            plan.archive_filename,
+            join_step
         )
     };
     args.push(remote_cmd);
@@ -866,6 +904,94 @@ pub fn execute_remote_github_bootstrap(
             fallback_required: true,
             stdout: String::new(),
             stderr: format!("failed to execute ssh bootstrap: {e}"),
+            plan,
+        },
+    }
+}
+
+/// Attempt to connect/join a remote host that already has `tmated` and `tmate-ctl` installed,
+/// without downloading or replacing any binaries. Ensures `tmated` is running and runs `tmate-ctl join`.
+pub fn execute_remote_existing_join(
+    ssh: Option<&SshEndpoint>,
+    plan: ReleaseBootstrapPlan,
+    timeout_secs: u64,
+) -> RemoteBootstrapExecution {
+    let (_target, mut args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
+    let remote_cmd = if plan.target_os == "windows" {
+        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+            format!(
+                "; & $ctl join --peer '{}' --token '{}'",
+                plan.join_peer_addr, plan.join_token
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
+             $bin = Join-Path $env:LOCALAPPDATA 'Teammate\\bin'; \
+             $tmated = (Get-Command tmated -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+             if (-not $tmated) {{ $tmated = Join-Path $bin 'tmated.exe' }}; \
+             $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+             if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate-ctl.exe' }}; \
+             if (-not (Test-Path $tmated) -or -not (Test-Path $ctl)) {{ throw 'existing binaries not found' }}; \
+             $running = Get-Process -Name tmated -ErrorAction SilentlyContinue; \
+             if (-not $running) {{ Start-Process -WindowStyle Hidden -FilePath $tmated; Start-Sleep -Seconds 2 }}{}; \
+             Write-Output 'EXISTING_JOIN_OK'\"",
+            join_step
+        )
+    } else {
+        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+            format!(
+                "; \"$ctl\" --ipc ~/.local/share/tmate/tmated.sock join --peer '{}' --token '{}'",
+                plan.join_peer_addr, plan.join_token
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "set -euo pipefail; \
+             mkdir -p ~/.local/share/tmate; \
+             tmated=$(command -v tmated 2>/dev/null || ls ~/.local/bin/tmated 2>/dev/null || true); \
+             ctl=$(command -v tmate-ctl 2>/dev/null || ls ~/.local/bin/tmate-ctl 2>/dev/null || true); \
+             if [ -z \"$tmated\" ] || [ -z \"$ctl\" ]; then echo 'existing binaries not found' >&2; exit 1; fi; \
+             if ! \"$ctl\" --ipc ~/.local/share/tmate/tmated.sock status >/dev/null 2>&1; then \
+               rm -f ~/.local/share/tmate/tmated.sock; \
+               if command -v setsid >/dev/null 2>&1; then \
+                 setsid -f \"$tmated\" --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+                   </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
+               else \
+                 nohup \"$tmated\" --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
+                   </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
+               fi; \
+               for i in $(seq 1 50); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
+               if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
+                 echo 'existing tmated socket did not become ready' >&2; exit 1; \
+               fi; \
+             fi{}; \
+             echo 'EXISTING_JOIN_OK'",
+            join_step
+        )
+    };
+    args.push(remote_cmd);
+
+    match hidden_command("ssh").args(&args).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let ok = out.status.success();
+            RemoteBootstrapExecution {
+                succeeded: ok,
+                fallback_required: !ok,
+                stdout,
+                stderr,
+                plan,
+            }
+        }
+        Err(e) => RemoteBootstrapExecution {
+            succeeded: false,
+            fallback_required: true,
+            stdout: String::new(),
+            stderr: format!("failed to execute ssh join: {e}"),
             plan,
         },
     }

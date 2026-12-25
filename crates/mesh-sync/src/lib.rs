@@ -385,6 +385,11 @@ impl MeshSyncEngine {
         }
 
         self.store.upsert_server(&peer)?;
+        if let Some(nid) = peer.node_id.as_deref()
+            && peer.id != "local"
+        {
+            let _ = self.store.remap_remote_local_entities(nid, &peer.id);
+        }
         Ok(peer)
     }
 
@@ -840,11 +845,27 @@ impl MeshSyncEngine {
         summary
     }
 
+    fn resolve_origin_server_id(&self, origin_node_id: &str) -> Option<String> {
+        self.store.list_servers().ok().and_then(|servers| {
+            servers
+                .into_iter()
+                .find(|s| s.id != "local" && s.node_id.as_deref() == Some(origin_node_id))
+                .map(|s| s.id)
+        })
+    }
+
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
-        for ev in events {
+        // Apply `"server"` events first so remote `origin_node_id -> server_id` mappings are
+        // available before materializing `"workspace"` / `"session"` events in the same batch.
+        let ordered = events
+            .iter()
+            .filter(|ev| ev.entity_type == "server")
+            .chain(events.iter().filter(|ev| ev.entity_type != "server"));
+        for ev in ordered {
             if self.store.apply_remote_causal_event(ev)? {
                 applied += 1;
+                let is_remote = ev.origin_node_id != self.local_node_id;
                 // Materialize replicated entity snapshots where recognized.
                 match ev.entity_type.as_str() {
                     "server" => {
@@ -859,7 +880,14 @@ impl MeshSyncEngine {
                         }
                     }
                     "workspace" => {
-                        if let Ok(ws) = serde_json::from_str(&ev.payload_json) {
+                        if let Ok(mut ws) =
+                            serde_json::from_str::<tmate_domain::WorkspaceRecord>(&ev.payload_json)
+                        {
+                            if is_remote && ws.primary_server_id == "local" {
+                                ws.primary_server_id = self
+                                    .resolve_origin_server_id(&ev.origin_node_id)
+                                    .unwrap_or_else(|| ev.origin_node_id.clone());
+                            }
                             let _ = self.store.upsert_workspace(&ws);
                         }
                     }
@@ -867,6 +895,11 @@ impl MeshSyncEngine {
                         if let Ok(mut sess) =
                             serde_json::from_str::<tmate_domain::SessionRecord>(&ev.payload_json)
                         {
+                            if is_remote && sess.server_id == "local" {
+                                sess.server_id = self
+                                    .resolve_origin_server_id(&ev.origin_node_id)
+                                    .unwrap_or_else(|| ev.origin_node_id.clone());
+                            }
                             // Never treat a remote runner's local socket path as local on another node.
                             sess.runner_socket = None;
                             // N-1 compatibility: an older remote daemon omits workspace_id /

@@ -84,3 +84,13 @@ tempfile = "3"
 
 # Desktop UI (GPUI + GPUI Kit 1.1)
 gpui-kit = "1.1.0"
+
+# Fast builds by default (skip dev debuginfo and strip release symbols).
+# Temporarily re-enable full dev debuginfo when debugging:
+#   CARGO_PROFILE_DEV_DEBUG=2 cargo build
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+
