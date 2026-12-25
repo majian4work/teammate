@@ -1519,14 +1519,19 @@ impl TmateApp {
         let team_chat_sub = cx.subscribe_in(
             &team_chat_input,
             window,
-            |this, _entity, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            |this, _entity, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
                     this.send_team_chat_message(window, cx);
                 }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
-        let team_new_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t(Locale::En, TextKey::NewTeam)));
+        let team_new_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::TeamNamePlaceholder))
+        });
         let team_new_name_sub = cx.subscribe_in(
             &team_new_name_input,
             window,
@@ -1770,14 +1775,27 @@ impl TmateApp {
     /// Resolve the human-friendly display label for a server ID (preserving SSH config aliases
     /// such as `dvt02` instead of exposing raw Mesh peer IDs like `jf-aifw2`).
     pub(crate) fn server_display_label(&self, server_id: &str) -> String {
-        let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
+        let srv_rec = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
         if let Some(custom) = srv_rec
             .and_then(|s| s.custom_display_name.as_ref())
             .filter(|s| !s.trim().is_empty())
         {
             return custom.clone();
         }
-        let is_local = server_id == "local" || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
+        let is_local = server_id == "local"
+            || self
+                .snapshot
+                .status
+                .as_ref()
+                .map(|st| st.node_id.as_str() == server_id)
+                .unwrap_or(false)
+            || srv_rec
+                .map(|s| s.id == "local" || s.is_local_alias)
+                .unwrap_or(false);
         if is_local {
             if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
                 format!(
@@ -5753,6 +5771,9 @@ impl TmateApp {
                 .selected(active)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_view = view;
+                    if view == ActiveView::TeamChat {
+                        this.ensure_active_team_selected(cx);
+                    }
                     cx.notify();
                 }));
             bar = bar.child(btn);

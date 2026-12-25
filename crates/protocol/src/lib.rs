@@ -848,7 +848,20 @@ pub async fn send_runner_request(
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let mut stream = ClientOptions::new().open(endpoint)?;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut stream = {
+            let mut attempts = 0u32;
+            loop {
+                match ClientOptions::new().open(endpoint) {
+                    Ok(s) => break s,
+                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 200 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
         write_frame(&mut stream, req).await?;
         let resp: RunnerResponse = read_frame(&mut stream).await?;
         Ok(resp)

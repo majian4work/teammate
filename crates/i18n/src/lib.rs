@@ -215,6 +215,9 @@ pub enum TextKey {
     TeamsSectionTitle,
     NewTeam,
     TeamChatTitle,
+    TeamListEmpty,
+    TeamNoMembersHint,
+    TeamNamePlaceholder,
     TeamChatEmpty,
     TeamChatPlaceholder,
     TeamMembers,
@@ -846,6 +849,21 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamChatTitle) => "Team Chat",
         (Locale::ZhCn, TextKey::TeamChatTitle) => "团队群聊",
+
+        (Locale::En, TextKey::TeamListEmpty) => {
+            "No teams yet. Create a team to coordinate workspaces across your Mesh."
+        }
+        (Locale::ZhCn, TextKey::TeamListEmpty) => "暂无团队。创建一个团队来跨机器协同多个工作区。",
+
+        (Locale::En, TextKey::TeamNoMembersHint) => {
+            "Add one or more active workspaces to this team to dispatch @mentions."
+        }
+        (Locale::ZhCn, TextKey::TeamNoMembersHint) => {
+            "向该团队添加一个或多个活跃工作区，即可通过 @ 派发指令。"
+        }
+
+        (Locale::En, TextKey::TeamNamePlaceholder) => "Team name (e.g. payments-v2)",
+        (Locale::ZhCn, TextKey::TeamNamePlaceholder) => "团队名称（例如 payments-v2）",
 
         (Locale::En, TextKey::TeamChatEmpty) => {
             "No messages yet. Type @all or @member to dispatch prompts to workspaces across your Mesh."

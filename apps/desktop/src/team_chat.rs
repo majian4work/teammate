@@ -1,8 +1,9 @@
 //! Teams & Team Chat UI:
+//! - Dedicated left Teams sidebar (team list, member workspaces with live status & jump-to-pane, `+` create team)
 //! - Team header with clickable `@alias` member pills, inline `+ Add Workspace` picker, and Delete Team
 //! - Scrollable message stream with live Dispatch Cards (`Queued` / `Running` / `Done` / `Failed` / `Cancelled`)
 //! - Collapsible ANSI-cleaned output excerpts, `Open Pane`, `Cancel`, and `Interrupt & Send`
-//! - Composer bar with clickable `@all` / `@member` quick-mention chips (dimmed when offline)
+//! - Composer bar with live inline `@` autocomplete popover + clickable `@all` / `@member` quick-mention chips
 
 use crate::gpui::prelude::FluentBuilder as _;
 use crate::{ActiveModal, ActiveView, TmateApp};
@@ -21,9 +22,109 @@ use tmate_domain::{
 };
 use tmate_i18n::{TextKey, t};
 
+fn sanitize_slug_part(raw: &str) -> String {
+    let base = if raw.trim() == "~" {
+        "home"
+    } else {
+        raw.trim()
+    };
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('-').to_string()
+}
+
+/// Build a canonical server-first member alias: `<server>/<ws>` (following `server/ws[/tab[/pane]]`).
+fn build_team_member_alias(server_slug: &str, ws_name: &str, fallback_ws_id: &str) -> String {
+    let srv = sanitize_slug_part(server_slug);
+    let ws = sanitize_slug_part(ws_name);
+    match (srv.is_empty(), ws.is_empty()) {
+        (false, false) => format!("{srv}/{ws}"),
+        (false, true) => format!("{srv}/{fallback_ws_id}"),
+        (true, false) => ws,
+        (true, true) => fallback_ws_id.to_string(),
+    }
+}
+
+/// Extract trailing `@<prefix>` token if the user is actively typing a mention.
+fn active_at_mention_prefix(input: &str) -> Option<&str> {
+    let last_token = input.rsplit(|c: char| c.is_whitespace()).next()?;
+    if let Some(rest) = last_token.strip_prefix('@') {
+        if rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
 impl TmateApp {
+    pub(crate) fn team_server_slug(&self, server_id: &str) -> String {
+        let srv_rec = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
+        let is_local = server_id == "local"
+            || self
+                .snapshot
+                .status
+                .as_ref()
+                .map(|st| st.node_id.as_str() == server_id)
+                .unwrap_or(false)
+            || srv_rec
+                .map(|s| s.id == "local" || s.is_local_alias)
+                .unwrap_or(false);
+        if is_local {
+            return "local".to_string();
+        }
+        srv_rec
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| server_id.to_string())
+    }
+
+    pub(crate) fn effective_team_id(&self) -> Option<String> {
+        if let Some(id) = self.active_team_id.as_ref() {
+            if self.snapshot.teams.iter().any(|t| &t.id == id) {
+                return Some(id.clone());
+            }
+        }
+        self.snapshot.teams.first().map(|t| t.id.clone())
+    }
+
+    pub(crate) fn ensure_active_team_selected(&mut self, cx: &mut Context<Self>) {
+        let next_id = self.effective_team_id();
+        if self.active_team_id != next_id {
+            self.active_team_id = next_id;
+            self.team_add_member_picker_open = false;
+        }
+        if self.active_team_id.is_some() {
+            self.refresh_active_team_messages(cx);
+        } else {
+            self.team_messages.clear();
+        }
+    }
+
+    pub(crate) fn open_create_team_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.team_new_name_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        self.active_modal = Some(ActiveModal::CreateTeam);
+        cx.notify();
+    }
+
     pub(crate) fn open_team_chat(&mut self, team_id: String, cx: &mut Context<Self>) {
-        self.active_team_id = Some(team_id.clone());
+        self.active_team_id = Some(team_id);
         self.active_view = ActiveView::TeamChat;
         self.team_add_member_picker_open = false;
         self.refresh_active_team_messages(cx);
@@ -31,30 +132,48 @@ impl TmateApp {
     }
 
     pub(crate) fn refresh_active_team_messages(&mut self, cx: &mut Context<Self>) {
-        let Some(team_id) = self.active_team_id.clone() else {
+        let Some(team_id) = self.effective_team_id() else {
             self.team_messages.clear();
             return;
         };
+        if self.active_team_id.as_deref() != Some(team_id.as_str()) {
+            self.active_team_id = Some(team_id.clone());
+        }
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
                 .spawn(async move { client.list_team_messages(team_id, Some(100), None).await })
                 .await;
-            if let Ok(Ok(msgs)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    this.team_messages = msgs;
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(msgs)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.team_messages = msgs;
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Team messages error: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Team messages task failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
     }
 
     pub(crate) fn send_team_chat_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(team_id) = self.active_team_id.clone() else {
+        let Some(team_id) = self.effective_team_id() else {
             return;
         };
+        self.active_team_id = Some(team_id.clone());
         let body = self.team_chat_input.read(cx).value().to_string();
         let trimmed = body.trim().to_string();
         if trimmed.is_empty() {
@@ -73,14 +192,28 @@ impl TmateApp {
                         .await
                 })
                 .await;
-            if let Ok(Ok(msg)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if !this.team_messages.iter().any(|m| m.id == msg.id) {
-                        this.team_messages.push(msg);
-                    }
-                    this.refresh_active_team_messages(cx);
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(msg)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.team_messages.iter().any(|m| m.id == msg.id) {
+                            this.team_messages.push(msg);
+                        }
+                        this.refresh_active_team_messages(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Send team message failed: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Send team message failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -93,13 +226,22 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let cur = self.team_chat_input.read(cx).value().to_string();
-        let next = if cur.is_empty() || cur.ends_with(' ') {
+        let next = if active_at_mention_prefix(&cur).is_some() {
+            // Replace the trailing partial `@...` token cleanly
+            let cut = cur
+                .rfind(|c: char| c.is_whitespace())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            format!("{}{token} ", &cur[..cut])
+        } else if cur.is_empty() || cur.ends_with(' ') {
             format!("{cur}{token} ")
         } else {
             format!("{cur} {token} ")
         };
-        self.team_chat_input
-            .update(cx, |inp, cx| inp.set_value(next, window, cx));
+        self.team_chat_input.update(cx, |inp, cx| {
+            inp.set_value(next, window, cx);
+            inp.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -118,13 +260,28 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move { client.create_team(name, String::new(), Vec::new()).await })
                 .await;
-            if let Ok(Ok(team)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    let id = team.id.clone();
-                    this.snapshot.teams.push(team);
-                    this.open_team_chat(id, cx);
-                    this.refresh_sync();
-                });
+            match res {
+                Ok(Ok(team)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let id = team.id.clone();
+                        this.snapshot.teams.push(team);
+                        this.open_team_chat(id, cx);
+                        this.team_add_member_picker_open = true;
+                        this.refresh_sync();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Create team failed: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Create team failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -137,10 +294,10 @@ impl TmateApp {
         alias: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(team_id) = self.active_team_id.clone() else {
+        let Some(team_id) = self.effective_team_id() else {
             return;
         };
-        self.team_add_member_picker_open = false;
+        self.active_team_id = Some(team_id.clone());
         let member = TeamMember {
             id: new_id("tm"),
             server_id,
@@ -155,15 +312,30 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move { client.add_team_member(team_id, member).await })
                 .await;
-            if let Ok(Ok(updated)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(slot) = this.snapshot.teams.iter_mut().find(|t| t.id == updated.id)
-                    {
-                        *slot = updated;
-                    }
-                    this.refresh_sync();
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(updated)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(slot) =
+                            this.snapshot.teams.iter_mut().find(|t| t.id == updated.id)
+                        {
+                            *slot = updated;
+                        }
+                        this.refresh_sync();
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Add workspace failed: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Add workspace failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -174,45 +346,67 @@ impl TmateApp {
         workspace_id: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(team_id) = self.active_team_id.clone() else {
+        let Some(team_id) = self.effective_team_id() else {
             return;
         };
+        self.active_team_id = Some(team_id.clone());
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
                 .spawn(async move { client.remove_team_member(team_id, workspace_id).await })
                 .await;
-            if let Ok(Ok(updated)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(slot) = this.snapshot.teams.iter_mut().find(|t| t.id == updated.id)
-                    {
-                        *slot = updated;
-                    }
-                    this.refresh_sync();
-                    cx.notify();
-                });
+            match res {
+                Ok(Ok(updated)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(slot) =
+                            this.snapshot.teams.iter_mut().find(|t| t.id == updated.id)
+                        {
+                            *slot = updated;
+                        }
+                        this.refresh_sync();
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Remove workspace failed: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.banner_message = Some(format!("Remove workspace failed: {err}"));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
     }
 
     pub(crate) fn delete_active_team(&mut self, cx: &mut Context<Self>) {
-        let Some(team_id) = self.active_team_id.clone() else {
+        let Some(team_id) = self.effective_team_id() else {
             return;
         };
-        self.active_team_id = None;
+        self.snapshot.teams.retain(|t| t.id != team_id);
+        self.active_team_id = self.snapshot.teams.first().map(|t| t.id.clone());
         self.team_messages.clear();
-        self.active_view = ActiveView::Sessions;
+        self.team_add_member_picker_open = false;
+        cx.notify();
 
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let _ = runtime
+            let res = runtime
                 .spawn(async move { client.delete_team(team_id).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = res {
+                    this.banner_message = Some(format!("Delete team failed: {err}"));
+                }
                 this.refresh_sync();
+                this.refresh_active_team_messages(cx);
                 cx.notify();
             });
         })
@@ -228,7 +422,7 @@ impl TmateApp {
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
-            let _ = runtime
+            let res = runtime
                 .spawn(async move {
                     client
                         .cancel_team_dispatch(dispatch_id, interrupt_and_send)
@@ -236,6 +430,9 @@ impl TmateApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = res {
+                    this.banner_message = Some(format!("Cancel dispatch failed: {err}"));
+                }
                 this.refresh_active_team_messages(cx);
             });
         })
@@ -291,7 +488,7 @@ impl TmateApp {
                         Button::new("cancel-create-team")
                             .ghost()
                             .small()
-                            .label(t(loc, TextKey::TeamCancelDispatch))
+                            .label(t(loc, TextKey::ActionCancel))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
                                 cx.notify();
@@ -309,39 +506,249 @@ impl TmateApp {
             )
     }
 
+    fn render_teams_sidebar(&self, active_id: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let loc = self.locale;
+        let mut list = v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .pr_3()
+            .gap_1()
+            .overflow_y_scrollbar();
+
+        if self.snapshot.teams.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("—"),
+            );
+        } else {
+            for team in &self.snapshot.teams {
+                let team_id = team.id.clone();
+                let is_active = active_id == Some(team.id.as_str());
+                let live_count = team
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        self.snapshot.sessions.iter().any(|s| {
+                            matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                                && s.workspace_key() == m.workspace_id
+                        })
+                    })
+                    .count();
+
+                let mut item_col = v_flex().gap_0p5().child(
+                    h_flex()
+                        .id(gpui::SharedString::from(format!(
+                            "teams-sidebar-item-{}",
+                            team.id
+                        )))
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .when(is_active, |el| el.bg(cx.theme().secondary))
+                        .hover(|el| el.bg(cx.theme().secondary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_team_chat(team_id.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(div().size(px(6.0)).rounded_full().flex_shrink_0().bg(
+                                    if live_count > 0 {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(team.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{}/{}", live_count, team.members.len())),
+                        ),
+                );
+
+                // Show member workspaces under the active team for quick jump-to-pane
+                if is_active && !team.members.is_empty() {
+                    let mut members_col = v_flex().pl_4().gap_0p5();
+                    for member in &team.members {
+                        let live_sess = self
+                            .snapshot
+                            .sessions
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                                    && s.workspace_key() == member.workspace_id
+                            })
+                            .max_by_key(|s| s.updated_at);
+                        let is_live = live_sess.is_some();
+                        let alias = if !member.alias.is_empty() {
+                            member.alias.clone()
+                        } else {
+                            member.workspace_id.clone()
+                        };
+                        let label_text = if alias.contains('/') {
+                            format!("@{alias}")
+                        } else {
+                            let srv_label = self.server_display_label(&member.server_id);
+                            format!("@{alias} · {srv_label}")
+                        };
+                        let jump_sid = live_sess.map(|s| s.id.clone());
+
+                        members_col = members_col.child(
+                            h_flex()
+                                .id(gpui::SharedString::from(format!(
+                                    "teams-sidebar-member-{}",
+                                    member.id
+                                )))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .items_center()
+                                .gap_1p5()
+                                .opacity(if is_live { 1.0 } else { 0.55 })
+                                .hover(|el| el.bg(cx.theme().secondary))
+                                .when_some(jump_sid, |el, sid| {
+                                    el.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.jump_to_session_pane(sid.clone(), cx);
+                                    }))
+                                })
+                                .child(div().size(px(5.0)).rounded_full().flex_shrink_0().bg(
+                                    if is_live {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(label_text),
+                                ),
+                        );
+                    }
+                    item_col = item_col.child(members_col);
+                }
+
+                list = list.child(item_col);
+            }
+        }
+
+        v_flex()
+            .w(px(248.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2p5()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::Link2)
+                                    .size(px(13.0))
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(t(loc, TextKey::TeamsSectionTitle)),
+                            ),
+                    )
+                    .child(
+                        Button::new("teams-sidebar-new-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(t(loc, TextKey::NewTeam))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_create_team_modal(window, cx);
+                            })),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
     pub(crate) fn render_team_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let team: Option<Team> = self
-            .active_team_id
-            .as_ref()
-            .and_then(|id| self.snapshot.teams.iter().find(|tm| &tm.id == id))
-            .cloned()
-            .or_else(|| self.snapshot.teams.first().cloned());
+            .effective_team_id()
+            .and_then(|id| self.snapshot.teams.iter().find(|tm| tm.id == id))
+            .cloned();
+
+        let sidebar = self.render_teams_sidebar(team.as_ref().map(|t| t.id.as_str()), cx);
 
         let Some(team) = team else {
-            return v_flex()
+            return h_flex()
                 .flex_1()
+                .min_w_0()
+                .min_h_0()
                 .h_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .p_6()
+                .child(sidebar)
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::TeamChatEmpty)),
-                )
-                .child(
-                    Button::new("empty-new-team-btn")
-                        .primary()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(t(loc, TextKey::NewTeam))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::CreateTeam);
-                            cx.notify();
-                        })),
+                    v_flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .p_6()
+                        .bg(cx.theme().background)
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Link2)
+                                .size(px(28.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::TeamListEmpty)),
+                        )
+                        .child(
+                            Button::new("empty-new-team-btn")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(t(loc, TextKey::NewTeam))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_create_team_modal(window, cx);
+                                })),
+                        ),
                 )
                 .into_any_element();
         };
@@ -369,7 +776,12 @@ impl TmateApp {
                     .map(|w| w.name.clone())
                     .unwrap_or_else(|| member.workspace_id.clone())
             };
-            let srv_label = self.server_display_label(&member.server_id);
+            let pill_text = if ws_label.contains('/') {
+                format!("@{ws_label}")
+            } else {
+                let srv_label = self.server_display_label(&member.server_id);
+                format!("@{ws_label} · {srv_label}")
+            };
             let jump_sid = live_sess.map(|s| s.id.clone());
             let rm_ws_id = member.workspace_id.clone();
 
@@ -397,7 +809,7 @@ impl TmateApp {
                             )))
                             .text_xs()
                             .font_medium()
-                            .child(format!("@{ws_label} · {srv_label}"))
+                            .child(pill_text)
                             .when_some(jump_sid, |el, sid| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
                                     this.jump_to_session_pane(sid.clone(), cx);
@@ -455,14 +867,14 @@ impl TmateApp {
                 );
             } else {
                 for (idx, (srv_id, ws_id, ws_name)) in candidates.into_iter().enumerate() {
-                    let srv_label = self.server_display_label(&srv_id);
-                    let alias = ws_name.clone();
+                    let srv_slug = self.team_server_slug(&srv_id);
+                    let alias = build_team_member_alias(&srv_slug, &ws_name, &ws_id);
                     row = row.child(
                         Button::new(gpui::SharedString::from(format!("team-add-cand-{idx}")))
                             .outline()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .label(format!("{ws_name} ({srv_label})"))
+                            .label(format!("@{alias}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.add_workspace_to_active_team(
                                     srv_id.clone(),
@@ -490,18 +902,112 @@ impl TmateApp {
             .overflow_y_scrollbar();
 
         if self.team_messages.is_empty() {
-            stream = stream.child(
-                div()
-                    .py_8()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::TeamChatEmpty)),
-            );
+            if team.members.is_empty() {
+                stream = stream.child(
+                    v_flex()
+                        .py_8()
+                        .gap_3()
+                        .items_start()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::TeamNoMembersHint)),
+                        )
+                        .when(!self.team_add_member_picker_open, |el| {
+                            el.child(
+                                Button::new("empty-team-add-ws-btn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(t(loc, TextKey::TeamAddMember))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.team_add_member_picker_open = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                );
+            } else {
+                stream = stream.child(
+                    div()
+                        .py_8()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::TeamChatEmpty)),
+                );
+            }
         } else {
             for msg in &self.team_messages {
                 stream = stream.child(self.render_team_message_card(msg, cx));
             }
         }
+
+        // Build live inline `@` autocomplete popover when typing `@...`
+        let current_input = self.team_chat_input.read(cx).value().to_string();
+        let autocomplete_popover = active_at_mention_prefix(&current_input).and_then(|prefix| {
+            let needle = prefix.to_ascii_lowercase();
+            let mut suggestions: Vec<(String, String, bool)> = Vec::new();
+            if "all".starts_with(&needle) {
+                suggestions.push(("@all".to_string(), "All live workspaces".to_string(), true));
+            }
+            for m in &team.members {
+                let is_live = self.snapshot.sessions.iter().any(|s| {
+                    matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                        && s.workspace_key() == m.workspace_id
+                });
+                let alias = if !m.alias.is_empty() {
+                    m.alias.clone()
+                } else {
+                    m.workspace_id.clone()
+                };
+                let srv_label = self.server_display_label(&m.server_id);
+                if alias.to_ascii_lowercase().contains(&needle) {
+                    suggestions.push((format!("@{alias}"), srv_label.clone(), is_live));
+                }
+                if let Some(ws) = self
+                    .snapshot
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == m.workspace_id)
+                {
+                    let w_tok = format!("w{}", ws.workspace_num);
+                    if !needle.is_empty() && w_tok.starts_with(&needle) {
+                        suggestions.push((
+                            format!("@{w_tok}"),
+                            format!("{alias} · {srv_label}"),
+                            is_live,
+                        ));
+                    }
+                }
+            }
+            if suggestions.is_empty() {
+                return None;
+            }
+            let mut pop = h_flex()
+                .flex_wrap()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().primary);
+            for (idx, (tok, desc, is_live)) in suggestions.into_iter().take(8).enumerate() {
+                let tok_click = tok.clone();
+                pop = pop.child(
+                    Button::new(gpui::SharedString::from(format!("mention-ac-{idx}")))
+                        .outline()
+                        .xsmall()
+                        .disabled(!is_live)
+                        .label(format!("{tok} ({desc})"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.insert_team_mention(&tok_click, window, cx);
+                        })),
+                );
+            }
+            Some(pop)
+        });
 
         // Quick @mention chips above composer (live = crisp, offline = dimmed)
         let mut mention_chips = h_flex().flex_wrap().items_center().gap_1();
@@ -543,108 +1049,120 @@ impl TmateApp {
             );
         }
 
-        v_flex()
+        h_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
-            .bg(cx.theme().background)
-            // Top bar
+            .child(sidebar)
             .child(
                 v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(cx.theme().background)
+                    // Top bar
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
+                        v_flex()
+                            .px_4()
+                            .py_3()
                             .gap_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::Link2)
+                                                    .size(px(15.0))
+                                                    .text_color(cx.theme().primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_semibold()
+                                                    .child(team.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "{} {}",
+                                                        team.members.len(),
+                                                        t(loc, TextKey::TeamMembers)
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Button::new("team-add-member-toggle")
+                                                    .outline()
+                                                    .xsmall()
+                                                    .icon(IconName::Plus)
+                                                    .label(t(loc, TextKey::TeamAddMember))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.team_add_member_picker_open =
+                                                            !this.team_add_member_picker_open;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("team-delete-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(t(loc, TextKey::TeamDelete))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.delete_active_team(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when(!team.members.is_empty(), |el| el.child(member_pills)),
+                    )
+                    .children(add_picker)
+                    // Message stream
+                    .child(stream)
+                    // Bottom composer
+                    .child(
+                        v_flex()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().sidebar)
+                            .children(autocomplete_popover)
+                            .child(mention_chips)
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Icon::new(gpui_kit::assets::IconName::Link2)
-                                            .size(px(15.0))
-                                            .text_color(cx.theme().primary),
-                                    )
-                                    .child(
-                                        div().text_base().font_semibold().child(team.name.clone()),
-                                    )
-                                    .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "{} {}",
-                                                team.members.len(),
-                                                t(loc, TextKey::TeamMembers)
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new("team-add-member-toggle")
-                                            .outline()
-                                            .xsmall()
-                                            .icon(IconName::Plus)
-                                            .label(t(loc, TextKey::TeamAddMember))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.team_add_member_picker_open =
-                                                    !this.team_add_member_picker_open;
-                                                cx.notify();
-                                            })),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.team_chat_input).small()),
                                     )
                                     .child(
-                                        Button::new("team-delete-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(t(loc, TextKey::TeamDelete))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.delete_active_team(cx);
+                                        Button::new("team-chat-send-btn")
+                                            .primary()
+                                            .small()
+                                            .label(t(loc, TextKey::TeamSend))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send_team_chat_message(window, cx);
                                             })),
                                     ),
-                            ),
-                    )
-                    .child(member_pills),
-            )
-            .children(add_picker)
-            // Message stream
-            .child(stream)
-            // Bottom composer
-            .child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().sidebar)
-                    .child(mention_chips)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.team_chat_input).small()),
-                            )
-                            .child(
-                                Button::new("team-chat-send-btn")
-                                    .primary()
-                                    .small()
-                                    .label(t(loc, TextKey::TeamSend))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send_team_chat_message(window, cx);
-                                    })),
                             ),
                     ),
             )
