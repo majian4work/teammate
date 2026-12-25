@@ -392,6 +392,8 @@ impl TmatedEngine {
     ) -> ClientResponse {
         let mut cancelled_session: Option<String> = None;
         let mut removed_from_queue = false;
+        let mut promoted_queued: Option<TeamDispatch> = None;
+        let mut interrupted_active_id: Option<String> = None;
 
         {
             let mut rt = self
@@ -407,6 +409,7 @@ impl TmatedEngine {
                         removed_from_queue = true;
                     } else {
                         if let Some(item) = q.remove(pos) {
+                            promoted_queued = Some(item.dispatch.clone());
                             q.push_front(item);
                         }
                         matched_sess_id = Some(sess_id.clone());
@@ -415,13 +418,14 @@ impl TmatedEngine {
                 }
             }
             if let Some(sess_id) = matched_sess_id
-                && let Some((_, cancel_tx)) = rt.active.get(&sess_id)
+                && let Some((active_id, cancel_tx)) = rt.active.get(&sess_id)
             {
+                interrupted_active_id = Some(active_id.clone());
                 let _ = cancel_tx.send(true);
                 cancelled_session = Some(sess_id);
             }
             // 2. Check active running dispatches.
-            if !removed_from_queue && cancelled_session.is_none() {
+            if !removed_from_queue && promoted_queued.is_none() && cancelled_session.is_none() {
                 for (sess_id, (active_id, cancel_tx)) in &rt.active {
                     if active_id == &dispatch_id {
                         let _ = cancel_tx.send(true);
@@ -438,6 +442,30 @@ impl TmatedEngine {
         }
 
         let now = Utc::now().timestamp_millis();
+        // If `interrupt_and_send` promoted a queued dispatch, cancel the interrupted active
+        // dispatch (if any) and leave the promoted queued dispatch untouched so it runs next.
+        if let Some(promoted) = promoted_queued {
+            if let Some(active_id) = interrupted_active_id
+                && let Ok(Some((team_id, cancelled))) = self.store.update_team_dispatch(
+                    &active_id,
+                    DispatchStatus::Cancelled,
+                    None,
+                    Some(now),
+                )
+            {
+                self.emit_event(
+                    "team.dispatch_updated",
+                    &cancelled.id,
+                    format!("Interrupted dispatch {}", cancelled.id),
+                    serde_json::json!({ "team_id": team_id, "dispatch": cancelled }),
+                );
+                if let Ok(Some(msg)) = self.store.get_team_message(&cancelled.message_id) {
+                    self.replicate_team_message(&msg);
+                }
+            }
+            return ClientResponse::TeamDispatch(Box::new(promoted));
+        }
+
         match self.store.update_team_dispatch(
             &dispatch_id,
             DispatchStatus::Cancelled,
@@ -1162,5 +1190,94 @@ mod tests {
         // Deduplicated to the single matching live session.
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].1.id, "sess-1");
+    }
+
+    #[test]
+    fn parses_hierarchical_server_ws_tab_pane_mentions() {
+        let team = Team {
+            id: "team-2".into(),
+            name: "mesh".into(),
+            members: vec![
+                TeamMember {
+                    id: "tm-local".into(),
+                    server_id: "local".into(),
+                    workspace_id: "ws-local".into(),
+                    alias: "local/majian".into(),
+                    ..Default::default()
+                },
+                TeamMember {
+                    id: "tm-remote".into(),
+                    server_id: "dvt02".into(),
+                    workspace_id: "ws-dvt02".into(),
+                    alias: "dvt02/majian".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let sessions = vec![
+            SessionRecord {
+                id: "sess-local-t1-p1".into(),
+                server_id: "local".into(),
+                workspace_id: "ws-local".into(),
+                workspace_name: "majian".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+            SessionRecord {
+                id: "sess-local-t2-p2".into(),
+                server_id: "local".into(),
+                workspace_id: "ws-local".into(),
+                workspace_name: "majian".into(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 2,
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+            SessionRecord {
+                id: "sess-dvt02-t1-p1".into(),
+                server_id: "dvt02".into(),
+                workspace_id: "ws-dvt02".into(),
+                workspace_name: "majian".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+        ];
+
+        // Exact `server/ws`
+        let m1 = parse_mentions_from_body("@local/majian echo hi", &team, &sessions, &[]);
+        assert!(matches!(
+            m1.as_slice(),
+            [MentionTarget::Workspace { workspace_id, .. }] if workspace_id == "ws-local"
+        ));
+
+        // `server/ws/tY`
+        let m2 = parse_mentions_from_body("@local/majian/t2 echo hi", &team, &sessions, &[]);
+        assert!(matches!(
+            m2.as_slice(),
+            [MentionTarget::Tab { workspace_id, tab_id, .. }]
+                if workspace_id == "ws-local" && tab_id == "t2"
+        ));
+
+        // `server/ws/tY/pZ`
+        let m3 = parse_mentions_from_body("@local/majian/t2/p2 echo hi", &team, &sessions, &[]);
+        assert!(matches!(
+            m3.as_slice(),
+            [MentionTarget::Pane { session_id, .. }] if session_id == "sess-local-t2-p2"
+        ));
+
+        // Distinct server with identical workspace name
+        let m4 = parse_mentions_from_body("@dvt02/majian echo hi", &team, &sessions, &[]);
+        assert!(matches!(
+            m4.as_slice(),
+            [MentionTarget::Workspace { workspace_id, .. }] if workspace_id == "ws-dvt02"
+        ));
     }
 }

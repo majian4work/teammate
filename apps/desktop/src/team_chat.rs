@@ -22,6 +22,19 @@ use tmate_domain::{
 };
 use tmate_i18n::{TextKey, t};
 
+fn format_local_hms(epoch_ms: i64) -> String {
+    if epoch_ms <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch_ms)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn sanitize_slug_part(raw: &str) -> String {
     let base = if raw.trim() == "~" {
         "home"
@@ -127,8 +140,15 @@ impl TmateApp {
         self.active_team_id = Some(team_id);
         self.active_view = ActiveView::TeamChat;
         self.team_add_member_picker_open = false;
+        self.team_confirm_delete_id = None;
         self.refresh_active_team_messages(cx);
+        self.scroll_team_chat_to_bottom();
         cx.notify();
+    }
+
+    pub(crate) fn scroll_team_chat_to_bottom(&self) {
+        self.team_chat_scroll_handle
+            .set_offset(point(px(0.0), px(-10_000_000.0)));
     }
 
     pub(crate) fn refresh_active_team_messages(&mut self, cx: &mut Context<Self>) {
@@ -148,7 +168,11 @@ impl TmateApp {
             match res {
                 Ok(Ok(msgs)) => {
                     let _ = this.update(cx, |this, cx| {
+                        let grew = msgs.len() > this.team_messages.len();
                         this.team_messages = msgs;
+                        if grew {
+                            this.scroll_team_chat_to_bottom();
+                        }
                         cx.notify();
                     });
                 }
@@ -198,6 +222,7 @@ impl TmateApp {
                         if !this.team_messages.iter().any(|m| m.id == msg.id) {
                             this.team_messages.push(msg);
                         }
+                        this.scroll_team_chat_to_bottom();
                         this.refresh_active_team_messages(cx);
                         cx.notify();
                     });
@@ -393,6 +418,7 @@ impl TmateApp {
         self.active_team_id = self.snapshot.teams.first().map(|t| t.id.clone());
         self.team_messages.clear();
         self.team_add_member_picker_open = false;
+        self.team_confirm_delete_id = None;
         cx.notify();
 
         let client = self.client.clone();
@@ -863,7 +889,7 @@ impl TmateApp {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("No additional active workspaces available."),
+                        .child(t(loc, TextKey::TeamNoMoreWorkspaces)),
                 );
             } else {
                 for (idx, (srv_id, ws_id, ws_name)) in candidates.into_iter().enumerate() {
@@ -893,13 +919,15 @@ impl TmateApp {
 
         // Message stream
         let mut stream = v_flex()
+            .id("team-chat-message-stream")
             .flex_1()
             .min_h_0()
             .px_4()
             .pr_5()
             .py_3()
             .gap_3()
-            .overflow_y_scrollbar();
+            .overflow_y_scroll()
+            .track_scroll(&self.team_chat_scroll_handle);
 
         if self.team_messages.is_empty() {
             if team.members.is_empty() {
@@ -949,7 +977,11 @@ impl TmateApp {
             let needle = prefix.to_ascii_lowercase();
             let mut suggestions: Vec<(String, String, bool)> = Vec::new();
             if "all".starts_with(&needle) {
-                suggestions.push(("@all".to_string(), "All live workspaces".to_string(), true));
+                suggestions.push((
+                    "@all".to_string(),
+                    t(loc, TextKey::TeamAllLiveWorkspaces).to_string(),
+                    true,
+                ));
             }
             for m in &team.members {
                 let is_live = self.snapshot.sessions.iter().any(|s| {
@@ -1118,13 +1150,58 @@ impl TmateApp {
                                                     })),
                                             )
                                             .child(
-                                                Button::new("team-delete-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(t(loc, TextKey::TeamDelete))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.delete_active_team(cx);
-                                                    })),
+                                                if self.team_confirm_delete_id.as_deref()
+                                                    == Some(team.id.as_str())
+                                                {
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("team-delete-confirm-btn")
+                                                                .danger()
+                                                                .xsmall()
+                                                                .label(t(
+                                                                    loc,
+                                                                    TextKey::TeamConfirmDelete,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.delete_active_team(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("team-delete-cancel-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label(t(
+                                                                    loc,
+                                                                    TextKey::ActionCancel,
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.team_confirm_delete_id =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    let tid_del = team.id.clone();
+                                                    Button::new("team-delete-btn")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(t(loc, TextKey::TeamDelete))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.team_confirm_delete_id =
+                                                                    Some(tid_del.clone());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                },
                                             ),
                                     ),
                             )
@@ -1174,11 +1251,16 @@ impl TmateApp {
         msg: &TeamMessage,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let loc = self.locale;
         let author_label = match &msg.author {
-            TeamMessageAuthor::User => "You".to_string(),
+            TeamMessageAuthor::User => t(loc, TextKey::TeamAuthorYou).to_string(),
             TeamMessageAuthor::Member { label, .. } => format!("@{label}"),
-            TeamMessageAuthor::System => "System".to_string(),
+            TeamMessageAuthor::System => t(loc, TextKey::TeamAuthorSystem).to_string(),
         };
+        let is_plain_note =
+            matches!(msg.author, TeamMessageAuthor::User) && msg.dispatches.is_empty();
+        let time_label = format_local_hms(msg.created_at_ms);
+
         let mut card = v_flex()
             .p_3()
             .gap_2()
@@ -1187,13 +1269,42 @@ impl TmateApp {
             .border_1()
             .border_color(cx.theme().border)
             .child(
-                h_flex().items_center().justify_between().child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(cx.theme().primary)
-                        .child(author_label),
-                ),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().primary)
+                                    .child(author_label),
+                            )
+                            .when(is_plain_note, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::TeamNoteBadge)),
+                                )
+                            }),
+                    )
+                    .when(!time_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(time_label),
+                        )
+                    }),
             )
             .child(div().text_sm().child(msg.body.clone()));
 
@@ -1229,12 +1340,18 @@ impl TmateApp {
             | tmate_domain::MentionTarget::Pane { label, .. } => label.clone(),
         };
         let srv_label = self.server_display_label(&dispatch.resolved_server_id);
-        let is_active = matches!(
-            dispatch.status,
-            DispatchStatus::Queued | DispatchStatus::Running
-        );
+        let is_queued = matches!(dispatch.status, DispatchStatus::Queued);
+        let is_running = matches!(dispatch.status, DispatchStatus::Running);
         let has_output = !dispatch.output_excerpt.trim().is_empty();
         let is_expanded = self.expanded_dispatch_ids.contains(&dispatch.id);
+        let duration_label = dispatch.finished_at_ms.and_then(|fin| {
+            let ms = fin - dispatch.started_at_ms;
+            if dispatch.started_at_ms > 0 && ms >= 0 {
+                Some(format!("{:.1}s", (ms as f64) / 1000.0))
+            } else {
+                None
+            }
+        });
 
         let d_id_toggle = dispatch.id.clone();
         let d_id_cancel = dispatch.id.clone();
@@ -1269,7 +1386,15 @@ impl TmateApp {
                                     .font_medium()
                                     .text_color(status_color)
                                     .child(status_label),
-                            ),
+                            )
+                            .when_some(duration_label, |el, dur| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(dur),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1296,7 +1421,9 @@ impl TmateApp {
                                     })),
                                 )
                             })
-                            .when(is_active, |el| {
+                            .when(is_queued || is_running, |el| {
+                                // Running -> Cancel sends Ctrl+C; Queued -> Cancel removes from queue.
+                                let send_ctrl_c = is_running;
                                 el.child(
                                     Button::new(gpui::SharedString::from(format!(
                                         "dsp-cancel-{}",
@@ -1308,12 +1435,14 @@ impl TmateApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.cancel_team_dispatch_action(
                                             d_id_cancel.clone(),
-                                            false,
+                                            send_ctrl_c,
                                             cx,
                                         );
                                     })),
                                 )
-                                .child(
+                            })
+                            .when(is_queued, |el| {
+                                el.child(
                                     Button::new(gpui::SharedString::from(format!(
                                         "dsp-interrupt-{}",
                                         dispatch.id

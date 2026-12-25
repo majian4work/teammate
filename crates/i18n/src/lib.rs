@@ -225,6 +225,12 @@ pub enum TextKey {
     TeamRemoveMember,
     TeamRename,
     TeamDelete,
+    TeamConfirmDelete,
+    TeamNoMoreWorkspaces,
+    TeamAllLiveWorkspaces,
+    TeamAuthorYou,
+    TeamAuthorSystem,
+    TeamNoteBadge,
     TeamSend,
     TeamDispatchQueued,
     TeamDispatchRunning,
@@ -893,6 +899,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamDelete) => "Delete Team",
         (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
+
+        (Locale::En, TextKey::TeamConfirmDelete) => "Confirm Delete",
+        (Locale::ZhCn, TextKey::TeamConfirmDelete) => "确认删除",
+
+        (Locale::En, TextKey::TeamNoMoreWorkspaces) => "No additional active workspaces available.",
+        (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的活跃工作区。",
+
+        (Locale::En, TextKey::TeamAllLiveWorkspaces) => "All live workspaces",
+        (Locale::ZhCn, TextKey::TeamAllLiveWorkspaces) => "所有在线工作区",
+
+        (Locale::En, TextKey::TeamAuthorYou) => "You",
+        (Locale::ZhCn, TextKey::TeamAuthorYou) => "我",
+
+        (Locale::En, TextKey::TeamAuthorSystem) => "System",
+        (Locale::ZhCn, TextKey::TeamAuthorSystem) => "系统",
+
+        (Locale::En, TextKey::TeamNoteBadge) => "Note",
+        (Locale::ZhCn, TextKey::TeamNoteBadge) => "备注",
 
         (Locale::En, TextKey::TeamSend) => "Send",
         (Locale::ZhCn, TextKey::TeamSend) => "发送",

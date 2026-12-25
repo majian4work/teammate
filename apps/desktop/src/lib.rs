@@ -943,6 +943,8 @@ pub struct TmateApp {
     pub(crate) team_new_name_input: Entity<InputState>,
     pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
     pub(crate) team_add_member_picker_open: bool,
+    pub(crate) team_confirm_delete_id: Option<String>,
+    pub(crate) team_chat_scroll_handle: ScrollHandle,
 
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -1698,6 +1700,8 @@ impl TmateApp {
             team_new_name_input,
             expanded_dispatch_ids: std::collections::BTreeSet::new(),
             team_add_member_picker_open: false,
+            team_confirm_delete_id: None,
+            team_chat_scroll_handle: ScrollHandle::new(),
             _subscriptions: vec![
                 search_sub,
                 rename_sub,
