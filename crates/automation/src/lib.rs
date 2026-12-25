@@ -133,16 +133,24 @@ pub fn build_approval_for_bot_run(rule: &BotRule, run: &BotRun) -> Option<Approv
 /// Run a deterministic low-cost `Precheck` shell command before spending any Agent/LLM quota.
 /// Exit `0` allows the Bot to proceed; non-zero cleanly skips the run.
 pub fn run_precheck(command: &str, working_dir: &Path) -> Result<PrecheckOutcome, AutomationError> {
-    let output = if cfg!(windows) {
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", command])
-            .current_dir(working_dir)
-            .output()
-    } else {
-        Command::new("sh")
-            .args(["-c", command])
-            .current_dir(working_dir)
-            .output()
+    let output = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("powershell")
+                .args(["-NoProfile", "-Command", command])
+                .current_dir(working_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", command])
+                .current_dir(working_dir)
+                .output()
+        }
     }
     .map_err(|e| AutomationError::PrecheckSpawn(e.to_string()))?;
 

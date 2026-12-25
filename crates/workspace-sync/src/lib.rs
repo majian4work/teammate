@@ -128,8 +128,20 @@ fn probe_git_repo(repo_dir: &Path, relative_path: &str) -> RepoMember {
     }
 }
 
+fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .current_dir(dir)
         .args(args)
         .output()
@@ -218,7 +230,7 @@ fn create_dir_link(target: &Path, link_path: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn create_dir_link(target: &Path, link_path: &Path) -> std::io::Result<()> {
     // Prefer NTFS Directory Junction via `mklink /J` so non-admin Windows users succeed cleanly.
-    let status = Command::new("cmd")
+    let status = hidden_command("cmd")
         .args([
             "/C",
             "mklink",
@@ -278,7 +290,7 @@ pub fn package_workspace_delta(
         } else {
             root.join(&repo.relative_path)
         };
-        let uncommitted_diff = Command::new("git")
+        let uncommitted_diff = hidden_command("git")
             .current_dir(&repo_dir)
             .args(["diff", "HEAD"])
             .output()
@@ -287,7 +299,7 @@ pub fn package_workspace_delta(
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
 
-        let untracked_list = Command::new("git")
+        let untracked_list = hidden_command("git")
             .current_dir(&repo_dir)
             .args(["ls-files", "--others", "--exclude-standard"])
             .output()
@@ -376,7 +388,7 @@ fn normalize_git_remote(url: &str) -> String {
 }
 
 fn git_remote_origin(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .current_dir(dir)
         .args(["remote", "get-url", "origin"])
         .output()
@@ -401,7 +413,7 @@ fn is_same_git_repo(
     }
     if let Some(head) = expected_head
         && !head.trim().is_empty()
-        && let Ok(out) = Command::new("git")
+        && let Ok(out) = hidden_command("git")
             .current_dir(repo_dir)
             .args(["rev-parse", "--verify", &format!("{head}^{{commit}}")])
             .output()
@@ -413,7 +425,7 @@ fn is_same_git_repo(
 }
 
 fn auto_stash_if_dirty(repo_dir: &Path) {
-    let Ok(out) = Command::new("git")
+    let Ok(out) = hidden_command("git")
         .current_dir(repo_dir)
         .args(["status", "--porcelain"])
         .output()
@@ -421,7 +433,7 @@ fn auto_stash_if_dirty(repo_dir: &Path) {
         return;
     };
     if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-        let _ = Command::new("git")
+        let _ = hidden_command("git")
             .current_dir(repo_dir)
             .args(["stash", "push", "-u", "-m", "teammate-handoff-pre-apply"])
             .status();
@@ -493,7 +505,7 @@ fn apply_repo_delta_into(
         let patch_file = repo_dir.join(".tmate-handoff.patch");
         std::fs::write(&patch_file, &repo.uncommitted_diff)?;
         if repo_dir.join(".git").exists() {
-            let status = Command::new("git")
+            let status = hidden_command("git")
                 .current_dir(repo_dir)
                 .args(["apply", "--3way", ".tmate-handoff.patch"])
                 .status();
@@ -908,7 +920,7 @@ pub fn collect_workspace_diffs(root: &Path) -> Result<Vec<DiffEntry>, WorkspaceS
 
     let mut out = Vec::new();
     for (repo_name, repo_dir) in repo_dirs {
-        let status_out = Command::new("git")
+        let status_out = hidden_command("git")
             .current_dir(&repo_dir)
             .args(["status", "--porcelain"])
             .output();
@@ -944,7 +956,7 @@ pub fn collect_workspace_diffs(root: &Path) -> Result<Vec<DiffEntry>, WorkspaceS
                     Err(_) => String::new(),
                 }
             } else {
-                Command::new("git")
+                hidden_command("git")
                     .current_dir(&repo_dir)
                     .args(["diff", "HEAD", "--", &rel_file])
                     .output()

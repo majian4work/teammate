@@ -168,7 +168,15 @@ pub fn workspace_container_label(workspace_root: &Path) -> String {
 /// Query Docker/Podman for an already-running Teammate-managed container for `workspace_root`.
 pub fn find_running_workspace_container(engine: &str, workspace_root: &Path) -> Option<String> {
     let label = workspace_container_label(workspace_root);
-    let out = Command::new(engine)
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(engine);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
         .args([
             "ps",
             "--filter",

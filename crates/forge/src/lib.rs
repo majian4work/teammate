@@ -121,9 +121,21 @@ pub fn parse_github_remote_url(remote: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Inspect a local Git repository's `origin` remote and infer `owner/repo` if hosted on GitHub.
 pub fn infer_github_repo_from_git_remote(repo_dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = hidden_command("git")
         .arg("-C")
         .arg(repo_dir)
         .args(["remote", "get-url", "origin"])
@@ -272,7 +284,7 @@ pub fn parse_gh_pr_list_json(repo: &str, json_text: &str) -> Result<Vec<PrRecord
 /// Sync Pull Requests for `owner/repo` strictly by invoking the local `gh` CLI (NEVER reads or
 /// persists any GitHub token material).
 pub fn sync_repo_prs_via_gh(repo: &str) -> Result<Vec<PrRecord>, ForgeError> {
-    let out = Command::new("gh")
+    let out = hidden_command("gh")
         .args([
             "pr",
             "list",
