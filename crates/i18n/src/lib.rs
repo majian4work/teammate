@@ -133,6 +133,9 @@ pub enum TextKey {
     LanguageSetting,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
+    LabsSection,
+    LabsSyncDesc,
+    LabsBotsDesc,
     UpdatesTitle,
     UpdatesNote,
     UpdateAllAction,
@@ -598,6 +601,19 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Adjust the embedded terminal font size (takes effect immediately)."
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
+
+        (Locale::En, TextKey::LabsSection) => "Labs",
+        (Locale::ZhCn, TextKey::LabsSection) => "实验室",
+
+        (Locale::En, TextKey::LabsSyncDesc) => {
+            "Cross-server workspace sync status and shared agent memory."
+        }
+        (Locale::ZhCn, TextKey::LabsSyncDesc) => "跨机工作区同步状态与共享 Agent 记忆。",
+
+        (Locale::En, TextKey::LabsBotsDesc) => {
+            "Scheduled bots and automated rule triggers across workspaces."
+        }
+        (Locale::ZhCn, TextKey::LabsBotsDesc) => "跨工作区的定时机器人与自动化规则触发。",
 
         (Locale::En, TextKey::UpdatesTitle) => "Component Updates",
         (Locale::ZhCn, TextKey::UpdatesTitle) => "组件更新",

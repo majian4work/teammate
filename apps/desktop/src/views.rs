@@ -3787,6 +3787,87 @@ impl TmateApp {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_semibold()
+                    .child(t(loc, TextKey::LabsSection)),
+            )
+            .child(
+                v_flex()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t(loc, TextKey::NavBots)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::LabsBotsDesc)),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("labs-bots-sw")
+                                    .small()
+                                    .checked(self.labs_bots_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.labs_bots_enabled = *checked;
+                                        this.persist_ui_prefs();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t(loc, TextKey::NavSync)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::LabsSyncDesc)),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("labs-sync-sw")
+                                    .small()
+                                    .checked(self.labs_sync_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.labs_sync_enabled = *checked;
+                                        this.persist_ui_prefs();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     pub(crate) fn render_sync_view(&self, cx: &mut Context<Self>) -> impl IntoElement {

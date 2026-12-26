@@ -371,6 +371,8 @@ struct UiPrefs {
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
     locked_workspace_paths: std::collections::BTreeSet<String>,
+    labs_sync_enabled: bool,
+    labs_bots_enabled: bool,
 }
 
 fn load_ui_prefs() -> UiPrefs {
@@ -379,6 +381,8 @@ fn load_ui_prefs() -> UiPrefs {
         session_group_aliases: BTreeMap::new(),
         workspace_root_paths: BTreeMap::new(),
         locked_workspace_paths: std::collections::BTreeSet::new(),
+        labs_sync_enabled: false,
+        labs_bots_enabled: false,
     };
     let Some(path) = ui_prefs_path() else {
         return prefs;
@@ -392,6 +396,10 @@ fn load_ui_prefs() -> UiPrefs {
                 prefs.terminal_font_size =
                     parsed.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
             }
+        } else if let Some(v) = line.strip_prefix("labs_sync_enabled=") {
+            prefs.labs_sync_enabled = matches!(v.trim(), "true" | "1");
+        } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
+            prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(rest) = line.strip_prefix("session_name.")
             && let Some((gid, name)) = rest.split_once('=')
         {
@@ -427,6 +435,8 @@ fn save_ui_prefs(
     aliases: &BTreeMap<String, String>,
     workspace_root_paths: &BTreeMap<String, String>,
     locked_workspace_paths: &std::collections::BTreeSet<String>,
+    labs_sync_enabled: bool,
+    labs_bots_enabled: bool,
 ) {
     let Some(path) = ui_prefs_path() else {
         return;
@@ -434,7 +444,9 @@ fn save_ui_prefs(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut out = format!("terminal_font_size={font_size}\n");
+    let mut out = format!(
+        "terminal_font_size={font_size}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\n"
+    );
     for (gid, name) in aliases {
         let clean = name.replace(['\r', '\n'], " ");
         let trimmed = clean.trim();
@@ -637,6 +649,8 @@ pub struct TmateApp {
     pub(crate) session_group_aliases: BTreeMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
     pub(crate) locked_workspace_paths: std::collections::BTreeSet<String>,
+    pub(crate) labs_sync_enabled: bool,
+    pub(crate) labs_bots_enabled: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
@@ -1589,6 +1603,8 @@ impl TmateApp {
             session_group_aliases: ui_prefs.session_group_aliases,
             workspace_root_paths: ui_prefs.workspace_root_paths,
             locked_workspace_paths: ui_prefs.locked_workspace_paths,
+            labs_sync_enabled: ui_prefs.labs_sync_enabled,
+            labs_bots_enabled: ui_prefs.labs_bots_enabled,
             rename_session_input,
             poll_boost,
             current_files_dir: String::new(),
@@ -2895,6 +2911,8 @@ impl TmateApp {
             &self.session_group_aliases,
             &self.workspace_root_paths,
             &self.locked_workspace_paths,
+            self.labs_sync_enabled,
+            self.labs_bots_enabled,
         );
     }
 
@@ -5972,34 +5990,50 @@ impl TmateApp {
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let items = [
+        // Core navigation order is always fixed; optional Labs views append in a
+        // fixed canonical order below so toggling them never shifts core icons.
+        let mut items = vec![
             (
+                "nav-sessions",
                 ActiveView::Sessions,
                 IconName::SquareTerminal,
                 t(loc, TextKey::NavSessions),
             ),
             (
+                "nav-teams",
                 ActiveView::TeamChat,
                 IconName::LayoutDashboard,
                 t(loc, TextKey::NavTeams),
             ),
             (
+                "nav-prs",
                 ActiveView::PullRequests,
                 IconName::Github,
                 t(loc, TextKey::NavPullRequests),
             ),
-            (ActiveView::Bots, IconName::Bot, t(loc, TextKey::NavBots)),
             (
+                "nav-servers",
                 ActiveView::Servers,
                 IconName::Network,
                 t(loc, TextKey::NavServers),
             ),
-            (
+        ];
+        if self.labs_bots_enabled {
+            items.push((
+                "nav-bots",
+                ActiveView::Bots,
+                IconName::Bot,
+                t(loc, TextKey::NavBots),
+            ));
+        }
+        if self.labs_sync_enabled {
+            items.push((
+                "nav-sync",
                 ActiveView::Sync,
                 IconName::RefreshCw,
                 t(loc, TextKey::NavSync),
-            ),
-        ];
+            ));
+        }
 
         let mut bar = v_flex()
             .w_12()
@@ -6013,9 +6047,9 @@ impl TmateApp {
             .border_r_1()
             .border_color(cx.theme().border);
 
-        for (idx, (view, icon, label)) in items.into_iter().enumerate() {
+        for (id, view, icon, label) in items {
             let active = self.active_view == view;
-            let btn = Button::new(("nav", idx))
+            let btn = Button::new(id)
                 .ghost()
                 .w_8()
                 .h_8()
@@ -6571,9 +6605,14 @@ impl Render for TmateApp {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
             ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
-            ActiveView::Bots => self.render_bots_view(cx).into_any_element(),
+            ActiveView::Bots if self.labs_bots_enabled => {
+                self.render_bots_view(cx).into_any_element()
+            }
             ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
-            ActiveView::Sync => self.render_sync_view(cx).into_any_element(),
+            ActiveView::Sync if self.labs_sync_enabled => {
+                self.render_sync_view(cx).into_any_element()
+            }
+            ActiveView::Bots | ActiveView::Sync => self.render_sessions_view(cx).into_any_element(),
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
                 self.render_self_improve_debug_view(cx).into_any_element()
