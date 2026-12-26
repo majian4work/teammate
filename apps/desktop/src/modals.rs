@@ -1122,25 +1122,6 @@ impl TmateApp {
                     .overflow_y_scrollbar()
                     .child(body),
             )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_end()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Button::new("setup-close")
-                            .primary()
-                            .small()
-                            .min_w(px(MODAL_ACTION_MIN_W))
-                            .label(t(loc, TextKey::ActionClose))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 
     fn render_server_env_modal(
