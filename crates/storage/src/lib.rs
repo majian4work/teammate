@@ -1912,10 +1912,12 @@ mod tests {
             id: "team-01".into(),
             name: "payments-v2".into(),
             description: "Backend + GPU test".into(),
+            kind: Some(tmate_domain::TeamKind::Agent),
             members: vec![tmate_domain::TeamMember {
                 id: "tm-1".into(),
                 server_id: "node-a".into(),
                 workspace_id: "ws-1".into(),
+                session_id: Some("sess-1".into()),
                 alias: "backend".into(),
                 role_label: "Coder".into(),
                 synced_generation: 0,

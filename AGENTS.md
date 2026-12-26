@@ -86,6 +86,7 @@ After implementing any user-facing feature or fix, **do not rely solely on unit 
 - **Verify live Desktop UI via Computer Use** (launch a debug build during fast iteration, then a `--release` build for final performance & responsiveness verification once obvious bugs are resolved):
   - **UX coherence & consistency**: Check title bars / secondary titles, sidebar hierarchy, button sizing, spacing, scroll behavior, dark-theme tokens, `en` / `zh-CN` localization, and **cross-tab / cross-panel state transitions** (opening a preview then switching tabs/workspaces/collapsing panels, modal open/close/Esc, filter/input/Enter flows, and absence of redundant controls or stale UI state).
   - **Functional completeness**: Exercise real clicks, keyboard input, modals, live state transitions (online/offline, queued/running/done/cancelled), and cross-machine Mesh flows when peers are available; clean up temporary test records afterward.
+  - **Resilience to incidental user input**: Do not abort automated UI testing on an occasional `interrupted` event caused by incidental mouse/keyboard movement. Re-read the UI state (`getAXState`), wait briefly, and retry several times (e.g. 3–4 attempts). Only if interruptions persist continuously across retries should you pause and inform the user that automated testing is in progress and ask them not to interact with the window until it completes.
   - **Process hygiene**: Only stop/restart Teammate-owned processes (`tmated`, `tmate-desktop`, `tmate-runner`) when rebuilding/restarting binaries.
 
 ## 5. Self-Evolve Safety Rules

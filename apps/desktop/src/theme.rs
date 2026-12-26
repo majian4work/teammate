@@ -58,6 +58,8 @@ const TMATE_THEME_JSON: &str = r##"{
         "list.active.background": "indigo-500/20",
         "list.active.border": "indigo-500",
         "selection.background": "indigo-500/30",
+        "switch.background": "#4a5262",
+        "switch.thumb.background": "#d8dee9",
         "sidebar.primary.background": "indigo-500",
         "sidebar.primary.foreground": "white"
       }

@@ -99,6 +99,7 @@ pub enum PairMeshTab {
 pub enum ActiveModal {
     NewSession,
     CreateTeam,
+    AddTeamMember,
     AddServer,
     SetupServer {
         server_id: String,
@@ -447,27 +448,7 @@ pub(crate) fn agent_launch_command(agent: &str) -> Option<&'static str> {
 /// Detect a coding agent from a live terminal OSC title (used as a zero-latency fallback
 /// for remote Mesh sessions where local process-tree inspection is not available).
 pub(crate) fn detect_agent_from_title(title: &str) -> Option<&'static str> {
-    let lower = title.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.contains("copilot") {
-        Some("Copilot")
-    } else if lower.contains("opencode") {
-        Some("OpenCode")
-    } else if lower.contains("claude") {
-        Some("Claude")
-    } else if lower.contains("codex") {
-        Some("Codex")
-    } else if lower.contains("gemini") {
-        Some("Gemini")
-    } else if lower.contains("aider") {
-        Some("Aider")
-    } else if lower.contains("goose") {
-        Some("Goose")
-    } else {
-        None
-    }
+    tmate_domain::detect_agent_from_title(title)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -992,6 +973,8 @@ pub struct TmateApp {
     pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
     pub(crate) team_chat_input: Entity<TextareaState>,
     pub(crate) team_new_name_input: Entity<InputState>,
+    pub(crate) team_new_member_filter_input: Entity<InputState>,
+    pub(crate) team_new_selected_sessions: Vec<String>,
     pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
     pub(crate) team_add_member_picker_open: bool,
     pub(crate) team_context_menu: Option<TeamContextMenu>,
@@ -1645,6 +1628,19 @@ impl TmateApp {
                 }
             },
         );
+        let team_new_member_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::TeamFilterMembersPlaceholder))
+        });
+        let team_new_member_filter_sub = cx.subscribe_in(
+            &team_new_member_filter_input,
+            window,
+            |_this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
 
         let terminal_font_size_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(format!("{terminal_font_size:.0}"))
@@ -1894,6 +1890,8 @@ impl TmateApp {
             team_messages: Vec::new(),
             team_chat_input,
             team_new_name_input,
+            team_new_member_filter_input,
+            team_new_selected_sessions: Vec::new(),
             expanded_dispatch_ids: std::collections::BTreeSet::new(),
             team_add_member_picker_open: false,
             team_context_menu: None,
@@ -1907,6 +1905,7 @@ impl TmateApp {
                 add_srv_search_sub,
                 team_chat_sub,
                 team_new_name_sub,
+                team_new_member_filter_sub,
                 terminal_font_size_sub,
                 files_filter_sub,
             ],

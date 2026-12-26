@@ -13,12 +13,13 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, Textarea},
     scroll::ScrollableElement as _,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::*;
 use tmate_domain::{
-    DispatchStatus, SessionStatus, Team, TeamDispatch, TeamMember, TeamMessage, TeamMessageAuthor,
-    new_id,
+    DispatchStatus, SessionRecord, SessionStatus, Team, TeamDispatch, TeamKind, TeamMember,
+    TeamMessage, TeamMessageAuthor, new_id,
 };
 use tmate_i18n::{TextKey, t};
 
@@ -80,6 +81,57 @@ fn active_at_mention_prefix(input: &str) -> Option<&str> {
 }
 
 impl TmateApp {
+    pub(crate) fn session_is_agent_pane(&self, sess: &SessionRecord) -> bool {
+        self.session_detected_agent(sess).is_some() || sess.is_agent_pane()
+    }
+
+    pub(crate) fn session_matches_team_kind(
+        &self,
+        sess: &SessionRecord,
+        kind: Option<TeamKind>,
+    ) -> bool {
+        match kind {
+            None => true,
+            Some(TeamKind::Agent) => self.session_is_agent_pane(sess),
+            Some(TeamKind::Shell) => !self.session_is_agent_pane(sess),
+        }
+    }
+
+    /// Returns the live pane bound to `member` if it is running AND still matches `team_kind`.
+    /// When an Agent inside an Agent Team pane exits back to a plain shell, this returns `None`
+    /// so the member is shown as offline and cannot be `@`-mentioned.
+    pub(crate) fn member_live_session<'a>(
+        &'a self,
+        member: &TeamMember,
+        team_kind: Option<TeamKind>,
+    ) -> Option<&'a SessionRecord> {
+        let mut matches: Vec<&SessionRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| {
+                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                    && self.session_matches_team_kind(s, team_kind)
+                    && if let Some(sid) = member.session_id.as_deref().filter(|x| !x.is_empty()) {
+                        s.id == sid
+                    } else {
+                        s.workspace_key() == member.workspace_id
+                    }
+            })
+            .collect();
+        matches.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        matches.into_iter().next()
+    }
+
+    /// Returns the running pane bound to `member` regardless of `team_kind`, used so clicking
+    /// an offline member pill can still jump to the underlying terminal pane.
+    pub(crate) fn member_jump_session<'a>(
+        &'a self,
+        member: &TeamMember,
+    ) -> Option<&'a SessionRecord> {
+        self.member_live_session(member, None)
+    }
+
     pub(crate) fn team_server_slug(&self, server_id: &str) -> String {
         let srv_rec = self
             .snapshot
@@ -136,7 +188,161 @@ impl TmateApp {
             inp.set_value("", window, cx);
             inp.focus(window, cx);
         });
+        self.team_new_member_filter_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        self.team_new_selected_sessions.clear();
         self.active_modal = Some(ActiveModal::CreateTeam);
+        cx.notify();
+    }
+
+    pub(crate) fn open_add_team_member_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.team_new_member_filter_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        self.team_new_selected_sessions.clear();
+        self.team_add_member_picker_open = false;
+        self.active_modal = Some(ActiveModal::AddTeamMember);
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_add_team_members_from_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(team_id) = self.effective_team_id() else {
+            return;
+        };
+        let Some(team) = self
+            .snapshot
+            .teams
+            .iter()
+            .find(|tm| tm.id == team_id)
+            .cloned()
+        else {
+            return;
+        };
+        let selected_sessions: Vec<SessionRecord> = self
+            .team_new_selected_sessions
+            .iter()
+            .filter_map(|sid| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == *sid)
+                    .cloned()
+            })
+            .collect();
+        if selected_sessions.is_empty() {
+            return;
+        }
+
+        let mut existing_aliases: std::collections::BTreeSet<String> = team
+            .members
+            .iter()
+            .map(|m| m.alias.to_ascii_lowercase())
+            .collect();
+        let mut alias_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut base_aliases: Vec<String> = Vec::with_capacity(selected_sessions.len());
+        for sess in &selected_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            *alias_counts.entry(base.clone()).or_insert(0) += 1;
+            base_aliases.push(base);
+        }
+
+        let mut to_add: Vec<(String, String, String, String)> =
+            Vec::with_capacity(selected_sessions.len());
+        for (sess, base) in selected_sessions.into_iter().zip(base_aliases) {
+            let ws_key = sess.workspace_key().to_string();
+            let tab_num = sess.tab_num.max(1);
+            let pane_num = sess.pane_num.max(1);
+            let needs_disambig = alias_counts.get(&base).copied().unwrap_or(0) > 1
+                || existing_aliases.contains(&base.to_ascii_lowercase());
+            let alias = if needs_disambig {
+                if pane_num > 1 {
+                    format!("{base}/t{tab_num}/p{pane_num}")
+                } else {
+                    format!("{base}/t{tab_num}")
+                }
+            } else {
+                base
+            };
+            existing_aliases.insert(alias.to_ascii_lowercase());
+            to_add.push((sess.server_id, ws_key, sess.id, alias));
+        }
+
+        self.team_new_member_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.team_new_selected_sessions.clear();
+        self.active_modal = None;
+        cx.notify();
+
+        for (srv_id, ws_id, sid, alias) in to_add {
+            self.add_pane_to_active_team(srv_id, ws_id, sid, alias, cx);
+        }
+    }
+
+    pub(crate) fn create_team_selected_kind(&self) -> Option<TeamKind> {
+        self.team_new_selected_sessions.iter().find_map(|sid| {
+            self.snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == *sid)
+                .map(|s| {
+                    if self.session_is_agent_pane(s) {
+                        TeamKind::Agent
+                    } else {
+                        TeamKind::Shell
+                    }
+                })
+        })
+    }
+
+    pub(crate) fn toggle_create_team_session(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self
+            .team_new_selected_sessions
+            .iter()
+            .position(|id| id == &session_id)
+        {
+            self.team_new_selected_sessions.remove(pos);
+            cx.notify();
+            return;
+        }
+        let Some(sess) = self.snapshot.sessions.iter().find(|s| s.id == session_id) else {
+            return;
+        };
+        let active_team_kind = if self.active_modal == Some(ActiveModal::AddTeamMember) {
+            self.effective_team_id()
+                .and_then(|id| self.snapshot.teams.iter().find(|tm| tm.id == id))
+                .and_then(|tm| tm.kind)
+        } else {
+            None
+        };
+        let locked = active_team_kind.or_else(|| self.create_team_selected_kind());
+        if let Some(kind) = locked {
+            let sess_kind = if self.session_is_agent_pane(sess) {
+                TeamKind::Agent
+            } else {
+                TeamKind::Shell
+            };
+            if sess_kind != kind {
+                return;
+            }
+        }
+        self.team_new_selected_sessions.push(session_id);
         cx.notify();
     }
 
@@ -304,10 +510,7 @@ impl TmateApp {
             ));
         }
         for m in &team.members {
-            let is_live = self.snapshot.sessions.iter().any(|s| {
-                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                    && s.workspace_key() == m.workspace_id
-            });
+            let is_live = self.member_live_session(m, team.kind).is_some();
             let alias = if !m.alias.is_empty() {
                 m.alias.clone()
             } else {
@@ -382,15 +585,76 @@ impl TmateApp {
         if name.is_empty() {
             return;
         }
+
+        // Build initial pane-bound members from the selected sessions, disambiguating
+        // duplicate workspace aliases with `/t{tab}` or `/t{tab}/p{pane}`.
+        let selected_sessions: Vec<SessionRecord> = self
+            .team_new_selected_sessions
+            .iter()
+            .filter_map(|sid| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == *sid)
+                    .cloned()
+            })
+            .collect();
+        if selected_sessions.len() < 2 {
+            return;
+        }
+        let mut alias_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut base_aliases: Vec<String> = Vec::with_capacity(selected_sessions.len());
+        for sess in &selected_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            *alias_counts.entry(base.clone()).or_insert(0) += 1;
+            base_aliases.push(base);
+        }
+        let mut initial_members: Vec<TeamMember> = Vec::with_capacity(selected_sessions.len());
+        for (sess, base) in selected_sessions.into_iter().zip(base_aliases) {
+            let ws_key = sess.workspace_key().to_string();
+            let tab_num = sess.tab_num.max(1);
+            let pane_num = sess.pane_num.max(1);
+            let alias = if alias_counts.get(&base).copied().unwrap_or(0) > 1 {
+                if pane_num > 1 {
+                    format!("{base}/t{tab_num}/p{pane_num}")
+                } else {
+                    format!("{base}/t{tab_num}")
+                }
+            } else {
+                base
+            };
+            initial_members.push(TeamMember {
+                id: String::new(),
+                server_id: sess.server_id.clone(),
+                workspace_id: ws_key,
+                session_id: Some(sess.id.clone()),
+                alias,
+                role_label: String::new(),
+                synced_generation: 0,
+                local_dirty: false,
+            });
+        }
+        let has_initial_members = !initial_members.is_empty();
+
         self.team_new_name_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.team_new_member_filter_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.team_new_selected_sessions.clear();
         self.active_modal = None;
 
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
-                .spawn(async move { client.create_team(name, String::new(), Vec::new()).await })
+                .spawn(async move {
+                    client
+                        .create_team(name, String::new(), initial_members)
+                        .await
+                })
                 .await;
             match res {
                 Ok(Ok(team)) => {
@@ -398,7 +662,7 @@ impl TmateApp {
                         let id = team.id.clone();
                         this.snapshot.teams.push(team);
                         this.open_team_chat(id, cx);
-                        this.team_add_member_picker_open = true;
+                        this.team_add_member_picker_open = !has_initial_members;
                         this.refresh_sync();
                     });
                 }
@@ -419,10 +683,11 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn add_workspace_to_active_team(
+    pub(crate) fn add_pane_to_active_team(
         &mut self,
         server_id: String,
         workspace_id: String,
+        session_id: String,
         alias: String,
         cx: &mut Context<Self>,
     ) {
@@ -434,6 +699,7 @@ impl TmateApp {
             id: new_id("tm"),
             server_id,
             workspace_id,
+            session_id: Some(session_id),
             alias,
             role_label: String::new(),
             ..Default::default()
@@ -458,13 +724,13 @@ impl TmateApp {
                 }
                 Ok(Err(err)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.banner_message = Some(format!("Add workspace failed: {err}"));
+                        this.banner_message = Some(format!("Add pane failed: {err}"));
                         cx.notify();
                     });
                 }
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.banner_message = Some(format!("Add workspace failed: {err}"));
+                        this.banner_message = Some(format!("Add pane failed: {err}"));
                         cx.notify();
                     });
                 }
@@ -473,9 +739,10 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn remove_workspace_from_active_team(
+    pub(crate) fn remove_member_from_active_team(
         &mut self,
         workspace_id: String,
+        session_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(team_id) = self.effective_team_id() else {
@@ -486,7 +753,11 @@ impl TmateApp {
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = runtime
-                .spawn(async move { client.remove_team_member(team_id, workspace_id).await })
+                .spawn(async move {
+                    client
+                        .remove_team_member_pane(team_id, workspace_id, session_id)
+                        .await
+                })
                 .await;
             match res {
                 Ok(Ok(updated)) => {
@@ -620,17 +891,422 @@ impl TmateApp {
 
     pub(crate) fn render_create_team_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let name_non_empty = !self.team_new_name_input.read(cx).value().trim().is_empty();
+        let filter_query = self
+            .team_new_member_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let locked_kind = self.create_team_selected_kind();
+
+        // Collect all live candidate panes, compute disambiguated aliases, and filter by
+        // locked TeamKind + search query.
+        struct CreatePaneCand {
+            session_id: String,
+            alias: String,
+            server_label: String,
+            workspace_name: String,
+            tab_label: String,
+            is_agent: bool,
+            agent_label: Option<String>,
+            selected: bool,
+        }
+
+        let live_sessions: Vec<&SessionRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .collect();
+        let mut alias_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for sess in &live_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            *alias_counts.entry(base).or_insert(0) += 1;
+        }
+
+        let mut all_cands: Vec<CreatePaneCand> = Vec::new();
+        for sess in live_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            let tab_num = sess.tab_num.max(1);
+            let pane_num = sess.pane_num.max(1);
+            let alias = if alias_counts.get(&base).copied().unwrap_or(0) > 1 {
+                if pane_num > 1 {
+                    format!("{base}/t{tab_num}/p{pane_num}")
+                } else {
+                    format!("{base}/t{tab_num}")
+                }
+            } else {
+                base
+            };
+            let tab_label = if pane_num > 1 {
+                format!("t{tab_num}/p{pane_num}")
+            } else {
+                format!("t{tab_num}")
+            };
+            let is_agent = self.session_is_agent_pane(sess);
+            let agent_label = self
+                .session_detected_agent(sess)
+                .or_else(|| sess.detected_agent.clone());
+            let selected = self
+                .team_new_selected_sessions
+                .iter()
+                .any(|id| id == &sess.id);
+            let server_label = self.team_server_label(&sess.server_id);
+            all_cands.push(CreatePaneCand {
+                session_id: sess.id.clone(),
+                alias,
+                server_label,
+                workspace_name: sess.workspace_name.clone(),
+                tab_label,
+                is_agent,
+                agent_label,
+                selected,
+            });
+        }
+
+        // Order: Agent panes first when unlocked, then by alias.
+        all_cands.sort_by(|a, b| {
+            b.is_agent.cmp(&a.is_agent).then_with(|| {
+                a.alias
+                    .to_ascii_lowercase()
+                    .cmp(&b.alias.to_ascii_lowercase())
+            })
+        });
+
+        let selected_cands: Vec<&CreatePaneCand> = self
+            .team_new_selected_sessions
+            .iter()
+            .filter_map(|sid| all_cands.iter().find(|c| c.session_id == *sid))
+            .collect();
+
+        let visible_cands: Vec<&CreatePaneCand> = all_cands
+            .iter()
+            .filter(|c| {
+                if let Some(kind) = locked_kind {
+                    let c_kind = if c.is_agent {
+                        TeamKind::Agent
+                    } else {
+                        TeamKind::Shell
+                    };
+                    if c_kind != kind {
+                        return false;
+                    }
+                }
+                if filter_query.is_empty() {
+                    return true;
+                }
+                c.alias.to_ascii_lowercase().contains(&filter_query)
+                    || c.server_label.to_ascii_lowercase().contains(&filter_query)
+                    || c.workspace_name
+                        .to_ascii_lowercase()
+                        .contains(&filter_query)
+                    || c.tab_label.to_ascii_lowercase().contains(&filter_query)
+                    || c.agent_label
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&filter_query)
+            })
+            .collect();
+
+        // Header kind badge when locked by first pick
+        let locked_badge = locked_kind.map(|kind| {
+            let (icon, label, is_agent) = match kind {
+                TeamKind::Agent => (
+                    Icon::new(IconName::Bot).size(px(12.0)),
+                    t(loc, TextKey::TeamKindAgent),
+                    true,
+                ),
+                TeamKind::Shell => (
+                    Icon::new(gpui_kit::assets::IconName::Terminal).size(px(12.0)),
+                    t(loc, TextKey::TeamKindShell),
+                    false,
+                ),
+            };
+            h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(if is_agent {
+                    cx.theme().primary.opacity(0.6)
+                } else {
+                    cx.theme().border
+                })
+                .bg(if is_agent {
+                    cx.theme().primary.opacity(0.12)
+                } else {
+                    cx.theme().secondary
+                })
+                .text_xs()
+                .font_medium()
+                .text_color(if is_agent {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(icon)
+                .child(label)
+        });
+
+        // Removable selected-member chips strip (IM-style)
+        let selected_strip = if !selected_cands.is_empty() {
+            let mut row = h_flex().flex_wrap().items_center().gap_1p5();
+            for cand in &selected_cands {
+                let sid = cand.session_id.clone();
+                let icon = if cand.is_agent {
+                    Icon::new(IconName::Bot)
+                        .size(px(11.0))
+                        .text_color(cx.theme().primary)
+                } else {
+                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                        .size(px(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                };
+                row = row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(24.0))
+                        .pl_2()
+                        .pr_1()
+                        .rounded_full()
+                        .bg(if cand.is_agent {
+                            cx.theme().primary.opacity(0.14)
+                        } else {
+                            cx.theme().secondary
+                        })
+                        .border_1()
+                        .border_color(if cand.is_agent {
+                            cx.theme().primary.opacity(0.45)
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(icon)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(format!("@{}", cand.alias)),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "create-team-sel-rm-{}",
+                                    cand.session_id
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.0))
+                                .rounded_full()
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|el| {
+                                    el.bg(cx.theme().secondary)
+                                        .text_color(cx.theme().foreground)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_create_team_session(sid.clone(), cx);
+                                }))
+                                .child(Icon::new(IconName::Close).size(px(10.0))),
+                        ),
+                );
+            }
+            Some(row)
+        } else {
+            None
+        };
+
+        // Scrollable candidate pane list wrapped in a clipped border box so rows never overlap footer
+        let mut cand_list = v_flex()
+            .size_full()
+            .p_1()
+            .pr_3()
+            .gap_0p5()
+            .overflow_y_scrollbar();
+
+        if visible_cands.is_empty() {
+            cand_list = cand_list.child(
+                div()
+                    .px_3()
+                    .py_6()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::TeamNoMoreWorkspaces)),
+            );
+        } else {
+            for (idx, cand) in visible_cands.into_iter().enumerate() {
+                let sid = cand.session_id.clone();
+                let is_sel = cand.selected;
+                let is_agent = cand.is_agent;
+                let role_icon = if is_agent {
+                    Icon::new(IconName::Bot)
+                        .size(px(14.0))
+                        .text_color(cx.theme().primary)
+                } else {
+                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                        .size(px(14.0))
+                        .text_color(cx.theme().muted_foreground)
+                };
+                let kind_tag = cand
+                    .agent_label
+                    .clone()
+                    .unwrap_or_else(|| "Shell".to_string());
+
+                cand_list = cand_list.child(
+                    h_flex()
+                        .id(gpui::SharedString::from(format!(
+                            "create-team-cand-row-{idx}"
+                        )))
+                        .h(px(36.0))
+                        .px_2p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .when(is_sel, |el| {
+                            el.bg(if is_agent {
+                                cx.theme().primary.opacity(0.12)
+                            } else {
+                                cx.theme().secondary
+                            })
+                        })
+                        .hover(|el| el.bg(cx.theme().secondary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_create_team_session(sid.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                // Checkbox indicator
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(15.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().border
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.bg(cx.theme().primary).child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(11.0))
+                                                    .text_color(cx.theme().primary_foreground),
+                                            )
+                                        }),
+                                )
+                                .child(role_icon)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(format!("@{}", cand.alias)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.0))
+                                        .text_xs()
+                                        .bg(if is_agent {
+                                            cx.theme().primary.opacity(0.14)
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .text_color(if is_agent {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(kind_tag),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(cand.tab_label.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let can_create = name_non_empty && selected_cands.len() >= 2;
+        let confirm_label = if selected_cands.len() >= 2 {
+            format!(
+                "{} ({})",
+                t(loc, TextKey::ActionCreate),
+                selected_cands.len()
+            )
+        } else {
+            t(loc, TextKey::ActionCreate).to_string()
+        };
+        let member_hint = if selected_cands.len() < 2 {
+            format!(
+                "{} ({}/2)",
+                t(loc, TextKey::TeamKindHintAny),
+                selected_cands.len()
+            )
+        } else {
+            format!("{} {}", selected_cands.len(), t(loc, TextKey::TeamMembers))
+        };
+
+        let cand_list_box = div()
+            .h(px(216.0))
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(cand_list);
+
         v_flex()
-            .gap_3()
+            // Header bar: title + locked kind badge + close button
             .child(
                 h_flex()
+                    .px_5()
+                    .py_3()
                     .items_center()
                     .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child(t(loc, TextKey::NewTeam)),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::NewTeam)),
+                            )
+                            .children(locked_badge),
                     )
                     .child(
                         Button::new("close-create-team-modal")
@@ -643,28 +1319,525 @@ impl TmateApp {
                             })),
                     ),
             )
-            .child(Input::new(&self.team_new_name_input).small())
+            // Body with generous horizontal & vertical breathing room
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_4()
+                    .gap_4()
+                    // Team name input
+                    .child(Input::new(&self.team_new_name_input).small())
+                    // Member picker section
+                    .child(
+                        v_flex()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(t(loc, TextKey::TeamSelectMembersLabel)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(member_hint),
+                                    ),
+                            )
+                            .child(Input::new(&self.team_new_member_filter_input).small())
+                            .children(selected_strip)
+                            .child(cand_list_box),
+                    ),
+            )
+            // Footer bar with top border & comfortable bottom padding
             .child(
                 h_flex()
+                    .px_5()
+                    .py_3p5()
                     .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel-create-team")
-                            .ghost()
-                            .small()
-                            .label(t(loc, TextKey::ActionCancel))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                cx.notify();
-                            })),
-                    )
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
                         Button::new("confirm-create-team")
                             .primary()
                             .small()
-                            .label(t(loc, TextKey::NewTeam))
+                            .min_w(px(100.0))
+                            .disabled(!can_create)
+                            .label(confirm_label)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.create_team_from_modal(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_add_team_member_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let team: Option<&Team> = self
+            .effective_team_id()
+            .and_then(|id| self.snapshot.teams.iter().find(|tm| tm.id == id));
+        let filter_query = self
+            .team_new_member_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let locked_kind = team
+            .and_then(|tm| tm.kind)
+            .or_else(|| self.create_team_selected_kind());
+
+        struct AddPaneCand {
+            session_id: String,
+            alias: String,
+            server_label: String,
+            workspace_name: String,
+            tab_label: String,
+            is_agent: bool,
+            agent_label: Option<String>,
+            selected: bool,
+        }
+
+        let live_sessions: Vec<&SessionRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .filter(|s| {
+                let ws_key = s.workspace_key();
+                !team.is_some_and(|tm| {
+                    tm.members.iter().any(|m| {
+                        if let Some(sid) = m.session_id.as_deref().filter(|id| !id.is_empty()) {
+                            sid == s.id
+                        } else {
+                            m.workspace_id == ws_key
+                        }
+                    })
+                })
+            })
+            .collect();
+
+        let existing_aliases: std::collections::BTreeSet<String> = team
+            .map(|tm| {
+                tm.members
+                    .iter()
+                    .map(|m| m.alias.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut alias_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for sess in &live_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            *alias_counts.entry(base).or_insert(0) += 1;
+        }
+
+        let mut all_cands: Vec<AddPaneCand> = Vec::new();
+        for sess in live_sessions {
+            let ws_key = sess.workspace_key().to_string();
+            let srv_slug = self.team_server_slug(&sess.server_id);
+            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            let tab_num = sess.tab_num.max(1);
+            let pane_num = sess.pane_num.max(1);
+            let needs_disambig = alias_counts.get(&base).copied().unwrap_or(0) > 1
+                || existing_aliases.contains(&base.to_ascii_lowercase());
+            let alias = if needs_disambig {
+                if pane_num > 1 {
+                    format!("{base}/t{tab_num}/p{pane_num}")
+                } else {
+                    format!("{base}/t{tab_num}")
+                }
+            } else {
+                base
+            };
+            let tab_label = if pane_num > 1 {
+                format!("t{tab_num}/p{pane_num}")
+            } else {
+                format!("t{tab_num}")
+            };
+            let is_agent = self.session_is_agent_pane(sess);
+            let agent_label = self
+                .session_detected_agent(sess)
+                .or_else(|| sess.detected_agent.clone());
+            let selected = self
+                .team_new_selected_sessions
+                .iter()
+                .any(|id| id == &sess.id);
+            let server_label = self.team_server_label(&sess.server_id);
+            all_cands.push(AddPaneCand {
+                session_id: sess.id.clone(),
+                alias,
+                server_label,
+                workspace_name: sess.workspace_name.clone(),
+                tab_label,
+                is_agent,
+                agent_label,
+                selected,
+            });
+        }
+
+        all_cands.sort_by(|a, b| {
+            b.is_agent.cmp(&a.is_agent).then_with(|| {
+                a.alias
+                    .to_ascii_lowercase()
+                    .cmp(&b.alias.to_ascii_lowercase())
+            })
+        });
+
+        let selected_cands: Vec<&AddPaneCand> = self
+            .team_new_selected_sessions
+            .iter()
+            .filter_map(|sid| all_cands.iter().find(|c| c.session_id == *sid))
+            .collect();
+
+        let visible_cands: Vec<&AddPaneCand> = all_cands
+            .iter()
+            .filter(|c| {
+                if let Some(kind) = locked_kind {
+                    let c_kind = if c.is_agent {
+                        TeamKind::Agent
+                    } else {
+                        TeamKind::Shell
+                    };
+                    if c_kind != kind {
+                        return false;
+                    }
+                }
+                if filter_query.is_empty() {
+                    return true;
+                }
+                c.alias.to_ascii_lowercase().contains(&filter_query)
+                    || c.server_label.to_ascii_lowercase().contains(&filter_query)
+                    || c.workspace_name
+                        .to_ascii_lowercase()
+                        .contains(&filter_query)
+                    || c.tab_label.to_ascii_lowercase().contains(&filter_query)
+                    || c.agent_label
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&filter_query)
+            })
+            .collect();
+
+        let locked_badge = locked_kind.map(|kind| {
+            let (icon, label, is_agent) = match kind {
+                TeamKind::Agent => (
+                    Icon::new(IconName::Bot).size(px(12.0)),
+                    t(loc, TextKey::TeamKindAgent),
+                    true,
+                ),
+                TeamKind::Shell => (
+                    Icon::new(gpui_kit::assets::IconName::Terminal).size(px(12.0)),
+                    t(loc, TextKey::TeamKindShell),
+                    false,
+                ),
+            };
+            h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(if is_agent {
+                    cx.theme().primary.opacity(0.6)
+                } else {
+                    cx.theme().border
+                })
+                .bg(if is_agent {
+                    cx.theme().primary.opacity(0.12)
+                } else {
+                    cx.theme().secondary
+                })
+                .text_xs()
+                .font_medium()
+                .text_color(if is_agent {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(icon)
+                .child(label)
+        });
+
+        let selected_strip = if !selected_cands.is_empty() {
+            let mut row = h_flex().flex_wrap().items_center().gap_1p5();
+            for cand in &selected_cands {
+                let sid = cand.session_id.clone();
+                let icon = if cand.is_agent {
+                    Icon::new(IconName::Bot)
+                        .size(px(11.0))
+                        .text_color(cx.theme().primary)
+                } else {
+                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                        .size(px(11.0))
+                        .text_color(cx.theme().muted_foreground)
+                };
+                row = row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(24.0))
+                        .pl_2()
+                        .pr_1()
+                        .rounded_full()
+                        .bg(if cand.is_agent {
+                            cx.theme().primary.opacity(0.14)
+                        } else {
+                            cx.theme().secondary
+                        })
+                        .border_1()
+                        .border_color(if cand.is_agent {
+                            cx.theme().primary.opacity(0.45)
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(icon)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(format!("@{}", cand.alias)),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "add-member-sel-rm-{}",
+                                    cand.session_id
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.0))
+                                .rounded_full()
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|el| {
+                                    el.bg(cx.theme().secondary)
+                                        .text_color(cx.theme().foreground)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_create_team_session(sid.clone(), cx);
+                                }))
+                                .child(Icon::new(IconName::Close).size(px(10.0))),
+                        ),
+                );
+            }
+            Some(row)
+        } else {
+            None
+        };
+
+        let mut cand_list = v_flex()
+            .size_full()
+            .p_1()
+            .pr_3()
+            .gap_0p5()
+            .overflow_y_scrollbar();
+
+        if visible_cands.is_empty() {
+            cand_list = cand_list.child(
+                div()
+                    .px_3()
+                    .py_6()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::TeamNoMoreWorkspaces)),
+            );
+        } else {
+            for (idx, cand) in visible_cands.into_iter().enumerate() {
+                let sid = cand.session_id.clone();
+                let is_sel = cand.selected;
+                let is_agent = cand.is_agent;
+                let role_icon = if is_agent {
+                    Icon::new(IconName::Bot)
+                        .size(px(14.0))
+                        .text_color(cx.theme().primary)
+                } else {
+                    Icon::new(gpui_kit::assets::IconName::Terminal)
+                        .size(px(14.0))
+                        .text_color(cx.theme().muted_foreground)
+                };
+                let kind_tag = cand
+                    .agent_label
+                    .clone()
+                    .unwrap_or_else(|| "Shell".to_string());
+
+                cand_list = cand_list.child(
+                    h_flex()
+                        .id(gpui::SharedString::from(format!(
+                            "add-member-cand-row-{idx}"
+                        )))
+                        .h(px(36.0))
+                        .px_2p5()
+                        .rounded_md()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .when(is_sel, |el| {
+                            el.bg(if is_agent {
+                                cx.theme().primary.opacity(0.12)
+                            } else {
+                                cx.theme().secondary
+                            })
+                        })
+                        .hover(|el| el.bg(cx.theme().secondary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_create_team_session(sid.clone(), cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(15.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().border
+                                        })
+                                        .when(is_sel, |el| {
+                                            el.bg(cx.theme().primary).child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(11.0))
+                                                    .text_color(cx.theme().primary_foreground),
+                                            )
+                                        }),
+                                )
+                                .child(role_icon)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(format!("@{}", cand.alias)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(4.0))
+                                        .text_xs()
+                                        .bg(if is_agent {
+                                            cx.theme().primary.opacity(0.14)
+                                        } else {
+                                            cx.theme().secondary
+                                        })
+                                        .text_color(if is_agent {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(kind_tag),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(cand.tab_label.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let can_add = !selected_cands.is_empty();
+        let confirm_label = if selected_cands.is_empty() {
+            t(loc, TextKey::ActionAdd).to_string()
+        } else {
+            format!("{} ({})", t(loc, TextKey::ActionAdd), selected_cands.len())
+        };
+
+        let cand_list_box = div()
+            .h(px(236.0))
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(cand_list);
+
+        v_flex()
+            .child(
+                h_flex()
+                    .px_5()
+                    .py_3()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::TeamAddMember)),
+                            )
+                            .children(locked_badge),
+                    )
+                    .child(
+                        Button::new("close-add-member-modal")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .child(Input::new(&self.team_new_member_filter_input).small())
+                    .children(selected_strip)
+                    .child(cand_list_box),
+            )
+            .child(
+                h_flex()
+                    .px_5()
+                    .py_3p5()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("confirm-add-team-members")
+                            .primary()
+                            .small()
+                            .min_w(px(100.0))
+                            .disabled(!can_add)
+                            .label(confirm_label)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_add_team_members_from_modal(window, cx);
                             })),
                     ),
             )
@@ -693,18 +1866,68 @@ impl TmateApp {
             for team in &self.snapshot.teams {
                 let team_id = team.id.clone();
                 let is_active = active_id == Some(team.id.as_str());
+                let is_agent_team = team.kind == Some(TeamKind::Agent);
                 let live_count = team
                     .members
                     .iter()
-                    .filter(|m| {
-                        self.snapshot.sessions.iter().any(|s| {
-                            matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                                && s.workspace_key() == m.workspace_id
-                        })
-                    })
+                    .filter(|m| self.member_live_session(m, team.kind).is_some())
                     .count();
 
+                // Distinct per-team kind badge (single flat list, no section headers)
+                let kind_badge = match team.kind {
+                    Some(TeamKind::Agent) => div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .bg(cx.theme().primary.opacity(0.16))
+                        .border_1()
+                        .border_color(cx.theme().primary.opacity(0.42))
+                        .child(
+                            Icon::new(IconName::Bot)
+                                .size(px(12.0))
+                                .text_color(cx.theme().primary),
+                        ),
+                    Some(TeamKind::Shell) => div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Terminal)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    None => div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .bg(cx.theme().secondary)
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Link2)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                };
+
                 let ctx_team_id = team_id.clone();
+                let add_team_id = team_id.clone();
+                let chain_team_id = team_id.clone();
+                let chain_enabled = team.require_chain_approval;
+                let chain_sw_id =
+                    gpui::SharedString::from(format!("teams-sidebar-chain-approval-{}", team.id));
+                let add_btn_id =
+                    gpui::SharedString::from(format!("teams-sidebar-add-member-{}", team.id));
                 let mut item_col = v_flex().gap_0p5().child(
                     h_flex()
                         .id(gpui::SharedString::from(format!(
@@ -717,7 +1940,19 @@ impl TmateApp {
                         .items_center()
                         .justify_between()
                         .gap_1p5()
-                        .when(is_active, |el| el.bg(cx.theme().secondary))
+                        .when(is_active, |el| {
+                            el.bg(if is_agent_team {
+                                cx.theme().primary.opacity(0.14)
+                            } else {
+                                cx.theme().secondary
+                            })
+                            .border_1()
+                            .border_color(if is_agent_team {
+                                cx.theme().primary.opacity(0.45)
+                            } else {
+                                cx.theme().border
+                            })
+                        })
                         .hover(|el| el.bg(cx.theme().secondary))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -739,15 +1974,9 @@ impl TmateApp {
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
                                 .overflow_hidden()
-                                .child(div().size(px(6.0)).rounded_full().flex_shrink_0().bg(
-                                    if live_count > 0 {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    },
-                                ))
+                                .child(kind_badge)
                                 .child(
                                     div()
                                         .text_xs()
@@ -757,28 +1986,60 @@ impl TmateApp {
                                 ),
                         )
                         .child(
-                            div()
-                                .text_xs()
+                            h_flex()
+                                .items_center()
+                                .gap_1()
                                 .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{}/{}", live_count, team.members.len())),
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .bg(cx.theme().background)
+                                        .text_color(if live_count > 0 && is_agent_team {
+                                            cx.theme().primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(format!("{}/{}", live_count, team.members.len())),
+                                )
+                                .child(
+                                    Switch::new(chain_sw_id)
+                                        .xsmall()
+                                        .checked(chain_enabled)
+                                        .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_team_chain_approval(
+                                                chain_team_id.clone(),
+                                                *next,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(add_btn_id)
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip(t(loc, TextKey::TeamAddMember))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_team_chat(add_team_id.clone(), cx);
+                                            this.open_add_team_member_modal(window, cx);
+                                        })),
+                                ),
                         ),
                 );
 
-                // Show member workspaces under the active team for quick jump-to-pane
+                // Show member panes under the active team for quick jump-to-pane
                 if is_active && !team.members.is_empty() {
                     let mut members_col = v_flex().pl_4().gap_0p5();
                     for member in &team.members {
-                        let live_sess = self
-                            .snapshot
-                            .sessions
-                            .iter()
-                            .filter(|s| {
-                                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                                    && s.workspace_key() == member.workspace_id
-                            })
-                            .max_by_key(|s| s.updated_at);
+                        let live_sess = self.member_live_session(member, team.kind);
                         let is_live = live_sess.is_some();
+                        let jump_sess = live_sess.or_else(|| self.member_jump_session(member));
                         let alias = if !member.alias.is_empty() {
                             member.alias.clone()
                         } else {
@@ -787,13 +2048,13 @@ impl TmateApp {
                         let label_text = if alias.contains('/') {
                             format!("@{alias}")
                         } else {
-                            let effective_srv_id = live_sess
+                            let effective_srv_id = jump_sess
                                 .map(|s| s.server_id.as_str())
                                 .unwrap_or(member.server_id.as_str());
                             let srv_label = self.team_server_label(effective_srv_id);
                             format!("@{alias} · {srv_label}")
                         };
-                        let jump_sid = live_sess.map(|s| s.id.clone());
+                        let jump_sid = jump_sess.map(|s| s.id.clone());
 
                         members_col = members_col.child(
                             h_flex()
@@ -806,7 +2067,7 @@ impl TmateApp {
                                 .rounded_md()
                                 .items_center()
                                 .gap_1p5()
-                                .opacity(if is_live { 1.0 } else { 0.55 })
+                                .opacity(if is_live { 1.0 } else { 0.5 })
                                 .hover(|el| el.bg(cx.theme().secondary))
                                 .when_some(jump_sid, |el, sid| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
@@ -939,15 +2200,14 @@ impl TmateApp {
                                             div().text_xs().child(t(loc, TextKey::TeamAddMember)),
                                         ),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     let is_same = this.effective_team_id().as_deref()
                                         == Some(add_tid.as_str());
                                     if !is_same {
                                         this.open_team_chat(add_tid.clone(), cx);
                                     }
                                     this.team_context_menu = None;
-                                    this.team_add_member_picker_open = true;
-                                    cx.notify();
+                                    this.open_add_team_member_modal(window, cx);
                                 })),
                         )
                         .child(div().h(px(1.0)).my(px(2.0)).bg(cx.theme().border))
@@ -1057,19 +2317,13 @@ impl TmateApp {
                 .into_any_element();
         };
 
-        // Header + member pills
+        // Header + sleek member capsules
+        let is_agent_team = team.kind == Some(TeamKind::Agent);
         let mut member_pills = h_flex().flex_wrap().items_center().gap_1p5();
         for member in &team.members {
-            let live_sess = self
-                .snapshot
-                .sessions
-                .iter()
-                .filter(|s| {
-                    matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                        && s.workspace_key() == member.workspace_id
-                })
-                .max_by_key(|s| s.updated_at);
+            let live_sess = self.member_live_session(member, team.kind);
             let is_live = live_sess.is_some();
+            let jump_sess = live_sess.or_else(|| self.member_jump_session(member));
             let ws_label = if !member.alias.is_empty() {
                 member.alias.clone()
             } else {
@@ -1083,31 +2337,70 @@ impl TmateApp {
             let pill_text = if ws_label.contains('/') {
                 format!("@{ws_label}")
             } else {
-                let effective_srv_id = live_sess
+                let effective_srv_id = jump_sess
                     .map(|s| s.server_id.as_str())
                     .unwrap_or(member.server_id.as_str());
                 let srv_label = self.team_server_label(effective_srv_id);
                 format!("@{ws_label} · {srv_label}")
             };
-            let jump_sid = live_sess.map(|s| s.id.clone());
+            let agent_tag = live_sess.and_then(|s| {
+                self.session_detected_agent(s)
+                    .or_else(|| s.detected_agent.clone())
+            });
+            let jump_sid = jump_sess.map(|s| s.id.clone());
             let rm_ws_id = member.workspace_id.clone();
+            let rm_sess_id = member.session_id.clone();
 
-            member_pills = member_pills.child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .opacity(if is_live { 1.0 } else { 0.55 })
-                    .child(div().size(px(6.0)).rounded_full().bg(if is_live {
+            let role_icon = if is_agent_team {
+                Icon::new(IconName::Bot)
+                    .size(px(12.0))
+                    .text_color(if is_live {
                         cx.theme().primary
                     } else {
                         cx.theme().muted_foreground
-                    }))
+                    })
+            } else {
+                Icon::new(gpui_kit::assets::IconName::Terminal)
+                    .size(px(12.0))
+                    .text_color(if is_live {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+            };
+
+            member_pills = member_pills.child(
+                h_flex()
+                    .h(px(26.0))
+                    .items_center()
+                    .gap_1p5()
+                    .pl_2()
+                    .pr_1()
+                    .rounded_full()
+                    .bg(if is_live && is_agent_team {
+                        cx.theme().primary.opacity(0.10)
+                    } else {
+                        cx.theme().background
+                    })
+                    .border_1()
+                    .border_color(if is_live && is_agent_team {
+                        cx.theme().primary.opacity(0.42)
+                    } else {
+                        cx.theme().border
+                    })
+                    .opacity(if is_live { 1.0 } else { 0.5 })
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if is_live {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+                    .child(role_icon)
                     .child(
                         div()
                             .id(gpui::SharedString::from(format!(
@@ -1116,6 +2409,7 @@ impl TmateApp {
                             )))
                             .text_xs()
                             .font_medium()
+                            .hover(|el| el.text_color(cx.theme().primary))
                             .child(pill_text)
                             .when_some(jump_sid, |el, sid| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
@@ -1123,115 +2417,44 @@ impl TmateApp {
                                 }))
                             }),
                     )
+                    .when_some(agent_tag, |el, tag| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .text_xs()
+                                .bg(cx.theme().secondary)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tag),
+                        )
+                    })
                     .child(
-                        Button::new(gpui::SharedString::from(format!(
-                            "team-pill-rm-{}",
-                            member.id
-                        )))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_workspace_from_active_team(rm_ws_id.clone(), cx);
-                        })),
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "team-pill-rm-{}",
+                                member.id
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(16.0))
+                            .rounded_full()
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|el| {
+                                el.bg(cx.theme().secondary)
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_member_from_active_team(
+                                    rm_ws_id.clone(),
+                                    rm_sess_id.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(10.0))),
                     ),
             );
         }
-
-        // Inline "+ Add Workspace" picker when toggled open
-        let add_picker = if self.team_add_member_picker_open {
-            let mut candidates: Vec<(String, String, String, u32)> = Vec::new();
-            let mut seen_ws = std::collections::BTreeSet::new();
-            for sess in &self.snapshot.sessions {
-                if !matches!(
-                    sess.status,
-                    SessionStatus::Running | SessionStatus::Starting
-                ) {
-                    continue;
-                }
-                let ws_key = sess.workspace_key().to_string();
-                if team.members.iter().any(|m| m.workspace_id == ws_key) {
-                    continue;
-                }
-                if seen_ws.insert(ws_key.clone()) {
-                    candidates.push((
-                        sess.server_id.clone(),
-                        ws_key,
-                        sess.workspace_name.clone(),
-                        sess.workspace_num,
-                    ));
-                }
-            }
-            let mut alias_counts: std::collections::BTreeMap<String, usize> =
-                std::collections::BTreeMap::new();
-            let resolved_cands: Vec<(String, String, String, u32)> = candidates
-                .into_iter()
-                .map(|(srv_id, ws_id, ws_name, ws_num)| {
-                    let srv_slug = self.team_server_slug(&srv_id);
-                    let base_alias = build_team_member_alias(&srv_slug, &ws_name, &ws_id);
-                    *alias_counts.entry(base_alias.clone()).or_insert(0) += 1;
-                    (srv_id, ws_id, base_alias, ws_num)
-                })
-                .collect();
-
-            let mut chips = h_flex().flex_1().flex_wrap().items_center().gap_1p5();
-            if resolved_cands.is_empty() {
-                chips = chips.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::TeamNoMoreWorkspaces)),
-                );
-            } else {
-                for (idx, (srv_id, ws_id, base_alias, ws_num)) in
-                    resolved_cands.into_iter().enumerate()
-                {
-                    let alias = if alias_counts.get(&base_alias).copied().unwrap_or(0) > 1 {
-                        format!("{base_alias}-w{ws_num}")
-                    } else {
-                        base_alias
-                    };
-                    chips = chips.child(
-                        Button::new(gpui::SharedString::from(format!("team-add-cand-{idx}")))
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label(format!("@{alias}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_workspace_to_active_team(
-                                    srv_id.clone(),
-                                    ws_id.clone(),
-                                    alias.clone(),
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-            }
-            let row = h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .bg(cx.theme().secondary)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(chips)
-                .child(
-                    Button::new("team-add-picker-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.team_add_member_picker_open = false;
-                            cx.notify();
-                        })),
-                );
-            Some(row)
-        } else {
-            None
-        };
 
         // Message stream
         let mut stream = v_flex()
@@ -1258,19 +2481,16 @@ impl TmateApp {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t(loc, TextKey::TeamNoMembersHint)),
                         )
-                        .when(!self.team_add_member_picker_open, |el| {
-                            el.child(
-                                Button::new("empty-team-add-ws-btn")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label(t(loc, TextKey::TeamAddMember))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.team_add_member_picker_open = true;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
+                        .child(
+                            Button::new("empty-team-add-ws-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(t(loc, TextKey::TeamAddMember))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_team_member_modal(window, cx);
+                                })),
+                        ),
                 );
             } else {
                 stream = stream.child(
@@ -1345,10 +2565,7 @@ impl TmateApp {
                 })),
         );
         for (idx, m) in team.members.iter().enumerate() {
-            let is_live = self.snapshot.sessions.iter().any(|s| {
-                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                    && s.workspace_key() == m.workspace_id
-            });
+            let is_live = self.member_live_session(m, team.kind).is_some();
             let alias = if !m.alias.is_empty() {
                 m.alias.clone()
             } else {
@@ -1373,6 +2590,50 @@ impl TmateApp {
             );
         }
 
+        let team_kind_badge = team.kind.map(|kind| {
+            let (icon, label, tint_primary) = match kind {
+                TeamKind::Agent => (
+                    Icon::new(IconName::Bot),
+                    t(loc, TextKey::TeamKindAgent),
+                    true,
+                ),
+                TeamKind::Shell => (
+                    Icon::new(gpui_kit::assets::IconName::Terminal),
+                    t(loc, TextKey::TeamKindShell),
+                    false,
+                ),
+            };
+            h_flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .border_1()
+                .border_color(if tint_primary {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .child(icon.size(px(12.0)).text_color(if tint_primary {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if tint_primary {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(label),
+                )
+        });
+
         h_flex()
             .flex_1()
             .min_w_0()
@@ -1391,73 +2652,61 @@ impl TmateApp {
                         v_flex()
                             .px_4()
                             .py_3()
-                            .gap_2()
+                            .gap_2p5()
+                            .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_semibold()
-                                                    .child(team.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
+                                h_flex().items_center().justify_between().gap_2().child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(match team.kind {
+                                            Some(TeamKind::Agent) => Icon::new(IconName::Bot)
+                                                .size(px(16.0))
+                                                .text_color(cx.theme().primary),
+                                            Some(TeamKind::Shell) => {
+                                                Icon::new(gpui_kit::assets::IconName::Terminal)
+                                                    .size(px(16.0))
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(match loc {
-                                                        tmate_i18n::Locale::En => {
-                                                            if team.members.len() == 1 {
-                                                                "1 member".to_string()
-                                                            } else {
-                                                                format!(
-                                                                    "{} members",
-                                                                    team.members.len()
-                                                                )
-                                                            }
+                                            }
+                                            None => Icon::new(gpui_kit::assets::IconName::Link2)
+                                                .size(px(16.0))
+                                                .text_color(cx.theme().muted_foreground),
+                                        })
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_semibold()
+                                                .child(team.name.clone()),
+                                        )
+                                        .children(team_kind_badge)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(match loc {
+                                                    tmate_i18n::Locale::En => {
+                                                        if team.members.len() == 1 {
+                                                            "1 member".to_string()
+                                                        } else {
+                                                            format!(
+                                                                "{} members",
+                                                                team.members.len()
+                                                            )
                                                         }
-                                                        tmate_i18n::Locale::ZhCn => format!(
-                                                            "{} {}",
-                                                            team.members.len(),
-                                                            t(loc, TextKey::TeamMembers)
-                                                        ),
-                                                    }),
-                                            ),
-                                    )
-                                    .child({
-                                        let tid_policy = team.id.clone();
-                                        let next_policy = !team.require_chain_approval;
-                                        let policy_btn = Button::new("team-chain-approval-toggle")
-                                            .xsmall()
-                                            .icon(IconName::Bell)
-                                            .label(t(loc, TextKey::TeamChainApproval))
-                                            .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_team_chain_approval(
-                                                    tid_policy.clone(),
-                                                    next_policy,
-                                                    cx,
-                                                );
-                                            }));
-                                        let policy_btn = if team.require_chain_approval {
-                                            policy_btn.primary()
-                                        } else {
-                                            policy_btn.outline()
-                                        };
-                                        h_flex().items_center().gap_1p5().child(policy_btn)
-                                    }),
+                                                    }
+                                                    tmate_i18n::Locale::ZhCn => format!(
+                                                        "{} {}",
+                                                        team.members.len(),
+                                                        t(loc, TextKey::TeamMembers)
+                                                    ),
+                                                }),
+                                        ),
+                                ),
                             )
                             .when(!team.members.is_empty(), |el| el.child(member_pills)),
                     )
-                    .children(add_picker)
                     // Message stream
                     .child(stream)
                     // Bottom composer

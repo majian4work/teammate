@@ -1147,11 +1147,22 @@ impl TmateClient {
         team_id: TeamId,
         workspace_id: WorkspaceId,
     ) -> Result<Team, ClientError> {
+        self.remove_team_member_pane(team_id, workspace_id, None)
+            .await
+    }
+
+    pub async fn remove_team_member_pane(
+        &self,
+        team_id: TeamId,
+        workspace_id: WorkspaceId,
+        session_id: Option<SessionId>,
+    ) -> Result<Team, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::RemoveTeamMember {
                 team_id,
                 workspace_id,
+                session_id,
             })
             .await?
         {

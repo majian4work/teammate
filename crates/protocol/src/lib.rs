@@ -469,6 +469,8 @@ pub enum ClientRequest {
     RemoveTeamMember {
         team_id: TeamId,
         workspace_id: WorkspaceId,
+        #[serde(default)]
+        session_id: Option<SessionId>,
     },
     ListTeamMessages {
         team_id: TeamId,

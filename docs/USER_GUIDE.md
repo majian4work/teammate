@@ -69,10 +69,10 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 ## 5. Teams & Team Chat (`@mention` Dispatch)
 
-- **Teams** group 1 or more Workspaces across local and remote Servers. Right-click any team in the left `Teams` sidebar to **Add Workspace** or **Delete Team** (with two-step confirmation).
-- In **Team Chat**, the composer starts at a single line and auto-wraps / grows up to 6 lines for long messages (`Enter` sends, `Shift+Enter` inserts a newline). Type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert, `Esc` to dismiss) targeting any member Workspace or `@all`.
+- **Pane-Typed Teams (`Agent Team` vs `Shell Team`)**: Teams bind members to specific **Panes** across local and remote Servers (creating a new team requires at least 2 members). Selecting the first pane automatically locks the team's kind (`Agent Team` for coding-agent panes, `Shell Team` for plain shell panes), and the **Add Member** (`+` at the right edge of each team row in the left `Teams` sidebar) modal filters out the opposite kind and supports live search filtering (removing all members unlocks the team). If an Agent exits back to a plain shell inside an `Agent Team`, that member stays visible as **offline** and cannot be `@`-mentioned until an agent resumes; if a bound pane is closed on its server, the member is automatically removed from the team. Right-click any team in the left `Teams` sidebar to **Add Member** or **Delete Team** (with two-step confirmation).
+- In **Team Chat**, the composer starts at a single line and auto-wraps / grows up to 6 lines for long messages (`Enter` sends, `Shift+Enter` inserts a newline). Type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert, `Esc` to dismiss) targeting any live member Pane or `@all`.
 - **Loop & Hop Safety**: Self-mentions are ignored, and cross-agent relays enforce a hop limit (`max_hops = 3`) with visible `hop X/3` and `Hop limit reached` badges.
-- **Chain Approval Policy**: Toggle **Chain Approval** (`链式审批`) in the Team Chat header to gate multi-hop (`hop_depth > 0`) agent-to-agent `@mention` dispatches behind the **Needs You** approval queue. Approving enqueues the dispatch; rejecting or timing out cancels it cleanly.
+- **Chain Approval Policy**: Toggle the **Chain Approval** (`链式审批`) switch to the left of `+` on any team row in the left `Teams` sidebar to gate multi-hop (`hop_depth > 0`) agent-to-agent `@mention` dispatches behind the **Needs You** approval queue. Approving enqueues the dispatch; rejecting or timing out cancels it cleanly.
 
 ---
 

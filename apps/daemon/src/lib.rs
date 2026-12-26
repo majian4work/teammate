@@ -1139,6 +1139,7 @@ impl TmatedEngine {
                             session.runner_socket = None;
                             session.updated_at = Utc::now();
                             let _ = self.store.upsert_session(&session);
+                            self.prune_closed_session_from_teams(&session.id);
                         }
                         continue;
                     }
@@ -1169,6 +1170,9 @@ impl TmatedEngine {
                             session.runner_socket = Some(desc.endpoint.clone());
                             session.updated_at = Utc::now();
                             let _ = self.store.upsert_session(&session);
+                            if !info.running {
+                                self.prune_closed_session_from_teams(&session.id);
+                            }
                         }
                         self.emit_event(
                             "runner.reattached",
@@ -1190,6 +1194,7 @@ impl TmatedEngine {
                             session.runner_socket = None;
                             session.updated_at = Utc::now();
                             let _ = self.store.upsert_session(&session);
+                            self.prune_closed_session_from_teams(&session.id);
                         }
                     }
                     Ok(_) => {}
@@ -1216,6 +1221,7 @@ impl TmatedEngine {
                     sess.runner_socket = None;
                     sess.updated_at = Utc::now();
                     let _ = self.store.upsert_session(&sess);
+                    self.prune_closed_session_from_teams(&sess.id);
                 }
             }
         }
@@ -1667,6 +1673,7 @@ impl TmatedEngine {
             session.runner_socket = None;
             session.updated_at = Utc::now();
             let _ = self.store.upsert_session(&session);
+            self.prune_closed_session_from_teams(&session.id);
         }
 
         ClientResponse::Ok {
@@ -2116,9 +2123,28 @@ impl TmatedEngine {
                                     sess.working_dir = info.working_dir;
                                     dirty = true;
                                 }
-                                if info.detected_agent != sess.detected_agent {
-                                    sess.detected_agent = info.detected_agent;
+                                let detected = info.detected_agent.or_else(|| {
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        if info.running && info.pid > 0 {
+                                            return detect_live_agent_windows(info.pid);
+                                        }
+                                    }
+                                    None
+                                });
+                                if detected != sess.detected_agent {
+                                    sess.detected_agent = detected;
                                     dirty = true;
+                                }
+                                if !info.running {
+                                    sess.status = if info.exit_code == Some(0) {
+                                        SessionStatus::Completed
+                                    } else {
+                                        SessionStatus::Failed
+                                    };
+                                    sess.updated_at = Utc::now();
+                                    dirty = true;
+                                    self.prune_closed_session_from_teams(&sess.id);
                                 }
                                 // Populate transient runner diagnostics for the Self-Improve & Debug panel.
                                 sess.runner_version = info.runner_version;
@@ -2467,7 +2493,8 @@ impl TmatedEngine {
                 ClientRequest::RemoveTeamMember {
                     team_id,
                     workspace_id,
-                } => self.handle_remove_team_member(team_id, workspace_id),
+                    session_id,
+                } => self.handle_remove_team_member(team_id, workspace_id, session_id),
                 ClientRequest::ListTeamMessages {
                     team_id,
                     limit,
@@ -4977,6 +5004,7 @@ impl TmatedEngine {
                 updated.server_id = sess.server_id;
                 updated.runner_socket = None;
                 let _ = self.store.upsert_session(&updated);
+                self.prune_closed_session_from_teams(&updated.id);
                 return ClientResponse::Session(updated);
             }
             return remote_resp;
@@ -4988,6 +5016,7 @@ impl TmatedEngine {
         sess.updated_at = Utc::now();
         sess.version += 1;
         let _ = self.store.upsert_session(&sess);
+        self.prune_closed_session_from_teams(&sess.id);
         self.emit_event(
             "session.stopped",
             &session_id,
@@ -6285,6 +6314,99 @@ impl TmatedEngine {
         }
         ClientResponse::MemoryEntries(results)
     }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
+    use std::collections::{BTreeMap, HashSet, VecDeque};
+    use std::ffi::c_void;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    if root_pid == 0 {
+        return None;
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    let mut children: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let end = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+        children
+            .entry(entry.th32_parent_process_id)
+            .or_default()
+            .push((entry.th32_process_id, exe));
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe {
+        CloseHandle(snap);
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back((root_pid, 0u8));
+    visited.insert(root_pid);
+
+    while let Some((pid, depth)) = queue.pop_front() {
+        if visited.len() > 64 || depth >= 5 {
+            continue;
+        }
+        if let Some(kids) = children.get(&pid) {
+            for (child_pid, exe) in kids {
+                if let Some(agent) = tmate_domain::detect_agent_from_exe_name(exe) {
+                    return Some(agent.to_string());
+                }
+                if visited.insert(*child_pid) {
+                    queue.push_back((*child_pid, depth + 1));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn err_resp(code: &str, err: impl std::fmt::Display) -> ClientResponse {

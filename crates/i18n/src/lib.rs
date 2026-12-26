@@ -163,6 +163,7 @@ pub enum TextKey {
     ActionStop,
     ActionClose,
     ActionCancel,
+    ActionCreate,
     ActionCopy,
     ActionRefresh,
     ActionRunNow,
@@ -228,6 +229,11 @@ pub enum TextKey {
     TeamChatPlaceholder,
     TeamMembers,
     TeamAddMember,
+    TeamKindAgent,
+    TeamKindShell,
+    TeamFilterMembersPlaceholder,
+    TeamSelectMembersLabel,
+    TeamKindHintAny,
     TeamRemoveMember,
     TeamRename,
     TeamDelete,
@@ -689,6 +695,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionCancel) => "Cancel",
         (Locale::ZhCn, TextKey::ActionCancel) => "取消",
+        (Locale::En, TextKey::ActionCreate) => "Create",
+        (Locale::ZhCn, TextKey::ActionCreate) => "创建",
 
         (Locale::En, TextKey::ActionCopy) => "Copy",
         (Locale::ZhCn, TextKey::ActionCopy) => "复制",
@@ -926,8 +934,22 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TeamMembers) => "Members",
         (Locale::ZhCn, TextKey::TeamMembers) => "成员",
 
-        (Locale::En, TextKey::TeamAddMember) => "Add Workspace",
-        (Locale::ZhCn, TextKey::TeamAddMember) => "添加工作区",
+        (Locale::En, TextKey::TeamAddMember) => "Add Member",
+        (Locale::ZhCn, TextKey::TeamAddMember) => "添加成员",
+        (Locale::En, TextKey::TeamKindAgent) => "Agent Team",
+        (Locale::ZhCn, TextKey::TeamKindAgent) => "Agent 团队",
+        (Locale::En, TextKey::TeamKindShell) => "Shell Team",
+        (Locale::ZhCn, TextKey::TeamKindShell) => "Shell 团队",
+        (Locale::En, TextKey::TeamFilterMembersPlaceholder) => {
+            "Filter panes by server, workspace, or agent..."
+        }
+        (Locale::ZhCn, TextKey::TeamFilterMembersPlaceholder) => {
+            "按服务器、工作区或 Agent 搜索 Pane..."
+        }
+        (Locale::En, TextKey::TeamSelectMembersLabel) => "Select Members",
+        (Locale::ZhCn, TextKey::TeamSelectMembersLabel) => "选择成员",
+        (Locale::En, TextKey::TeamKindHintAny) => "Select at least 2 panes",
+        (Locale::ZhCn, TextKey::TeamKindHintAny) => "至少选择 2 个成员",
 
         (Locale::En, TextKey::TeamRemoveMember) => "Remove",
         (Locale::ZhCn, TextKey::TeamRemoveMember) => "移除",
@@ -951,8 +973,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "开启后，多跳 Agent 间 @mention 派发需先在「待你处理」中审批通过"
         }
 
-        (Locale::En, TextKey::TeamNoMoreWorkspaces) => "No additional active workspaces available.",
-        (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的活跃工作区。",
+        (Locale::En, TextKey::TeamNoMoreWorkspaces) => "No matching active panes available.",
+        (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的同类型活跃 Pane。",
 
         (Locale::En, TextKey::TeamAllLiveWorkspaces) => "All live workspaces",
         (Locale::ZhCn, TextKey::TeamAllLiveWorkspaces) => "所有在线工作区",

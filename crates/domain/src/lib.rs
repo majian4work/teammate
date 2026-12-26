@@ -564,7 +564,74 @@ pub struct SessionRecord {
     pub runner_build_mtime: Option<DateTime<Utc>>,
 }
 
+/// Match an executable name (e.g. `copilot.exe`, `claude`, `opencode`) against known coding agents.
+pub fn detect_agent_from_exe_name(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    match base {
+        "copilot" | "github-copilot" | "copilot-cli" => Some("Copilot"),
+        "opencode" | "opencode-cli" => Some("OpenCode"),
+        "claude" | "claude-code" => Some("Claude"),
+        "codex" | "codex-cli" => Some("Codex"),
+        "gemini" | "gemini-cli" => Some("Gemini"),
+        "aider" => Some("Aider"),
+        "goose" => Some("Goose"),
+        "amp" => Some("Amp"),
+        "cursor-agent" => Some("Cursor"),
+        "kiro-cli" | "kiro" => Some("Kiro"),
+        "cline" => Some("Cline"),
+        _ => None,
+    }
+}
+
+/// Match a terminal OSC/tab title against known coding agents.
+pub fn detect_agent_from_title(title: &str) -> Option<&'static str> {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("copilot") {
+        Some("Copilot")
+    } else if lower.contains("opencode") {
+        Some("OpenCode")
+    } else if lower.contains("claude") {
+        Some("Claude")
+    } else if lower.contains("codex") {
+        Some("Codex")
+    } else if lower.contains("gemini") {
+        Some("Gemini")
+    } else if lower.contains("aider") {
+        Some("Aider")
+    } else if lower.contains("goose") {
+        Some("Goose")
+    } else {
+        None
+    }
+}
+
 impl SessionRecord {
+    /// Returns true when this pane is currently running a coding agent (either launched
+    /// with an agent runtime or detected dynamically via process tree / OSC title).
+    pub fn is_agent_pane(&self) -> bool {
+        self.detected_agent
+            .as_deref()
+            .is_some_and(|a| !a.trim().is_empty())
+            || matches!(
+                self.runtime,
+                RuntimeKind::CopilotCli | RuntimeKind::OpenCode
+            )
+            || detect_agent_from_title(&self.title).is_some()
+    }
+
+    pub fn team_kind(&self) -> TeamKind {
+        if self.is_agent_pane() {
+            TeamKind::Agent
+        } else {
+            TeamKind::Shell
+        }
+    }
+
     /// Returns the parent Workspace ID (falls back to `self.id` only if uninitialized).
     pub fn workspace_key(&self) -> &str {
         if self.workspace_id.is_empty() {
@@ -1172,12 +1239,22 @@ pub type TeamId = String;
 /// First-class, daemon-managed Team entity synced across the Mesh.
 /// Evolves UI-only VirtualSessionGroup into a collaborative multi-machine Team with Team Chat
 /// and optional Handoff replica tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamKind {
+    Agent,
+    Shell,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Team {
     pub id: TeamId,
     pub name: String,
     pub description: String,
+    /// Locked pane kind determined by the first added member (`Agent` or `Shell`).
+    /// `None` when the team has no members yet (unlocked).
+    pub kind: Option<TeamKind>,
     pub members: Vec<TeamMember>,
     /// Optional handoff replica generation (replaces UI-only VirtualSessionGroup).
     pub handoff_generation: u64,
@@ -1196,6 +1273,9 @@ pub struct TeamMember {
     /// Canonical server identifier (`node_id` preferred, or server slug).
     pub server_id: ServerId,
     pub workspace_id: WorkspaceId,
+    /// Exact Pane (`SessionId`) bound to this member. When `Some`, routing and
+    /// lifecycle tracking bind directly to this pane rather than the whole workspace.
+    pub session_id: Option<SessionId>,
     /// Optional handle alias for `@mentions` (e.g. `"backend"`, `"gpu-test"`).
     pub alias: String,
     /// Optional role hint (e.g. `"Coder"`, `"Reviewer"`, `"Test Runner"`).
