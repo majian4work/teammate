@@ -12,7 +12,7 @@ Server (server_id)
      └─ Tab (t1, t2, …)           — an interactive view inside the workspace
          └─ Pane (p1, p2, …)      — a live PTY / Login Shell / Agent process (tmate-runner)
 
-VGroup (Virtual Group)            — links Workspaces across different Servers for cross-machine Sync & Handoff
+Team                              — links Panes across local/remote Servers for Team Chat, Sync & Handoff
 ```
 
 ### Hierarchical Addressing (`server_id/wx/ty/pz`)
@@ -28,7 +28,7 @@ Every level has a short, stable, human- and agent-readable address displayed dir
 
 - **Smallest-free 1-based numbering**: `w1`, `t1`, `p1` allocate the smallest unused 1-based index among currently active (`Running`/`Starting`) workspaces, tabs, or panes so addresses stay compact (typically single-digit). Closed slots are automatically reclaimed; internal audit and cross-machine references continue to anchor on immutable `ws-*` / `sess-*` IDs.
 - **Unambiguous separator**: `server_id` never contains `/`, so `/` is always the hierarchy delimiter.
-- **VGroup for Sync**: Only Workspaces linked into a `VGroup` across servers participate in cross-machine Sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`).
+- **Team for Collaboration & Sync**: Cross-server **Teams** (`Agent Team` / `Shell Team`) unify multi-agent `@mention` chat and cross-machine Sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`). `Switch Server` acts as a fast-path: first switch creates a 2-member Team; subsequent switches append the new server's pane to that Team.
 
 ## Install
 

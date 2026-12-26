@@ -115,13 +115,6 @@ pub enum ActiveModal {
         server_id: String,
         display_name: String,
     },
-    ResolveDivergence {
-        group_name: String,
-        active_server_id: String,
-        active_group_id: String,
-        target_server_id: String,
-        target_group_id: String,
-    },
     IncompatibleEntities,
 }
 
@@ -165,154 +158,6 @@ pub(crate) struct TabWarmingState {
     /// until that agent is actually detected (or fallback timeout / process exit).
     pub(crate) expected_agent: Option<String>,
     pub(crate) started_at: std::time::Instant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VirtualGroupMember {
-    pub(crate) server_id: String,
-    pub(crate) group_id: String,
-    /// Generation at which this member was last synchronized with the Active node.
-    pub(crate) synced_generation: u64,
-    /// True when the user executed commands on this member while it was in Standby.
-    pub(crate) local_dirty: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VirtualMemberRole {
-    /// Current single primary writer in this Virtual Group.
-    Active,
-    /// Standby node synchronized at the same generation as Active.
-    Standby,
-    /// Standby node behind Active's generation with no detected local edits.
-    Outdated,
-    /// Standby node with local interactive activity while another server is Active.
-    Diverged,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VirtualSessionGroup {
-    pub(crate) name: String,
-    /// Monotonically increasing generation bumped on every successful handoff or promotion.
-    pub(crate) generation: u64,
-    /// The single currently Active `session_group_id` in this Virtual Group.
-    pub(crate) active_group_id: String,
-    /// Ordered migration chain of members across servers (`A -> B -> C ...`).
-    pub(crate) members: Vec<VirtualGroupMember>,
-}
-
-impl VirtualSessionGroup {
-    pub(crate) fn member_role(&self, group_id: &str) -> VirtualMemberRole {
-        if self.active_group_id == group_id {
-            return VirtualMemberRole::Active;
-        }
-        match self.members.iter().find(|m| m.group_id == group_id) {
-            Some(m) if m.local_dirty => VirtualMemberRole::Diverged,
-            Some(m) if m.synced_generation < self.generation => VirtualMemberRole::Outdated,
-            _ => VirtualMemberRole::Standby,
-        }
-    }
-
-    pub(crate) fn active_member(&self) -> Option<&VirtualGroupMember> {
-        self.members
-            .iter()
-            .find(|m| m.group_id == self.active_group_id)
-            .or_else(|| self.members.last())
-    }
-
-    /// Record a completed handoff from `source_group_id` to `target_group_id`.
-    /// Bumps `generation`, syncs both source and target to the new generation, clears
-    /// `local_dirty` on target, and promotes `target_group_id` to the sole Active writer.
-    pub(crate) fn record_handoff(
-        &mut self,
-        source_server: String,
-        source_group_id: String,
-        target_server: String,
-        target_group_id: String,
-    ) {
-        self.generation += 1;
-        let next_gen = self.generation;
-
-        if let Some(src) = self
-            .members
-            .iter_mut()
-            .find(|m| m.group_id == source_group_id)
-        {
-            src.synced_generation = next_gen;
-            src.local_dirty = false;
-        } else {
-            self.members.push(VirtualGroupMember {
-                server_id: source_server,
-                group_id: source_group_id,
-                synced_generation: next_gen,
-                local_dirty: false,
-            });
-        }
-
-        if let Some(dst) = self
-            .members
-            .iter_mut()
-            .find(|m| m.group_id == target_group_id)
-        {
-            dst.server_id = target_server;
-            dst.synced_generation = next_gen;
-            dst.local_dirty = false;
-        } else {
-            self.members.push(VirtualGroupMember {
-                server_id: target_server,
-                group_id: target_group_id.clone(),
-                synced_generation: next_gen,
-                local_dirty: false,
-            });
-        }
-
-        self.active_group_id = target_group_id;
-    }
-
-    /// Promote an existing member to Active without overwriting its local state.
-    pub(crate) fn promote(&mut self, group_id: &str) -> bool {
-        if !self.members.iter().any(|m| m.group_id == group_id) {
-            return false;
-        }
-        self.generation += 1;
-        let next_gen = self.generation;
-        if let Some(m) = self.members.iter_mut().find(|m| m.group_id == group_id) {
-            m.synced_generation = next_gen;
-            m.local_dirty = false;
-        }
-        self.active_group_id = group_id.to_string();
-        true
-    }
-
-    /// Mark a Standby member as locally dirty when the user executes commands on it.
-    pub(crate) fn mark_standby_dirty(&mut self, group_id: &str) -> bool {
-        if self.active_group_id == group_id {
-            return false;
-        }
-        if let Some(m) = self.members.iter_mut().find(|m| m.group_id == group_id)
-            && !m.local_dirty
-        {
-            m.local_dirty = true;
-            return true;
-        }
-        false
-    }
-
-    /// Remove a member from this Virtual Group. Returns `true` if removed.
-    pub(crate) fn remove_member(&mut self, group_id: &str) -> bool {
-        let before = self.members.len();
-        self.members.retain(|m| m.group_id != group_id);
-        if self.members.len() == before {
-            return false;
-        }
-        if self.active_group_id == group_id {
-            self.active_group_id = self
-                .members
-                .last()
-                .map(|m| m.group_id.clone())
-                .unwrap_or_default();
-        }
-        true
-    }
 }
 
 /// Case-insensitive multi-token fuzzy matcher (prefix > substring > ordered subsequence).
@@ -526,8 +371,6 @@ struct UiPrefs {
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
     locked_workspace_paths: std::collections::BTreeSet<String>,
-    virtual_session_groups: Vec<VirtualSessionGroup>,
-    unlinked_group_ids: std::collections::BTreeSet<String>,
 }
 
 fn load_ui_prefs() -> UiPrefs {
@@ -536,8 +379,6 @@ fn load_ui_prefs() -> UiPrefs {
         session_group_aliases: BTreeMap::new(),
         workspace_root_paths: BTreeMap::new(),
         locked_workspace_paths: std::collections::BTreeSet::new(),
-        virtual_session_groups: Vec::new(),
-        unlinked_group_ids: std::collections::BTreeSet::new(),
     };
     let Some(path) = ui_prefs_path() else {
         return prefs;
@@ -576,46 +417,6 @@ fn load_ui_prefs() -> UiPrefs {
             if !gid.is_empty() {
                 prefs.locked_workspace_paths.insert(gid.to_string());
             }
-        } else if let Some(rest) = line.strip_prefix("unlinked_group=") {
-            let gid = rest.trim();
-            if !gid.is_empty() {
-                prefs.unlinked_group_ids.insert(gid.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("virtual_group=") {
-            let parts: Vec<&str> = rest.split('\t').collect();
-            if parts.len() == 4
-                && let Ok(generation) = parts[0].trim().parse::<u64>()
-            {
-                let active_group_id = parts[1].trim().to_string();
-                let name = parts[2].trim().to_string();
-                let mut members = Vec::new();
-                for entry in parts[3].split(',') {
-                    let fields: Vec<&str> = entry.split('|').collect();
-                    if fields.len() == 4
-                        && let Ok(synced_generation) = fields[2].trim().parse::<u64>()
-                    {
-                        let server_id = fields[0].trim().to_string();
-                        let group_id = fields[1].trim().to_string();
-                        let local_dirty = fields[3].trim() == "1";
-                        if !server_id.is_empty() && !group_id.is_empty() {
-                            members.push(VirtualGroupMember {
-                                server_id,
-                                group_id,
-                                synced_generation,
-                                local_dirty,
-                            });
-                        }
-                    }
-                }
-                if members.len() >= 2 {
-                    prefs.virtual_session_groups.push(VirtualSessionGroup {
-                        name,
-                        generation,
-                        active_group_id,
-                        members,
-                    });
-                }
-            }
         }
     }
     prefs
@@ -626,8 +427,6 @@ fn save_ui_prefs(
     aliases: &BTreeMap<String, String>,
     workspace_root_paths: &BTreeMap<String, String>,
     locked_workspace_paths: &std::collections::BTreeSet<String>,
-    virtual_groups: &[VirtualSessionGroup],
-    unlinked_group_ids: &std::collections::BTreeSet<String>,
 ) {
     let Some(path) = ui_prefs_path() else {
         return;
@@ -655,35 +454,6 @@ fn save_ui_prefs(
         if !trimmed.is_empty() {
             out.push_str(&format!("workspace_locked={trimmed}\n"));
         }
-    }
-    for gid in unlinked_group_ids {
-        let trimmed = gid.trim();
-        if !trimmed.is_empty() {
-            out.push_str(&format!("unlinked_group={trimmed}\n"));
-        }
-    }
-    for vg in virtual_groups {
-        if vg.members.len() < 2 {
-            continue;
-        }
-        let clean_name = vg.name.replace(['\r', '\n', '\t'], " ");
-        let members_str: Vec<String> = vg
-            .members
-            .iter()
-            .map(|m| {
-                let srv = m.server_id.replace(['\r', '\n', '\t', '|', ','], "");
-                let gid = m.group_id.replace(['\r', '\n', '\t', '|', ','], "");
-                let dirty = if m.local_dirty { 1 } else { 0 };
-                format!("{srv}|{gid}|{}|{dirty}", m.synced_generation)
-            })
-            .collect();
-        out.push_str(&format!(
-            "virtual_group={}\t{}\t{}\t{}\n",
-            vg.generation,
-            vg.active_group_id.trim(),
-            clean_name.trim(),
-            members_str.join(",")
-        ));
     }
     let _ = std::fs::write(path, out);
 }
@@ -926,8 +696,6 @@ pub struct TmateApp {
     /// (waiting for shell prompt or expected coding agent launch). Rendered with a per-tab
     /// spinner and polled concurrently until finished.
     pub(crate) warming_tabs: BTreeMap<String, TabWarmingState>,
-    pub(crate) virtual_session_groups: Vec<VirtualSessionGroup>,
-    pub(crate) unlinked_group_ids: std::collections::BTreeSet<String>,
     pub(crate) verify_cmd_input: Entity<InputState>,
     pub(crate) last_handoff_report: Option<HandoffReport>,
 
@@ -979,6 +747,7 @@ pub struct TmateApp {
     pub(crate) team_add_member_picker_open: bool,
     pub(crate) team_context_menu: Option<TeamContextMenu>,
     pub(crate) server_context_menu: Option<ServerContextMenu>,
+    pub(crate) confirm_remove_server_id: Option<String>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
@@ -1759,8 +1528,11 @@ impl TmateApp {
                         this.team_context_menu = None;
                         cx.notify();
                         true
-                    } else if this.server_context_menu.is_some() {
+                    } else if this.server_context_menu.is_some()
+                        || this.confirm_remove_server_id.is_some()
+                    {
                         this.server_context_menu = None;
+                        this.confirm_remove_server_id = None;
                         cx.notify();
                         true
                     } else if this.notifications_open {
@@ -1858,8 +1630,6 @@ impl TmateApp {
             switching_server: None,
             tab_cwd_warnings: BTreeMap::new(),
             warming_tabs: BTreeMap::new(),
-            virtual_session_groups: ui_prefs.virtual_session_groups,
-            unlinked_group_ids: ui_prefs.unlinked_group_ids,
             verify_cmd_input,
             hindsight_url_input,
             hindsight_prefix_input,
@@ -1896,6 +1666,7 @@ impl TmateApp {
             team_add_member_picker_open: false,
             team_context_menu: None,
             server_context_menu: None,
+            confirm_remove_server_id: None,
             team_chat_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
@@ -2388,20 +2159,6 @@ impl TmateApp {
             changed = true;
         }
         if self.locked_workspace_paths.remove(group_id) {
-            changed = true;
-        }
-        if self.unlinked_group_ids.remove(group_id) {
-            changed = true;
-        }
-        for vg in &mut self.virtual_session_groups {
-            if vg.remove_member(group_id) {
-                changed = true;
-            }
-        }
-        let before_groups = self.virtual_session_groups.len();
-        self.virtual_session_groups
-            .retain(|vg| vg.members.len() >= 2);
-        if self.virtual_session_groups.len() != before_groups {
             changed = true;
         }
         if changed {
@@ -3138,8 +2895,6 @@ impl TmateApp {
             &self.session_group_aliases,
             &self.workspace_root_paths,
             &self.locked_workspace_paths,
-            &self.virtual_session_groups,
-            &self.unlinked_group_ids,
         );
     }
 
@@ -3622,27 +3377,6 @@ impl TmateApp {
     ) {
         if bytes.is_empty() {
             return;
-        }
-        // If the user submits a command (Enter) inside a Standby node of a Virtual Group,
-        // flag that node as Diverged so future switches/syncs won't silently overwrite it.
-        if (bytes.contains(&b'\r') || bytes.contains(&b'\n'))
-            && let Some(gid) = self
-                .snapshot
-                .sessions
-                .iter()
-                .find(|s| s.id == session_id)
-                .map(|s| s.workspace_key().to_string())
-        {
-            let mut changed = false;
-            for vg in &mut self.virtual_session_groups {
-                if vg.mark_standby_dirty(&gid) {
-                    changed = true;
-                }
-            }
-            if changed {
-                self.persist_ui_prefs();
-                cx.notify();
-            }
         }
         let is_remote = self
             .snapshot
@@ -4517,77 +4251,200 @@ impl TmateApp {
         ))
     }
 
-    /// Link two logical sessions (`source_group_id` and `target_group_id`) into the same
-    /// Virtual Group, bumping generation and setting `target_group_id` as the sole Active writer.
-    pub(crate) fn link_session_virtual_group(
-        &mut self,
-        group_name: String,
-        source_server: String,
-        source_group_id: String,
-        target_server: String,
-        target_group_id: String,
-    ) {
-        self.unlinked_group_ids.remove(&source_group_id);
-        self.unlinked_group_ids.remove(&target_group_id);
-
-        if let Some(existing) = self.virtual_session_groups.iter_mut().find(|vg| {
-            vg.members
-                .iter()
-                .any(|m| m.group_id == source_group_id || m.group_id == target_group_id)
+    /// Find an existing Team that already contains the source pane (or its workspace) and is
+    /// compatible with `switch_kind`. Used so repeated `Switch Server` hops append the new
+    /// server's pane into the same Team instead of creating duplicate Teams.
+    pub(crate) fn find_switch_target_team<'a>(
+        teams: &'a [tmate_domain::Team],
+        source_session_id: &str,
+        source_workspace_id: &str,
+        switch_kind: tmate_domain::TeamKind,
+    ) -> Option<&'a tmate_domain::Team> {
+        // 1. Exact pane match first
+        if let Some(team) = teams.iter().find(|tm| {
+            (tm.kind.is_none() || tm.kind == Some(switch_kind))
+                && tm
+                    .members
+                    .iter()
+                    .any(|m| m.session_id.as_deref() == Some(source_session_id))
         }) {
-            existing.record_handoff(
-                source_server,
-                source_group_id,
-                target_server,
-                target_group_id,
-            );
-            self.persist_ui_prefs();
+            return Some(team);
+        }
+        // 2. Fallback: workspace match in a compatible Team
+        if !source_workspace_id.is_empty() {
+            return teams.iter().find(|tm| {
+                (tm.kind.is_none() || tm.kind == Some(switch_kind))
+                    && tm
+                        .members
+                        .iter()
+                        .any(|m| m.workspace_id == source_workspace_id)
+            });
+        }
+        None
+    }
+
+    /// Build a `TeamMember` for a switched pane with a unique `@server/workspace` alias.
+    fn build_switch_team_member(
+        &self,
+        sess: &SessionRecord,
+        used_aliases: &mut std::collections::BTreeSet<String>,
+    ) -> tmate_domain::TeamMember {
+        let srv_label = self
+            .team_server_label(&sess.server_id)
+            .replace([' ', '\t'], "-");
+        let ws_label = self
+            .session_group_display_name(sess)
+            .replace([' ', '\t'], "-");
+        let base_alias = format!("{srv_label}/{ws_label}");
+        let mut alias = base_alias.clone();
+        if used_aliases.contains(&alias) {
+            alias = format!("{base_alias}/{}", sess.tab_label());
+        }
+        let mut suffix = 2usize;
+        while used_aliases.contains(&alias) {
+            alias = format!("{base_alias}-{suffix}");
+            suffix += 1;
+        }
+        used_aliases.insert(alias.clone());
+        tmate_domain::TeamMember {
+            id: tmate_domain::new_id("tm"),
+            workspace_id: sess.workspace_id.clone(),
+            server_id: sess.server_id.clone(),
+            session_id: Some(sess.id.clone()),
+            alias,
+            role_label: String::new(),
+            synced_generation: 0,
+            local_dirty: false,
+        }
+    }
+
+    /// Unify `Switch Server` with `Team`:
+    /// - If the source pane already belongs to a compatible Team, append the target pane to it.
+    /// - Otherwise, create a new 2-member Team (`[source, target]`) typed as `Agent Team` or
+    ///   `Shell Team`.
+    pub(crate) fn link_switch_into_team(
+        &mut self,
+        team_name: String,
+        source_sess: SessionRecord,
+        target_sess: SessionRecord,
+        switch_kind: tmate_domain::TeamKind,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+
+        if let Some(existing_team) = Self::find_switch_target_team(
+            &self.snapshot.teams,
+            &source_sess.id,
+            &source_sess.workspace_id,
+            switch_kind,
+        )
+        .cloned()
+        {
+            let already_present = existing_team.members.iter().any(|m| {
+                m.session_id.as_deref() == Some(target_sess.id.as_str())
+                    || (m.server_id == target_sess.server_id
+                        && m.workspace_id == target_sess.workspace_id)
+            });
+            self.active_team_id = Some(existing_team.id.clone());
+            if already_present {
+                cx.notify();
+                return;
+            }
+            let mut used_aliases: std::collections::BTreeSet<String> = existing_team
+                .members
+                .iter()
+                .map(|m| m.alias.clone())
+                .collect();
+            let member = self.build_switch_team_member(&target_sess, &mut used_aliases);
+            let tid = existing_team.id.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { rt.block_on(client.add_team_member(tid, member)) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Ok(updated) = res {
+                        if let Some(slot) = this
+                            .snapshot
+                            .teams
+                            .iter_mut()
+                            .find(|tm| tm.id == updated.id)
+                        {
+                            *slot = updated;
+                        }
+                        this.refresh_sync();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             return;
         }
-        let mut vg = VirtualSessionGroup {
-            name: group_name,
-            generation: 0,
-            active_group_id: String::new(),
-            members: Vec::new(),
+
+        let mut used_aliases = std::collections::BTreeSet::new();
+        let src_member = self.build_switch_team_member(&source_sess, &mut used_aliases);
+        let tgt_member = self.build_switch_team_member(&target_sess, &mut used_aliases);
+        let final_name = if team_name.trim().is_empty() {
+            "team".to_string()
+        } else {
+            team_name.trim().to_string()
         };
-        vg.record_handoff(
-            source_server,
-            source_group_id,
-            target_server,
-            target_group_id,
-        );
-        self.virtual_session_groups.push(vg);
-        self.persist_ui_prefs();
+        let members = vec![src_member, tgt_member];
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(client.create_team(final_name, String::new(), members))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(created) = res {
+                    let cid = created.id.clone();
+                    if !this.snapshot.teams.iter().any(|tm| tm.id == cid) {
+                        this.snapshot.teams.push(created);
+                    }
+                    this.active_team_id = Some(cid);
+                    this.refresh_sync();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Return an existing live `workspace_id` on `target_server` that should be reused during
     /// Switch Server (Handoff) instead of creating a duplicate Workspace:
-    /// 1. Same VGroup member on `target_server` (matched against live `s.server_id` so renamed
-    ///    server IDs still resolve).
+    /// 1. Same Team member on `target_server`.
     /// 2. Live Workspace on `target_server` with the same project directory (non-bare `$HOME`).
-    pub(crate) fn reusable_virtual_member_on_server(
+    pub(crate) fn reusable_team_member_on_server(
         &self,
+        source_session_id: Option<&str>,
         source_group_id: &str,
         target_server: &str,
     ) -> Option<String> {
-        // 1. Check explicit VGroup membership first.
-        if let Some(vg) = self
-            .virtual_session_groups
-            .iter()
-            .find(|vg| vg.members.iter().any(|m| m.group_id == source_group_id))
-        {
-            for m in &vg.members {
-                if m.group_id == source_group_id {
+        // 1. Check explicit Team membership first.
+        for team in &self.snapshot.teams {
+            let contains_source = team.members.iter().any(|m| {
+                source_session_id.is_some_and(|sid| m.session_id.as_deref() == Some(sid))
+                    || m.workspace_id == source_group_id
+            });
+            if !contains_source {
+                continue;
+            }
+            for m in &team.members {
+                if m.workspace_id == source_group_id {
                     continue;
                 }
-                let is_live_on_target = self.snapshot.sessions.iter().any(|s| {
+                if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
                     !Self::is_self_evolve_session(s)
                         && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
                         && s.server_id == target_server
-                        && s.workspace_key() == m.group_id
-                });
-                if is_live_on_target {
-                    return Some(m.group_id.clone());
+                        && (m.session_id.as_deref() == Some(s.id.as_str())
+                            || s.workspace_id == m.workspace_id)
+                }) {
+                    return Some(sess.workspace_key().to_string());
                 }
             }
         }
@@ -4645,7 +4502,6 @@ impl TmateApp {
                     && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
                     && s.server_id == target_server
                     && s.workspace_key() != source_group_id
-                    && !self.unlinked_group_ids.contains(s.workspace_key())
                     && norm_project_key(&self.session_display_cwd(s), tgt_home.as_deref())
                         .as_deref()
                         == Some(src_key.as_str())
@@ -4667,159 +4523,6 @@ impl TmateApp {
             .collect();
         rows.sort_by_key(|s| s.created_at);
         rows.first().map(|s| s.id.clone())
-    }
-
-    /// Activate (sync & switch to) a Virtual Group member.
-    /// - If already Active, simply focuses its session.
-    /// - If Diverged, opens `ResolveDivergence` so the user can choose how to handle local edits.
-    /// - If Standby / Outdated, syncs latest delta from the current Active node and reuses this session.
-    pub(crate) fn activate_virtual_member(
-        &mut self,
-        target_group_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(vg) = self
-            .virtual_session_groups
-            .iter()
-            .find(|vg| vg.members.iter().any(|m| m.group_id == target_group_id))
-            .cloned()
-        else {
-            if let Some(sid) = self.first_live_session_in_group(&target_group_id) {
-                self.select_session(sid, cx);
-            }
-            return;
-        };
-
-        let role = vg.member_role(&target_group_id);
-        let Some(target_member) = vg
-            .members
-            .iter()
-            .find(|m| m.group_id == target_group_id)
-            .cloned()
-        else {
-            return;
-        };
-
-        match role {
-            VirtualMemberRole::Active => {
-                if let Some(sid) = self.first_live_session_in_group(&target_group_id) {
-                    self.select_session(sid, cx);
-                }
-            }
-            VirtualMemberRole::Diverged => {
-                let (active_server_id, active_group_id) = vg
-                    .active_member()
-                    .map(|m| (m.server_id.clone(), m.group_id.clone()))
-                    .unwrap_or_else(|| ("local".to_string(), target_group_id.clone()));
-                self.active_modal = Some(ActiveModal::ResolveDivergence {
-                    group_name: vg.name,
-                    active_server_id,
-                    active_group_id,
-                    target_server_id: target_member.server_id,
-                    target_group_id,
-                });
-                cx.notify();
-            }
-            VirtualMemberRole::Standby | VirtualMemberRole::Outdated => {
-                let active_gid = vg
-                    .active_member()
-                    .map(|m| m.group_id.clone())
-                    .filter(|gid| gid != &target_group_id);
-                if let Some(src_gid) = active_gid {
-                    self.switch_target_server = target_member.server_id.clone();
-                    self.execute_server_switch_from(
-                        Some(src_gid),
-                        target_member.server_id,
-                        SwitchMode::Handoff,
-                        cx,
-                    );
-                } else {
-                    self.promote_virtual_member(target_group_id, cx);
-                }
-            }
-        }
-    }
-
-    /// Safely stash local changes on a Diverged Standby node, then sync latest delta from Active.
-    pub(crate) fn sync_diverged_from_active(
-        &mut self,
-        active_group_id: String,
-        target_server_id: String,
-        target_group_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_modal = None;
-        if let Some(target_sid) = self.first_live_session_in_group(&target_group_id) {
-            let stash_cmd = "git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git stash push -u -m 'teammate-pre-sync' >/dev/null 2>&1 || true\n";
-            let client = Arc::clone(&self.client);
-            let rt = Arc::clone(&self.runtime);
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = rt.block_on(async move {
-                        client
-                            .write_terminal(target_sid, stash_cmd.as_bytes().to_vec())
-                            .await
-                    });
-                })
-                .detach();
-        }
-        self.switch_target_server = target_server_id.clone();
-        self.execute_server_switch_from(
-            Some(active_group_id),
-            target_server_id,
-            SwitchMode::Handoff,
-            cx,
-        );
-    }
-
-    /// Promote a Virtual Group member to Active without overwriting its local changes.
-    pub(crate) fn promote_virtual_member(
-        &mut self,
-        member_group_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_modal = None;
-        let mut promoted_server: Option<String> = None;
-        for vg in &mut self.virtual_session_groups {
-            if vg.promote(&member_group_id) {
-                promoted_server = vg
-                    .members
-                    .iter()
-                    .find(|m| m.group_id == member_group_id)
-                    .map(|m| m.server_id.clone());
-                break;
-            }
-        }
-        if let Some(sid) = self.first_live_session_in_group(&member_group_id) {
-            self.select_session(sid, cx);
-        }
-        if let Some(srv) = promoted_server {
-            let label = self.server_display_label(&srv);
-            self.banner_message = Some(format!(
-                "{}: {label}",
-                t(self.locale, TextKey::PromotedAsActive)
-            ));
-        }
-        self.persist_ui_prefs();
-        cx.notify();
-    }
-
-    /// Detach a session group from its Virtual Group so it can evolve independently.
-    pub(crate) fn unlink_virtual_member(
-        &mut self,
-        member_group_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_modal = None;
-        self.unlinked_group_ids.insert(member_group_id.clone());
-        for vg in &mut self.virtual_session_groups {
-            vg.remove_member(&member_group_id);
-        }
-        self.virtual_session_groups
-            .retain(|vg| vg.members.len() >= 2);
-        self.banner_message = Some(t(self.locale, TextKey::UnlinkedSession).to_string());
-        self.persist_ui_prefs();
-        cx.notify();
     }
 
     pub(crate) fn execute_server_switch(&mut self, mode: SwitchMode, cx: &mut Context<Self>) {
@@ -4858,13 +4561,27 @@ impl TmateApp {
             .or_else(|| self.active_server_id())
             .unwrap_or_else(|| "local".to_string());
         let selected_sid = self.selected_session_id.clone();
+        let source_active_sess: Option<SessionRecord> = selected_sid
+            .as_deref()
+            .and_then(|sid| self.snapshot.sessions.iter().find(|s| s.id == sid))
+            .filter(|s| source_group_id.as_deref() == Some(s.workspace_key()))
+            .or(source_group_first_sess)
+            .cloned();
+        let source_is_agent = source_active_sess
+            .as_ref()
+            .and_then(|s| self.session_detected_agent(s))
+            .is_some();
 
-        // Check whether the target server already has a live member in the same Virtual Group
+        // Check whether the target server already has a live member in the same Team
         // (e.g. multi-hop `A -> B -> C -> A`). If so, sync the latest delta and reuse it!
         let reusable_target_gid = if mode == SwitchMode::Handoff {
-            source_group_id
-                .as_deref()
-                .and_then(|gid| self.reusable_virtual_member_on_server(gid, &target_server))
+            source_group_id.as_deref().and_then(|gid| {
+                self.reusable_team_member_on_server(
+                    source_active_sess.as_ref().map(|s| s.id.as_str()),
+                    gid,
+                    &target_server,
+                )
+            })
         } else {
             None
         };
@@ -5207,6 +4924,7 @@ impl TmateApp {
                 match res {
                     Ok((ws_name, report, created_tabs)) => {
                         let mut active_new_sid: Option<String> = None;
+                        let mut active_new_sess: Option<SessionRecord> = None;
                         let mut target_gid: Option<String> = reusable_target_gid.clone();
                         let mut cwd_warn_count: usize = 0;
                         let tab_count = created_tabs.len();
@@ -5214,6 +4932,9 @@ impl TmateApp {
 
                         if let Some(ref reused_gid) = reusable_target_gid {
                             active_new_sid = this.first_live_session_in_group(reused_gid);
+                            active_new_sess = active_new_sid.as_deref().and_then(|sid| {
+                                this.snapshot.sessions.iter().find(|s| s.id == sid).cloned()
+                            });
                         }
 
                         for tab in created_tabs {
@@ -5237,6 +4958,7 @@ impl TmateApp {
                             );
                             if tab.is_active || active_new_sid.is_none() {
                                 active_new_sid = Some(sess.id.clone());
+                                active_new_sess = Some(sess);
                             }
                         }
                         if tab_count > 0 {
@@ -5244,27 +4966,34 @@ impl TmateApp {
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
 
-                        if let Some(new_gid) = target_gid {
-                            if !reused_existing
-                                && let Some(alias) = source_alias.clone()
-                            {
-                                this.session_group_aliases.insert(new_gid.clone(), alias);
-                                this.persist_ui_prefs();
-                            }
-                            if let Some(src_gid) = source_group_id.clone() {
-                                let vg_name = if !source_display_name.trim().is_empty() {
-                                    source_display_name.clone()
-                                } else {
-                                    ws_name.clone()
-                                };
-                                this.link_session_virtual_group(
-                                    vg_name,
-                                    source_server.clone(),
-                                    src_gid,
-                                    report.to_server_id.clone(),
-                                    new_gid,
-                                );
-                            }
+                        if let Some(new_gid) = target_gid
+                            && !reused_existing
+                            && let Some(alias) = source_alias.clone()
+                        {
+                            this.session_group_aliases.insert(new_gid, alias);
+                            this.persist_ui_prefs();
+                        }
+
+                        if let (Some(src_sess), Some(tgt_sess)) =
+                            (source_active_sess.clone(), active_new_sess)
+                        {
+                            let team_name = if !source_display_name.trim().is_empty() {
+                                source_display_name.clone()
+                            } else {
+                                ws_name.clone()
+                            };
+                            let switch_kind = if source_is_agent {
+                                tmate_domain::TeamKind::Agent
+                            } else {
+                                tmate_domain::TeamKind::Shell
+                            };
+                            this.link_switch_into_team(
+                                team_name,
+                                src_sess,
+                                tgt_sess,
+                                switch_kind,
+                                cx,
+                            );
                         }
 
                         if let Some(sid) = active_new_sid {
@@ -6166,12 +5895,6 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(msg) => {
-                        // Prune VGroup members & local selection belonging to the removed server.
-                        for vg in &mut this.virtual_session_groups {
-                            vg.members.retain(|m| m.server_id != server_id);
-                        }
-                        this.virtual_session_groups
-                            .retain(|vg| vg.members.len() >= 2);
                         if this
                             .selected_session_id
                             .as_deref()
@@ -6493,7 +6216,7 @@ impl TmateApp {
                             .gap_1p5()
                             .child(
                                 Button::new("toast-connect-retry")
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
                                     .label(t(loc, TextKey::RetryAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7393,52 +7116,91 @@ mod tests {
     }
 
     #[test]
-    fn virtual_session_group_handles_multi_hop_reuse_divergence_promote_and_unlink() {
-        use crate::{VirtualMemberRole, VirtualSessionGroup};
+    fn switch_server_team_lookup_creates_then_appends_and_respects_kind() {
+        use tmate_domain::{Team, TeamKind, TeamMember};
 
-        let mut vg = VirtualSessionGroup {
+        let shell_team = Team {
+            id: "team-shell".into(),
+            name: "shell-ops".into(),
+            description: String::new(),
+            kind: Some(TeamKind::Shell),
+            members: vec![TeamMember {
+                id: "tm-shell-1".into(),
+                workspace_id: "ws-local".into(),
+                server_id: "local".into(),
+                session_id: Some("sess-shell-1".into()),
+                alias: "local/app".into(),
+                role_label: String::new(),
+                ..Default::default()
+            }],
+            handoff_generation: 0,
+            active_group_id: None,
+            require_chain_approval: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let agent_team = Team {
+            id: "team-agent".into(),
             name: "teammate".into(),
-            generation: 0,
-            active_group_id: String::new(),
-            members: Vec::new(),
+            description: String::new(),
+            kind: Some(TeamKind::Agent),
+            members: vec![
+                TeamMember {
+                    id: "tm-agent-1".into(),
+                    workspace_id: "ws-local".into(),
+                    server_id: "local".into(),
+                    session_id: Some("sess-agent-1".into()),
+                    alias: "local/teammate".into(),
+                    role_label: String::new(),
+                    ..Default::default()
+                },
+                TeamMember {
+                    id: "tm-agent-2".into(),
+                    workspace_id: "ws-bmg".into(),
+                    server_id: "bmg-dev".into(),
+                    session_id: Some("sess-agent-2".into()),
+                    alias: "bmg-dev/teammate".into(),
+                    role_label: String::new(),
+                    ..Default::default()
+                },
+            ],
+            handoff_generation: 0,
+            active_group_id: None,
+            require_chain_approval: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         };
 
-        // Hop 1: A -> B
-        vg.record_handoff("local".into(), "g-a".into(), "dvt02".into(), "g-b".into());
-        assert_eq!(vg.generation, 1);
-        assert_eq!(vg.member_role("g-b"), VirtualMemberRole::Active);
-        assert_eq!(vg.member_role("g-a"), VirtualMemberRole::Standby);
+        // First switch from an ungrouped pane returns None -> creates a new 2-member Team.
+        assert!(
+            crate::TmateApp::find_switch_target_team(
+                &[],
+                "sess-agent-1",
+                "ws-local",
+                TeamKind::Agent,
+            )
+            .is_none()
+        );
 
-        // Hop 2: B -> C (A becomes Outdated)
-        vg.record_handoff("dvt02".into(), "g-b".into(), "gpu01".into(), "g-c".into());
-        assert_eq!(vg.generation, 2);
-        assert_eq!(vg.member_role("g-c"), VirtualMemberRole::Active);
-        assert_eq!(vg.member_role("g-b"), VirtualMemberRole::Standby);
-        assert_eq!(vg.member_role("g-a"), VirtualMemberRole::Outdated);
+        // Subsequent switch from either member of agent_team finds agent_team (not shell_team)
+        // so the 3rd server's pane is appended to it.
+        let teams = vec![shell_team, agent_team];
+        let found = crate::TmateApp::find_switch_target_team(
+            &teams,
+            "sess-agent-2",
+            "ws-bmg",
+            TeamKind::Agent,
+        );
+        assert_eq!(found.map(|t| t.id.as_str()), Some("team-agent"));
 
-        // User runs a command on Standby A -> A becomes Diverged; Active C is unaffected.
-        assert!(vg.mark_standby_dirty("g-a"));
-        assert!(!vg.mark_standby_dirty("g-c"));
-        assert_eq!(vg.member_role("g-a"), VirtualMemberRole::Diverged);
-
-        // Hop 3: C -> A (reuses existing A, clears Diverged, B becomes Outdated)
-        vg.record_handoff("gpu01".into(), "g-c".into(), "local".into(), "g-a".into());
-        assert_eq!(vg.members.len(), 3);
-        assert_eq!(vg.generation, 3);
-        assert_eq!(vg.member_role("g-a"), VirtualMemberRole::Active);
-        assert_eq!(vg.member_role("g-c"), VirtualMemberRole::Standby);
-        assert_eq!(vg.member_role("g-b"), VirtualMemberRole::Outdated);
-
-        // Promote B directly as Active (A and C become Outdated)
-        assert!(vg.promote("g-b"));
-        assert_eq!(vg.member_role("g-b"), VirtualMemberRole::Active);
-        assert_eq!(vg.member_role("g-a"), VirtualMemberRole::Outdated);
-        assert_eq!(vg.member_role("g-c"), VirtualMemberRole::Outdated);
-
-        // Unlink Active B -> promotes last remaining member (C)
-        assert!(vg.remove_member("g-b"));
-        assert_eq!(vg.members.len(), 2);
-        assert_eq!(vg.active_group_id, "g-c");
+        // Opposite kind never collides even on the same workspace.
+        let found_shell = crate::TmateApp::find_switch_target_team(
+            &teams,
+            "sess-shell-1",
+            "ws-local",
+            TeamKind::Shell,
+        );
+        assert_eq!(found_shell.map(|t| t.id.as_str()), Some("team-shell"));
     }
 
     #[test]

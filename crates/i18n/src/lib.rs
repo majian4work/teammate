@@ -231,6 +231,7 @@ pub enum TextKey {
     TeamAddMember,
     TeamKindAgent,
     TeamKindShell,
+    TeamCrossServerSync,
     TeamFilterMembersPlaceholder,
     TeamSelectMembersLabel,
     TeamKindHintAny,
@@ -940,6 +941,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TeamKindAgent) => "Agent 团队",
         (Locale::En, TextKey::TeamKindShell) => "Shell Team",
         (Locale::ZhCn, TextKey::TeamKindShell) => "Shell 团队",
+        (Locale::En, TextKey::TeamCrossServerSync) => "Synced",
+        (Locale::ZhCn, TextKey::TeamCrossServerSync) => "跨机同步",
         (Locale::En, TextKey::TeamFilterMembersPlaceholder) => {
             "Filter panes by server, workspace, or agent..."
         }

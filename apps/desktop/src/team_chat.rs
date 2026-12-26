@@ -1843,6 +1843,43 @@ impl TmateApp {
             )
     }
 
+    fn effective_team_kind(&self, team: &Team) -> Option<TeamKind> {
+        if let Some(kind) = team.kind {
+            return Some(kind);
+        }
+        let mut has_live = false;
+        for m in &team.members {
+            if let Some(sess) = self.member_live_session(m, None) {
+                has_live = true;
+                if self.session_is_agent_pane(sess) {
+                    return Some(TeamKind::Agent);
+                }
+            }
+        }
+        if has_live {
+            Some(TeamKind::Shell)
+        } else {
+            None
+        }
+    }
+
+    fn is_cross_server_team(&self, team: &Team) -> bool {
+        let local_nid = self.snapshot.status.as_ref().map(|d| d.node_id.as_str());
+        let mut servers: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for m in &team.members {
+            let sid = m.server_id.trim();
+            if sid.is_empty() {
+                continue;
+            }
+            if sid == "local" || local_nid == Some(sid) {
+                servers.insert("local");
+            } else {
+                servers.insert(sid);
+            }
+        }
+        servers.len() >= 2
+    }
+
     fn render_teams_sidebar(&self, active_id: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let loc = self.locale;
         let mut list = v_flex()
@@ -1866,15 +1903,17 @@ impl TmateApp {
             for team in &self.snapshot.teams {
                 let team_id = team.id.clone();
                 let is_active = active_id == Some(team.id.as_str());
-                let is_agent_team = team.kind == Some(TeamKind::Agent);
+                let effective_kind = self.effective_team_kind(team);
+                let is_agent_team = effective_kind == Some(TeamKind::Agent);
+                let is_cross_server = self.is_cross_server_team(team);
                 let live_count = team
                     .members
                     .iter()
                     .filter(|m| self.member_live_session(m, team.kind).is_some())
                     .count();
 
-                // Distinct per-team kind badge (single flat list, no section headers)
-                let kind_badge = match team.kind {
+                // Distinct per-team kind badge (always expresses Agent vs Shell, never Link2)
+                let kind_badge = match effective_kind {
                     Some(TeamKind::Agent) => div()
                         .flex()
                         .items_center()
@@ -1903,7 +1942,7 @@ impl TmateApp {
                         .child(
                             Icon::new(gpui_kit::assets::IconName::Terminal)
                                 .size(px(12.0))
-                                .text_color(cx.theme().muted_foreground),
+                                .text_color(cx.theme().foreground),
                         ),
                     None => div()
                         .flex()
@@ -1913,12 +1952,34 @@ impl TmateApp {
                         .flex_shrink_0()
                         .rounded(px(5.0))
                         .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .opacity(0.55)
                         .child(
-                            Icon::new(gpui_kit::assets::IconName::Link2)
+                            Icon::new(gpui_kit::assets::IconName::Terminal)
                                 .size(px(12.0))
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 };
+
+                // Orthogonal vivid sync badge when team spans 2+ distinct servers
+                let sync_badge = is_cross_server.then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .bg(cx.theme().cyan.opacity(0.20))
+                        .border_1()
+                        .border_color(cx.theme().cyan.opacity(0.65))
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Link2)
+                                .size(px(11.0))
+                                .text_color(cx.theme().cyan),
+                        )
+                });
 
                 let ctx_team_id = team_id.clone();
                 let add_team_id = team_id.clone();
@@ -1974,7 +2035,7 @@ impl TmateApp {
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .overflow_hidden()
                                 .child(kind_badge)
                                 .child(
@@ -1990,6 +2051,7 @@ impl TmateApp {
                                 .items_center()
                                 .gap_1()
                                 .flex_shrink_0()
+                                .children(sync_badge)
                                 .child(
                                     div()
                                         .px_1p5()
@@ -2055,6 +2117,8 @@ impl TmateApp {
                             format!("@{alias} · {srv_label}")
                         };
                         let jump_sid = jump_sess.map(|s| s.id.clone());
+                        let rm_ws_id = member.workspace_id.clone();
+                        let rm_sess_id = member.session_id.clone();
 
                         members_col = members_col.child(
                             h_flex()
@@ -2066,7 +2130,8 @@ impl TmateApp {
                                 .py_1()
                                 .rounded_md()
                                 .items_center()
-                                .gap_1p5()
+                                .justify_between()
+                                .gap_1()
                                 .opacity(if is_live { 1.0 } else { 0.5 })
                                 .hover(|el| el.bg(cx.theme().secondary))
                                 .when_some(jump_sid, |el, sid| {
@@ -2074,19 +2139,60 @@ impl TmateApp {
                                         this.jump_to_session_pane(sid.clone(), cx);
                                     }))
                                 })
-                                .child(div().size(px(5.0)).rounded_full().flex_shrink_0().bg(
-                                    if is_live {
-                                        cx.theme().primary
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    },
-                                ))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div().size(px(5.0)).rounded_full().flex_shrink_0().bg(
+                                                if is_live {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(label_text),
+                                        ),
+                                )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .truncate()
+                                        .id(gpui::SharedString::from(format!(
+                                            "teams-sidebar-member-rm-{}",
+                                            member.id
+                                        )))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.0))
+                                        .rounded_sm()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(label_text),
+                                        .hover(|el| {
+                                            el.bg(cx.theme().background)
+                                                .text_color(cx.theme().foreground)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_member_from_active_team(
+                                                rm_ws_id.clone(),
+                                                rm_sess_id.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::Close).size(px(11.0))),
                                 ),
                         );
                     }
@@ -2317,145 +2423,6 @@ impl TmateApp {
                 .into_any_element();
         };
 
-        // Header + sleek member capsules
-        let is_agent_team = team.kind == Some(TeamKind::Agent);
-        let mut member_pills = h_flex().flex_wrap().items_center().gap_1p5();
-        for member in &team.members {
-            let live_sess = self.member_live_session(member, team.kind);
-            let is_live = live_sess.is_some();
-            let jump_sess = live_sess.or_else(|| self.member_jump_session(member));
-            let ws_label = if !member.alias.is_empty() {
-                member.alias.clone()
-            } else {
-                self.snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == member.workspace_id)
-                    .map(|w| w.name.clone())
-                    .unwrap_or_else(|| member.workspace_id.clone())
-            };
-            let pill_text = if ws_label.contains('/') {
-                format!("@{ws_label}")
-            } else {
-                let effective_srv_id = jump_sess
-                    .map(|s| s.server_id.as_str())
-                    .unwrap_or(member.server_id.as_str());
-                let srv_label = self.team_server_label(effective_srv_id);
-                format!("@{ws_label} · {srv_label}")
-            };
-            let agent_tag = live_sess.and_then(|s| {
-                self.session_detected_agent(s)
-                    .or_else(|| s.detected_agent.clone())
-            });
-            let jump_sid = jump_sess.map(|s| s.id.clone());
-            let rm_ws_id = member.workspace_id.clone();
-            let rm_sess_id = member.session_id.clone();
-
-            let role_icon = if is_agent_team {
-                Icon::new(IconName::Bot)
-                    .size(px(12.0))
-                    .text_color(if is_live {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-            } else {
-                Icon::new(gpui_kit::assets::IconName::Terminal)
-                    .size(px(12.0))
-                    .text_color(if is_live {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-            };
-
-            member_pills = member_pills.child(
-                h_flex()
-                    .h(px(26.0))
-                    .items_center()
-                    .gap_1p5()
-                    .pl_2()
-                    .pr_1()
-                    .rounded_full()
-                    .bg(if is_live && is_agent_team {
-                        cx.theme().primary.opacity(0.10)
-                    } else {
-                        cx.theme().background
-                    })
-                    .border_1()
-                    .border_color(if is_live && is_agent_team {
-                        cx.theme().primary.opacity(0.42)
-                    } else {
-                        cx.theme().border
-                    })
-                    .opacity(if is_live { 1.0 } else { 0.5 })
-                    .child(
-                        div()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(if is_live {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }),
-                    )
-                    .child(role_icon)
-                    .child(
-                        div()
-                            .id(gpui::SharedString::from(format!(
-                                "team-pill-jump-{}",
-                                member.id
-                            )))
-                            .text_xs()
-                            .font_medium()
-                            .hover(|el| el.text_color(cx.theme().primary))
-                            .child(pill_text)
-                            .when_some(jump_sid, |el, sid| {
-                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_session_pane(sid.clone(), cx);
-                                }))
-                            }),
-                    )
-                    .when_some(agent_tag, |el, tag| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .rounded_full()
-                                .text_xs()
-                                .bg(cx.theme().secondary)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(tag),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(gpui::SharedString::from(format!(
-                                "team-pill-rm-{}",
-                                member.id
-                            )))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(16.0))
-                            .rounded_full()
-                            .text_color(cx.theme().muted_foreground)
-                            .hover(|el| {
-                                el.bg(cx.theme().secondary)
-                                    .text_color(cx.theme().foreground)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_member_from_active_team(
-                                    rm_ws_id.clone(),
-                                    rm_sess_id.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(Icon::new(IconName::Close).size(px(10.0))),
-                    ),
-            );
-        }
-
         // Message stream
         let mut stream = v_flex()
             .id("team-chat-message-stream")
@@ -2553,84 +2520,30 @@ impl TmateApp {
             )
         };
 
-        // Quick @mention chips above composer (live = crisp, offline = dimmed)
-        let mut mention_chips = h_flex().flex_wrap().items_center().gap_1();
-        mention_chips = mention_chips.child(
-            Button::new("mention-chip-all")
-                .outline()
-                .xsmall()
-                .label("@all")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.insert_team_mention("@all", window, cx);
-                })),
-        );
-        for (idx, m) in team.members.iter().enumerate() {
-            let is_live = self.member_live_session(m, team.kind).is_some();
-            let alias = if !m.alias.is_empty() {
-                m.alias.clone()
-            } else {
-                self.snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == m.workspace_id)
-                    .map(|w| w.name.clone())
-                    .unwrap_or_else(|| m.workspace_id.clone())
-            };
-            let tok = format!("@{alias}");
-            let tok_click = tok.clone();
-            mention_chips = mention_chips.child(
-                Button::new(gpui::SharedString::from(format!("mention-chip-{idx}")))
-                    .outline()
-                    .xsmall()
-                    .disabled(!is_live)
-                    .label(tok)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.insert_team_mention(&tok_click, window, cx);
-                    })),
-            );
-        }
+        let effective_kind = self.effective_team_kind(&team);
+        let is_cross_server = self.is_cross_server_team(&team);
 
-        let team_kind_badge = team.kind.map(|kind| {
-            let (icon, label, tint_primary) = match kind {
-                TeamKind::Agent => (
-                    Icon::new(IconName::Bot),
-                    t(loc, TextKey::TeamKindAgent),
-                    true,
-                ),
-                TeamKind::Shell => (
-                    Icon::new(gpui_kit::assets::IconName::Terminal),
-                    t(loc, TextKey::TeamKindShell),
-                    false,
-                ),
-            };
+        let team_sync_badge = is_cross_server.then(|| {
             h_flex()
                 .items_center()
                 .gap_1()
                 .px_2()
                 .py_0p5()
                 .rounded_md()
-                .bg(cx.theme().secondary)
+                .bg(cx.theme().cyan.opacity(0.18))
                 .border_1()
-                .border_color(if tint_primary {
-                    cx.theme().primary
-                } else {
-                    cx.theme().border
-                })
-                .child(icon.size(px(12.0)).text_color(if tint_primary {
-                    cx.theme().primary
-                } else {
-                    cx.theme().muted_foreground
-                }))
+                .border_color(cx.theme().cyan.opacity(0.65))
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::Link2)
+                        .size(px(12.0))
+                        .text_color(cx.theme().cyan),
+                )
                 .child(
                     div()
                         .text_xs()
                         .font_medium()
-                        .text_color(if tint_primary {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(label),
+                        .text_color(cx.theme().cyan)
+                        .child(t(loc, TextKey::TeamCrossServerSync)),
                 )
         });
 
@@ -2661,16 +2574,16 @@ impl TmateApp {
                                     h_flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(match team.kind {
+                                        .child(match effective_kind {
                                             Some(TeamKind::Agent) => Icon::new(IconName::Bot)
                                                 .size(px(16.0))
                                                 .text_color(cx.theme().primary),
                                             Some(TeamKind::Shell) => {
                                                 Icon::new(gpui_kit::assets::IconName::Terminal)
                                                     .size(px(16.0))
-                                                    .text_color(cx.theme().muted_foreground)
+                                                    .text_color(cx.theme().foreground)
                                             }
-                                            None => Icon::new(gpui_kit::assets::IconName::Link2)
+                                            None => Icon::new(gpui_kit::assets::IconName::Terminal)
                                                 .size(px(16.0))
                                                 .text_color(cx.theme().muted_foreground),
                                         })
@@ -2680,32 +2593,9 @@ impl TmateApp {
                                                 .font_semibold()
                                                 .child(team.name.clone()),
                                         )
-                                        .children(team_kind_badge)
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(match loc {
-                                                    tmate_i18n::Locale::En => {
-                                                        if team.members.len() == 1 {
-                                                            "1 member".to_string()
-                                                        } else {
-                                                            format!(
-                                                                "{} members",
-                                                                team.members.len()
-                                                            )
-                                                        }
-                                                    }
-                                                    tmate_i18n::Locale::ZhCn => format!(
-                                                        "{} {}",
-                                                        team.members.len(),
-                                                        t(loc, TextKey::TeamMembers)
-                                                    ),
-                                                }),
-                                        ),
+                                        .children(team_sync_badge),
                                 ),
-                            )
-                            .when(!team.members.is_empty(), |el| el.child(member_pills)),
+                            ),
                     )
                     // Message stream
                     .child(stream)
@@ -2719,7 +2609,6 @@ impl TmateApp {
                             .border_color(cx.theme().border)
                             .bg(cx.theme().sidebar)
                             .children(autocomplete_popover)
-                            .child(mention_chips)
                             .child(
                                 h_flex()
                                     .items_end()
@@ -2960,7 +2849,7 @@ impl TmateApp {
                                         "dsp-cancel-{}",
                                         dispatch.id
                                     )))
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
                                     .label(t(loc, TextKey::TeamCancelDispatch))
                                     .on_click(cx.listener(move |this, _, _, cx| {

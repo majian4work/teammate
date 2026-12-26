@@ -35,19 +35,32 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Background Auto-Checkpointing OFF by Default**:
   - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing belongs strictly to `Team` members and stays opt-in and OFF by default.
 
-## 2. Protocol & Migration Discipline
+## 2. Protocol, Migration & Compatibility Sunset Discipline
 
-- Wire protocols in `crates/protocol` MUST preserve `N` / `N-1` rolling compatibility:
-  - Always use `#[serde(default)]` on newly added fields.
-  - Never rename or remove an existing wire variant without a deprecation window.
-- SQLite schema changes in `crates/storage` MUST use Expand-Contract migrations and never destructively drop columns needed by `N-1`.
+- **Distinguish Backward vs. Forward Compatibility**:
+  - **Backward compatibility** (`N` reads `N-1`): new `tmated` / `tmate-desktop` reads older SQLite schemas, config files, and requests from older peers.
+  - **Forward compatibility** (`N-1` tolerates `N`): older peers ignore unknown wire fields (`#[serde(default)]`, non-destructive schema expansion) so multi-machine Mesh rolling upgrades and crash rollbacks stay safe.
+- **Scope Matrix (What Needs Compatibility vs. Delete Immediately)**:
+  - **No compatibility needed (delete directly)**: pure UI state, in-memory structs, internal helpers, and unpublished/in-progress concepts not yet shipped in a tagged release.
+  - **Compatibility required**: wire protocols in `crates/protocol` (cross-machine Mesh peers), local persisted state in `crates/storage` (SQLite) / `servers.toml` / `.env`, and public CLI flags from already-released versions.
+- **Phase Gate (`Pre-1.0` vs `Post-1.0`)**:
+  - **Pre-1.0 (rapid iteration)**: maintain compatibility only with the **immediately preceding released Git tag** (or live remote peer version); refactor unpublished changes cleanly without leaving shims.
+  - **Post-1.0 (stable releases)**: strictly enforce `N` / `N-1` rolling compatibility across adjacent minor releases.
+- **Mandatory Sunset Tag (`COMPAT(sunset: ...)`) & Expand-Contract Cleanup**:
+  - Every field, branch, or migration shim kept solely for compatibility MUST carry a grep-able sunset tag:
+    `// COMPAT(sunset: v0.x.0, scope: protocol|storage, reason: ...)`
+  - **Release `N` (Expand + Deprecate)**: introduce the new representation, stop writing legacy logic, and tag legacy fields with `COMPAT(sunset: v(N+1))`.
+  - **Release `N+1` (Contract + Clean)**: once `MIN_COMPAT_VERSION` advances to `>= N`, grep `COMPAT(sunset:` and delete all expired shims in a dedicated cleanup commit (including SQLite column/table cleanup migrations).
+- **Wire & Storage Rules**:
+  - Always use `#[serde(default)]` on newly added wire fields in `crates/protocol`.
+  - Never rename or remove an existing released wire variant or SQLite column needed by `N-1` before its sunset version.
 
 ## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 
 - **Mandatory UI Craft Skill & Design System**: Before designing, implementing, or polishing any UI in `apps/desktop` (GPUI) or any future Web UI, invoke the **`ui-craft`** skill (`.agents/skills/ui-craft/SKILL.md`) and follow **`docs/DESIGN.md`** as the single source of truth (semantic token contract, zero title duplication, Tier 1/2/3 action placement with infrequent/destructive actions in context menus, subtraction pass, and real-screenshot redline review).
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`) on GPUI (or `--tm-*` CSS variables on Web UI). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
-- **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip).
+- **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip). **Never use `.ghost()` (transparent borderless text-only style) for text-labeled action buttons** — every text action button MUST have a visible surface/border (`.outline()`, `.primary()`, or `.danger()`); reserve `.ghost()` strictly for compact icon-only toolbar buttons (`+`, `×`, sidebar nav icons), inline breadcrumbs, tab strip headers, and disclosure chevrons.
 - **UI coherence & self-consistency (协调自洽)**:
   - Eliminate redundant controls and duplicate entry points (e.g., no extra footer `Close` button when header `×` and `Esc` already dismiss a modal; do not duplicate a feature inside a sub-tab if it already owns a dedicated primary panel).
   - Keep state transitions tightly coupled and predictable: switching tabs (`Files` ↔ `Changes`), collapsing an inspector, or switching workspaces MUST clear or close stale previews, filters, and breadcrumbs from the previous context.

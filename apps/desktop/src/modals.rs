@@ -33,7 +33,6 @@ impl TmateApp {
             ActiveModal::NewSession => px(480.0),
             ActiveModal::CreateTeam | ActiveModal::AddTeamMember => px(440.0),
             ActiveModal::RenameSession { .. } => px(400.0),
-            ActiveModal::ResolveDivergence { .. } => px(460.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
@@ -58,22 +57,6 @@ impl TmateApp {
                 display_name,
             } => self
                 .render_server_env_modal(&server_id, &display_name, cx)
-                .into_any_element(),
-            ActiveModal::ResolveDivergence {
-                group_name,
-                active_server_id,
-                active_group_id,
-                target_server_id,
-                target_group_id,
-            } => self
-                .render_resolve_divergence_modal(
-                    &group_name,
-                    &active_server_id,
-                    &active_group_id,
-                    &target_server_id,
-                    &target_group_id,
-                    cx,
-                )
                 .into_any_element(),
             ActiveModal::IncompatibleEntities => self
                 .render_incompatible_entities_modal(cx)
@@ -259,7 +242,7 @@ impl TmateApp {
                 let label = crate::shorten_path_display(&dir);
                 recent_row = recent_row.child(
                     Button::new(("ns-recent-dir", idx))
-                        .ghost()
+                        .outline()
                         .xsmall()
                         .label(label)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -288,7 +271,7 @@ impl TmateApp {
         if container_ok {
             adv_body = adv_body.child(
                 Button::new("ns-devcontainer-toggle")
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .selected(self.ns_use_devcontainer)
                     .label("Isolate in Dev Container")
@@ -308,7 +291,7 @@ impl TmateApp {
                 let picked = self.ns_selected_aliases.contains(&aname);
                 alias_row = alias_row.child(
                     Button::new(("ns-alias", idx))
-                        .ghost()
+                        .outline()
                         .xsmall()
                         .selected(picked)
                         .label(format!(".tm/{} -> {}", alias.name, alias.local_path))
@@ -392,7 +375,7 @@ impl TmateApp {
                     .border_color(cx.theme().border)
                     .child(
                         Button::new("ns-cancel")
-                            .ghost()
+                            .outline()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionCancel))
@@ -723,7 +706,7 @@ impl TmateApp {
                     .items_center()
                     .child(
                         Button::new("add-srv-pair-mesh")
-                            .ghost()
+                            .outline()
                             .xsmall()
                             .label(t(loc, TextKey::ActionPairMesh))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -852,7 +835,7 @@ impl TmateApp {
                     .gap_1()
                     .child(
                         Button::new("setup-ssh-probe")
-                            .ghost()
+                            .outline()
                             .xsmall()
                             .disabled(self.bootstrap_busy.is_some())
                             .icon(IconName::RefreshCw)
@@ -1000,7 +983,7 @@ impl TmateApp {
                                 )
                                 .child(
                                     Button::new("copy-auto-ssh")
-                                        .ghost()
+                                        .outline()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label(t(loc, TextKey::ActionCopy))
@@ -1044,7 +1027,7 @@ impl TmateApp {
                                 )
                                 .child(
                                     Button::new("copy-scp-fallback")
-                                        .ghost()
+                                        .outline()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label(t(loc, TextKey::ActionCopy))
@@ -1089,7 +1072,7 @@ impl TmateApp {
                                 )
                                 .child(
                                     Button::new("copy-direct-fallback")
-                                        .ghost()
+                                        .outline()
                                         .xsmall()
                                         .icon(IconName::Copy)
                                         .label(t(loc, TextKey::ActionCopy))
@@ -1196,7 +1179,7 @@ impl TmateApp {
 
             let mut actions = h_flex().flex_shrink_0().items_center().gap_1().child(
                 Button::new(("srv-env-row-edit", idx))
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .label(t(loc, TextKey::ActionEdit))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1211,10 +1194,11 @@ impl TmateApp {
             if in_override {
                 actions = actions.child(
                     Button::new(("srv-env-row-rm", idx))
-                        .ghost()
+                        .when(in_global, |b| {
+                            b.outline().label(t(loc, TextKey::ActionReset))
+                        })
+                        .when(!in_global, |b| b.ghost().icon(IconName::Close))
                         .xsmall()
-                        .when(in_global, |b| b.label(t(loc, TextKey::ActionReset)))
-                        .when(!in_global, |b| b.icon(IconName::Close))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.remove_server_env_override(sid_rm.clone(), key_rm.clone(), cx);
                         })),
@@ -1839,7 +1823,7 @@ impl TmateApp {
                     .border_color(cx.theme().border)
                     .child(
                         Button::new("rename-sess-cancel")
-                            .ghost()
+                            .outline()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionCancel))
@@ -1857,101 +1841,6 @@ impl TmateApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_rename_session(cx);
                             })),
-                    ),
-            )
-    }
-
-    fn render_resolve_divergence_modal(
-        &self,
-        group_name: &str,
-        active_server_id: &str,
-        active_group_id: &str,
-        target_server_id: &str,
-        target_group_id: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let loc = self.locale;
-        let active_label = self.server_display_label(active_server_id);
-        let target_label = self.server_display_label(target_server_id);
-        let sync_active_gid = active_group_id.to_string();
-        let sync_target_srv = target_server_id.to_string();
-        let sync_target_gid = target_group_id.to_string();
-        let promote_gid = target_group_id.to_string();
-        let unlink_gid = target_group_id.to_string();
-
-        v_flex()
-            .w_full()
-            .overflow_hidden()
-            .child(self.render_modal_header(t(loc, TextKey::ResolveDivergenceTitle), cx))
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::TriangleAlert)
-                                    .size(px(14.0))
-                                    .text_color(cx.theme().yellow),
-                            )
-                            .child(
-                                div().text_xs().font_semibold().child(format!(
-                                    "{group_name} · {active_label} → {target_label}"
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::ResolveDivergenceDesc)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("diverge-sync-from-active")
-                                    .primary()
-                                    .small()
-                                    .w_full()
-                                    .label(format!(
-                                        "{} ({active_label} → {target_label})",
-                                        t(loc, TextKey::ActionSyncFromActive)
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.sync_diverged_from_active(
-                                            sync_active_gid.clone(),
-                                            sync_target_srv.clone(),
-                                            sync_target_gid.clone(),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("diverge-promote-active")
-                                    .outline()
-                                    .small()
-                                    .w_full()
-                                    .label(format!(
-                                        "{} ({target_label})",
-                                        t(loc, TextKey::ActionPromoteActive)
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.promote_virtual_member(promote_gid.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("diverge-unlink")
-                                    .ghost()
-                                    .small()
-                                    .w_full()
-                                    .label(t(loc, TextKey::ActionUnlink))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.unlink_virtual_member(unlink_gid.clone(), cx);
-                                    })),
-                            ),
                     ),
             )
     }
@@ -2223,7 +2112,7 @@ impl TmateApp {
                                         )
                                         .child(
                                             Button::new("pair-copy-cmd")
-                                                .ghost()
+                                                .outline()
                                                 .xsmall()
                                                 .icon(IconName::Copy)
                                                 .label(t(loc, TextKey::ActionCopy))
