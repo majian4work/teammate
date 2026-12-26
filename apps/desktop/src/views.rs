@@ -277,6 +277,14 @@ impl TmateApp {
                 .text_color(cx.theme().foreground)
                 .child(brand_logo())
                 .child("Teammate")
+                .child(
+                    div()
+                        .pl(px(4.0))
+                        .text_xs()
+                        .font_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("· {}", t(loc, TextKey::NavSessions))),
+                )
         } else {
             h_flex()
                 .flex_shrink_0()
@@ -3212,20 +3220,28 @@ impl TmateApp {
         match self.server_sub_tab {
             ServerSubTab::Environment | ServerSubTab::Updates => {}
             ServerSubTab::Nodes => {
-                let mut online_idx: Vec<usize> = self
+                let mut node_idx: Vec<usize> = self
                     .snapshot
                     .servers
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, s)| (s.status == ServerStatus::Online).then_some(i))
+                    .filter_map(|(i, s)| {
+                        (s.id == "local"
+                            || s.status != ServerStatus::NotInitialized
+                            || s.source == tmate_domain::ServerSource::MeshPeer)
+                            .then_some(i)
+                    })
                     .collect();
-                online_idx.sort_by(|&a, &b| {
+                node_idx.sort_by(|&a, &b| {
                     let sa = &self.snapshot.servers[a];
                     let sb = &self.snapshot.servers[b];
                     let a_local = sa.id == "local";
                     let b_local = sb.id == "local";
+                    let a_online = sa.status == ServerStatus::Online;
+                    let b_online = sb.status == ServerStatus::Online;
                     b_local
                         .cmp(&a_local)
+                        .then_with(|| b_online.cmp(&a_online))
                         .then_with(|| {
                             sa.display_name
                                 .to_ascii_lowercase()
@@ -3234,10 +3250,10 @@ impl TmateApp {
                         .then_with(|| sa.id.to_ascii_lowercase().cmp(&sb.id.to_ascii_lowercase()))
                 });
 
-                if !online_idx.is_empty() {
+                if !node_idx.is_empty() {
                     const NODE_CHIP_W: f32 = 78.0;
                     const NODE_CHIP_H: f32 = 40.0;
-                    for &idx in &online_idx {
+                    for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
                         let dot_color = match srv.status {
                             ServerStatus::Online => cx.theme().green,
@@ -3255,6 +3271,23 @@ impl TmateApp {
                                 "{ver_prefix}{}/{}",
                                 srv.capabilities.os, srv.capabilities.arch,
                             )
+                        } else if srv.status == ServerStatus::Offline {
+                            if let Some(addr) = &srv.mesh_addr {
+                                format!("Offline · {addr}")
+                            } else if let Some(ssh) = &srv.ssh {
+                                format!(
+                                    "Offline · ssh {}{}",
+                                    ssh.user
+                                        .as_deref()
+                                        .map(|u| format!("{u}@"))
+                                        .unwrap_or_default(),
+                                    ssh.hostname
+                                )
+                            } else {
+                                "Offline".to_string()
+                            }
+                        } else if srv.status == ServerStatus::Upgrading {
+                            "Upgrading…".to_string()
                         } else if let Some(ssh) = &srv.ssh {
                             format!(
                                 "ssh {}{}",

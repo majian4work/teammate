@@ -54,7 +54,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Reserve right padding (at least `pr_3` / `p_4`) on scrollable containers so overlay scrollbars never obscure buttons or right-aligned content; prefer exact integer-row heights & row-step scrolling on fixed-height list modals so rows are not sliced in half.
 - **First-class terminal emulator**: Treat `apps/desktop/src/term/` as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
 
-## 4. Verification Commands
+## 4. Verification & Deep Self-Testing
 
 Headless server / CI (no GUI dev headers required):
 
@@ -71,6 +71,16 @@ Full desktop build (Windows MSVC or Linux with `libfontconfig-dev libwayland-dev
 cargo check --workspace --all-targets
 cargo test --workspace
 ```
+
+### Mandatory Post-Feature Deep Testing (Computer Use & E2E)
+
+After implementing any user-facing feature or fix, **do not rely solely on unit tests or manual user testing**:
+
+- **Design & run end-to-end test cases** covering happy paths, edge cases, empty/error states, and cross-view / CLI ↔ Desktop consistency.
+- **Verify live Desktop UI via Computer Use** (launch a debug build during fast iteration, then a `--release` build for final performance & responsiveness verification once obvious bugs are resolved):
+  - **UX consistency**: Check title bars / secondary titles, sidebar hierarchy, button sizing, spacing, scroll behavior, dark-theme tokens, and `en` / `zh-CN` localization across panels.
+  - **Functional completeness**: Exercise real clicks, keyboard input, modals, live state transitions (online/offline, queued/running/done/cancelled), and cross-machine Mesh flows when peers are available; clean up temporary test records afterward.
+  - **Process hygiene**: Only stop/restart Teammate-owned processes (`tmated`, `tmate-desktop`, `tmate-runner`) when rebuilding/restarting binaries.
 
 ## 5. Self-Evolve Safety Rules
 
