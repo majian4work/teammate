@@ -4427,6 +4427,15 @@ impl TmatedEngine {
         env_vars.insert("TMATE_SESSION_ID".to_string(), session_id.clone());
         if let Ok(Some(team)) = self.store.find_team_by_workspace(&workspace.id) {
             env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
+            let alias = team
+                .members
+                .iter()
+                .find(|m| m.workspace_id == workspace.id)
+                .map(|m| m.alias.clone())
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| workspace.name.clone());
+            env_vars.insert("TMATE_TEAM_ALIAS".to_string(), alias);
+            env_vars.insert("TMATE_TEAM_HOP_DEPTH".to_string(), "0".to_string());
         }
         let (dotenv_active_here, dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");

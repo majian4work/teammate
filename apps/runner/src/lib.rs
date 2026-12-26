@@ -645,7 +645,7 @@ pub async fn run_runner_ipc_server(
                         });
                     }
                     Err(e) => {
-                        tracing::warn!("runner accept error: {e}");
+                        eprintln!("runner accept error: {e}");
                     }
                 }
             }

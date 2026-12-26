@@ -231,6 +231,7 @@ pub enum TextKey {
     TeamAuthorYou,
     TeamAuthorSystem,
     TeamNoteBadge,
+    TeamHopLimitReached,
     TeamSend,
     TeamDispatchQueued,
     TeamDispatchRunning,
@@ -917,6 +918,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamNoteBadge) => "Note",
         (Locale::ZhCn, TextKey::TeamNoteBadge) => "备注",
+
+        (Locale::En, TextKey::TeamHopLimitReached) => "Hop limit reached",
+        (Locale::ZhCn, TextKey::TeamHopLimitReached) => "已达转发上限",
 
         (Locale::En, TextKey::TeamSend) => "Send",
         (Locale::ZhCn, TextKey::TeamSend) => "发送",

@@ -945,6 +945,8 @@ pub struct TmateApp {
     pub(crate) team_add_member_picker_open: bool,
     pub(crate) team_confirm_delete_id: Option<String>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
+    pub(crate) team_ac_selected: usize,
+    pub(crate) team_ac_dismissed: bool,
 
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -1523,9 +1525,16 @@ impl TmateApp {
             window,
             |this, _entity, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
+                    if this.active_view == ActiveView::TeamChat
+                        && this.accept_selected_team_mention(window, cx)
+                    {
+                        return;
+                    }
                     this.send_team_chat_message(window, cx);
                 }
                 InputEvent::Change => {
+                    this.team_ac_dismissed = false;
+                    this.team_ac_selected = 0;
                     cx.notify();
                 }
                 _ => {}
@@ -1568,7 +1577,48 @@ impl TmateApp {
 
         let weak_self = cx.entity().downgrade();
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
-            if event.keystroke.key != "escape" {
+            let key = event.keystroke.key.as_str();
+            let mods = &event.keystroke.modifiers;
+            if !mods.control
+                && !mods.alt
+                && !mods.platform
+                && matches!(key, "up" | "down" | "tab" | "escape")
+            {
+                let handled = weak_self
+                    .update(cx, |this, cx| {
+                        if this.active_view == ActiveView::TeamChat
+                            && this.active_modal.is_none()
+                            && !this.active_team_mention_suggestions(cx).is_empty()
+                        {
+                            match key {
+                                "up" => {
+                                    this.step_team_mention_selection(-1, cx);
+                                    return true;
+                                }
+                                "down" => {
+                                    this.step_team_mention_selection(1, cx);
+                                    return true;
+                                }
+                                "tab" => {
+                                    return this.accept_selected_team_mention(window, cx);
+                                }
+                                "escape" => {
+                                    this.team_ac_dismissed = true;
+                                    cx.notify();
+                                    return true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            if key != "escape" {
                 return;
             }
             let closed = weak_self
@@ -1702,6 +1752,8 @@ impl TmateApp {
             team_add_member_picker_open: false,
             team_confirm_delete_id: None,
             team_chat_scroll_handle: ScrollHandle::new(),
+            team_ac_selected: 0,
+            team_ac_dismissed: false,
             _subscriptions: vec![
                 search_sub,
                 rename_sub,

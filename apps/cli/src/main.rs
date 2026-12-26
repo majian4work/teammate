@@ -1280,10 +1280,14 @@ async fn main() -> anyhow::Result<()> {
                     })?;
                 let server_id = std::env::var("TMATE_SERVER_ID").unwrap_or_else(|_| "local".into());
                 let session_id = std::env::var("TMATE_SESSION_ID").unwrap_or_default();
+                let resolved_alias = alias
+                    .or_else(|| std::env::var("TMATE_TEAM_ALIAS").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "agent".into());
                 let author = tmate_domain::TeamMessageAuthor::Member {
                     server_id,
                     session_id,
-                    label: alias.unwrap_or_else(|| "agent".into()),
+                    label: resolved_alias,
                 };
                 let effective_hop = if hop_depth > 0 {
                     hop_depth
@@ -1294,20 +1298,36 @@ async fn main() -> anyhow::Result<()> {
                         .unwrap_or(0)
                         + 1
                 };
+                let reply_to = std::env::var("TMATE_DISPATCH_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
                 let msg = client
                     .send_team_message(
                         resolved_team_id,
                         message,
                         Vec::new(),
                         Some(author),
-                        None,
+                        reply_to,
                         effective_hop,
                     )
                     .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&msg)?);
+                } else if msg.hop_depth >= 3
+                    && !msg.mentions.is_empty()
+                    && msg.dispatches.is_empty()
+                {
+                    println!(
+                        "Posted {} (hop guard triggered at {}/3; 0 dispatches)",
+                        msg.id, msg.hop_depth
+                    );
                 } else {
-                    println!("Posted {} ({} dispatch(es))", msg.id, msg.dispatches.len());
+                    println!(
+                        "Posted {} (hop {}, {} dispatch(es))",
+                        msg.id,
+                        msg.hop_depth,
+                        msg.dispatches.len()
+                    );
                 }
             }
             TeamCmd::Messages { team_id, limit } => {

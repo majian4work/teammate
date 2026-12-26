@@ -112,9 +112,7 @@ impl TmatedEngine {
             if m.id.trim().is_empty() {
                 m.id = new_id("tm");
             }
-            if m.server_id == "local" {
-                m.server_id = self.node_id.clone();
-            }
+            m.server_id = self.resolve_member_server_id(&m.workspace_id, &m.server_id);
             // Enforce 1:N membership: remove this workspace from any other team first.
             let _ = self.detach_workspace_from_other_teams(&m.workspace_id, "");
             if !normalized_members
@@ -219,9 +217,7 @@ impl TmatedEngine {
         if member.id.trim().is_empty() {
             member.id = new_id("tm");
         }
-        if member.server_id == "local" {
-            member.server_id = self.node_id.clone();
-        }
+        member.server_id = self.resolve_member_server_id(&member.workspace_id, &member.server_id);
         // 1:N invariant: detach workspace from any other team.
         let _ = self.detach_workspace_from_other_teams(&member.workspace_id, &team_id);
 
@@ -311,7 +307,20 @@ impl TmatedEngine {
 
         let now = Utc::now().timestamp_millis();
         let msg_id = new_id("tmsg");
-        let msg_author = author.unwrap_or(TeamMessageAuthor::User);
+        let mut msg_author = author.unwrap_or(TeamMessageAuthor::User);
+        if let TeamMessageAuthor::Member {
+            ref mut server_id, ..
+        } = msg_author
+            && (server_id.is_empty() || server_id == "local")
+        {
+            *server_id = self.node_id.clone();
+        }
+        let sender_session_id: Option<&str> = match &msg_author {
+            TeamMessageAuthor::Member { session_id, .. } if !session_id.is_empty() => {
+                Some(session_id.as_str())
+            }
+            _ => None,
+        };
         let sessions = self.store.list_sessions().unwrap_or_default();
         let workspaces = self.store.list_workspaces().unwrap_or_default();
 
@@ -323,12 +332,31 @@ impl TmatedEngine {
         };
 
         // Guard against infinite agent-to-agent mention loops.
-        let allow_dispatch = !matches!(msg_author, TeamMessageAuthor::Member { .. })
-            || hop_depth < MAX_TEAM_HOP_DEPTH;
+        let hop_guard_blocked = matches!(msg_author, TeamMessageAuthor::Member { .. })
+            && hop_depth >= MAX_TEAM_HOP_DEPTH;
 
-        let resolved_targets = if allow_dispatch {
+        let resolved_targets = if !hop_guard_blocked {
             resolve_mention_targets(&mentions, &team, &sessions)
+                .into_iter()
+                // Never self-dispatch a Member post back into the sender's own pane.
+                .filter(|(_, sess)| sender_session_id != Some(sess.id.as_str()))
+                .collect()
         } else {
+            if !mentions.is_empty() {
+                self.emit_event(
+                    "team.hop_guard_blocked",
+                    &msg_id,
+                    format!(
+                        "Blocked agent-to-agent dispatch at hop {hop_depth}/{MAX_TEAM_HOP_DEPTH}"
+                    ),
+                    serde_json::json!({
+                        "team_id": team_id,
+                        "message_id": msg_id,
+                        "hop_depth": hop_depth,
+                        "max_hops": MAX_TEAM_HOP_DEPTH,
+                    }),
+                );
+            }
             Vec::new()
         };
 
@@ -342,12 +370,13 @@ impl TmatedEngine {
         };
 
         for (target, sess) in resolved_targets {
+            let canonical_server_id = canonicalize_server_id(&sess.server_id, &self.node_id);
             let dispatch = TeamDispatch {
                 id: new_id("tdsp"),
                 message_id: msg_id.clone(),
                 target,
                 resolved_session_id: sess.id.clone(),
-                resolved_server_id: sess.server_id.clone(),
+                resolved_server_id: canonical_server_id,
                 status: DispatchStatus::Queued,
                 output_excerpt: String::new(),
                 started_at_ms: now,
@@ -490,6 +519,23 @@ impl TmatedEngine {
             },
             Err(e) => err_resp("cancel_team_dispatch", e),
         }
+    }
+
+    fn resolve_member_server_id(&self, workspace_id: &str, requested_server_id: &str) -> String {
+        let raw = if requested_server_id.trim().is_empty() || requested_server_id == "local" {
+            self.store
+                .list_workspaces()
+                .ok()
+                .and_then(|ws| {
+                    ws.into_iter()
+                        .find(|w| w.id == workspace_id)
+                        .map(|w| w.primary_server_id)
+                })
+                .unwrap_or_else(|| requested_server_id.to_string())
+        } else {
+            requested_server_id.to_string()
+        };
+        canonicalize_server_id(&raw, &self.node_id)
     }
 
     fn detach_workspace_from_other_teams(
@@ -957,6 +1003,16 @@ pub fn resolve_mention_targets(
     resolved
 }
 
+/// Normalize `"local"` (or empty) to the daemon's canonical `node_id` so Mesh-replicated
+/// Team records always carry a globally unique server identity.
+pub fn canonicalize_server_id(server_id: &str, local_node_id: &str) -> String {
+    if server_id.is_empty() || server_id == "local" {
+        local_node_id.to_string()
+    } else {
+        server_id.to_string()
+    }
+}
+
 fn is_live_session(s: &SessionRecord) -> bool {
     matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
 }
@@ -1279,5 +1335,18 @@ mod tests {
             m4.as_slice(),
             [MentionTarget::Workspace { workspace_id, .. }] if workspace_id == "ws-dvt02"
         ));
+    }
+
+    #[test]
+    fn canonicalizes_local_server_id_to_node_id() {
+        assert_eq!(
+            canonicalize_server_id("local", "node-abc123"),
+            "node-abc123"
+        );
+        assert_eq!(canonicalize_server_id("", "node-abc123"), "node-abc123");
+        assert_eq!(
+            canonicalize_server_id("node-remote", "node-abc123"),
+            "node-remote"
+        );
     }
 }

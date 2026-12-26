@@ -69,13 +69,12 @@ fn build_team_member_alias(server_slug: &str, ws_name: &str, fallback_ws_id: &st
 /// Extract trailing `@<prefix>` token if the user is actively typing a mention.
 fn active_at_mention_prefix(input: &str) -> Option<&str> {
     let last_token = input.rsplit(|c: char| c.is_whitespace()).next()?;
-    if let Some(rest) = last_token.strip_prefix('@') {
-        if rest
+    if let Some(rest) = last_token.strip_prefix('@')
+        && rest
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-        {
-            return Some(rest);
-        }
+    {
+        return Some(rest);
     }
     None
 }
@@ -106,10 +105,10 @@ impl TmateApp {
     }
 
     pub(crate) fn effective_team_id(&self) -> Option<String> {
-        if let Some(id) = self.active_team_id.as_ref() {
-            if self.snapshot.teams.iter().any(|t| &t.id == id) {
-                return Some(id.clone());
-            }
+        if let Some(id) = self.active_team_id.as_ref()
+            && self.snapshot.teams.iter().any(|t| &t.id == id)
+        {
+            return Some(id.clone());
         }
         self.snapshot.teams.first().map(|t| t.id.clone())
     }
@@ -263,11 +262,114 @@ impl TmateApp {
         } else {
             format!("{cur} {token} ")
         };
+        self.team_ac_dismissed = false;
+        self.team_ac_selected = 0;
         self.team_chat_input.update(cx, |inp, cx| {
             inp.set_value(next, window, cx);
             inp.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn active_team_mention_suggestions(
+        &self,
+        cx: &Context<Self>,
+    ) -> Vec<(String, String, bool)> {
+        if self.team_ac_dismissed {
+            return Vec::new();
+        }
+        let Some(team) = self
+            .effective_team_id()
+            .and_then(|id| self.snapshot.teams.iter().find(|tm| tm.id == id))
+        else {
+            return Vec::new();
+        };
+        let current_input = self.team_chat_input.read(cx).value().to_string();
+        let Some(prefix) = active_at_mention_prefix(&current_input) else {
+            return Vec::new();
+        };
+        let loc = self.locale;
+        let needle = prefix.to_ascii_lowercase();
+        let mut suggestions: Vec<(String, String, bool)> = Vec::new();
+        if "all".starts_with(&needle) {
+            suggestions.push((
+                "@all".to_string(),
+                t(loc, TextKey::TeamAllLiveWorkspaces).to_string(),
+                true,
+            ));
+        }
+        for m in &team.members {
+            let is_live = self.snapshot.sessions.iter().any(|s| {
+                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                    && s.workspace_key() == m.workspace_id
+            });
+            let alias = if !m.alias.is_empty() {
+                m.alias.clone()
+            } else {
+                m.workspace_id.clone()
+            };
+            let srv_label = self.server_display_label(&m.server_id);
+            if alias.to_ascii_lowercase().contains(&needle) {
+                suggestions.push((format!("@{alias}"), srv_label.clone(), is_live));
+            }
+            if let Some(ws) = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == m.workspace_id)
+            {
+                let w_tok = format!("w{}", ws.workspace_num);
+                if !needle.is_empty() && w_tok.starts_with(&needle) {
+                    suggestions.push((
+                        format!("@{w_tok}"),
+                        format!("{alias} · {srv_label}"),
+                        is_live,
+                    ));
+                }
+            }
+        }
+        // Rank live suggestions before offline ones while preserving stable order.
+        suggestions.sort_by_key(|(_, _, live)| if *live { 0 } else { 1 });
+        suggestions.truncate(8);
+        suggestions
+    }
+
+    pub(crate) fn step_team_mention_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let suggestions = self.active_team_mention_suggestions(cx);
+        let live_indices: Vec<usize> = suggestions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, _, live))| live.then_some(i))
+            .collect();
+        if live_indices.is_empty() {
+            return;
+        }
+        let cur_pos = live_indices
+            .iter()
+            .position(|&i| i == self.team_ac_selected)
+            .unwrap_or(0) as isize;
+        let len = live_indices.len() as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(len) as usize;
+        self.team_ac_selected = live_indices[next_pos];
+        cx.notify();
+    }
+
+    pub(crate) fn accept_selected_team_mention(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let suggestions = self.active_team_mention_suggestions(cx);
+        let chosen = suggestions
+            .get(self.team_ac_selected)
+            .filter(|(_, _, live)| *live)
+            .or_else(|| suggestions.iter().find(|(_, _, live)| *live));
+        let Some((tok, _, _)) = chosen else {
+            return false;
+        };
+        let tok = tok.clone();
+        self.insert_team_mention(&tok, window, cx);
+        true
     }
 
     pub(crate) fn create_team_from_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -972,74 +1074,50 @@ impl TmateApp {
         }
 
         // Build live inline `@` autocomplete popover when typing `@...`
-        let current_input = self.team_chat_input.read(cx).value().to_string();
-        let autocomplete_popover = active_at_mention_prefix(&current_input).and_then(|prefix| {
-            let needle = prefix.to_ascii_lowercase();
-            let mut suggestions: Vec<(String, String, bool)> = Vec::new();
-            if "all".starts_with(&needle) {
-                suggestions.push((
-                    "@all".to_string(),
-                    t(loc, TextKey::TeamAllLiveWorkspaces).to_string(),
-                    true,
-                ));
-            }
-            for m in &team.members {
-                let is_live = self.snapshot.sessions.iter().any(|s| {
-                    matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                        && s.workspace_key() == m.workspace_id
-                });
-                let alias = if !m.alias.is_empty() {
-                    m.alias.clone()
-                } else {
-                    m.workspace_id.clone()
-                };
-                let srv_label = self.server_display_label(&m.server_id);
-                if alias.to_ascii_lowercase().contains(&needle) {
-                    suggestions.push((format!("@{alias}"), srv_label.clone(), is_live));
-                }
-                if let Some(ws) = self
-                    .snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == m.workspace_id)
-                {
-                    let w_tok = format!("w{}", ws.workspace_num);
-                    if !needle.is_empty() && w_tok.starts_with(&needle) {
-                        suggestions.push((
-                            format!("@{w_tok}"),
-                            format!("{alias} · {srv_label}"),
-                            is_live,
-                        ));
-                    }
-                }
-            }
-            if suggestions.is_empty() {
-                return None;
-            }
-            let mut pop = h_flex()
-                .flex_wrap()
-                .gap_1()
-                .px_2()
-                .py_1p5()
-                .rounded_md()
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(cx.theme().primary);
-            for (idx, (tok, desc, is_live)) in suggestions.into_iter().take(8).enumerate() {
+        let suggestions = self.active_team_mention_suggestions(cx);
+        let autocomplete_popover = if suggestions.is_empty() {
+            None
+        } else {
+            let selected_idx = suggestions
+                .get(self.team_ac_selected)
+                .filter(|(_, _, live)| *live)
+                .map(|_| self.team_ac_selected)
+                .or_else(|| suggestions.iter().position(|(_, _, live)| *live));
+            let mut chips = h_flex().flex_1().flex_wrap().items_center().gap_1();
+            for (idx, (tok, desc, is_live)) in suggestions.into_iter().enumerate() {
                 let tok_click = tok.clone();
-                pop = pop.child(
-                    Button::new(gpui::SharedString::from(format!("mention-ac-{idx}")))
-                        .outline()
-                        .xsmall()
-                        .disabled(!is_live)
-                        .label(format!("{tok} ({desc})"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.insert_team_mention(&tok_click, window, cx);
-                        })),
-                );
+                let is_sel = selected_idx == Some(idx);
+                let btn = Button::new(gpui::SharedString::from(format!("mention-ac-{idx}")))
+                    .xsmall()
+                    .disabled(!is_live)
+                    .label(format!("{tok} ({desc})"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_team_mention(&tok_click, window, cx);
+                    }));
+                let btn = if is_sel { btn.primary() } else { btn.outline() };
+                chips = chips.child(btn);
             }
-            Some(pop)
-        });
+            Some(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .child(chips)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("↑↓ · Tab · Esc"),
+                    ),
+            )
+        };
 
         // Quick @mention chips above composer (live = crisp, offline = dimmed)
         let mut mention_chips = h_flex().flex_wrap().items_center().gap_1();
@@ -1259,6 +1337,10 @@ impl TmateApp {
         };
         let is_plain_note =
             matches!(msg.author, TeamMessageAuthor::User) && msg.dispatches.is_empty();
+        let is_hop_blocked = matches!(msg.author, TeamMessageAuthor::Member { .. })
+            && msg.hop_depth >= 3
+            && !msg.mentions.is_empty()
+            && msg.dispatches.is_empty();
         let time_label = format_local_hms(msg.created_at_ms);
 
         let mut card = v_flex()
@@ -1294,6 +1376,30 @@ impl TmateApp {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(t(loc, TextKey::TeamNoteBadge)),
+                                )
+                            })
+                            .when(msg.hop_depth > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("hop {}/3", msg.hop_depth)),
+                                )
+                            })
+                            .when(is_hop_blocked, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child(t(loc, TextKey::TeamHopLimitReached)),
                                 )
                             }),
                     )
