@@ -574,7 +574,14 @@ impl TmateApp {
                     })
                     .count()
                     > 1;
-                s.display_addr(is_split).to_string()
+                let raw_addr = s.display_addr(is_split).to_string();
+                if self.is_local_server_id(&s.server_id)
+                    && let Some(rest) = raw_addr.strip_prefix(&format!("{}/", s.server_id))
+                {
+                    format!("local/{rest}")
+                } else {
+                    raw_addr
+                }
             });
 
             let header_actions = h_flex()
@@ -3165,8 +3172,8 @@ impl TmateApp {
                 });
 
                 if !node_idx.is_empty() {
-                    const NODE_CHIP_W: f32 = 78.0;
-                    const NODE_CHIP_H: f32 = 40.0;
+                    const NODE_CHIP_W: f32 = 72.0;
+                    const NODE_CHIP_H: f32 = 26.0;
                     for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
                         let dot_color = match srv.status {
@@ -3272,25 +3279,9 @@ impl TmateApp {
                             }
                         }
 
-                        if srv.id != "local" {
-                            right = right.child(
-                                Button::new(("srv-rm", idx))
-                                    .danger()
-                                    .small()
-                                    .w(px(NODE_CHIP_W))
-                                    .h(px(NODE_CHIP_H))
-                                    .label(t(loc, TextKey::ActionRemoveServer))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_server(sid_rm.clone(), cx);
-                                    })),
-                            );
-                        } else {
-                            right = right.child(div().w(px(NODE_CHIP_W)).flex_shrink_0());
-                        }
-
                         let env_btn = Button::new(("srv-env-edit", idx))
+                            .outline()
                             .small()
-                            .w(px(NODE_CHIP_W))
                             .h(px(NODE_CHIP_H))
                             .label("Env")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3302,12 +3293,11 @@ impl TmateApp {
                                 );
                             }));
                         let env_btn = if env_hook_on {
-                            env_btn.primary()
-                        } else {
                             env_btn
-                                .outline()
-                                .bg(cx.theme().secondary)
-                                .text_color(cx.theme().muted_foreground)
+                                .border_color(cx.theme().primary)
+                                .text_color(cx.theme().foreground)
+                        } else {
+                            env_btn.text_color(cx.theme().muted_foreground)
                         };
                         right = right.child(env_btn);
 
@@ -3316,64 +3306,80 @@ impl TmateApp {
                             .as_ref()
                             .is_some_and(|sw| sw.target_server == srv.id);
 
+                        let mut row = h_flex()
+                            .px_3()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius);
+                        if srv.id != "local" {
+                            let sid_ctx = sid_rm.clone();
+                            row = row.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.server_context_menu = Some(crate::ServerContextMenu {
+                                        server_id: sid_ctx.clone(),
+                                        position: ev.position,
+                                        confirming_remove: false,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            );
+                        }
+
                         col = col.child(
-                            h_flex()
-                                .px_3()
-                                .py_2()
-                                .justify_between()
-                                .items_center()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .rounded(cx.theme().radius)
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(if is_switching_srv {
-                                            gpui_kit::component::spinner::Spinner::new()
-                                                .xsmall()
-                                                .color(cx.theme().primary)
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .size_2()
-                                                .rounded_full()
-                                                .bg(dot_color)
-                                                .into_any_element()
-                                        })
-                                        .child(
-                                            v_flex()
-                                                .gap_0p5()
-                                                .child(div().text_sm().font_semibold().child(
-                                                    if srv.id == "local" {
-                                                        "Local".to_string()
-                                                    } else if srv.is_local_alias {
-                                                        format!(
-                                                            "{} {}",
-                                                            srv.display_name,
-                                                            t(loc, TextKey::ServerLocalAliasSuffix)
-                                                        )
-                                                    } else {
-                                                        srv.display_name.clone()
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(detail),
-                                                ),
-                                        ),
-                                )
-                                .child(right),
+                            row.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(if is_switching_srv {
+                                        gpui_kit::component::spinner::Spinner::new()
+                                            .xsmall()
+                                            .color(cx.theme().primary)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .size_2()
+                                            .rounded_full()
+                                            .bg(dot_color)
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_sm().font_semibold().child(
+                                                if srv.id == "local" {
+                                                    "Local".to_string()
+                                                } else if srv.is_local_alias {
+                                                    format!(
+                                                        "{} {}",
+                                                        srv.display_name,
+                                                        t(loc, TextKey::ServerLocalAliasSuffix)
+                                                    )
+                                                } else {
+                                                    srv.display_name.clone()
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .child(right),
                         );
                     }
                 }
 
                 col = col.child(
-                    div().pt_2().child(
+                    h_flex().pt_2().child(
                         Button::new("srv-add-bottom")
-                            .ghost()
+                            .outline()
                             .small()
                             .icon(IconName::Plus)
                             .label(t(loc, TextKey::AddMachine))
@@ -3394,6 +3400,93 @@ impl TmateApp {
             .bg(cx.theme().background)
             .child(tab_bar)
             .child(col)
+    }
+
+    pub(crate) fn render_server_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.server_context_menu.as_ref()?;
+        let loc = self.locale;
+        let sid_rm = menu.server_id.clone();
+        let confirming = menu.confirming_remove;
+        let pos = menu.position;
+
+        let remove_label = if confirming {
+            match loc {
+                tmate_i18n::Locale::En => "Confirm Remove",
+                tmate_i18n::Locale::ZhCn => "确认移除",
+            }
+        } else {
+            t(loc, TextKey::ActionRemoveServer)
+        };
+
+        let remove_item = h_flex()
+            .id("server-ctx-remove")
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded_sm()
+            .text_xs()
+            .text_color(cx.theme().danger)
+            .hover(|s| s.bg(cx.theme().list_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if confirming {
+                    this.server_context_menu = None;
+                    this.remove_server(sid_rm.clone(), cx);
+                } else if let Some(m) = this.server_context_menu.as_mut() {
+                    m.confirming_remove = true;
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(IconName::Close)
+                    .size(px(12.0))
+                    .text_color(cx.theme().danger),
+            )
+            .child(remove_label);
+
+        Some(
+            div()
+                .id("server-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.server_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.server_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .absolute()
+                        .left(pos.x)
+                        .top(pos.y)
+                        .w(px(180.0))
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(remove_item),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_server_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4010,7 +4103,7 @@ impl TmateApp {
                     )
                     .child(
                         Button::new("settings-locale-btn")
-                            .ghost()
+                            .outline()
                             .small()
                             .label(loc.display_name())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4019,23 +4112,7 @@ impl TmateApp {
                             })),
                     ),
             )
-            .child({
-                let current_size = self.terminal_font_size;
-                let mut presets = h_flex().gap_1().items_center();
-                for preset in [12.0_f32, 13.0, 14.0, 15.0, 16.0, 18.0] {
-                    let is_selected = (current_size - preset).abs() < 0.1;
-                    presets = presets.child(
-                        Button::new(("settings-font-preset", preset as usize))
-                            .ghost()
-                            .xsmall()
-                            .selected(is_selected)
-                            .label(format!("{}", preset as u32))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_terminal_font_size(preset, cx);
-                            })),
-                    );
-                }
-
+            .child(
                 h_flex()
                     .p_3()
                     .justify_between()
@@ -4066,50 +4143,22 @@ impl TmateApp {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .flex_shrink_0()
-                            .child(presets)
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("settings-font-dec")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("−")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_terminal_font_size(
-                                                    this.terminal_font_size - 1.0,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w(px(44.0))
-                                            .text_center()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .child(format!("{:.0} px", current_size)),
-                                    )
-                                    .child(
-                                        Button::new("settings-font-inc")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("+")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_terminal_font_size(
-                                                    this.terminal_font_size + 1.0,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                div()
+                                    .w(px(64.0))
+                                    .child(Input::new(&self.terminal_font_size_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("px"),
                             ),
-                    )
-            })
+                    ),
+            )
     }
 
     pub(crate) fn render_sync_view(&self, cx: &mut Context<Self>) -> impl IntoElement {

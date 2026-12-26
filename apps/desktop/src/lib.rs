@@ -138,6 +138,13 @@ pub(crate) struct TeamContextMenu {
     pub(crate) confirming_delete: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ServerContextMenu {
+    pub(crate) server_id: String,
+    pub(crate) position: Point<Pixels>,
+    pub(crate) confirming_remove: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveServerSwitch {
     pub(crate) source_group_id: Option<String>,
@@ -869,6 +876,7 @@ pub struct TmateApp {
     pub(crate) term_focus_handle: FocusHandle,
     pub(crate) terminal_font: Font,
     pub(crate) terminal_font_size: f32,
+    pub(crate) terminal_font_size_input: Entity<InputState>,
     pub(crate) term_search_open: bool,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
@@ -987,6 +995,7 @@ pub struct TmateApp {
     pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
     pub(crate) team_add_member_picker_open: bool,
     pub(crate) team_context_menu: Option<TeamContextMenu>,
+    pub(crate) server_context_menu: Option<ServerContextMenu>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
@@ -1637,6 +1646,28 @@ impl TmateApp {
             },
         );
 
+        let terminal_font_size_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(format!("{terminal_font_size:.0}"))
+        });
+        let terminal_font_size_sub = cx.subscribe_in(
+            &terminal_font_size_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = entity.read(cx).value().to_string();
+                    if let Ok(parsed) = raw.trim().parse::<f32>() {
+                        this.set_terminal_font_size(parsed, cx);
+                    }
+                    let formatted = format!("{:.0}", this.terminal_font_size);
+                    if raw != formatted {
+                        entity.update(cx, |st, cx| {
+                            st.set_value(formatted, window, cx);
+                        });
+                    }
+                }
+            },
+        );
+
         let files_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(Locale::En, TextKey::FilesFilterPlaceholder))
         });
@@ -1732,6 +1763,10 @@ impl TmateApp {
                         this.team_context_menu = None;
                         cx.notify();
                         true
+                    } else if this.server_context_menu.is_some() {
+                        this.server_context_menu = None;
+                        cx.notify();
+                        true
                     } else if this.notifications_open {
                         this.notifications_open = false;
                         cx.notify();
@@ -1776,6 +1811,7 @@ impl TmateApp {
             term_focus_handle,
             terminal_font,
             terminal_font_size,
+            terminal_font_size_input,
             term_search_open: false,
             term_search_input,
             term_search_matches: Vec::new(),
@@ -1861,6 +1897,7 @@ impl TmateApp {
             expanded_dispatch_ids: std::collections::BTreeSet::new(),
             team_add_member_picker_open: false,
             team_context_menu: None,
+            server_context_menu: None,
             team_chat_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
@@ -1870,6 +1907,7 @@ impl TmateApp {
                 add_srv_search_sub,
                 team_chat_sub,
                 team_new_name_sub,
+                terminal_font_size_sub,
                 files_filter_sub,
             ],
             _poll_task: poll_task,
@@ -1903,25 +1941,29 @@ impl TmateApp {
             .get(&sess.id)
             .and_then(|b| b.grid.title())
         {
-            return title;
+            return clean_terminal_tab_title(&title);
         }
         let raw = sess.title.trim();
         let is_generic_shell = raw.is_empty()
             || raw.eq_ignore_ascii_case("login shell")
             || raw.starts_with("Login Shell");
         if !is_generic_shell {
-            return raw.to_string();
+            return clean_terminal_tab_title(raw);
         }
         let cwd = self.session_display_cwd(sess);
-        let trimmed_cwd = cwd.trim().trim_end_matches('/');
-        if let Some(name) = trimmed_cwd.rsplit('/').next().filter(|s| !s.is_empty()) {
+        let trimmed_cwd = cwd.trim().trim_end_matches(['/', '\\']);
+        if let Some(name) = trimmed_cwd
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+        {
             return name.to_string();
         }
         self.snapshot
             .servers
             .iter()
             .find(|s| s.id == sess.server_id)
-            .and_then(|s| s.capabilities.default_shell.rsplit('/').next())
+            .and_then(|s| s.capabilities.default_shell.rsplit(['/', '\\']).next())
             .filter(|s| !s.is_empty())
             .unwrap_or("shell")
             .to_string()
@@ -1989,14 +2031,42 @@ impl TmateApp {
                     "{server_id} {}",
                     t(self.locale, TextKey::ServerLocalAliasSuffix)
                 )
-            } else if let Some(host) = srv_rec
-                .map(|s| s.capabilities.hostname.as_str())
-                .filter(|h| !h.trim().is_empty())
-            {
-                format!("{host} ({})", t(self.locale, TextKey::ThisDeviceBadge))
             } else {
                 "Local".to_string()
             }
+        } else {
+            srv_rec
+                .map(|s| s.display_name.clone())
+                .unwrap_or_else(|| server_id.to_string())
+        }
+    }
+
+    /// Server label for multi-client Team Chat views: avoid ambiguous `"Local"` by preferring
+    /// the machine's actual hostname so multiple connected clients can distinguish hosts.
+    pub(crate) fn team_server_label(&self, server_id: &str) -> String {
+        let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
+        let is_local = self.is_local_server_id(server_id)
+            || srv_rec
+                .map(|s| s.id == "local" || s.is_local_alias)
+                .unwrap_or(false);
+        if is_local {
+            if let Some(host) = srv_rec
+                .map(|s| s.capabilities.hostname.as_str())
+                .filter(|h| !h.trim().is_empty())
+            {
+                return host.to_string();
+            }
+            if let Some(host) = self
+                .snapshot
+                .servers
+                .iter()
+                .find(|s| s.id == "local")
+                .map(|s| s.capabilities.hostname.as_str())
+                .filter(|h| !h.trim().is_empty())
+            {
+                return host.to_string();
+            }
+            "Local".to_string()
         } else {
             srv_rec
                 .map(|s| s.display_name.clone())
@@ -6792,6 +6862,7 @@ impl Render for TmateApp {
         let connect_toast = self.render_connect_toast(cx);
         let session_ctx_menu = self.render_session_context_menu(cx);
         let team_ctx_menu = self.render_team_context_menu(cx);
+        let server_ctx_menu = self.render_server_context_menu(cx);
         let notifications_popover = self.render_notifications_popover(cx);
 
         div()
@@ -6829,6 +6900,7 @@ impl Render for TmateApp {
             .children(notifications_popover)
             .children(session_ctx_menu)
             .children(team_ctx_menu)
+            .children(server_ctx_menu)
             .children(modal)
     }
 }
@@ -7078,9 +7150,38 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
     }
 }
 
+fn clean_terminal_tab_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let looks_like_windows_path = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+    let looks_like_unix_path = trimmed.starts_with('/') && trimmed.len() > 1;
+    if looks_like_windows_path || looks_like_unix_path {
+        let stripped = trimmed.trim_end_matches(['\\', '/']);
+        if let Some(last) = stripped
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+        {
+            let without_exe = last
+                .strip_suffix(".exe")
+                .or_else(|| last.strip_suffix(".EXE"))
+                .unwrap_or(last);
+            return without_exe.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ParsedSshTarget, TmateApp, WorkbenchSnapshot, parse_ssh_command};
+    use super::{
+        ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title, parse_ssh_command,
+    };
     use tmate_domain::{
         CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
         RuntimeKind, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
@@ -7099,6 +7200,23 @@ mod tests {
         assert!(substr < subseq);
         assert_eq!(TmateApp::fuzzy_file_score("xyz", "team_chat.rs"), None);
         assert_eq!(TmateApp::fuzzy_file_score("", "anything.rs"), Some(0));
+    }
+
+    #[test]
+    fn clean_terminal_tab_title_strips_full_paths_and_exe_suffix() {
+        assert_eq!(
+            clean_terminal_tab_title(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            "pwsh"
+        );
+        assert_eq!(
+            clean_terminal_tab_title(r"C:\Users\majian\code\teammate\"),
+            "teammate"
+        );
+        assert_eq!(clean_terminal_tab_title("/usr/bin/zsh"), "zsh");
+        assert_eq!(
+            clean_terminal_tab_title("copilot-cli · repo"),
+            "copilot-cli · repo"
+        );
     }
 
     #[test]

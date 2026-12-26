@@ -769,10 +769,18 @@ impl TmatedEngine {
 
         // Format payload: bracketed paste for multiline prompts so CLI agents treat it as one turn.
         let payload = format_prompt_for_pty(&pending.prompt_body);
+        let mut raw_buf: Vec<u8> = Vec::new();
         let write_res = self
             .handle_write_terminal(session_id.clone(), payload, false)
             .await;
         if let ClientResponse::Error { message, .. } = write_res {
+            if message.contains("has no live runner")
+                && let Ok(Some(mut dead_sess)) = self.store.get_session(&session_id)
+            {
+                dead_sess.status = SessionStatus::Completed;
+                dead_sess.updated_at = Utc::now();
+                let _ = self.store.upsert_session(&dead_sess);
+            }
             let now = Utc::now().timestamp_millis();
             if let Ok(Some((team_id, d))) = self.store.update_team_dispatch(
                 &dispatch_id,
@@ -797,7 +805,6 @@ impl TmatedEngine {
         let started = Instant::now();
         let mut last_output = Instant::now();
         let mut received_any = false;
-        let mut raw_buf: Vec<u8> = Vec::new();
         let max_wait = Duration::from_secs(60);
         let quiet_after_output = Duration::from_millis(2000);
         let quiet_no_output = Duration::from_secs(5);
@@ -1191,30 +1198,40 @@ fn strip_leading_mentions(body: &str) -> String {
     rest.to_string()
 }
 
-/// Strip ANSI CSI/OSC escape sequences and carriage-return spinner overwrites,
-/// returning a clean tail excerpt bounded by `MAX_EXCERPT_LINES` and `MAX_EXCERPT_BYTES`.
+/// Strip ANSI CSI/OSC escape sequences, backspace line-editor artifacts, carriage-return
+/// spinner overwrites, echoed command lines, and trailing shell prompts, returning a clean
+/// tail excerpt bounded by `MAX_EXCERPT_LINES` and `MAX_EXCERPT_BYTES`.
 pub fn clean_output_excerpt(raw: &[u8], echoed_prompt: &str) -> String {
     let text = String::from_utf8_lossy(raw);
     let stripped = strip_ansi_escapes(&text);
 
-    // Resolve `\r` carriage-return overwrites per line (spinner cleanup).
+    // Resolve `\r` carriage-return overwrites and `\x08` backspace edits per line.
     let mut lines: Vec<String> = Vec::new();
     for raw_line in stripped.split('\n') {
         let final_segment = raw_line
             .rsplit('\r')
             .find(|seg| !seg.trim().is_empty())
-            .unwrap_or("")
-            .trim_end();
-        if !final_segment.is_empty() {
-            lines.push(final_segment.to_string());
+            .unwrap_or("");
+        let resolved = apply_backspaces_and_filter_controls(final_segment);
+        let trimmed_end = resolved.trim_end();
+        if !trimmed_end.is_empty() {
+            lines.push(trimmed_end.to_string());
         }
     }
 
-    // Drop the first line if it's purely the echoed prompt.
+    // Drop the leading line if it is the echoed prompt (plain, doubled ZLE echo, or prompt+cmd).
     let first_prompt_line = echoed_prompt.lines().next().unwrap_or("").trim();
-    if !first_prompt_line.is_empty() && lines.first().is_some_and(|l| l.trim() == first_prompt_line)
+    if !first_prompt_line.is_empty()
+        && lines
+            .first()
+            .is_some_and(|l| is_echoed_prompt_line(l, first_prompt_line))
     {
         lines.remove(0);
+    }
+
+    // Strip trailing shell prompt lines (Powerlevel10k, Starship, Oh-My-Posh, PowerShell, bash/zsh).
+    while lines.last().is_some_and(|l| is_likely_shell_prompt_line(l)) {
+        lines.pop();
     }
 
     if lines.len() > MAX_EXCERPT_LINES {
@@ -1229,6 +1246,58 @@ pub fn clean_output_excerpt(raw: &[u8], echoed_prompt: &str) -> String {
         joined = joined[cut..].to_string();
     }
     joined
+}
+
+fn apply_backspaces_and_filter_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\x08' | '\x7f' => {
+                out.pop();
+            }
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_echoed_prompt_line(line: &str, prompt: &str) -> bool {
+    let t = line.trim();
+    if t == prompt {
+        return true;
+    }
+    if t.len() == prompt.len() * 2 && t.starts_with(prompt) && t.ends_with(prompt) {
+        return true;
+    }
+    for sep in ["> ", "$ ", "% ", "# ", "❯ ", "➜ "] {
+        if let Some(rest) = t.strip_suffix(prompt)
+            && rest.ends_with(sep)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_likely_shell_prompt_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Powerline / Nerd Font Private Use Area glyphs or shade blocks (Powerlevel10k / Oh-My-Posh).
+    if t.chars().any(|c| {
+        matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD) || matches!(c, '░' | '▒' | '▓')
+    }) {
+        return true;
+    }
+    // PowerShell prompt: e.g. `PS C:\Users\majian>`
+    if t.starts_with("PS ") && t.ends_with('>') {
+        return true;
+    }
+    // Bare shell prompt ending with a prompt sigil and no trailing command.
+    matches!(t, "$" | "%" | "#" | "➜" | "❯" | "✗")
 }
 
 fn strip_ansi_escapes(input: &str) -> String {
@@ -1291,6 +1360,18 @@ mod tests {
         assert!(clean.contains("test result: ok. 2 passed"));
         assert!(!clean.contains("\x1b["));
         assert!(!clean.contains("Running 1/2"));
+    }
+
+    #[test]
+    fn clean_output_excerpt_folds_backspaces_and_strips_shell_prompts() {
+        let raw = "l\x08ls\x08\x08ls\r\nCodes  Desktop  teammate\r\n░▒▓ \u{f31b} majian-desk \u{eb01} \u{e0b4} ~ \u{e0b4}\r\n➜ \u{e0b2} \u{f252} 0s \u{e0b4}\r\n";
+        let clean = clean_output_excerpt(raw.as_bytes(), "ls");
+        assert_eq!(clean, "Codes  Desktop  teammate");
+
+        let doubled =
+            "数一下有几个文件数一下有几个文件\r\ncommand not found\r\nPS C:\\Users\\majian>\r\n";
+        let clean_doubled = clean_output_excerpt(doubled.as_bytes(), "数一下有几个文件");
+        assert_eq!(clean_doubled, "command not found");
     }
 
     #[test]

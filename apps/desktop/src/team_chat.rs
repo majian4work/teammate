@@ -97,6 +97,11 @@ impl TmateApp {
                 .map(|s| s.id == "local" || s.is_local_alias)
                 .unwrap_or(false);
         if is_local {
+            let host = self.team_server_label(server_id);
+            let slug = sanitize_slug_part(&host);
+            if !slug.is_empty() {
+                return slug;
+            }
             return "local".to_string();
         }
         srv_rec
@@ -308,7 +313,7 @@ impl TmateApp {
             } else {
                 m.workspace_id.clone()
             };
-            let srv_label = self.server_display_label(&m.server_id);
+            let srv_label = self.team_server_label(&m.server_id);
             if alias.to_ascii_lowercase().contains(&needle) {
                 suggestions.push((format!("@{alias}"), srv_label.clone(), is_live));
             }
@@ -782,7 +787,10 @@ impl TmateApp {
                         let label_text = if alias.contains('/') {
                             format!("@{alias}")
                         } else {
-                            let srv_label = self.server_display_label(&member.server_id);
+                            let effective_srv_id = live_sess
+                                .map(|s| s.server_id.as_str())
+                                .unwrap_or(member.server_id.as_str());
+                            let srv_label = self.team_server_label(effective_srv_id);
                             format!("@{alias} · {srv_label}")
                         };
                         let jump_sid = live_sess.map(|s| s.id.clone());
@@ -829,36 +837,26 @@ impl TmateApp {
         }
 
         v_flex()
-            .w(px(248.0))
+            .w_64()
+            .min_w_64()
             .flex_shrink_0()
             .h_full()
+            .p_2()
+            .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .px_3()
-                    .py_2p5()
+                    .px_1()
                     .items_center()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::Link2)
-                                    .size(px(13.0))
-                                    .text_color(cx.theme().primary),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(t(loc, TextKey::TeamsSectionTitle)),
-                            ),
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::TeamsSectionTitle)),
                     )
                     .child(
                         Button::new("teams-sidebar-new-btn")
@@ -1085,7 +1083,10 @@ impl TmateApp {
             let pill_text = if ws_label.contains('/') {
                 format!("@{ws_label}")
             } else {
-                let srv_label = self.server_display_label(&member.server_id);
+                let effective_srv_id = live_sess
+                    .map(|s| s.server_id.as_str())
+                    .unwrap_or(member.server_id.as_str());
+                let srv_label = self.team_server_label(effective_srv_id);
                 format!("@{ws_label} · {srv_label}")
             };
             let jump_sid = live_sess.map(|s| s.id.clone());
@@ -1139,7 +1140,7 @@ impl TmateApp {
 
         // Inline "+ Add Workspace" picker when toggled open
         let add_picker = if self.team_add_member_picker_open {
-            let mut candidates: Vec<(String, String, String)> = Vec::new();
+            let mut candidates: Vec<(String, String, String, u32)> = Vec::new();
             let mut seen_ws = std::collections::BTreeSet::new();
             for sess in &self.snapshot.sessions {
                 if !matches!(
@@ -1153,29 +1154,44 @@ impl TmateApp {
                     continue;
                 }
                 if seen_ws.insert(ws_key.clone()) {
-                    candidates.push((sess.server_id.clone(), ws_key, sess.workspace_name.clone()));
+                    candidates.push((
+                        sess.server_id.clone(),
+                        ws_key,
+                        sess.workspace_name.clone(),
+                        sess.workspace_num,
+                    ));
                 }
             }
-            let mut row = h_flex()
-                .flex_wrap()
-                .gap_1p5()
-                .px_4()
-                .py_2()
-                .bg(cx.theme().secondary)
-                .border_b_1()
-                .border_color(cx.theme().border);
-            if candidates.is_empty() {
-                row = row.child(
+            let mut alias_counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            let resolved_cands: Vec<(String, String, String, u32)> = candidates
+                .into_iter()
+                .map(|(srv_id, ws_id, ws_name, ws_num)| {
+                    let srv_slug = self.team_server_slug(&srv_id);
+                    let base_alias = build_team_member_alias(&srv_slug, &ws_name, &ws_id);
+                    *alias_counts.entry(base_alias.clone()).or_insert(0) += 1;
+                    (srv_id, ws_id, base_alias, ws_num)
+                })
+                .collect();
+
+            let mut chips = h_flex().flex_1().flex_wrap().items_center().gap_1p5();
+            if resolved_cands.is_empty() {
+                chips = chips.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(t(loc, TextKey::TeamNoMoreWorkspaces)),
                 );
             } else {
-                for (idx, (srv_id, ws_id, ws_name)) in candidates.into_iter().enumerate() {
-                    let srv_slug = self.team_server_slug(&srv_id);
-                    let alias = build_team_member_alias(&srv_slug, &ws_name, &ws_id);
-                    row = row.child(
+                for (idx, (srv_id, ws_id, base_alias, ws_num)) in
+                    resolved_cands.into_iter().enumerate()
+                {
+                    let alias = if alias_counts.get(&base_alias).copied().unwrap_or(0) > 1 {
+                        format!("{base_alias}-w{ws_num}")
+                    } else {
+                        base_alias
+                    };
+                    chips = chips.child(
                         Button::new(gpui::SharedString::from(format!("team-add-cand-{idx}")))
                             .outline()
                             .xsmall()
@@ -1192,6 +1208,26 @@ impl TmateApp {
                     );
                 }
             }
+            let row = h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(cx.theme().secondary)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(chips)
+                .child(
+                    Button::new("team-add-picker-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.team_add_member_picker_open = false;
+                            cx.notify();
+                        })),
+                );
             Some(row)
         } else {
             None
@@ -1301,7 +1337,7 @@ impl TmateApp {
         let mut mention_chips = h_flex().flex_wrap().items_center().gap_1();
         mention_chips = mention_chips.child(
             Button::new("mention-chip-all")
-                .ghost()
+                .outline()
                 .xsmall()
                 .label("@all")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1327,7 +1363,7 @@ impl TmateApp {
             let tok_click = tok.clone();
             mention_chips = mention_chips.child(
                 Button::new(gpui::SharedString::from(format!("mention-chip-{idx}")))
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .disabled(!is_live)
                     .label(tok)
@@ -1368,11 +1404,6 @@ impl TmateApp {
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                Icon::new(gpui_kit::assets::IconName::Link2)
-                                                    .size(px(15.0))
-                                                    .text_color(cx.theme().primary),
-                                            )
-                                            .child(
                                                 div()
                                                     .text_base()
                                                     .font_semibold()
@@ -1382,11 +1413,23 @@ impl TmateApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(format!(
-                                                        "{} {}",
-                                                        team.members.len(),
-                                                        t(loc, TextKey::TeamMembers)
-                                                    )),
+                                                    .child(match loc {
+                                                        tmate_i18n::Locale::En => {
+                                                            if team.members.len() == 1 {
+                                                                "1 member".to_string()
+                                                            } else {
+                                                                format!(
+                                                                    "{} members",
+                                                                    team.members.len()
+                                                                )
+                                                            }
+                                                        }
+                                                        tmate_i18n::Locale::ZhCn => format!(
+                                                            "{} {}",
+                                                            team.members.len(),
+                                                            t(loc, TextKey::TeamMembers)
+                                                        ),
+                                                    }),
                                             ),
                                     )
                                     .child({
@@ -1574,7 +1617,7 @@ impl TmateApp {
             | tmate_domain::MentionTarget::Tab { label, .. }
             | tmate_domain::MentionTarget::Pane { label, .. } => label.clone(),
         };
-        let srv_label = self.server_display_label(&dispatch.resolved_server_id);
+        let srv_label = self.team_server_label(&dispatch.resolved_server_id);
         let is_queued = matches!(dispatch.status, DispatchStatus::Queued);
         let is_running = matches!(dispatch.status, DispatchStatus::Running);
         let has_output = !dispatch.output_excerpt.trim().is_empty();
@@ -1597,9 +1640,7 @@ impl TmateApp {
             .p_2()
             .gap_1p5()
             .rounded_md()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
             .child(
                 h_flex()
                     .items_center()
@@ -1610,10 +1651,16 @@ impl TmateApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("{target_label} · {srv_label}")),
+                                div().text_xs().font_semibold().child(
+                                    if target_label.to_ascii_lowercase().starts_with(&format!(
+                                        "@{}/",
+                                        srv_label.to_ascii_lowercase()
+                                    )) {
+                                        target_label.clone()
+                                    } else {
+                                        format!("{target_label} · {srv_label}")
+                                    },
+                                ),
                             )
                             .child(
                                 div()
@@ -1641,7 +1688,7 @@ impl TmateApp {
                                         "dsp-toggle-{}",
                                         dispatch.id
                                     )))
-                                    .ghost()
+                                    .outline()
                                     .xsmall()
                                     .label(if is_expanded {
                                         t(loc, TextKey::TeamHideOutput)
@@ -1717,7 +1764,7 @@ impl TmateApp {
                         .rounded_sm()
                         .bg(cx.theme().secondary)
                         .text_xs()
-                        .font_family("Cascadia Mono")
+                        .font_family(self.terminal_font.family.clone())
                         .text_color(cx.theme().foreground)
                         .child(dispatch.output_excerpt.clone()),
                 )
