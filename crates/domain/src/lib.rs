@@ -1182,6 +1182,9 @@ pub struct Team {
     /// Optional handoff replica generation (replaces UI-only VirtualSessionGroup).
     pub handoff_generation: u64,
     pub active_group_id: Option<String>,
+    /// When true, multi-hop agent-to-agent `@mention` dispatches (`hop_depth > 0`)
+    /// must be approved via the Needs You queue before being injected into target panes.
+    pub require_chain_approval: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }

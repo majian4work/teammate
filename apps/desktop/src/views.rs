@@ -968,7 +968,7 @@ impl TmateApp {
                         } else {
                             cx.theme().muted_foreground
                         };
-                        let srv_icon = if first_tab.server_id == "local" {
+                        let srv_icon = if self.is_local_server_id(&first_tab.server_id) {
                             gpui_kit::assets::IconName::Laptop
                         } else {
                             gpui_kit::assets::IconName::Server
@@ -1249,8 +1249,13 @@ impl TmateApp {
                 .map(|s| s.id.clone())
                 .collect();
             for &(_, sess) in &active_sessions {
-                if !server_ids.iter().any(|id| id == &sess.server_id) {
-                    server_ids.push(sess.server_id.clone());
+                let bucket_id = if self.is_local_server_id(&sess.server_id) {
+                    "local".to_string()
+                } else {
+                    sess.server_id.clone()
+                };
+                if !server_ids.iter().any(|id| id == &bucket_id) {
+                    server_ids.push(bucket_id);
                 }
             }
             server_ids.sort_by(|a, b| {
@@ -1413,7 +1418,12 @@ impl TmateApp {
                 let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
                     Vec::new();
                 for &(idx, sess) in &active_sessions {
-                    if sess.server_id != server_id {
+                    let matches_server = if is_local {
+                        self.is_local_server_id(&sess.server_id)
+                    } else {
+                        sess.server_id == server_id
+                    };
+                    if !matches_server {
                         continue;
                     }
                     let gid = sess.workspace_key().to_string();
@@ -2498,10 +2508,10 @@ impl TmateApp {
                 let id_no = item.id.clone();
                 let ver = item.version;
                 let pending = item.status == ApprovalStatus::Pending;
-                let srv_label = if item.server_id == "local" {
-                    "Local"
+                let srv_label = if self.is_local_server_id(&item.server_id) {
+                    "Local".to_string()
                 } else {
-                    item.server_id.as_str()
+                    self.server_display_label(&item.server_id)
                 };
 
                 let mut row = v_flex()

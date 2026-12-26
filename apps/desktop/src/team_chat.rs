@@ -541,6 +541,37 @@ impl TmateApp {
         .detach();
     }
 
+    pub(crate) fn toggle_team_chain_approval(
+        &mut self,
+        team_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = self.snapshot.teams.iter_mut().find(|t| t.id == team_id) {
+            t.require_chain_approval = enabled;
+        }
+        cx.notify();
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move {
+                    client
+                        .update_team(team_id, None, None, None, None, Some(enabled))
+                        .await
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = res {
+                    this.banner_message = Some(format!("Update team policy failed: {err}"));
+                }
+                this.refresh_sync();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn cancel_team_dispatch_action(
         &mut self,
         dispatch_id: String,
@@ -1211,10 +1242,30 @@ impl TmateApp {
                                                     )),
                                             ),
                                     )
-                                    .child(
+                                    .child({
+                                        let tid_policy = team.id.clone();
+                                        let next_policy = !team.require_chain_approval;
+                                        let policy_btn = Button::new("team-chain-approval-toggle")
+                                            .xsmall()
+                                            .icon(IconName::Bell)
+                                            .label(t(loc, TextKey::TeamChainApproval))
+                                            .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_team_chain_approval(
+                                                    tid_policy.clone(),
+                                                    next_policy,
+                                                    cx,
+                                                );
+                                            }));
+                                        let policy_btn = if team.require_chain_approval {
+                                            policy_btn.primary()
+                                        } else {
+                                            policy_btn.outline()
+                                        };
                                         h_flex()
                                             .items_center()
                                             .gap_1p5()
+                                            .child(policy_btn)
                                             .child(
                                                 Button::new("team-add-member-toggle")
                                                     .outline()
@@ -1280,8 +1331,8 @@ impl TmateApp {
                                                         ))
                                                         .into_any_element()
                                                 },
-                                            ),
-                                    ),
+                                            )
+                                    }),
                             )
                             .when(!team.members.is_empty(), |el| el.child(member_pills)),
                     )

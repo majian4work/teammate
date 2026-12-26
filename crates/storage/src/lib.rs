@@ -444,6 +444,120 @@ impl Store {
         Ok(())
     }
 
+    /// Migrate legacy `"local"` `server_id` values in `workspaces`, `sessions`, `teams`,
+    /// and workspace number counters (`next_num:w:local`) to the daemon's canonical `node_id`.
+    /// The `"local"` `ServerRecord` row itself is intentionally preserved as an IPC/CLI ingress alias.
+    /// Returns `(workspaces_migrated, sessions_migrated)`.
+    pub fn migrate_local_server_id(
+        &self,
+        canonical_node_id: &str,
+    ) -> Result<(usize, usize), StorageError> {
+        let target = canonical_node_id.trim();
+        if target.is_empty() || target == "local" {
+            return Ok((0, 0));
+        }
+        let mut ws_migrated = 0usize;
+        let mut sess_migrated = 0usize;
+        {
+            let conn = self.conn.lock().expect("storage mutex poisoned");
+
+            let mut ws_stmt = conn.prepare("SELECT payload_json FROM workspaces")?;
+            let ws_rows = ws_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut workspaces: Vec<WorkspaceRecord> = Vec::new();
+            for row in ws_rows {
+                workspaces.push(serde_json::from_str(&row?)?);
+            }
+            drop(ws_stmt);
+            for mut ws in workspaces {
+                if ws.primary_server_id == "local" {
+                    ws.primary_server_id = target.to_string();
+                    let wj = serde_json::to_string(&ws)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![ws.id, wj, ws.updated_at.to_rfc3339()],
+                    )?;
+                    ws_migrated += 1;
+                }
+            }
+
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut sessions: Vec<SessionRecord> = Vec::new();
+            for row in sess_rows {
+                sessions.push(serde_json::from_str(&row?)?);
+            }
+            drop(sess_stmt);
+            for mut sess in sessions {
+                if sess.server_id == "local" {
+                    sess.server_id = target.to_string();
+                    let sj = serde_json::to_string(&sess)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![sess.id, sj, sess.updated_at.to_rfc3339()],
+                    )?;
+                    sess_migrated += 1;
+                }
+            }
+
+            let mut team_stmt = conn.prepare("SELECT payload_json FROM teams")?;
+            let team_rows = team_stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut teams: Vec<tmate_domain::Team> = Vec::new();
+            for row in team_rows {
+                teams.push(serde_json::from_str(&row?)?);
+            }
+            drop(team_stmt);
+            for mut team in teams {
+                let mut changed = false;
+                for m in &mut team.members {
+                    if m.server_id == "local" || m.server_id.is_empty() {
+                        m.server_id = target.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let tj = serde_json::to_string(&team)?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO teams (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        params![team.id, tj, team.updated_at_ms],
+                    )?;
+                }
+            }
+
+            // Merge `next_num:w:local` -> `next_num:w:<target>`.
+            let old_key = "next_num:w:local";
+            let new_key = format!("next_num:w:{target}");
+            let old_val: Option<u32> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![old_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(ov) = old_val {
+                let new_val: u32 = conn
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        params![new_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let merged = ov.max(new_val);
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![new_key, merged.to_string()],
+                )?;
+                conn.execute("DELETE FROM meta WHERE key = ?1", params![old_key])?;
+            }
+        }
+        if ws_migrated > 0 {
+            let _ = self.deduplicate_workspaces()?;
+        }
+        Ok((ws_migrated, sess_migrated))
+    }
+
     // --- Workspaces & Monotonic Hierarchy Addressing (wX / tY / pZ) ---
     fn normalize_workspace_path(path: &str) -> String {
         let trimmed = path.trim();
@@ -1809,6 +1923,7 @@ mod tests {
             }],
             handoff_generation: 1,
             active_group_id: Some("ws-1".into()),
+            require_chain_approval: false,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };
@@ -1928,5 +2043,66 @@ mod tests {
         assert_eq!(store.list_sessions().unwrap().len(), 1);
         // Counter for gpu01 was reset so a freshly re-added gpu01 starts cleanly at w1.
         assert_eq!(store.alloc_workspace_num("gpu01").unwrap(), 1);
+    }
+
+    #[test]
+    fn migrate_local_server_id_canonicalizes_workspaces_sessions_and_teams() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = store
+            .create_workspace("local", "/tmp/project", Some("project".into()))
+            .unwrap();
+        let sess = SessionRecord {
+            id: "sess-legacy-local".into(),
+            title: "Shell".into(),
+            server_id: "local".into(),
+            workspace_id: ws.id.clone(),
+            workspace_num: ws.workspace_num,
+            tab_num: 1,
+            pane_num: 1,
+            ..Default::default()
+        };
+        store.upsert_session(&sess).unwrap();
+        let team = tmate_domain::Team {
+            id: "team-legacy".into(),
+            name: "Legacy".into(),
+            members: vec![tmate_domain::TeamMember {
+                id: "tm-1".into(),
+                server_id: "local".into(),
+                workspace_id: ws.id.clone(),
+                alias: "dev".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.upsert_team(&team).unwrap();
+
+        let (ws_count, sess_count) = store.migrate_local_server_id("node-canon-42").unwrap();
+        assert_eq!(ws_count, 1);
+        assert_eq!(sess_count, 1);
+        assert_eq!(
+            store
+                .get_workspace(&ws.id)
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "node-canon-42"
+        );
+        assert_eq!(
+            store
+                .get_session("sess-legacy-local")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            "node-canon-42"
+        );
+        assert_eq!(
+            store.get_team("team-legacy").unwrap().unwrap().members[0].server_id,
+            "node-canon-42"
+        );
+        // Idempotent on second run.
+        assert_eq!(
+            store.migrate_local_server_id("node-canon-42").unwrap(),
+            (0, 0)
+        );
     }
 }

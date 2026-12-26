@@ -837,6 +837,16 @@ impl TmatedEngine {
             is_local_alias: false,
         };
         self.store.upsert_server(&local_server)?;
+        if let Ok((ws_migrated, sess_migrated)) = self.store.migrate_local_server_id(&self.node_id)
+            && (ws_migrated > 0 || sess_migrated > 0)
+        {
+            tracing::info!(
+                node_id = %self.node_id,
+                ws_migrated,
+                sess_migrated,
+                "migrated legacy 'local' server_id records to canonical node_id"
+            );
+        }
 
         // Read-only discovery from ~/.ssh/config (never overwrites online Mesh peers).
         self.sync_ssh_config_servers()?;
@@ -1096,7 +1106,7 @@ impl TmatedEngine {
         // a descriptor) so they never linger as blank, unresponsive "Running" tabs.
         if let Ok(sessions) = self.store.list_sessions() {
             for mut sess in sessions {
-                if sess.server_id == "local"
+                if self.is_local_server_id(&sess.server_id)
                     && matches!(
                         sess.status,
                         SessionStatus::Running | SessionStatus::Starting
@@ -1212,9 +1222,24 @@ impl TmatedEngine {
         link_mesh_peer_aliases(rest)
     }
 
+    /// Returns true if `server_id` refers to this daemon (`""`, `"local"`, or `self.node_id`).
+    pub(crate) fn is_local_server_id(&self, server_id: &str) -> bool {
+        let trimmed = server_id.trim();
+        trimmed.is_empty() || trimmed == "local" || trimmed == self.node_id
+    }
+
+    /// Canonicalize `"local"` (or empty) to this daemon's `node_id` for persisted records.
+    pub(crate) fn canonical_server_id(&self, server_id: &str) -> String {
+        if self.is_local_server_id(server_id) {
+            self.node_id.clone()
+        } else {
+            server_id.to_string()
+        }
+    }
+
     /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
     fn peer_mesh_addr(&self, server_id: &str) -> Option<String> {
-        if server_id.is_empty() || server_id == "local" {
+        if self.is_local_server_id(server_id) {
             return None;
         }
         let srv = self.store.get_server(server_id).ok().flatten()?;
@@ -1465,7 +1490,7 @@ impl TmatedEngine {
         let workspace = if read_only_slot {
             None
         } else {
-            scan_workspace("local", &target_dir, Some(workspace_name.clone()))
+            scan_workspace(&self.node_id, &target_dir, Some(workspace_name.clone()))
                 .ok()
                 .inspect(|ws| {
                     let _ = self.store.upsert_workspace(ws);
@@ -1773,7 +1798,9 @@ impl TmatedEngine {
                 ClientRequest::ListSessions => match self.store.list_sessions() {
                     Ok(mut sessions) => {
                         for sess in &mut sessions {
-                            if sess.status != SessionStatus::Running || sess.server_id != "local" {
+                            if sess.status != SessionStatus::Running
+                                || !self.is_local_server_id(&sess.server_id)
+                            {
                                 continue;
                             }
                             let live_info = if let Some(sock) = sess.runner_socket.clone() {
@@ -2126,12 +2153,14 @@ impl TmatedEngine {
                     description,
                     handoff_generation,
                     active_group_id,
+                    require_chain_approval,
                 } => self.handle_update_team(
                     team_id,
                     name,
                     description,
                     handoff_generation,
                     active_group_id,
+                    require_chain_approval,
                 ),
                 ClientRequest::DeleteTeam { team_id } => self.handle_delete_team(team_id),
                 ClientRequest::AddTeamMember { team_id, member } => {
@@ -4146,6 +4175,7 @@ impl TmatedEngine {
         root_path: String,
         name: Option<String>,
     ) -> ClientResponse {
+        let server_id = self.canonical_server_id(&server_id);
         match scan_workspace(&server_id, &root_path, name) {
             Ok(mut ws) => {
                 if let Ok(Some(existing)) = self
@@ -4310,12 +4340,18 @@ impl TmatedEngine {
             return remote_resp;
         }
 
-        let Ok(Some(srv)) = self.store.get_server(&server_id) else {
+        let server_lookup_id = if self.is_local_server_id(&server_id) {
+            "local"
+        } else {
+            server_id.as_str()
+        };
+        let Ok(Some(srv)) = self.store.get_server(server_lookup_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("server {server_id} not found"),
             };
         };
+        let server_id = self.canonical_server_id(&server_id);
         if srv.status != ServerStatus::Online {
             return ClientResponse::Error {
                 code: "server_not_online".into(),
@@ -5293,14 +5329,16 @@ impl TmatedEngine {
                 )
             })
             .collect();
+        let from_canonical = self.canonical_server_id(&ws.primary_server_id);
+        let to_canonical = self.canonical_server_id(&target_server_id);
         let dossier = HandoffDossier {
             workspace_name: ws.name.clone(),
-            from_server_id: ws.primary_server_id.clone(),
-            to_server_id: target_server_id.clone(),
+            from_server_id: from_canonical,
+            to_server_id: to_canonical.clone(),
             goal: format!(
                 "Continue workspace '{}' on '{}' with {} packaged repositories.",
                 ws.name,
-                target_server_id,
+                to_canonical,
                 delta.repos.len()
             ),
             touched_repos,

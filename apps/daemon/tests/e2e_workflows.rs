@@ -520,3 +520,182 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     client.shutdown_daemon().await.unwrap();
     daemon_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+    let node_id = engine.node_id.clone();
+
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // 1. Verify newly scanned workspaces and created sessions store canonical node_id (not "local").
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let scanned_a = client
+        .scan_workspace(
+            "local".into(),
+            ws_a.to_string_lossy().to_string(),
+            Some("alpha".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scanned_a.primary_server_id, node_id);
+
+    let sess_a = client
+        .create_session(
+            "local".into(),
+            ws_a.to_string_lossy().to_string(),
+            Some("alpha".into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_a.server_id, node_id);
+
+    let sess_b = client
+        .create_session(
+            "local".into(),
+            ws_b.to_string_lossy().to_string(),
+            Some("beta".into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_b.server_id, node_id);
+
+    // 2. Create Team with both workspaces and enable require_chain_approval.
+    let team = client
+        .create_team(
+            "strict-team".into(),
+            "chain approval test".into(),
+            vec![
+                tmate_domain::TeamMember {
+                    id: String::new(),
+                    server_id: "local".into(),
+                    workspace_id: sess_a.workspace_id.clone(),
+                    alias: "alpha".into(),
+                    role_label: "Coder".into(),
+                    synced_generation: 0,
+                    local_dirty: false,
+                },
+                tmate_domain::TeamMember {
+                    id: String::new(),
+                    server_id: "local".into(),
+                    workspace_id: sess_b.workspace_id.clone(),
+                    alias: "beta".into(),
+                    role_label: "Reviewer".into(),
+                    synced_generation: 0,
+                    local_dirty: false,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(!team.require_chain_approval);
+
+    let updated = client
+        .update_team(team.id.clone(), None, None, None, None, Some(true))
+        .await
+        .unwrap();
+    assert!(updated.require_chain_approval);
+
+    // 3. Send a cross-hop Member @beta message (hop_depth = 1) -> must create a pending team_chain approval.
+    let msg = client
+        .send_team_message(
+            team.id.clone(),
+            "@beta please review".into(),
+            vec![],
+            Some(tmate_domain::TeamMessageAuthor::Member {
+                server_id: "local".into(),
+                session_id: sess_a.id.clone(),
+                label: "alpha".into(),
+            }),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg.dispatches.len(), 1);
+    let dispatch_id = msg.dispatches[0].id.clone();
+
+    let mut pending_apr = None;
+    for _ in 0..30 {
+        let approvals = client.list_approvals().await.unwrap();
+        if let Some(a) = approvals
+            .into_iter()
+            .find(|a| a.kind == "team_chain" && a.status == tmate_domain::ApprovalStatus::Pending)
+        {
+            pending_apr = Some(a);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let apr = pending_apr.expect("expected pending team_chain approval card");
+    assert_eq!(apr.server_id, node_id);
+
+    // 4. Reject the approval -> dispatch transitions to Cancelled cleanly.
+    client
+        .resolve_approval(apr.id, false, apr.version)
+        .await
+        .unwrap();
+
+    let mut cancelled = false;
+    for _ in 0..30 {
+        let msgs = client
+            .list_team_messages(team.id.clone(), Some(10), None)
+            .await
+            .unwrap();
+        if let Some(d) = msgs
+            .iter()
+            .flat_map(|m| m.dispatches.iter())
+            .find(|d| d.id == dispatch_id)
+            && d.status == tmate_domain::DispatchStatus::Cancelled
+        {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(cancelled, "rejected chain dispatch should be Cancelled");
+
+    let _ = client.stop_session(sess_a.id).await;
+    let _ = client.stop_session(sess_b.id).await;
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}

@@ -230,6 +230,8 @@ pub enum TextKey {
     TeamRename,
     TeamDelete,
     TeamConfirmDelete,
+    TeamChainApproval,
+    TeamChainApprovalTooltip,
     TeamNoMoreWorkspaces,
     TeamAllLiveWorkspaces,
     TeamAuthorYou,
@@ -919,6 +921,16 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamConfirmDelete) => "Confirm Delete",
         (Locale::ZhCn, TextKey::TeamConfirmDelete) => "确认删除",
+
+        (Locale::En, TextKey::TeamChainApproval) => "Chain Approval",
+        (Locale::ZhCn, TextKey::TeamChainApproval) => "链式审批",
+
+        (Locale::En, TextKey::TeamChainApprovalTooltip) => {
+            "Require Needs You approval before multi-hop agent-to-agent @mention dispatches run"
+        }
+        (Locale::ZhCn, TextKey::TeamChainApprovalTooltip) => {
+            "开启后，多跳 Agent 间 @mention 派发需先在「待你处理」中审批通过"
+        }
 
         (Locale::En, TextKey::TeamNoMoreWorkspaces) => "No additional active workspaces available.",
         (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的活跃工作区。",

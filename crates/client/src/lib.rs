@@ -1099,6 +1099,7 @@ impl TmateClient {
         description: Option<String>,
         handoff_generation: Option<u64>,
         active_group_id: Option<String>,
+        require_chain_approval: Option<bool>,
     ) -> Result<Team, ClientError> {
         self.ensure_connected().await?;
         match self
@@ -1108,6 +1109,7 @@ impl TmateClient {
                 description,
                 handoff_generation,
                 active_group_id,
+                require_chain_approval,
             })
             .await?
         {

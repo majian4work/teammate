@@ -69,7 +69,8 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 - **Teams** group 1 or more Workspaces across local and remote Servers.
 - In **Team Chat**, type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert, `Esc` to dismiss) targeting any member Workspace or `@all`.
-- **Loop & Hop Safety**: Self-mentions are ignored, and cross-agent relays enforce a configurable hop limit (default `max_hops = 3`) with visible `hop X/3` and `Hop limit reached` badges.
+- **Loop & Hop Safety**: Self-mentions are ignored, and cross-agent relays enforce a hop limit (`max_hops = 3`) with visible `hop X/3` and `Hop limit reached` badges.
+- **Chain Approval Policy**: Toggle **Chain Approval** (`链式审批`) in the Team Chat header to gate multi-hop (`hop_depth > 0`) agent-to-agent `@mention` dispatches behind the **Needs You** approval queue. Approving enqueues the dispatch; rejecting or timing out cancels it cleanly.
 
 ---
 

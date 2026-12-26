@@ -1119,7 +1119,7 @@ impl TmateApp {
                                 .sessions
                                 .iter()
                                 .find(|s| s.id == sid)
-                                .map(|s| s.server_id == "local")
+                                .map(|s| this.is_local_server_id(&s.server_id))
                                 .unwrap_or(true)
                         };
                         let mut targets: Vec<(String, u64, bool)> = Vec::new();
@@ -1919,6 +1919,26 @@ impl TmateApp {
 
     /// Resolve the human-friendly display label for a server ID (preserving SSH config aliases
     /// such as `dvt02` instead of exposing raw Mesh peer IDs like `jf-aifw2`).
+    pub(crate) fn is_local_server_id(&self, server_id: &str) -> bool {
+        let trimmed = server_id.trim();
+        if trimmed.is_empty() || trimmed == "local" {
+            return true;
+        }
+        if self
+            .snapshot
+            .status
+            .as_ref()
+            .is_some_and(|st| st.node_id == trimmed)
+        {
+            return true;
+        }
+        self.snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == trimmed || s.node_id.as_deref() == Some(trimmed))
+            .is_some_and(|s| s.id == "local" || s.is_local_alias)
+    }
+
     pub(crate) fn server_display_label(&self, server_id: &str) -> String {
         let srv_rec = self
             .snapshot
@@ -2399,7 +2419,7 @@ impl TmateApp {
         if trimmed.is_empty() || trimmed == "~" {
             return "~".to_string();
         }
-        if first_tab.server_id == "local"
+        if self.is_local_server_id(&first_tab.server_id)
             && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
         {
             let home_norm = home
@@ -3462,7 +3482,7 @@ impl TmateApp {
             .sessions
             .iter()
             .find(|s| s.id == session_id)
-            .is_some_and(|s| s.server_id != "local");
+            .is_some_and(|s| !self.is_local_server_id(&s.server_id));
 
         if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
             buf.grid.scroll_to_bottom();

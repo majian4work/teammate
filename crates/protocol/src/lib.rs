@@ -358,6 +358,8 @@ pub enum ClientRequest {
         handoff_generation: Option<u64>,
         #[serde(default)]
         active_group_id: Option<String>,
+        #[serde(default)]
+        require_chain_approval: Option<bool>,
     },
     DeleteTeam {
         team_id: TeamId,

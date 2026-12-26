@@ -129,6 +129,7 @@ impl TmatedEngine {
             members: normalized_members,
             handoff_generation: 0,
             active_group_id: None,
+            require_chain_approval: false,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -146,6 +147,7 @@ impl TmatedEngine {
         description: Option<String>,
         handoff_generation: Option<u64>,
         active_group_id: Option<String>,
+        require_chain_approval: Option<bool>,
     ) -> ClientResponse {
         let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
             return ClientResponse::Error {
@@ -171,6 +173,9 @@ impl TmatedEngine {
             } else {
                 Some(active)
             };
+        }
+        if let Some(req_approval) = require_chain_approval {
+            team.require_chain_approval = req_approval;
         }
         team.updated_at_ms = Utc::now().timestamp_millis();
         if let Err(e) = self.store.upsert_team(&team) {
@@ -406,9 +411,92 @@ impl TmatedEngine {
         }
         self.replicate_team_message(&msg);
 
-        // Enqueue each resolved dispatch into its per-pane FIFO queue.
-        for pending in to_enqueue {
-            self.enqueue_team_dispatch(pending);
+        // Optional strict chain approval policy: gate multi-hop agent-to-agent dispatches
+        // (`hop_depth > 0`) behind the Needs You interactive approval queue.
+        let needs_chain_approval = team.require_chain_approval
+            && matches!(msg.author, TeamMessageAuthor::Member { .. })
+            && hop_depth > 0
+            && !to_enqueue.is_empty();
+
+        if needs_chain_approval && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
+        {
+            let team_name = team.name.clone();
+            let tid = team_id.clone();
+            let mid = msg.id.clone();
+            let target_count = to_enqueue.len();
+            let summary = format!(
+                "Team '{}' cross-hop agent dispatch (hop {}/{}, {} target{}): {}",
+                team_name,
+                hop_depth,
+                MAX_TEAM_HOP_DEPTH,
+                target_count,
+                if target_count == 1 { "" } else { "s" },
+                prompt_to_send.chars().take(120).collect::<String>(),
+            );
+            self.emit_event(
+                "team.chain_approval_requested",
+                &mid,
+                summary.clone(),
+                serde_json::json!({
+                    "team_id": tid,
+                    "message_id": mid,
+                    "hop_depth": hop_depth,
+                    "targets": target_count,
+                }),
+            );
+            tokio::spawn(async move {
+                let decision = engine
+                    .request_interactive_approval(
+                        &engine.node_id,
+                        "team_chain",
+                        summary,
+                        Duration::from_secs(300),
+                    )
+                    .await;
+                match decision {
+                    Ok(true) => {
+                        for pending in to_enqueue {
+                            engine.enqueue_team_dispatch(pending);
+                        }
+                    }
+                    other => {
+                        let reason = match other {
+                            Ok(false) => "Cross-hop chain dispatch rejected by user".to_string(),
+                            Err(e) => format!("Cross-hop chain approval failed: {e}"),
+                            Ok(true) => unreachable!(),
+                        };
+                        let finished = Utc::now().timestamp_millis();
+                        for pending in to_enqueue {
+                            if let Ok(Some((team_id, dispatch))) =
+                                engine.store.update_team_dispatch(
+                                    &pending.dispatch.id,
+                                    DispatchStatus::Cancelled,
+                                    Some(reason.clone()),
+                                    Some(finished),
+                                )
+                            {
+                                engine.emit_event(
+                                    "team.dispatch_updated",
+                                    &dispatch.id,
+                                    reason.clone(),
+                                    serde_json::json!({
+                                        "team_id": team_id,
+                                        "dispatch": dispatch,
+                                    }),
+                                );
+                            }
+                        }
+                        if let Ok(Some(updated_msg)) = engine.store.get_team_message(&mid) {
+                            engine.replicate_team_message(&updated_msg);
+                        }
+                    }
+                }
+            });
+        } else {
+            // Enqueue each resolved dispatch into its per-pane FIFO queue.
+            for pending in to_enqueue {
+                self.enqueue_team_dispatch(pending);
+            }
         }
 
         ClientResponse::TeamMessage(Box::new(msg))
