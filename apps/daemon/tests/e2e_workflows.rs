@@ -699,3 +699,130 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
     client.shutdown_daemon().await.unwrap();
     daemon_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compatible_upgrades() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+    // 1. Incoming Mesh Hello with an incompatible protocol version -> rejected & isolated!
+    let reject = engine
+        .mesh
+        .handle_incoming(tmate_protocol::MeshFrame::Hello {
+            protocol_version: 99,
+            min_supported_protocol: 99,
+            node_id: "node-incompat-peer".into(),
+            display_name: "legacy-gpu".into(),
+            daemon_version: "0.0.1".into(),
+            mesh_addr: "127.0.0.1:49999".into(),
+            capabilities: Box::default(),
+            join_token: None,
+        })
+        .unwrap();
+    assert!(matches!(reject, tmate_protocol::MeshFrame::Reject { .. }));
+
+    // 2. Incoming Mesh Hello with compatible protocol but older app version -> accepted & queued for auto-upgrade!
+    let welcome = engine
+        .mesh
+        .handle_incoming(tmate_protocol::MeshFrame::Hello {
+            protocol_version: tmate_protocol::PROTOCOL_VERSION,
+            min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: "node-older-compat".into(),
+            display_name: "older-box".into(),
+            daemon_version: "0.1.0".into(),
+            mesh_addr: "127.0.0.1:49998".into(),
+            capabilities: Box::default(),
+            join_token: None,
+        })
+        .unwrap();
+    match welcome {
+        tmate_protocol::MeshFrame::Welcome {
+            protocol_version,
+            min_supported_protocol,
+            app_version,
+            ..
+        } => {
+            assert_eq!(protocol_version, tmate_protocol::PROTOCOL_VERSION);
+            assert_eq!(
+                min_supported_protocol,
+                tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION
+            );
+            assert!(!app_version.is_empty());
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+    let upgrade_candidates = engine.mesh.take_upgrade_candidates();
+    assert!(upgrade_candidates.iter().any(|id| id == "older-box"));
+
+    // 3. Record an incompatible local runner & verify strict isolation via IPC client.
+    engine.record_incompatible_runner(tmate_protocol::IncompatibleRunnerInfo {
+        runner_id: "run-old-1".into(),
+        session_id: "sess-old-1".into(),
+        pid: 0,
+        endpoint: "dead-endpoint".into(),
+        protocol_version: 99,
+        app_version: "0.0.1".into(),
+        reason: "incompatible protocol version 99".into(),
+        detected_at_ms: 1,
+    });
+
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc,
+        data_dir: Some(data_dir),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    let status = client.status().await.unwrap();
+    assert_eq!(status.incompatible_count, 2);
+    assert!(!status.ignore_incompatible);
+
+    // Incompatible peer must NEVER appear in ListServers.
+    let servers = client.list_servers().await.unwrap();
+    assert!(servers.iter().all(|s| s.id != "legacy-gpu"));
+    assert!(servers.iter().any(|s| s.id == "older-box"));
+
+    // Diagnostics RPC returns both isolated entities.
+    let report = client.list_incompatible_entities().await.unwrap();
+    assert_eq!(report.peers.len(), 1);
+    assert_eq!(report.runners.len(), 1);
+    assert_eq!(report.peers[0].node_id, "node-incompat-peer");
+    assert_eq!(report.runners[0].session_id, "sess-old-1");
+
+    // Ignore Incompatible & Continue policy persists on the daemon.
+    let updated = client.set_incompatible_policy(true).await.unwrap();
+    assert!(updated.ignore_incompatible);
+
+    // Cleanup runner & forget peer remove both cleanly.
+    client
+        .cleanup_incompatible_runner("sess-old-1".into())
+        .await
+        .unwrap();
+    client
+        .forget_incompatible_peer("node-incompat-peer".into())
+        .await
+        .unwrap();
+    let cleared = client.list_incompatible_entities().await.unwrap();
+    assert_eq!(cleared.total_count(), 0);
+
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}

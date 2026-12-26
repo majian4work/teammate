@@ -3111,9 +3111,14 @@ impl TmateApp {
                                 }),
                             )
                             .child(t(loc, TextKey::TabServerUpdates))
-                            .when(has_outdated_node, |el| {
-                                el.child(div().size(px(6.)).rounded_full().bg(cx.theme().yellow))
-                            }),
+                            .when(
+                                has_outdated_node || self.snapshot.incompatible.total_count() > 0,
+                                |el| {
+                                    el.child(
+                                        div().size(px(6.)).rounded_full().bg(cx.theme().yellow),
+                                    )
+                                },
+                            ),
                     ),
             );
 
@@ -3630,6 +3635,176 @@ impl TmateApp {
                         ),
                     ),
             )
+            .child(self.render_compatibility_cleanup_card(cx))
+    }
+
+    fn render_compatibility_cleanup_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let report = &self.snapshot.incompatible;
+        let proto_ver = if report.local_protocol_version > 0 {
+            report.local_protocol_version
+        } else {
+            tmate_protocol::PROTOCOL_VERSION
+        };
+        let min_proto = if report.min_supported_protocol > 0 {
+            report.min_supported_protocol
+        } else {
+            tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION
+        };
+
+        let mut card = v_flex()
+            .p_3()
+            .gap_2p5()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t(loc, TextKey::CompatSectionTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "protocol v{proto_ver} (supported v{min_proto}..=v{proto_ver})"
+                            )),
+                    ),
+            );
+
+        if report.total_count() == 0 {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::CompatAllClear)),
+            );
+            return card;
+        }
+
+        if report.ignore_incompatible {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().yellow)
+                    .child(t(loc, TextKey::CompatPolicyIgnored)),
+            );
+        }
+
+        if !report.peers.is_empty() {
+            let mut peers_col = v_flex().gap_1p5().child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::CompatPeersHeading)),
+            );
+            for (idx, peer) in report.peers.iter().enumerate() {
+                let nid = peer.node_id.clone();
+                peers_col = peers_col.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!(
+                                            "{} · proto v{}",
+                                            peer.display_name, peer.protocol_version
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(peer.reason.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(("compat-forget-peer", idx))
+                                .outline()
+                                .small()
+                                .label(t(loc, TextKey::CompatForgetPeer))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.forget_incompatible_peer_action(nid.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+            card = card.child(peers_col);
+        }
+
+        if !report.runners.is_empty() {
+            let mut runners_col = v_flex().gap_1p5().child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::CompatRunnersHeading)),
+            );
+            for (idx, runner) in report.runners.iter().enumerate() {
+                let sid = runner.session_id.clone();
+                runners_col = runners_col.child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!(
+                                            "{} · PID {} · proto v{}",
+                                            runner.runner_id, runner.pid, runner.protocol_version
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(runner.reason.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(("compat-term-runner", idx))
+                                .danger()
+                                .small()
+                                .label(t(loc, TextKey::CompatTerminateRunner))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cleanup_incompatible_runner_action(sid.clone(), cx);
+                                })),
+                        ),
+                );
+            }
+            card = card.child(runners_col);
+        }
+
+        card
     }
 
     pub(crate) fn render_credentials_view(

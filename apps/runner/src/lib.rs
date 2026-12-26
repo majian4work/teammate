@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_protocol::{
-    PROTOCOL_VERSION, RunnerDescriptor, RunnerInfo, RunnerRequest, RunnerResponse,
-    is_compatible_version, read_frame, write_frame,
+    CompatibilityState, MIN_COMPAT_PROTOCOL_VERSION, PROTOCOL_VERSION, RunnerDescriptor,
+    RunnerInfo, RunnerRequest, RunnerResponse, classify_compatibility, read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use vt_snapshot::RunnerVtScreen;
@@ -342,11 +342,23 @@ impl PtySessionHost {
 
     pub fn handle_request(&self, req: RunnerRequest) -> (RunnerResponse, bool) {
         match req {
-            RunnerRequest::Hello { protocol_version } => {
-                if !is_compatible_version(protocol_version) {
+            RunnerRequest::Hello {
+                protocol_version,
+                min_supported_protocol,
+                app_version,
+            } => {
+                let state = classify_compatibility(
+                    protocol_version,
+                    (min_supported_protocol > 0).then_some(min_supported_protocol),
+                    env!("CARGO_PKG_VERSION"),
+                    &app_version,
+                );
+                if state == CompatibilityState::Incompatible {
                     return (
                         RunnerResponse::Error {
-                            message: format!("incompatible protocol version {protocol_version}"),
+                            message: format!(
+                                "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                            ),
                         },
                         false,
                     );
@@ -354,6 +366,8 @@ impl PtySessionHost {
                 (
                     RunnerResponse::HelloAck {
                         protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                        app_version: env!("CARGO_PKG_VERSION").to_string(),
                         runner_id: self.runner_id.clone(),
                     },
                     false,

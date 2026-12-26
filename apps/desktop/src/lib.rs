@@ -121,6 +121,7 @@ pub enum ActiveModal {
         target_server_id: String,
         target_group_id: String,
     },
+    IncompatibleEntities,
 }
 
 #[derive(Debug, Clone)]
@@ -818,6 +819,7 @@ pub struct WorkbenchSnapshot {
     pub audit_log: Vec<AuditEntry>,
     pub memory_config: Option<MemoryConfigView>,
     pub recent_memories: Vec<MemoryEntry>,
+    pub incompatible: tmate_protocol::IncompatibleEntitiesReport,
     pub last_error: Option<String>,
 }
 
@@ -845,6 +847,7 @@ pub struct TmateApp {
     pub(crate) server_sub_tab: ServerSubTab,
     pub(crate) sync_sub_tab: SyncSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
+    pub(crate) compat_modal_dismissed: bool,
     pub(crate) selected_session_id: Option<String>,
     pub(crate) open_terminal_tabs: Vec<String>,
     pub(crate) tabs_initialized: bool,
@@ -1719,6 +1722,9 @@ impl TmateApp {
                         cx.notify();
                         true
                     } else if this.active_modal.is_some() {
+                        if matches!(this.active_modal, Some(ActiveModal::IncompatibleEntities)) {
+                            this.compat_modal_dismissed = true;
+                        }
                         this.active_modal = None;
                         cx.notify();
                         true
@@ -1745,6 +1751,7 @@ impl TmateApp {
             server_sub_tab: ServerSubTab::Nodes,
             sync_sub_tab: SyncSubTab::Memory,
             active_modal: None,
+            compat_modal_dismissed: false,
             selected_session_id: None,
             open_terminal_tabs: Vec::new(),
             tabs_initialized: false,
@@ -2038,6 +2045,74 @@ impl TmateApp {
             .unwrap_or_else(|_| ".".to_string())
     }
 
+    pub(crate) fn ignore_incompatible_and_continue(&mut self, cx: &mut Context<Self>) {
+        self.compat_modal_dismissed = true;
+        self.active_modal = None;
+        let client = Arc::clone(&self.client);
+        let rt = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt
+                .spawn(async move { client.set_incompatible_policy(true).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_sync();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cleanup_incompatible_runner_action(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let rt = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.cleanup_incompatible_runner(session_id).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_sync();
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => this.snapshot.last_error = Some(format!("Cleanup failed: {e}")),
+                    Err(e) => this.snapshot.last_error = Some(format!("Cleanup failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn forget_incompatible_peer_action(
+        &mut self,
+        node_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let rt = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { client.forget_incompatible_peer(node_id).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_sync();
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        this.snapshot.last_error = Some(format!("Forget peer failed: {e}"))
+                    }
+                    Err(e) => this.snapshot.last_error = Some(format!("Forget peer failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn refresh_sync(&mut self) {
         let client = Arc::clone(&self.client);
         let res = self.runtime.block_on(fetch_snapshot(client));
@@ -2054,6 +2129,14 @@ impl TmateApp {
     }
 
     pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
+        if snap.incompatible.total_count() > 0
+            && !snap.incompatible.ignore_incompatible
+            && !self.compat_modal_dismissed
+            && self.active_modal.is_none()
+        {
+            self.active_modal = Some(ActiveModal::IncompatibleEntities);
+        }
+
         self.open_terminal_tabs.retain(|id| {
             snap.sessions.iter().any(|s| {
                 &s.id == id
@@ -6752,6 +6835,10 @@ async fn fetch_snapshot(
         .recall_memory(None, String::new(), Some(12))
         .await
         .unwrap_or_default();
+    let incompatible = client
+        .list_incompatible_entities()
+        .await
+        .unwrap_or_default();
     Ok(WorkbenchSnapshot {
         status: Some(status),
         servers,
@@ -6767,6 +6854,7 @@ async fn fetch_snapshot(
         audit_log,
         memory_config,
         recent_memories,
+        incompatible,
         last_error: None,
     })
 }
@@ -7059,6 +7147,7 @@ mod tests {
             audit_log: Vec::new(),
             memory_config: None,
             recent_memories: Vec::new(),
+            incompatible: Default::default(),
             last_error: None,
         };
 

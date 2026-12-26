@@ -1,6 +1,6 @@
 # TODO: Protocol Compatibility Detection, Isolation & Auto-Upgrade
 
-Status: **Not Implemented**
+Status: **Implemented** (protocol handshake negotiation, strict isolation in `tmated`/`mesh-sync`/`team`, Desktop incompatibility modal & `Servers -> Updates -> Compatibility & Cleanup`, CLI `tmate compat ls`/`cleanup` + `tmate status` warning, and debounced rolling auto-upgrade for compatible older peers)
 
 ## 1. Problem & Goal
 

@@ -62,6 +62,8 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 - **Servers -> Nodes**: Manage `local` and remote Mesh peers, reconnect offline machines, or click **Add Server** to connect via SSH command, read-only `~/.ssh/config` discovery (Teammate never modifies `~/.ssh/config`), or Mesh pairing.
 - **Servers -> Environment**: Dedicated panel for global and per-server `.env` variables, server-local path aliases (`.tm/<alias>` / `$TM_<ALIAS>`, never synced across machines), and dynamic credential toggles (`Local SSH Agent`, `GitHub CLI (gh)` — On/Off only, key/token material is never read or stored).
 - **Servers -> Version**: Inspect versions across Mesh nodes and trigger coordinated online upgrades (running sessions stay alive via `tmate-runner`).
+  - **Protocol Compatibility & Isolation**: Peers or local `tmate-runner` processes outside the supported protocol window (`MIN_COMPAT_PROTOCOL_VERSION..=PROTOCOL_VERSION`) are strictly hidden from main views (Servers, Workspaces, Sessions, Team Chat, Sync). When detected, Desktop presents an **Incompatible Nodes Detected** modal (**Exit** or **Ignore Incompatible & Continue**), and **Servers -> Version -> Compatibility & Cleanup** (or CLI `tmate compat ls` / `tmate compat cleanup --all`) lets you inspect, terminate incompatible runners, or forget incompatible peers.
+  - **Automatic Rolling Upgrades**: Compatible older Mesh peers (`N-1` protocol, older app version) are automatically queued for debounced rolling auto-upgrade with per-peer cooldown backoff.
 
 ---
 

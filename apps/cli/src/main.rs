@@ -174,6 +174,11 @@ enum Commands {
     },
     /// Run an immediate Mesh heartbeat & causal anti-entropy sync with all peers.
     Sync,
+    /// Inspect and clean up protocol-incompatible peers and local runners.
+    Compat {
+        #[command(subcommand)]
+        action: CompatCmd,
+    },
     /// Inspect recent security & credential audit log entries.
     Audit {
         #[arg(long, default_value_t = 30)]
@@ -244,6 +249,24 @@ enum TeamCmd {
         dispatch_id: String,
         #[arg(long, default_value_t = false)]
         interrupt: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CompatCmd {
+    /// List isolated protocol-incompatible peers and local runners.
+    Ls,
+    /// Terminate incompatible local runners and/or forget incompatible peers.
+    Cleanup {
+        /// Clean up all incompatible runners and peers.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Terminate a specific incompatible runner by session_id or runner_id.
+        #[arg(long)]
+        runner: Option<String>,
+        /// Forget a specific incompatible peer by node_id or server_id.
+        #[arg(long)]
+        peer: Option<String>,
     },
 }
 
@@ -530,6 +553,12 @@ async fn main() -> anyhow::Result<()> {
                 );
                 println!("  active_sessions:   {}", st.active_sessions);
                 println!("  pending_approvals: {}", st.pending_approvals);
+                if st.incompatible_count > 0 {
+                    println!(
+                        "  warning:           {} incompatible peer(s)/runner(s) isolated — run 'tmate compat ls' to inspect",
+                        st.incompatible_count
+                    );
+                }
             }
         }
         Commands::Servers { action } => match action {
@@ -1143,6 +1172,98 @@ async fn main() -> anyhow::Result<()> {
             let report = client.sync_mesh_now().await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Compat { action } => match action {
+            CompatCmd::Ls => {
+                let report = client.list_incompatible_entities().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Local daemon: v{} (protocol v{}, supported v{}..=v{})",
+                        report.local_app_version,
+                        report.local_protocol_version,
+                        report.min_supported_protocol,
+                        report.local_protocol_version
+                    );
+                    if report.total_count() == 0 {
+                        println!("All peers and local runners are compatible.");
+                    } else {
+                        if !report.peers.is_empty() {
+                            println!("Incompatible Mesh peers ({}):", report.peers.len());
+                            for p in &report.peers {
+                                println!(
+                                    "  peer={} node_id={} addr={} proto=v{} app={} ({})",
+                                    p.display_name,
+                                    p.node_id,
+                                    p.mesh_addr,
+                                    p.protocol_version,
+                                    if p.app_version.is_empty() {
+                                        "unknown"
+                                    } else {
+                                        &p.app_version
+                                    },
+                                    p.reason
+                                );
+                            }
+                        }
+                        if !report.runners.is_empty() {
+                            println!("Incompatible local runners ({}):", report.runners.len());
+                            for r in &report.runners {
+                                println!(
+                                    "  runner={} session={} pid={} proto=v{} app={} ({})",
+                                    r.runner_id,
+                                    r.session_id,
+                                    r.pid,
+                                    r.protocol_version,
+                                    if r.app_version.is_empty() {
+                                        "unknown"
+                                    } else {
+                                        &r.app_version
+                                    },
+                                    r.reason
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CompatCmd::Cleanup { all, runner, peer } => {
+                if all {
+                    let report = client.list_incompatible_entities().await?;
+                    let mut cleaned = 0usize;
+                    for r in report.runners {
+                        match client.cleanup_incompatible_runner(r.session_id).await {
+                            Ok(msg) => {
+                                println!("{msg}");
+                                cleaned += 1;
+                            }
+                            Err(e) => eprintln!("failed to clean runner: {e}"),
+                        }
+                    }
+                    for p in report.peers {
+                        match client.forget_incompatible_peer(p.node_id).await {
+                            Ok(msg) => {
+                                println!("{msg}");
+                                cleaned += 1;
+                            }
+                            Err(e) => eprintln!("failed to forget peer: {e}"),
+                        }
+                    }
+                    if cleaned == 0 {
+                        println!("No incompatible entities to clean up.");
+                    }
+                } else {
+                    if let Some(sid) = runner {
+                        let msg = client.cleanup_incompatible_runner(sid).await?;
+                        println!("{msg}");
+                    }
+                    if let Some(nid) = peer {
+                        let msg = client.forget_incompatible_peer(nid).await?;
+                        println!("{msg}");
+                    }
+                }
+            }
+        },
         Commands::Audit { limit, filter } => {
             let mut entries = client.list_audit_log(limit).await?;
             if let Some(q) = filter.as_deref().map(|s| s.trim().to_ascii_lowercase())

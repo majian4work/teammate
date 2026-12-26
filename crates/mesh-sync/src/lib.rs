@@ -15,7 +15,10 @@ use tmate_domain::{
     VersionVector,
 };
 use tmate_mesh_transport::{NodeIdentity, TlsMeshTransport};
-use tmate_protocol::{MeshFrame, PROTOCOL_VERSION, is_compatible_version};
+use tmate_protocol::{
+    CompatibilityState, IncompatiblePeerInfo, MIN_COMPAT_PROTOCOL_VERSION, MeshFrame,
+    PROTOCOL_VERSION, classify_compatibility,
+};
 use tmate_storage::{StorageError, Store};
 use uuid::Uuid;
 
@@ -63,6 +66,8 @@ pub struct MeshSyncEngine {
     peer_vvs: Arc<Mutex<BTreeMap<String, VersionVector>>>,
     forgotten_peers: Arc<Mutex<HashMap<String, Instant>>>,
     offline_backoff: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    incompatible_peers: Arc<Mutex<Vec<IncompatiblePeerInfo>>>,
+    upgrade_candidates: Arc<Mutex<Vec<String>>>,
     gossip_cursor: Arc<AtomicUsize>,
     store: Store,
     transport: TlsMeshTransport,
@@ -87,10 +92,73 @@ impl MeshSyncEngine {
             peer_vvs: Arc::new(Mutex::new(BTreeMap::new())),
             forgotten_peers: Arc::new(Mutex::new(HashMap::new())),
             offline_backoff: Arc::new(Mutex::new(HashMap::new())),
+            incompatible_peers: Arc::new(Mutex::new(Vec::new())),
+            upgrade_candidates: Arc::new(Mutex::new(Vec::new())),
             gossip_cursor: Arc::new(AtomicUsize::new(0)),
             store,
             transport,
         })
+    }
+
+    pub fn list_incompatible_peers(&self) -> Vec<IncompatiblePeerInfo> {
+        self.incompatible_peers
+            .lock()
+            .expect("incompatible_peers lock")
+            .clone()
+    }
+
+    pub fn record_incompatible_peer(&self, info: IncompatiblePeerInfo) {
+        let mut guard = self
+            .incompatible_peers
+            .lock()
+            .expect("incompatible_peers lock");
+        if let Some(existing) = guard.iter_mut().find(|p| p.node_id == info.node_id) {
+            *existing = info;
+        } else {
+            guard.push(info);
+        }
+    }
+
+    pub fn forget_incompatible_peer(&self, node_id: &str) -> bool {
+        let mut guard = self
+            .incompatible_peers
+            .lock()
+            .expect("incompatible_peers lock");
+        let before = guard.len();
+        guard.retain(|p| p.node_id != node_id && p.server_id != node_id);
+        guard.len() != before
+    }
+
+    pub fn is_peer_incompatible(&self, server_id: &str, node_id: Option<&str>) -> bool {
+        let guard = self
+            .incompatible_peers
+            .lock()
+            .expect("incompatible_peers lock");
+        guard.iter().any(|p| {
+            (!server_id.is_empty() && p.server_id == server_id)
+                || node_id.is_some_and(|nid| !nid.is_empty() && p.node_id == nid)
+        })
+    }
+
+    fn queue_upgrade_candidate(&self, server_id: String) {
+        if server_id.is_empty() || server_id == "local" {
+            return;
+        }
+        let mut guard = self
+            .upgrade_candidates
+            .lock()
+            .expect("upgrade_candidates lock");
+        if !guard.iter().any(|id| id == &server_id) {
+            guard.push(server_id);
+        }
+    }
+
+    pub fn take_upgrade_candidates(&self) -> Vec<String> {
+        let mut guard = self
+            .upgrade_candidates
+            .lock()
+            .expect("upgrade_candidates lock");
+        std::mem::take(&mut *guard)
     }
 
     /// Tombstone a peer being removed so in-flight gossip or anti-entropy sync passes cannot
@@ -416,6 +484,7 @@ impl MeshSyncEngine {
         match frame {
             MeshFrame::Hello {
                 protocol_version,
+                min_supported_protocol,
                 node_id,
                 display_name,
                 daemon_version,
@@ -423,10 +492,28 @@ impl MeshSyncEngine {
                 capabilities,
                 join_token,
             } => {
-                if !is_compatible_version(protocol_version) {
-                    return Ok(MeshFrame::Reject {
-                        reason: format!("incompatible protocol version {protocol_version}"),
+                let compat = classify_compatibility(
+                    protocol_version,
+                    (min_supported_protocol > 0).then_some(min_supported_protocol),
+                    &self.daemon_version,
+                    &daemon_version,
+                );
+                if compat == CompatibilityState::Incompatible {
+                    let reason = format!(
+                        "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                    );
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        node_id: node_id.clone(),
+                        server_id: tmate_domain::normalize_server_id(&display_name),
+                        display_name: display_name.clone(),
+                        mesh_addr: mesh_addr.clone(),
+                        protocol_version,
+                        min_supported_protocol,
+                        app_version: daemon_version.clone(),
+                        reason: reason.clone(),
+                        detected_at_ms: Utc::now().timestamp_millis(),
                     });
+                    return Ok(MeshFrame::Reject { reason });
                 }
                 if let Some(auth_id) = authenticated_peer_node_id
                     && auth_id != node_id
@@ -448,6 +535,7 @@ impl MeshSyncEngine {
                 } else {
                     false
                 };
+                self.forget_incompatible_peer(&node_id);
                 let peer_id = tmate_domain::normalize_server_id(&display_name);
                 if accepted_join_token {
                     self.unforget_peer(Some(&peer_id), Some(&node_id), Some(&mesh_addr));
@@ -470,6 +558,9 @@ impl MeshSyncEngine {
                     is_local_alias: false,
                 };
                 let peer = self.upsert_remote_peer(peer)?;
+                if compat == CompatibilityState::CompatibleUpgradeAvailable {
+                    self.queue_upgrade_candidate(peer.id.clone());
+                }
                 let _ = self.store.append_local_causal_event(
                     &self.local_node_id,
                     "server",
@@ -481,6 +572,8 @@ impl MeshSyncEngine {
                 let vv = self.store.version_vector()?;
                 Ok(MeshFrame::Welcome {
                     protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    app_version: self.daemon_version.clone(),
                     node_id: self.local_node_id.clone(),
                     peers,
                     version_vector: vv,
@@ -559,6 +652,7 @@ impl MeshSyncEngine {
     ) -> Result<usize, MeshSyncError> {
         let hello = MeshFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
             node_id: self.local_node_id.clone(),
             display_name: self.local_display_name.clone(),
             daemon_version: self.daemon_version.clone(),
@@ -572,14 +666,46 @@ impl MeshSyncEngine {
             .send_and_recv_pinned(peer_addr, None, &hello)
             .await?;
         match reply {
-            MeshFrame::Welcome { node_id, peers, .. } => {
+            MeshFrame::Welcome {
+                protocol_version,
+                min_supported_protocol,
+                app_version,
+                node_id,
+                peers,
+                ..
+            } => {
                 if node_id != verified_peer_node_id {
                     return Err(MeshSyncError::Rejected(format!(
                         "mTLS server certificate identity '{verified_peer_node_id}' does not match Welcome node_id '{node_id}'"
                     )));
                 }
+                let compat = classify_compatibility(
+                    protocol_version,
+                    (min_supported_protocol > 0).then_some(min_supported_protocol),
+                    &self.daemon_version,
+                    &app_version,
+                );
+                if compat == CompatibilityState::Incompatible {
+                    let reason = format!(
+                        "incompatible peer protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                    );
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        node_id: verified_peer_node_id.clone(),
+                        server_id: verified_peer_node_id.clone(),
+                        display_name: peer_addr.to_string(),
+                        mesh_addr: peer_addr.to_string(),
+                        protocol_version,
+                        min_supported_protocol,
+                        app_version,
+                        reason: reason.clone(),
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                    });
+                    return Err(MeshSyncError::Rejected(reason));
+                }
+                self.forget_incompatible_peer(&verified_peer_node_id);
                 self.unforget_peer(None, Some(&verified_peer_node_id), Some(peer_addr));
                 let mut merged = 0usize;
+                let mut direct_peer_id: Option<String> = None;
                 for mut p in peers {
                     if p.node_id.as_deref() == Some(self.local_node_id.as_str()) || p.id == "local"
                     {
@@ -603,8 +729,16 @@ impl MeshSyncEngine {
                             p.mesh_addr.as_deref(),
                         );
                     }
-                    self.upsert_remote_peer(p)?;
+                    let upserted = self.upsert_remote_peer(p)?;
+                    if is_direct_peer {
+                        direct_peer_id = Some(upserted.id);
+                    }
                     merged += 1;
+                }
+                if compat == CompatibilityState::CompatibleUpgradeAvailable
+                    && let Some(pid) = direct_peer_id
+                {
+                    self.queue_upgrade_candidate(pid);
                 }
                 // Pull missing causal events via Version Vector anti-entropy (now pinned!).
                 let local_vv: VersionVector = self.store.version_vector()?;
@@ -623,7 +757,25 @@ impl MeshSyncEngine {
                 }
                 Ok(merged)
             }
-            MeshFrame::Reject { reason } => Err(MeshSyncError::Rejected(reason)),
+            MeshFrame::Reject { reason } => {
+                if reason
+                    .to_ascii_lowercase()
+                    .contains("incompatible protocol")
+                {
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        node_id: verified_peer_node_id.clone(),
+                        server_id: verified_peer_node_id.clone(),
+                        display_name: peer_addr.to_string(),
+                        mesh_addr: peer_addr.to_string(),
+                        protocol_version: 0,
+                        min_supported_protocol: 0,
+                        app_version: String::new(),
+                        reason: reason.clone(),
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                    });
+                }
+                Err(MeshSyncError::Rejected(reason))
+            }
             other => Err(MeshSyncError::Rejected(format!(
                 "unexpected handshake frame: {other:?}"
             ))),
@@ -657,6 +809,7 @@ impl MeshSyncEngine {
                         .unwrap_or(false)
                     && s.node_id.as_deref() != Some(self.local_node_id.as_str())
                     && !self.is_peer_forgotten(s)
+                    && !self.is_peer_incompatible(&s.id, s.node_id.as_deref())
             })
             .collect();
 

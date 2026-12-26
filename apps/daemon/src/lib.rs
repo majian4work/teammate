@@ -35,13 +35,14 @@ use tmate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryPr
 use tmate_mesh_sync::MeshSyncEngine;
 use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use tmate_protocol::{
-    BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView, MeshFrame,
-    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
-    SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource,
-    WorkspaceFileContent, WorkspaceFileEntry, is_compatible_version, read_frame,
-    send_runner_request, write_frame,
+    BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CompatibilityState,
+    CredentialCatalogView, DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport,
+    IncompatibleEntitiesReport, IncompatibleRunnerInfo, MIN_COMPAT_PROTOCOL_VERSION,
+    MemoryConfigView, MeshFrame, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION,
+    PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor,
+    RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest,
+    TerminalChunk, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, classify_compatibility,
+    is_compatible_version, read_frame, send_runner_request, write_frame,
 };
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
@@ -655,6 +656,12 @@ pub struct TmatedEngine {
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
     pub(crate) team_dispatch_runtime: Arc<Mutex<team::TeamDispatchRuntime>>,
+    /// Locally detected incompatible `tmate-runner` processes isolated from normal views.
+    incompatible_runners: Arc<Mutex<Vec<IncompatibleRunnerInfo>>>,
+    /// Whether the user chose "Ignore Incompatible & Continue" for this daemon lifetime.
+    ignore_incompatible_policy: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-peer cooldown timestamps for rolling auto-upgrade attempts (prevents upgrade loops).
+    auto_upgrade_last_attempt: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -732,6 +739,9 @@ impl TmatedEngine {
             event_seq: AtomicU64::new(0),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
+            incompatible_runners: Arc::new(Mutex::new(Vec::new())),
+            ignore_incompatible_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -1049,6 +1059,91 @@ impl TmatedEngine {
                 let Ok(desc) = serde_json::from_str::<RunnerDescriptor>(&raw) else {
                     continue;
                 };
+
+                // Protocol compatibility gate before re-attaching a live runner.
+                match send_runner_request(
+                    &desc.endpoint,
+                    &RunnerRequest::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                        app_version: DAEMON_VERSION.to_string(),
+                    },
+                )
+                .await
+                {
+                    Ok(RunnerResponse::HelloAck {
+                        protocol_version,
+                        min_supported_protocol,
+                        app_version,
+                        ..
+                    }) => {
+                        let compat = classify_compatibility(
+                            protocol_version,
+                            (min_supported_protocol > 0).then_some(min_supported_protocol),
+                            DAEMON_VERSION,
+                            &app_version,
+                        );
+                        if compat == CompatibilityState::Incompatible {
+                            let reason = format!(
+                                "incompatible runner protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                            );
+                            tracing::warn!(
+                                runner_id = %desc.runner_id,
+                                session_id = %desc.session_id,
+                                %reason,
+                                "isolating incompatible tmate-runner instead of re-attaching"
+                            );
+                            self.record_incompatible_runner(IncompatibleRunnerInfo {
+                                runner_id: desc.runner_id.clone(),
+                                session_id: desc.session_id.clone(),
+                                pid: desc.pid,
+                                endpoint: desc.endpoint.clone(),
+                                protocol_version,
+                                app_version,
+                                reason,
+                                detected_at_ms: Utc::now().timestamp_millis(),
+                            });
+                            continue;
+                        }
+                    }
+                    Ok(RunnerResponse::Error { message })
+                        if message
+                            .to_ascii_lowercase()
+                            .contains("incompatible protocol") =>
+                    {
+                        tracing::warn!(
+                            runner_id = %desc.runner_id,
+                            session_id = %desc.session_id,
+                            reason = %message,
+                            "isolating incompatible tmate-runner rejected during Hello"
+                        );
+                        self.record_incompatible_runner(IncompatibleRunnerInfo {
+                            runner_id: desc.runner_id.clone(),
+                            session_id: desc.session_id.clone(),
+                            pid: desc.pid,
+                            endpoint: desc.endpoint.clone(),
+                            protocol_version: 0,
+                            app_version: String::new(),
+                            reason: message,
+                            detected_at_ms: Utc::now().timestamp_millis(),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        // Stale descriptor from a dead process: clean up safely.
+                        let _ = std::fs::remove_file(&path);
+                        if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id)
+                            && session.status == SessionStatus::Running
+                        {
+                            session.status = SessionStatus::Completed;
+                            session.runner_socket = None;
+                            session.updated_at = Utc::now();
+                            let _ = self.store.upsert_session(&session);
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
 
                 match send_runner_request(&desc.endpoint, &RunnerRequest::GetInfo).await {
                     Ok(RunnerResponse::Info(info)) => {
@@ -1418,7 +1513,195 @@ impl TmatedEngine {
                 }),
             );
         }
+        self.trigger_pending_peer_auto_upgrades();
         Ok(report)
+    }
+
+    pub fn is_runner_incompatible(&self, session_id: &str) -> bool {
+        self.incompatible_runners
+            .lock()
+            .expect("incompatible_runners lock")
+            .iter()
+            .any(|r| r.session_id == session_id || r.runner_id == session_id)
+    }
+
+    pub fn is_server_isolated(&self, server_id: &str, node_id: Option<&str>) -> bool {
+        self.mesh.is_peer_incompatible(server_id, node_id)
+    }
+
+    pub fn is_session_isolated(&self, sess: &SessionRecord) -> bool {
+        self.is_runner_incompatible(&sess.id) || self.is_server_isolated(&sess.server_id, None)
+    }
+
+    pub fn record_incompatible_runner(&self, info: IncompatibleRunnerInfo) {
+        let mut guard = self
+            .incompatible_runners
+            .lock()
+            .expect("incompatible_runners lock");
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|r| r.session_id == info.session_id || r.runner_id == info.runner_id)
+        {
+            *existing = info;
+        } else {
+            guard.push(info);
+        }
+    }
+
+    pub fn incompatible_report(&self) -> IncompatibleEntitiesReport {
+        IncompatibleEntitiesReport {
+            peers: self.mesh.list_incompatible_peers(),
+            runners: self
+                .incompatible_runners
+                .lock()
+                .expect("incompatible_runners lock")
+                .clone(),
+            ignore_incompatible: self.ignore_incompatible_policy.load(Ordering::Relaxed),
+            local_protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            local_app_version: DAEMON_VERSION.to_string(),
+        }
+    }
+
+    /// Drain compatible-older peer candidates queued during Mesh handshakes and trigger
+    /// debounced background rolling auto-upgrade (15-minute per-peer cooldown).
+    pub fn trigger_pending_peer_auto_upgrades(&self) {
+        const AUTO_UPGRADE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+        let candidates = self.mesh.take_upgrade_candidates();
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        for peer_id in candidates {
+            {
+                let mut attempts = self
+                    .auto_upgrade_last_attempt
+                    .lock()
+                    .expect("auto_upgrade_last_attempt lock");
+                if let Some(last) = attempts.get(&peer_id)
+                    && now.duration_since(*last) < AUTO_UPGRADE_BACKOFF
+                {
+                    continue;
+                }
+                attempts.insert(peer_id.clone(), now);
+            }
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move {
+                tracing::info!(
+                    peer_id = %peer_id,
+                    "triggering automatic rolling upgrade for compatible older peer"
+                );
+                let resp = eng
+                    .handle_upgrade_node(peer_id.clone(), UpdateSource::Auto, None, None)
+                    .await;
+                match resp {
+                    ClientResponse::UpgradeNodeOutcome(outcome) => {
+                        tracing::info!(
+                            peer_id = %peer_id,
+                            succeeded = outcome.succeeded,
+                            method = %outcome.method,
+                            "automatic peer rolling upgrade completed"
+                        );
+                    }
+                    ClientResponse::Error { code, message } => {
+                        tracing::warn!(
+                            peer_id = %peer_id,
+                            %code,
+                            %message,
+                            "automatic peer rolling upgrade skipped/failed (will respect backoff)"
+                        );
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+
+    async fn handle_cleanup_incompatible_runner(&self, session_id: String) -> ClientResponse {
+        let removed = {
+            let mut guard = self
+                .incompatible_runners
+                .lock()
+                .expect("incompatible_runners lock");
+            let idx = guard
+                .iter()
+                .position(|r| r.session_id == session_id || r.runner_id == session_id);
+            idx.map(|i| guard.remove(i))
+        };
+        let Some(info) = removed else {
+            return err_resp(
+                "not_found",
+                format!("incompatible runner '{session_id}' not found"),
+            );
+        };
+
+        // Best-effort graceful terminate over runner IPC, then OS kill by PID.
+        let _ = send_runner_request(&info.endpoint, &RunnerRequest::Terminate).await;
+        if info.pid > 0 {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &info.pid.to_string(), "/F"])
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &info.pid.to_string()])
+                    .output();
+            }
+        }
+
+        // Remove stale descriptor file and mark stored session completed.
+        let desc_path = self
+            .config
+            .data_dir
+            .join("runners")
+            .join(format!("{}.json", info.runner_id));
+        let _ = std::fs::remove_file(&desc_path);
+        if let Ok(Some(mut session)) = self.store.get_session(&info.session_id) {
+            session.status = SessionStatus::Completed;
+            session.runner_socket = None;
+            session.updated_at = Utc::now();
+            let _ = self.store.upsert_session(&session);
+        }
+
+        ClientResponse::Ok {
+            message: format!(
+                "Terminated and cleaned up incompatible runner {} (session {})",
+                info.runner_id, info.session_id
+            ),
+        }
+    }
+
+    fn handle_forget_incompatible_peer(&self, node_id: String) -> ClientResponse {
+        let removed = self.mesh.forget_incompatible_peer(&node_id);
+        // Also tombstone and remove any stale server record matching this node_id.
+        if let Ok(servers) = self.store.list_servers() {
+            for srv in servers {
+                if srv.node_id.as_deref() == Some(node_id.as_str()) || srv.id == node_id {
+                    self.mesh.forget_peer(
+                        &srv.id,
+                        srv.node_id.as_deref(),
+                        srv.mesh_addr.as_deref(),
+                    );
+                    let _ = self.store.remove_server(&srv.id);
+                }
+            }
+        }
+        if removed {
+            ClientResponse::Ok {
+                message: format!("Forgot incompatible peer '{node_id}'"),
+            }
+        } else {
+            err_resp(
+                "not_found",
+                format!("incompatible peer '{node_id}' not found"),
+            )
+        }
     }
 
     fn handle_apply_incoming_delta(
@@ -1547,7 +1830,14 @@ impl TmatedEngine {
                 ClientRequest::ListServers => {
                     let _ = self.sync_ssh_config_servers();
                     match self.store.list_servers() {
-                        Ok(servers) => ClientResponse::Servers(self.dedupe_local_servers(servers)),
+                        Ok(servers) => {
+                            let filtered = self
+                                .dedupe_local_servers(servers)
+                                .into_iter()
+                                .filter(|s| !self.is_server_isolated(&s.id, s.node_id.as_deref()))
+                                .collect();
+                            ClientResponse::Servers(filtered)
+                        }
                         Err(e) => err_resp("storage", e),
                     }
                 }
@@ -1616,7 +1906,13 @@ impl TmatedEngine {
                         .await
                 }
                 ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
-                    Ok(ws) => ClientResponse::Workspaces(ws),
+                    Ok(ws) => {
+                        let filtered = ws
+                            .into_iter()
+                            .filter(|w| !self.is_server_isolated(&w.primary_server_id, None))
+                            .collect();
+                        ClientResponse::Workspaces(filtered)
+                    }
                     Err(e) => err_resp("storage", e),
                 },
                 ClientRequest::ScanWorkspace {
@@ -1797,6 +2093,7 @@ impl TmatedEngine {
                 }
                 ClientRequest::ListSessions => match self.store.list_sessions() {
                     Ok(mut sessions) => {
+                        sessions.retain(|sess| !self.is_session_isolated(sess));
                         for sess in &mut sessions {
                             if sess.status != SessionStatus::Running
                                 || !self.is_local_server_id(&sess.server_id)
@@ -2118,6 +2415,7 @@ impl TmatedEngine {
                         .unwrap_or_else(probe_local_capabilities);
                     match self.mesh.join_peer(&peer_addr, &token, caps).await {
                         Ok(merged) => {
+                            self.trigger_pending_peer_auto_upgrades();
                             self.emit_event(
                                 "mesh.peer_joined",
                                 &peer_addr,
@@ -2200,6 +2498,22 @@ impl TmatedEngine {
                     self.handle_cancel_team_dispatch(dispatch_id, interrupt_and_send)
                         .await
                 }
+                ClientRequest::ListIncompatibleEntities => {
+                    ClientResponse::IncompatibleEntities(self.incompatible_report())
+                }
+                ClientRequest::SetIncompatiblePolicy {
+                    ignore_incompatible,
+                } => {
+                    self.ignore_incompatible_policy
+                        .store(ignore_incompatible, Ordering::Relaxed);
+                    ClientResponse::IncompatibleEntities(self.incompatible_report())
+                }
+                ClientRequest::CleanupIncompatibleRunner { session_id } => {
+                    self.handle_cleanup_incompatible_runner(session_id).await
+                }
+                ClientRequest::ForgetIncompatiblePeer { node_id } => {
+                    self.handle_forget_incompatible_peer(node_id)
+                }
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),
@@ -2219,12 +2533,24 @@ impl TmatedEngine {
     }
 
     fn handle_get_status(&self) -> ClientResponse {
-        let servers = self.store.list_servers().unwrap_or_default();
+        let servers: Vec<ServerRecord> = self
+            .store
+            .list_servers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !self.is_server_isolated(&s.id, s.node_id.as_deref()))
+            .collect();
         let online_servers = servers
             .iter()
             .filter(|s| s.status == ServerStatus::Online)
             .count();
-        let sessions = self.store.list_sessions().unwrap_or_default();
+        let sessions: Vec<SessionRecord> = self
+            .store
+            .list_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !self.is_session_isolated(s))
+            .collect();
         let active_sessions = sessions
             .iter()
             .filter(|s| {
@@ -2253,6 +2579,8 @@ impl TmatedEngine {
             })
             .unwrap_or((None, None));
 
+        let incompat = self.incompatible_report();
+
         ClientResponse::Status(DaemonStatus {
             node_id: self.node_id.clone(),
             daemon_version: DAEMON_VERSION.to_string(),
@@ -2269,6 +2597,8 @@ impl TmatedEngine {
             started_at: self.started_at,
             executable_path,
             build_mtime,
+            incompatible_count: incompat.total_count(),
+            ignore_incompatible: incompat.ignore_incompatible,
         })
     }
 
@@ -6147,6 +6477,8 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
             endpoint,
             &RunnerRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                app_version: DAEMON_VERSION.to_string(),
             },
         )
         .await

@@ -40,6 +40,104 @@ pub fn is_compatible_version(peer: u32) -> bool {
     (MIN_COMPAT_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&peer)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilityState {
+    /// Exact same protocol & app version (or peer is newer within the supported window).
+    Matched,
+    /// Protocol compatible (`N` / `N-1`), older app version -> eligible for rolling auto-upgrade.
+    CompatibleUpgradeAvailable,
+    /// Protocol incompatible -> must be isolated & hidden from main views.
+    Incompatible,
+}
+
+/// Parse leading `major.minor.patch` numeric tuple from a version string (e.g. `"v0.2.5+dev"`).
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+', ' ']).next().unwrap_or("").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Compare two version strings by their `(major, minor, patch)` tuple.
+pub fn compare_semver_version(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_semver_tuple(a)?.cmp(&parse_semver_tuple(b)?))
+}
+
+/// Classify a peer or runner against our protocol compatibility window and local app version.
+pub fn classify_compatibility(
+    peer_protocol: u32,
+    peer_min_protocol: Option<u32>,
+    local_app_version: &str,
+    peer_app_version: &str,
+) -> CompatibilityState {
+    if !is_compatible_version(peer_protocol) {
+        return CompatibilityState::Incompatible;
+    }
+    if let Some(peer_min) = peer_min_protocol
+        && peer_min > 0
+        && peer_min > PROTOCOL_VERSION
+    {
+        return CompatibilityState::Incompatible;
+    }
+    if let Some(std::cmp::Ordering::Less) =
+        compare_semver_version(peer_app_version, local_app_version)
+    {
+        return CompatibilityState::CompatibleUpgradeAvailable;
+    }
+    CompatibilityState::Matched
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IncompatiblePeerInfo {
+    pub node_id: NodeId,
+    pub server_id: ServerId,
+    pub display_name: String,
+    pub mesh_addr: String,
+    pub protocol_version: u32,
+    pub min_supported_protocol: u32,
+    pub app_version: String,
+    pub reason: String,
+    pub detected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IncompatibleRunnerInfo {
+    pub runner_id: String,
+    pub session_id: SessionId,
+    pub pid: u32,
+    pub endpoint: String,
+    pub protocol_version: u32,
+    pub app_version: String,
+    pub reason: String,
+    pub detected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IncompatibleEntitiesReport {
+    pub peers: Vec<IncompatiblePeerInfo>,
+    pub runners: Vec<IncompatibleRunnerInfo>,
+    pub ignore_incompatible: bool,
+    pub local_protocol_version: u32,
+    pub min_supported_protocol: u32,
+    pub local_app_version: String,
+}
+
+impl IncompatibleEntitiesReport {
+    pub fn total_count(&self) -> usize {
+        self.peers.len() + self.runners.len()
+    }
+}
+
 /// Write a 4-byte big-endian length-prefixed JSON frame.
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), ProtocolError>
 where
@@ -396,6 +494,16 @@ pub enum ClientRequest {
         #[serde(default)]
         interrupt_and_send: bool,
     },
+    ListIncompatibleEntities,
+    SetIncompatiblePolicy {
+        ignore_incompatible: bool,
+    },
+    CleanupIncompatibleRunner {
+        session_id: SessionId,
+    },
+    ForgetIncompatiblePeer {
+        node_id: NodeId,
+    },
     ShutdownDaemon,
 }
 
@@ -419,6 +527,10 @@ pub struct DaemonStatus {
     pub executable_path: Option<String>,
     #[serde(default)]
     pub build_mtime: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub incompatible_count: usize,
+    #[serde(default)]
+    pub ignore_incompatible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,6 +770,7 @@ pub enum ClientResponse {
     TeamMessages(Vec<TeamMessage>),
     TeamMessage(Box<TeamMessage>),
     TeamDispatch(Box<TeamDispatch>),
+    IncompatibleEntities(IncompatibleEntitiesReport),
     Event(DaemonEvent),
     Ok {
         message: String,
@@ -677,6 +790,8 @@ pub enum ClientResponse {
 pub enum MeshFrame {
     Hello {
         protocol_version: u32,
+        #[serde(default)]
+        min_supported_protocol: u32,
         node_id: NodeId,
         display_name: String,
         daemon_version: String,
@@ -686,6 +801,10 @@ pub enum MeshFrame {
     },
     Welcome {
         protocol_version: u32,
+        #[serde(default)]
+        min_supported_protocol: u32,
+        #[serde(default)]
+        app_version: String,
         node_id: NodeId,
         peers: Vec<ServerRecord>,
         version_vector: VersionVector,
@@ -765,11 +884,24 @@ pub enum MeshFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunnerRequest {
-    Hello { protocol_version: u32 },
+    Hello {
+        protocol_version: u32,
+        #[serde(default)]
+        min_supported_protocol: u32,
+        #[serde(default)]
+        app_version: String,
+    },
     GetInfo,
-    ReadOutput { since_offset: u64 },
-    WriteInput { data: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
+    ReadOutput {
+        since_offset: u64,
+    },
+    WriteInput {
+        data: Vec<u8>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     Terminate,
 }
 
@@ -807,6 +939,10 @@ pub struct RunnerInfo {
 pub enum RunnerResponse {
     HelloAck {
         protocol_version: u32,
+        #[serde(default)]
+        min_supported_protocol: u32,
+        #[serde(default)]
+        app_version: String,
         runner_id: String,
     },
     Info(RunnerInfo),
@@ -895,5 +1031,39 @@ mod tests {
         assert!(is_compatible_version(PROTOCOL_VERSION));
         assert!(!is_compatible_version(0));
         assert!(!is_compatible_version(999));
+    }
+
+    #[test]
+    fn classify_compatibility_distinguishes_matched_upgrade_and_incompatible() {
+        assert_eq!(
+            classify_compatibility(
+                PROTOCOL_VERSION,
+                Some(MIN_COMPAT_PROTOCOL_VERSION),
+                "0.2.5",
+                "0.2.5"
+            ),
+            CompatibilityState::Matched
+        );
+        assert_eq!(
+            classify_compatibility(PROTOCOL_VERSION, Some(1), "0.2.5", "0.2.4"),
+            CompatibilityState::CompatibleUpgradeAvailable
+        );
+        assert_eq!(
+            classify_compatibility(PROTOCOL_VERSION, Some(1), "0.2.5", "0.2.6"),
+            CompatibilityState::Matched
+        );
+        assert_eq!(
+            classify_compatibility(99, Some(1), "0.2.5", "0.2.5"),
+            CompatibilityState::Incompatible
+        );
+        assert_eq!(
+            classify_compatibility(
+                PROTOCOL_VERSION,
+                Some(PROTOCOL_VERSION + 1),
+                "0.2.5",
+                "0.2.5"
+            ),
+            CompatibilityState::Incompatible
+        );
     }
 }

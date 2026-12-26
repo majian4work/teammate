@@ -343,8 +343,11 @@ impl TmatedEngine {
         let resolved_targets = if !hop_guard_blocked {
             resolve_mention_targets(&mentions, &team, &sessions)
                 .into_iter()
-                // Never self-dispatch a Member post back into the sender's own pane.
-                .filter(|(_, sess)| sender_session_id != Some(sess.id.as_str()))
+                // Never self-dispatch a Member post back into the sender's own pane,
+                // and never dispatch to incompatible peers or runners.
+                .filter(|(_, sess)| {
+                    sender_session_id != Some(sess.id.as_str()) && !self.is_session_isolated(sess)
+                })
                 .collect()
         } else {
             if !mentions.is_empty() {

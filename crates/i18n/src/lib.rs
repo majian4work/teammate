@@ -251,6 +251,17 @@ pub enum TextKey {
     TeamHideOutput,
     ThisDeviceBadge,
     RenameServerAction,
+    CompatModalTitle,
+    CompatModalDesc,
+    CompatActionExit,
+    CompatActionIgnoreContinue,
+    CompatSectionTitle,
+    CompatAllClear,
+    CompatPeersHeading,
+    CompatRunnersHeading,
+    CompatForgetPeer,
+    CompatTerminateRunner,
+    CompatPolicyIgnored,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -988,6 +999,47 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::RenameServerAction) => "Rename Server",
         (Locale::ZhCn, TextKey::RenameServerAction) => "重命名服务器",
+
+        (Locale::En, TextKey::CompatModalTitle) => "Incompatible Nodes Detected",
+        (Locale::ZhCn, TextKey::CompatModalTitle) => "检测到不兼容节点",
+
+        (Locale::En, TextKey::CompatModalDesc) => {
+            "Some peers or local runners use an incompatible protocol version and have been isolated from main views."
+        }
+        (Locale::ZhCn, TextKey::CompatModalDesc) => {
+            "部分远端节点或本机 Runner 使用了不兼容的协议版本，已从主界面中严格隔离。"
+        }
+
+        (Locale::En, TextKey::CompatActionExit) => "Exit",
+        (Locale::ZhCn, TextKey::CompatActionExit) => "退出",
+
+        (Locale::En, TextKey::CompatActionIgnoreContinue) => "Ignore Incompatible & Continue",
+        (Locale::ZhCn, TextKey::CompatActionIgnoreContinue) => "忽略不兼容节点并继续",
+
+        (Locale::En, TextKey::CompatSectionTitle) => "Compatibility & Cleanup",
+        (Locale::ZhCn, TextKey::CompatSectionTitle) => "协议兼容性与清理",
+
+        (Locale::En, TextKey::CompatAllClear) => {
+            "All detected peers and local runners match the supported protocol window."
+        }
+        (Locale::ZhCn, TextKey::CompatAllClear) => {
+            "所有已发现节点与本机 Runner 均在兼容协议窗口内。"
+        }
+
+        (Locale::En, TextKey::CompatPeersHeading) => "Isolated Incompatible Peers",
+        (Locale::ZhCn, TextKey::CompatPeersHeading) => "已隔离的不兼容远端节点",
+
+        (Locale::En, TextKey::CompatRunnersHeading) => "Isolated Incompatible Runners",
+        (Locale::ZhCn, TextKey::CompatRunnersHeading) => "已隔离的不兼容本机 Runner",
+
+        (Locale::En, TextKey::CompatForgetPeer) => "Forget Peer",
+        (Locale::ZhCn, TextKey::CompatForgetPeer) => "遗忘节点",
+
+        (Locale::En, TextKey::CompatTerminateRunner) => "Terminate Runner",
+        (Locale::ZhCn, TextKey::CompatTerminateRunner) => "终止 Runner",
+
+        (Locale::En, TextKey::CompatPolicyIgnored) => "Ignoring incompatible entities",
+        (Locale::ZhCn, TextKey::CompatPolicyIgnored) => "已忽略不兼容实体",
     }
 }
 

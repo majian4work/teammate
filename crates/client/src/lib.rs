@@ -22,10 +22,11 @@ use tmate_domain::{
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, MemoryConfigView,
-    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
-    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, IncompatibleEntitiesReport,
+    MemoryConfigView, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView,
+    SelfEvolvePlanView, TerminalChunk, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry,
+    read_frame, write_frame,
 };
 use uuid::Uuid;
 
@@ -1219,6 +1220,57 @@ impl TmateClient {
             .await?
         {
             ClientResponse::TeamDispatch(d) => Ok(*d),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_incompatible_entities(
+        &self,
+    ) -> Result<IncompatibleEntitiesReport, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::ListIncompatibleEntities).await? {
+            ClientResponse::IncompatibleEntities(report) => Ok(report),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn set_incompatible_policy(
+        &self,
+        ignore_incompatible: bool,
+    ) -> Result<IncompatibleEntitiesReport, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SetIncompatiblePolicy {
+                ignore_incompatible,
+            })
+            .await?
+        {
+            ClientResponse::IncompatibleEntities(report) => Ok(report),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn cleanup_incompatible_runner(
+        &self,
+        session_id: SessionId,
+    ) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::CleanupIncompatibleRunner { session_id })
+            .await?
+        {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn forget_incompatible_peer(&self, node_id: String) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ForgetIncompatiblePeer { node_id })
+            .await?
+        {
+            ClientResponse::Ok { message } => Ok(message),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

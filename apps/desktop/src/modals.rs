@@ -34,6 +34,7 @@ impl TmateApp {
             ActiveModal::CreateTeam => px(420.0),
             ActiveModal::RenameSession { .. } => px(400.0),
             ActiveModal::ResolveDivergence { .. } => px(460.0),
+            ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
@@ -72,6 +73,9 @@ impl TmateApp {
                     &target_group_id,
                     cx,
                 )
+                .into_any_element(),
+            ActiveModal::IncompatibleEntities => self
+                .render_incompatible_entities_modal(cx)
                 .into_any_element(),
         };
 
@@ -1945,6 +1949,147 @@ impl TmateApp {
                                     .label(t(loc, TextKey::ActionUnlink))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.unlink_virtual_member(unlink_gid.clone(), cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_incompatible_entities_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let report = &self.snapshot.incompatible;
+
+        let mut list = v_flex()
+            .gap_1p5()
+            .max_h(px(260.))
+            .pr_3()
+            .overflow_y_scrollbar();
+        for peer in &report.peers {
+            list = list.child(
+                v_flex()
+                    .p_2()
+                    .gap_0p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "{} (protocol v{}, app {})",
+                                peer.display_name,
+                                peer.protocol_version,
+                                if peer.app_version.is_empty() {
+                                    "unknown"
+                                } else {
+                                    &peer.app_version
+                                }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(peer.reason.clone()),
+                    ),
+            );
+        }
+        for runner in &report.runners {
+            list = list.child(
+                v_flex()
+                    .p_2()
+                    .gap_0p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "Runner {} (PID {}, protocol v{})",
+                                runner.runner_id, runner.pid, runner.protocol_version
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(runner.reason.clone()),
+                    ),
+            );
+        }
+
+        v_flex()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().yellow),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(t(loc, TextKey::CompatModalTitle)),
+                            ),
+                    )
+                    .child(
+                        Button::new("compat-modal-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compat_modal_dismissed = true;
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::CompatModalDesc)),
+                    )
+                    .child(list)
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("compat-modal-exit")
+                                    .outline()
+                                    .small()
+                                    .label(t(loc, TextKey::CompatActionExit))
+                                    .on_click(cx.listener(|_this, _, _, cx| {
+                                        cx.quit();
+                                    })),
+                            )
+                            .child(
+                                Button::new("compat-modal-ignore")
+                                    .primary()
+                                    .small()
+                                    .label(t(loc, TextKey::CompatActionIgnoreContinue))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ignore_incompatible_and_continue(cx);
                                     })),
                             ),
                     ),
