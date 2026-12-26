@@ -42,9 +42,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Never rename or remove an existing wire variant without a deprecation window.
 - SQLite schema changes in `crates/storage` MUST use Expand-Contract migrations and never destructively drop columns needed by `N-1`.
 
-## 3. UI & Localization Rules (`gpui-kit-design-guides`)
+## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 
-- **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`). Do not hardcode raw hex/RGB literals in feature views.
+- **Mandatory UI Craft Skill & Design System**: Before designing, implementing, or polishing any UI in `apps/desktop` (GPUI) or any future Web UI, invoke the **`ui-craft`** skill (`.agents/skills/ui-craft/SKILL.md`) and follow **`docs/DESIGN.md`** as the single source of truth (semantic token contract, zero title duplication, Tier 1/2/3 action placement with infrequent/destructive actions in context menus, subtraction pass, and real-screenshot redline review).
+- **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`) on GPUI (or `--tm-*` CSS variables on Web UI). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
 - **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip).
 - **UI coherence & self-consistency (协调自洽)**:

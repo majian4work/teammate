@@ -19,7 +19,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{InputEvent, InputState},
+    input::{InputEvent, InputState, TextareaState},
     spinner::Spinner,
     theme::{Theme, ThemeMode},
     v_flex,
@@ -129,6 +129,13 @@ pub(crate) struct SessionContextMenu {
     pub(crate) group_id: String,
     pub(crate) target_sid: String,
     pub(crate) position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TeamContextMenu {
+    pub(crate) team_id: String,
+    pub(crate) position: Point<Pixels>,
+    pub(crate) confirming_delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -975,11 +982,11 @@ pub struct TmateApp {
     // Teams & Team Chat state
     pub(crate) active_team_id: Option<String>,
     pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
-    pub(crate) team_chat_input: Entity<InputState>,
+    pub(crate) team_chat_input: Entity<TextareaState>,
     pub(crate) team_new_name_input: Entity<InputState>,
     pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
     pub(crate) team_add_member_picker_open: bool,
-    pub(crate) team_confirm_delete_id: Option<String>,
+    pub(crate) team_context_menu: Option<TeamContextMenu>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
@@ -1591,7 +1598,11 @@ impl TmateApp {
         });
 
         let team_chat_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::TeamChatPlaceholder))
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .placeholder(t(Locale::En, TextKey::TeamChatPlaceholder))
         });
         let team_chat_sub = cx.subscribe_in(
             &team_chat_input,
@@ -1715,6 +1726,10 @@ impl TmateApp {
                 .update(cx, |this, cx| {
                     if this.session_context_menu.is_some() {
                         this.session_context_menu = None;
+                        cx.notify();
+                        true
+                    } else if this.team_context_menu.is_some() {
+                        this.team_context_menu = None;
                         cx.notify();
                         true
                     } else if this.notifications_open {
@@ -1845,7 +1860,7 @@ impl TmateApp {
             team_new_name_input,
             expanded_dispatch_ids: std::collections::BTreeSet::new(),
             team_add_member_picker_open: false,
-            team_confirm_delete_id: None,
+            team_context_menu: None,
             team_chat_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
@@ -6776,6 +6791,7 @@ impl Render for TmateApp {
         let modal = self.render_active_modal(cx);
         let connect_toast = self.render_connect_toast(cx);
         let session_ctx_menu = self.render_session_context_menu(cx);
+        let team_ctx_menu = self.render_team_context_menu(cx);
         let notifications_popover = self.render_notifications_popover(cx);
 
         div()
@@ -6812,6 +6828,7 @@ impl Render for TmateApp {
             .children(connect_toast)
             .children(notifications_popover)
             .children(session_ctx_menu)
+            .children(team_ctx_menu)
             .children(modal)
     }
 }

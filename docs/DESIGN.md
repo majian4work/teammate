@@ -1,0 +1,83 @@
+# Teammate Design System (`docs/DESIGN.md`)
+
+Single source of truth for Teammate's visual language, interaction grammar, and component discipline across **GPUI Desktop (`apps/desktop`)** and any future **Web UI**.
+
+---
+
+## 1. North Star & Design Character
+
+- **Product identity**: A fast, quiet, low-memory, multi-machine coding-agent workbench (benchmarks: **Zed**, **Linear**, **Raycast**, **Ghostty**).
+- **Content is the hero**: The terminal, code diff, or active Team Chat stream owns the screen. Chrome (title bar, activity bar, sidebars, headers) must stay calm, low-contrast, and out of the way.
+- **Restraint over decoration**: No gradients, no glow effects, no decorative eyebrow pills, no nested card-inside-card wrappers, no emoji labels. Every border, badge, and button must carry functional meaning.
+
+---
+
+## 2. Semantic Token Contract (GPUI ↔ Web UI)
+
+Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; any future Web UI maps the exact same semantic roles to CSS custom properties (`--tm-*`).
+
+| Semantic Role | Teammate Dark Value | GPUI (`cx.theme()`) | Web UI CSS Variable | Usage |
+| :--- | :--- | :--- | :--- | :--- |
+| **Title / Tab Bar Surface** | `#181b20` | `title_bar` / `tab_bar` | `--tm-surface-chrome` | Window chrome, terminal tab strip |
+| **Sidebar / List Surface** | `#1c2026` | `sidebar` / `list` | `--tm-surface-sidebar` | Left sidebars, composer bar, secondary rails |
+| **Primary Canvas / Popover** | `#21252b` | `background` / `popover` | `--tm-surface-base` | Main terminal/chat canvas, modals, menus |
+| **Elevated / Hover / Active Pill** | `#2c313c` | `secondary` | `--tm-surface-elevated` | Selected sidebar row, hover state, member chips |
+| **Hairline Border** | `#2d323b` | `border` | `--tm-border-subtle` | Panel dividers, popover outlines |
+| **Input Border** | `#363c48` | `input` | `--tm-border-input` | Text fields, auto-growing textareas |
+| **Primary Accent** | `indigo-500` | `primary` / `ring` | `--tm-accent` | Primary CTA, focus ring, live session dot, links |
+| **Foreground / Muted** | Theme default | `foreground` / `muted_foreground` | `--tm-fg` / `--tm-fg-muted` | Primary copy vs secondary metadata & offline state |
+| **Semantic Status** | Theme default | `green` / `yellow` / `red` / `blue` | `--tm-status-*` | Online/running, needs approval/warning, error/destructive, address chip |
+
+### Live vs Offline State Grammar
+- **Online / Live**: Solid accent/green dot + `opacity: 1.0`.
+- **Offline / Inactive**: `muted_foreground` dot + `opacity: 0.55` (dimmed row/chip, non-clickable if no live target).
+
+---
+
+## 3. Typography, Naming & Zero Duplication
+
+- **No duplicate titles**: Never repeat the same section name vertically in adjacent chrome.
+  - Title bar shows only the brand mark **`[logo] Teammate`** (plus terminal tabs on the Workspaces view) — never append `· Workspaces` or `· Team Chat` when the Activity Bar and sidebar already establish context.
+- **No ALL-CAPS section headers**: Always use clean Title Case or Sentence case (`Workspaces`, `Teams`, `Add workspace`), never `TEAMS` or `SERVERS`.
+- **Minimal metadata**: Avoid chaining decorative middle-dot strings (`A · B · C`) when a single clear label or badge suffices.
+- **Concise modal headers**: Title + close (`×`) button only — no explanatory subtitle paragraphs.
+- **Active, user-facing verbs**: Name controls by what the user does (`Add workspace`, `Connect`, `Send`), not internal architecture.
+- **Bilingual parity**: Every user-facing string MUST live in `crates/i18n` with both `en` (default) and `zh-CN` entries.
+
+---
+
+## 4. Action Tiering & Progressive Disclosure
+
+Never dump every possible action into a panel header or toolbar. Classify every control into one of three tiers:
+
+| Tier | Criteria | Placement | Examples |
+| :--- | :--- | :--- | :--- |
+| **Tier 1: Frequent / Primary** | Used repeatedly in the core loop | Visible inline, minimal footprint | Sidebar `+` (New / Add), `Send`, `Chain Approval` toggle, `@mention` chips |
+| **Tier 2: Secondary / Management** | Used occasionally to configure or organize an item | **Right-click context menu** (desktop) or `…` overflow menu (touch/web) | `Add Workspace` (to a Team), `Rename`, `Switch Server`, `Use current tab folder` |
+| **Tier 3: Destructive / Rare** | Irreversible or high-impact | **Bottom of context/overflow menu**, separated by a hairline divider, colored `red`, with **in-place two-step confirmation** (`Delete Team` → `Confirm Delete`) | `Delete Team`, `Close workspace`, `Forget peer` |
+
+---
+
+## 5. Layout, Density & Interaction Ergonomics
+
+- **Single list ownership**: Each entity collection has one authoritative list in its sidebar (never duplicate a sidebar list as a top strip).
+- **Predictable state coupling**: Switching tabs (`Files` ↔ `Changes`), switching workspaces, or collapsing an inspector MUST clear stale previews, filters, and context menus.
+- **Chat & text composers**: Start compact at **1 line**, soft-wrap long text, and auto-grow up to **6 lines** before scrolling internally. `Enter` submits (or confirms autocomplete); `Shift+Enter` inserts a newline; primary `Send` button aligns to the bottom (`items_end`).
+- **Universal `Esc` dismissal**: `Esc` MUST dismiss any open context menu, popover, autocomplete list, search bar, or modal regardless of focus.
+- **Scrollbar safety**: Always reserve right padding (`pr_3` / `p_4`) on scrollable containers so overlay scrollbars never clip buttons or right-aligned badges.
+- **Uniform peer button sizing**: Sibling action buttons inside the same modal or bar share the same size variant and minimum width.
+- **Cursor discipline**: Arrow cursor on native controls; pointer + underline only on external HTTP(S) links.
+
+---
+
+## 6. Platform Mapping
+
+### GPUI Desktop (`apps/desktop`)
+- Built natively on `gpui-kit` (`ThemeRegistry` initialized in `apps/desktop/src/theme.rs`). Zero Electron, CEF, or WebView.
+- Context menus use full-window transparent backdrop + `popover` container (`w: 184px`, `p_1`, `rounded`, `shadow_md`, dismissed on outside click or `Esc`).
+- Verified visually via **Computer Use** screenshots against live `tmated`.
+
+### Future Web UI (`apps/web`, planned)
+- Connects to `tmated` via the same `tmate-protocol` domain model (HTTP/WebSocket gateway), never bypassing `tmate-client` semantics.
+- Mirrors the exact `--tm-*` CSS custom properties, Activity Bar + Sidebar + Canvas geometry, and Tier 1/2/3 action placement (adding a subtle `…` trigger alongside right-click for touch/trackpad ergonomics).
+- Verified visually via automated browser screenshots (desktop + narrow viewport) using the same `ui-craft` redline checklist.

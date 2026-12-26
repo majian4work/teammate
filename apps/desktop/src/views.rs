@@ -308,14 +308,6 @@ impl TmateApp {
                 .text_color(cx.theme().foreground)
                 .child(brand_logo())
                 .child("Teammate")
-                .child(
-                    div()
-                        .pl(px(4.0))
-                        .text_xs()
-                        .font_normal()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("· {}", t(loc, TextKey::NavSessions))),
-                )
         } else {
             h_flex()
                 .flex_shrink_0()
@@ -620,23 +612,7 @@ impl TmateApp {
 
             bar = bar.child(terminal_tabs).child(header_actions);
         } else {
-            let section_label = match self.active_view {
-                ActiveView::Sessions => "",
-                ActiveView::TeamChat => t(loc, TextKey::TeamChatTitle),
-                ActiveView::PullRequests => t(loc, TextKey::NavPullRequests),
-                ActiveView::Bots => t(loc, TextKey::NavBots),
-                ActiveView::Servers => t(loc, TextKey::NavServers),
-                ActiveView::Sync => t(loc, TextKey::NavSync),
-                ActiveView::Settings => t(loc, TextKey::NavSettings),
-                ActiveView::SelfImproveDebug => t(loc, TextKey::NavSelfImproveDebug),
-            };
-            bar = bar.child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("· {section_label}")),
-            );
+            bar = bar.child(div().flex_1());
         }
 
         bar
@@ -1673,14 +1649,14 @@ impl TmateApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::NavServers)),
+                            .child(t(loc, TextKey::SidebarWorkspaces)),
                     )
                     .child(
                         Button::new("sidebar-add-machine")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .tooltip(t(loc, TextKey::AddMachine))
+                            .tooltip(t(loc, TextKey::AddWorkspace))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_machine_modal(cx);
                             })),

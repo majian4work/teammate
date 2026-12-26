@@ -11,7 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
+    input::{Input, Textarea},
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -139,7 +139,7 @@ impl TmateApp {
         self.active_team_id = Some(team_id);
         self.active_view = ActiveView::TeamChat;
         self.team_add_member_picker_open = false;
-        self.team_confirm_delete_id = None;
+        self.team_context_menu = None;
         self.refresh_active_team_messages(cx);
         self.scroll_team_chat_to_bottom();
         cx.notify();
@@ -512,15 +512,15 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn delete_active_team(&mut self, cx: &mut Context<Self>) {
-        let Some(team_id) = self.effective_team_id() else {
-            return;
-        };
+    pub(crate) fn delete_team_by_id(&mut self, team_id: String, cx: &mut Context<Self>) {
+        let was_active = self.effective_team_id().as_deref() == Some(team_id.as_str());
         self.snapshot.teams.retain(|t| t.id != team_id);
-        self.active_team_id = self.snapshot.teams.first().map(|t| t.id.clone());
-        self.team_messages.clear();
-        self.team_add_member_picker_open = false;
-        self.team_confirm_delete_id = None;
+        if was_active {
+            self.active_team_id = self.snapshot.teams.first().map(|t| t.id.clone());
+            self.team_messages.clear();
+            self.team_add_member_picker_open = false;
+        }
+        self.team_context_menu = None;
         cx.notify();
 
         let client = self.client.clone();
@@ -699,6 +699,7 @@ impl TmateApp {
                     })
                     .count();
 
+                let ctx_team_id = team_id.clone();
                 let mut item_col = v_flex().gap_0p5().child(
                     h_flex()
                         .id(gpui::SharedString::from(format!(
@@ -713,6 +714,18 @@ impl TmateApp {
                         .gap_1p5()
                         .when(is_active, |el| el.bg(cx.theme().secondary))
                         .hover(|el| el.bg(cx.theme().secondary))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.team_context_menu = Some(crate::TeamContextMenu {
+                                    team_id: ctx_team_id.clone(),
+                                    position: ev.position,
+                                    confirming_delete: false,
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_team_chat(team_id.clone(), cx);
                         }))
@@ -860,6 +873,140 @@ impl TmateApp {
             )
             .child(list)
             .into_any_element()
+    }
+
+    pub(crate) fn render_team_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.team_context_menu.clone()?;
+        let loc = self.locale;
+        let add_tid = menu.team_id.clone();
+        let del_tid = menu.team_id.clone();
+        let confirming = menu.confirming_delete;
+
+        Some(
+            div()
+                .id("team-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.team_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.team_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("team-ctx-menu")
+                        .absolute()
+                        .left(menu.position.x)
+                        .top(menu.position.y)
+                        .w(px(184.0))
+                        .p_1()
+                        .gap(px(2.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new("ctx-team-add-ws")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div().text_xs().child(t(loc, TextKey::TeamAddMember)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let is_same = this.effective_team_id().as_deref()
+                                        == Some(add_tid.as_str());
+                                    if !is_same {
+                                        this.open_team_chat(add_tid.clone(), cx);
+                                    }
+                                    this.team_context_menu = None;
+                                    this.team_add_member_picker_open = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my(px(2.0)).bg(cx.theme().border))
+                        .child(if confirming {
+                            Button::new("ctx-team-confirm-delete")
+                                .danger()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Icon::new(IconName::Close).size(px(13.0)))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .child(t(loc, TextKey::TeamConfirmDelete)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_team_by_id(del_tid.clone(), cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            Button::new("ctx-team-delete")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().red),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().red)
+                                                .child(t(loc, TextKey::TeamDelete)),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(m) = this.team_context_menu.as_mut() {
+                                        m.confirming_delete = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_team_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1262,76 +1409,7 @@ impl TmateApp {
                                         } else {
                                             policy_btn.outline()
                                         };
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(policy_btn)
-                                            .child(
-                                                Button::new("team-add-member-toggle")
-                                                    .outline()
-                                                    .xsmall()
-                                                    .icon(IconName::Plus)
-                                                    .label(t(loc, TextKey::TeamAddMember))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.team_add_member_picker_open =
-                                                            !this.team_add_member_picker_open;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                if self.team_confirm_delete_id.as_deref()
-                                                    == Some(team.id.as_str())
-                                                {
-                                                    h_flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            Button::new("team-delete-confirm-btn")
-                                                                .danger()
-                                                                .xsmall()
-                                                                .label(t(
-                                                                    loc,
-                                                                    TextKey::TeamConfirmDelete,
-                                                                ))
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.delete_active_team(cx);
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            Button::new("team-delete-cancel-btn")
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .label(t(
-                                                                    loc,
-                                                                    TextKey::ActionCancel,
-                                                                ))
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.team_confirm_delete_id =
-                                                                            None;
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .into_any_element()
-                                                } else {
-                                                    let tid_del = team.id.clone();
-                                                    Button::new("team-delete-btn")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label(t(loc, TextKey::TeamDelete))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.team_confirm_delete_id =
-                                                                    Some(tid_del.clone());
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .into_any_element()
-                                                },
-                                            )
+                                        h_flex().items_center().gap_1p5().child(policy_btn)
                                     }),
                             )
                             .when(!team.members.is_empty(), |el| el.child(member_pills)),
@@ -1352,13 +1430,13 @@ impl TmateApp {
                             .child(mention_chips)
                             .child(
                                 h_flex()
-                                    .items_center()
+                                    .items_end()
                                     .gap_2()
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.team_chat_input).small()),
+                                            .child(Textarea::new(&self.team_chat_input).small()),
                                     )
                                     .child(
                                         Button::new("team-chat-send-btn")

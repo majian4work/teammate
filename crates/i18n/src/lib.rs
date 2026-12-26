@@ -77,6 +77,8 @@ pub enum TextKey {
     RemoteVerify,
     AddServer,
     AddMachine,
+    SidebarWorkspaces,
+    AddWorkspace,
     SshCommandLabel,
     AddAndSetup,
     SaveOnly,
@@ -403,6 +405,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::AddMachine) => "Add Server",
         (Locale::ZhCn, TextKey::AddMachine) => "添加服务器",
+
+        (Locale::En, TextKey::SidebarWorkspaces) => "Workspaces",
+        (Locale::ZhCn, TextKey::SidebarWorkspaces) => "工作区",
+
+        (Locale::En, TextKey::AddWorkspace) => "Add workspace",
+        (Locale::ZhCn, TextKey::AddWorkspace) => "添加工作区",
 
         (Locale::En, TextKey::SshCommandLabel) => "SSH command or target",
         (Locale::ZhCn, TextKey::SshCommandLabel) => "SSH 指令或目标主机",
@@ -877,7 +885,7 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::NavTeams) => "Teams",
         (Locale::ZhCn, TextKey::NavTeams) => "团队",
 
-        (Locale::En, TextKey::TeamsSectionTitle) => "TEAMS",
+        (Locale::En, TextKey::TeamsSectionTitle) => "Teams",
         (Locale::ZhCn, TextKey::TeamsSectionTitle) => "团队",
 
         (Locale::En, TextKey::NewTeam) => "New Team",
