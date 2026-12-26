@@ -422,3 +422,194 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     client_a.shutdown_daemon().await.unwrap();
     task_a.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn two_node_mesh_dynamic_gh_token_forwarding_rotation_and_unset() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+
+    let data_a = tmp_a.path().join("data");
+    let cfg_a = tmp_a.path().join("config");
+    let ipc_a = default_ipc_endpoint(&data_a, true);
+
+    let data_b = tmp_b.path().join("data");
+    let cfg_b = tmp_b.path().join("config");
+    let ipc_b = default_ipc_endpoint(&data_b, true);
+
+    let engine_a = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_a.clone(),
+        config_dir: cfg_a,
+        ipc_endpoint: ipc_a.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("local-win".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    let engine_b = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_b.clone(),
+        config_dir: cfg_b,
+        ipc_endpoint: ipc_b.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("bmg-dev".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    let task_a = tokio::spawn(run_daemon(engine_a.clone()));
+    let task_b = tokio::spawn(run_daemon(engine_b.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client_a = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc_a,
+        data_dir: Some(data_a),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let client_b = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc_b,
+        data_dir: Some(data_b.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // Pair `bmg-dev` -> `local-win` over mTLS Mesh.
+    let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
+    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+    let _ = client_a.sync_mesh_now().await.unwrap();
+
+    // 1. Forward ephemeral GH_TOKEN v1 strictly in memory -> bmg-dev receives it, local-win stays clean.
+    let (changed, _) = engine_a.set_forwarded_dynamic_vars(std::collections::BTreeMap::from([(
+        "GH_TOKEN".to_string(),
+        "gho_ephemeral_v1".to_string(),
+    )]));
+    assert!(changed);
+    engine_a.sync_peer_envs(false).await;
+
+    let script_b_v1 = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(
+        script_b_v1.contains("export GH_TOKEN='gho_ephemeral_v1'"),
+        "expected bmg-dev to receive GH_TOKEN v1, got: {script_b_v1}"
+    );
+    // Zero-persistence check: remote SQLite must NEVER contain the ephemeral token.
+    assert!(
+        engine_b
+            .store
+            .get_meta("dotenv_config")
+            .unwrap()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    // Local provider's own shells must NOT be polluted (so local `gh auth refresh` works).
+    let script_a = engine_a
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(!script_a.contains("gho_ephemeral_v1"));
+
+    // 2. Token scope refresh / rotation (`gh auth refresh -s workflow`) -> v2 replaces v1 live.
+    let (changed_same, _) = engine_a.set_forwarded_dynamic_vars(std::collections::BTreeMap::from(
+        [("GH_TOKEN".to_string(), "gho_ephemeral_v1".to_string())],
+    ));
+    assert!(!changed_same, "unchanged token must be a no-op");
+
+    let (changed_v2, _) =
+        engine_a.set_forwarded_dynamic_vars(std::collections::BTreeMap::from([(
+            "GH_TOKEN".to_string(),
+            "gho_ephemeral_v2_workflow".to_string(),
+        )]));
+    assert!(changed_v2);
+    engine_a.sync_peer_envs(false).await;
+
+    let script_b_v2 = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(script_b_v2.contains("export GH_TOKEN='gho_ephemeral_v2_workflow'"));
+    assert!(!script_b_v2.contains("gho_ephemeral_v1"));
+
+    // 3. Saving `.env` preserves forwarded GH_TOKEN alongside user `.env` vars.
+    let _ = client_a
+        .save_dotenv_config(tmate_domain::DotenvConfig {
+            enabled: true,
+            raw_dotenv: "HTTP_PROXY=http://proxy-jf.intel.com:914\n".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let script_b_merged = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(script_b_merged.contains("export HTTP_PROXY='http://proxy-jf.intel.com:914'"));
+    assert!(script_b_merged.contains("export GH_TOKEN='gho_ephemeral_v2_workflow'"));
+
+    // 4. Explicit GH_TOKEN in `.env` takes precedence; removing it falls back to dynamic GH_TOKEN.
+    let _ = client_a
+        .save_dotenv_config(tmate_domain::DotenvConfig {
+            enabled: true,
+            raw_dotenv:
+                "HTTP_PROXY=http://proxy-jf.intel.com:914\nGH_TOKEN=ghp_explicit_override\n"
+                    .to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let script_b_override = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(script_b_override.contains("export GH_TOKEN='ghp_explicit_override'"));
+
+    let _ = client_a
+        .save_dotenv_config(tmate_domain::DotenvConfig {
+            enabled: true,
+            raw_dotenv: "HTTP_PROXY=http://proxy-jf.intel.com:914\n".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let script_b_fallback = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(script_b_fallback.contains("export GH_TOKEN='gho_ephemeral_v2_workflow'"));
+
+    // 5. Turning dynamic GH_TOKEN OFF (or `gh auth logout`) emits `unset GH_TOKEN` on bmg-dev
+    //    while keeping user `.env` vars intact.
+    let (changed_off, _) = engine_a.set_forwarded_dynamic_vars(std::collections::BTreeMap::new());
+    assert!(changed_off);
+    engine_a.sync_peer_envs(false).await;
+    let script_b_off = engine_b
+        .cred_proxy_state
+        .read()
+        .unwrap()
+        .render_dotenv_shell_script();
+    assert!(
+        script_b_off.contains("unset GH_TOKEN"),
+        "expected unset GH_TOKEN on bmg-dev, got: {script_b_off}"
+    );
+    assert!(script_b_off.contains("export HTTP_PROXY='http://proxy-jf.intel.com:914'"));
+
+    client_b.shutdown_daemon().await.unwrap();
+    task_b.await.unwrap().unwrap();
+    client_a.shutdown_daemon().await.unwrap();
+    task_a.await.unwrap().unwrap();
+}

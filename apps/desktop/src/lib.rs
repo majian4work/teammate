@@ -371,6 +371,7 @@ struct UiPrefs {
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
     locked_workspace_paths: std::collections::BTreeSet<String>,
+    labs_prs_enabled: bool,
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
 }
@@ -381,6 +382,7 @@ fn load_ui_prefs() -> UiPrefs {
         session_group_aliases: BTreeMap::new(),
         workspace_root_paths: BTreeMap::new(),
         locked_workspace_paths: std::collections::BTreeSet::new(),
+        labs_prs_enabled: false,
         labs_sync_enabled: false,
         labs_bots_enabled: false,
     };
@@ -396,6 +398,8 @@ fn load_ui_prefs() -> UiPrefs {
                 prefs.terminal_font_size =
                     parsed.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
             }
+        } else if let Some(v) = line.strip_prefix("labs_prs_enabled=") {
+            prefs.labs_prs_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_sync_enabled=") {
             prefs.labs_sync_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
@@ -435,6 +439,7 @@ fn save_ui_prefs(
     aliases: &BTreeMap<String, String>,
     workspace_root_paths: &BTreeMap<String, String>,
     locked_workspace_paths: &std::collections::BTreeSet<String>,
+    labs_prs_enabled: bool,
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
 ) {
@@ -445,7 +450,7 @@ fn save_ui_prefs(
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = format!(
-        "terminal_font_size={font_size}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\n"
+        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\n"
     );
     for (gid, name) in aliases {
         let clean = name.replace(['\r', '\n'], " ");
@@ -649,8 +654,10 @@ pub struct TmateApp {
     pub(crate) session_group_aliases: BTreeMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
     pub(crate) locked_workspace_paths: std::collections::BTreeSet<String>,
+    pub(crate) labs_prs_enabled: bool,
     pub(crate) labs_sync_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
+    pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
@@ -763,6 +770,7 @@ pub struct TmateApp {
     pub(crate) server_context_menu: Option<ServerContextMenu>,
     pub(crate) confirm_remove_server_id: Option<String>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
+    pub(crate) tab_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
 
@@ -1603,8 +1611,10 @@ impl TmateApp {
             session_group_aliases: ui_prefs.session_group_aliases,
             workspace_root_paths: ui_prefs.workspace_root_paths,
             locked_workspace_paths: ui_prefs.locked_workspace_paths,
+            labs_prs_enabled: ui_prefs.labs_prs_enabled,
             labs_sync_enabled: ui_prefs.labs_sync_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
+            dynamic_creds_probing: false,
             rename_session_input,
             poll_boost,
             current_files_dir: String::new(),
@@ -1684,6 +1694,7 @@ impl TmateApp {
             server_context_menu: None,
             confirm_remove_server_id: None,
             team_chat_scroll_handle: ScrollHandle::new(),
+            tab_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
             _subscriptions: vec![
@@ -2744,42 +2755,52 @@ impl TmateApp {
         .detach();
     }
 
+    /// Returns `(local_needs_update, outdated_online_remote_ids)` matching the
+    /// per-node `Up to date` badges in the Updates view so `Update All` skips
+    /// nodes that are already up to date.
+    pub(crate) fn outdated_update_targets(&self) -> (bool, Vec<String>) {
+        let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
+        let local_daemon_ver = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.daemon_version.clone())
+            .unwrap_or_else(|| desktop_ver.clone());
+        compute_outdated_update_targets(&desktop_ver, &local_daemon_ver, &self.snapshot.servers)
+    }
+
     pub(crate) fn trigger_upgrade_all(&mut self, cx: &mut Context<Self>) {
         if self.update_in_progress {
             return;
         }
         let source = self.update_source;
-        let remote_ids: Vec<String> = self
-            .snapshot
-            .servers
-            .iter()
-            .filter(|s| {
-                s.id != "local"
-                    && !s.is_local_alias
-                    && (s.mesh_addr.is_some()
-                        || s.daemon_version.is_some()
-                        || s.status != tmate_domain::ServerStatus::NotInitialized)
-            })
-            .map(|s| s.id.clone())
-            .collect();
+        let (local_needs_update, remote_ids) = self.outdated_update_targets();
+        if !local_needs_update && remote_ids.is_empty() {
+            self.banner_message = Some("All nodes are already up to date.".to_string());
+            cx.notify();
+            return;
+        }
 
         self.update_in_progress = true;
-        self.node_update_status
-            .insert("local".to_string(), NodeUpdateUiStatus::Updating);
+        if local_needs_update {
+            self.node_update_status
+                .insert("local".to_string(), NodeUpdateUiStatus::Updating);
+        }
         for id in &remote_ids {
             self.node_update_status
                 .insert(id.clone(), NodeUpdateUiStatus::Updating);
         }
-        self.banner_message = Some(format!(
-            "Updating {} remote node(s) + local…",
-            remote_ids.len()
-        ));
+        self.banner_message = Some(match (remote_ids.len(), local_needs_update) {
+            (0, true) => "Updating local node…".to_string(),
+            (n, false) => format!("Updating {n} remote node(s)…"),
+            (n, true) => format!("Updating {n} remote node(s) + local…"),
+        });
         cx.notify();
 
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |weak, cx| {
-            // Step 1: Upgrade all remote nodes concurrently over Mesh mTLS (or Release/SSH fallback).
+            // Step 1: Upgrade outdated remote nodes concurrently over Mesh mTLS (or Release/SSH fallback).
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
                 String,
                 Result<tmate_protocol::NodeUpgradeOutcome, String>,
@@ -2834,56 +2855,65 @@ impl TmateApp {
             }
             let _ = remotes_handle.await;
 
-            // Step 2: Upgrade local tmated / tmate-runner / tmate-desktop & wait for daemon health.
-            let local_res = rt
-                .spawn(async move {
-                    let prev_pid = client.status().await.ok().map(|s| s.pid);
-                    let out = client
-                        .upgrade_node("local".to_string(), source, None, None)
-                        .await;
-                    if let Ok(ref o) = out
-                        && o.restarted_daemon
-                    {
-                        wait_for_local_daemon_ready(&client, prev_pid).await;
-                    }
-                    out
-                })
-                .await;
+            // Step 2: Upgrade local only when local itself is outdated.
+            let local_res = if local_needs_update {
+                Some(
+                    rt.spawn(async move {
+                        let prev_pid = client.status().await.ok().map(|s| s.pid);
+                        let out = client
+                            .upgrade_node("local".to_string(), source, None, None)
+                            .await;
+                        if let Ok(ref o) = out
+                            && o.restarted_daemon
+                        {
+                            wait_for_local_daemon_ready(&client, prev_pid).await;
+                        }
+                        out
+                    })
+                    .await,
+                )
+            } else {
+                None
+            };
 
             let _ = weak.update(cx, |this, cx| {
                 this.update_in_progress = false;
                 let mut restart_desktop: Option<String> = None;
-                match local_res {
-                    Ok(Ok(out)) if out.succeeded => {
-                        ok_count += 1;
-                        let label = match &out.new_version {
-                            Some(v) => format!("{} ({v})", out.method),
-                            None => out.method.clone(),
-                        };
-                        this.node_update_status
-                            .insert("local".to_string(), NodeUpdateUiStatus::Done(label));
-                        if out.desktop_updated {
-                            restart_desktop = out.desktop_bin_path.clone();
+                if let Some(local_res) = local_res {
+                    match local_res {
+                        Ok(Ok(out)) if out.succeeded => {
+                            ok_count += 1;
+                            let label = match &out.new_version {
+                                Some(v) => format!("{} ({v})", out.method),
+                                None => out.method.clone(),
+                            };
+                            this.node_update_status
+                                .insert("local".to_string(), NodeUpdateUiStatus::Done(label));
+                            if out.desktop_updated {
+                                restart_desktop = out.desktop_bin_path.clone();
+                            }
                         }
-                    }
-                    Ok(Ok(out)) => {
-                        fail_count += 1;
-                        this.node_update_status
-                            .insert("local".to_string(), NodeUpdateUiStatus::Failed(out.message));
-                    }
-                    Ok(Err(e)) => {
-                        fail_count += 1;
-                        this.node_update_status.insert(
-                            "local".to_string(),
-                            NodeUpdateUiStatus::Failed(e.to_string()),
-                        );
-                    }
-                    Err(e) => {
-                        fail_count += 1;
-                        this.node_update_status.insert(
-                            "local".to_string(),
-                            NodeUpdateUiStatus::Failed(e.to_string()),
-                        );
+                        Ok(Ok(out)) => {
+                            fail_count += 1;
+                            this.node_update_status.insert(
+                                "local".to_string(),
+                                NodeUpdateUiStatus::Failed(out.message),
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            fail_count += 1;
+                            this.node_update_status.insert(
+                                "local".to_string(),
+                                NodeUpdateUiStatus::Failed(e.to_string()),
+                            );
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            this.node_update_status.insert(
+                                "local".to_string(),
+                                NodeUpdateUiStatus::Failed(e.to_string()),
+                            );
+                        }
                     }
                 }
                 this.banner_message = Some(format!(
@@ -2911,6 +2941,7 @@ impl TmateApp {
             &self.session_group_aliases,
             &self.workspace_root_paths,
             &self.locked_workspace_paths,
+            self.labs_prs_enabled,
             self.labs_sync_enabled,
             self.labs_bots_enabled,
         );
@@ -5301,6 +5332,35 @@ impl TmateApp {
         cx.notify();
     }
 
+    /// Asynchronously re-probe local dynamic credentials (`Local SSH Agent`, `GitHub CLI (gh)`)
+    /// without blocking the UI thread.
+    pub(crate) fn reprobe_dynamic_credentials(&mut self, cx: &mut Context<Self>) {
+        if self.dynamic_creds_probing {
+            return;
+        }
+        self.dynamic_creds_probing = true;
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let runtime = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { runtime.block_on(async move { client.list_credentials().await }) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.dynamic_creds_probing = false;
+                if let Ok(catalog) = res {
+                    this.snapshot.credentials = Some(catalog);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn sync_global_env_row_inputs(
         &mut self,
         window: &mut Window,
@@ -6005,19 +6065,21 @@ impl TmateApp {
                 IconName::LayoutDashboard,
                 t(loc, TextKey::NavTeams),
             ),
-            (
+        ];
+        if self.labs_prs_enabled {
+            items.push((
                 "nav-prs",
                 ActiveView::PullRequests,
                 IconName::Github,
                 t(loc, TextKey::NavPullRequests),
-            ),
-            (
-                "nav-servers",
-                ActiveView::Servers,
-                IconName::Network,
-                t(loc, TextKey::NavServers),
-            ),
-        ];
+            ));
+        }
+        items.push((
+            "nav-servers",
+            ActiveView::Servers,
+            IconName::Network,
+            t(loc, TextKey::NavServers),
+        ));
         if self.labs_bots_enabled {
             items.push((
                 "nav-bots",
@@ -6061,6 +6123,10 @@ impl TmateApp {
                     this.active_view = view;
                     if view == ActiveView::TeamChat {
                         this.ensure_active_team_selected(cx);
+                    } else if view == ActiveView::Servers
+                        && this.server_sub_tab == ServerSubTab::Environment
+                    {
+                        this.reprobe_dynamic_credentials(cx);
                     }
                     cx.notify();
                 }));
@@ -6480,11 +6546,37 @@ impl TmateApp {
         }
     }
 
+    pub(crate) fn active_session_addr_label(&self) -> Option<String> {
+        self.active_session().map(|s| {
+            let is_split = self
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|other| {
+                    other.workspace_key() == s.workspace_key() && other.tab_num == s.tab_num
+                })
+                .count()
+                > 1;
+            let raw_addr = s.display_addr(is_split).to_string();
+            if self.is_local_server_id(&s.server_id)
+                && let Some(rest) = raw_addr.strip_prefix(&format!("{}/", s.server_id))
+            {
+                format!("local/{rest}")
+            } else {
+                raw_addr
+            }
+        })
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let left_is_addr =
+            self.snapshot.status.is_some() && self.active_view == ActiveView::Sessions;
         let left = if self.snapshot.status.is_none() {
-            "Connecting"
+            "Connecting".to_string()
+        } else if left_is_addr {
+            self.active_session_addr_label().unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let visible_notice = self.status_bar_visible_notice();
         let has_error = self.snapshot.last_error.is_some();
@@ -6577,6 +6669,15 @@ impl TmateApp {
                     .child(Icon::new(IconName::ResizeCorner).xsmall()),
             );
 
+        let mut left_el = div()
+            .text_xs()
+            .truncate()
+            .text_color(cx.theme().muted_foreground)
+            .child(left);
+        if left_is_addr {
+            left_el = left_el.font_family(cx.theme().mono_font_family.clone());
+        }
+
         h_flex()
             .h_7()
             .flex_shrink_0()
@@ -6588,13 +6689,7 @@ impl TmateApp {
             .bg(cx.theme().sidebar)
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_xs()
-                    .truncate()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(left),
-            )
+            .child(left_el)
             .child(right)
     }
 }
@@ -6604,7 +6699,9 @@ impl Render for TmateApp {
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
-            ActiveView::PullRequests => self.render_prs_view(cx).into_any_element(),
+            ActiveView::PullRequests if self.labs_prs_enabled => {
+                self.render_prs_view(cx).into_any_element()
+            }
             ActiveView::Bots if self.labs_bots_enabled => {
                 self.render_bots_view(cx).into_any_element()
             }
@@ -6612,7 +6709,9 @@ impl Render for TmateApp {
             ActiveView::Sync if self.labs_sync_enabled => {
                 self.render_sync_view(cx).into_any_element()
             }
-            ActiveView::Bots | ActiveView::Sync => self.render_sessions_view(cx).into_any_element(),
+            ActiveView::PullRequests | ActiveView::Bots | ActiveView::Sync => {
+                self.render_sessions_view(cx).into_any_element()
+            }
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
                 self.render_self_improve_debug_view(cx).into_any_element()
@@ -6635,7 +6734,7 @@ impl Render for TmateApp {
                     .overflow_hidden()
                     .bg(cx.theme().background)
                     .text_color(cx.theme().foreground)
-                    .child(self.render_title_bar(cx))
+                    .child(self.render_title_bar(window, cx))
                     .child(
                         h_flex()
                             .flex_1()
@@ -6938,10 +7037,35 @@ fn clean_terminal_tab_title(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Computes `(local_needs_update, outdated_online_remote_ids)` matching the
+/// per-node `Up to date` badges in `render_servers_updates_tab`.
+pub(crate) fn compute_outdated_update_targets(
+    desktop_ver: &str,
+    local_daemon_ver: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> (bool, Vec<String>) {
+    let local_needs_update = local_daemon_ver != desktop_ver;
+    let remote_ids = servers
+        .iter()
+        .filter(|s| {
+            s.id != "local"
+                && !s.is_local_alias
+                && s.status == tmate_domain::ServerStatus::Online
+                && (s.mesh_addr.is_some()
+                    || s.daemon_version.is_some()
+                    || s.status != tmate_domain::ServerStatus::NotInitialized)
+                && s.daemon_version.as_deref() != Some(local_daemon_ver)
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    (local_needs_update, remote_ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title, parse_ssh_command,
+        ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
+        compute_outdated_update_targets, parse_ssh_command,
     };
     use tmate_domain::{
         CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
@@ -6978,6 +7102,54 @@ mod tests {
             clean_terminal_tab_title("copilot-cli · repo"),
             "copilot-cli · repo"
         );
+    }
+
+    #[test]
+    fn compute_outdated_update_targets_skips_up_to_date_local_and_remotes() {
+        let servers = vec![
+            ServerRecord {
+                id: "local".into(),
+                status: ServerStatus::Online,
+                daemon_version: Some("0.2.5+aaa".into()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "bmg-dev".into(),
+                status: ServerStatus::Online,
+                daemon_version: Some("0.2.5+old".into()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "dvt02".into(),
+                status: ServerStatus::Online,
+                daemon_version: Some("0.2.5+aaa".into()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "offline-box".into(),
+                status: ServerStatus::Offline,
+                daemon_version: Some("0.2.5+old".into()),
+                ..Default::default()
+            },
+        ];
+
+        // Local is already up to date -> only outdated online remote `bmg-dev` is targeted.
+        let (local_outdated, remotes) =
+            compute_outdated_update_targets("0.2.5+aaa", "0.2.5+aaa", &servers);
+        assert!(!local_outdated);
+        assert_eq!(remotes, vec!["bmg-dev".to_string()]);
+
+        // All online nodes up to date -> nothing to update.
+        let (local_outdated, remotes) =
+            compute_outdated_update_targets("0.2.5+aaa", "0.2.5+aaa", &servers[2..]);
+        assert!(!local_outdated);
+        assert!(remotes.is_empty());
+
+        // Local daemon lags behind desktop -> local is targeted alongside outdated remotes.
+        let (local_outdated, remotes) =
+            compute_outdated_update_targets("0.2.5+new", "0.2.5+aaa", &servers);
+        assert!(local_outdated);
+        assert_eq!(remotes, vec!["bmg-dev".to_string()]);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use tmate_agent_adapters::resolve_launch_command;
 use tmate_automation::{build_approval_for_bot_run, cron_slot_for_time, evaluate_bot_rule};
 use tmate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, detect_default_dynamic_credentials,
+    merge_peer_env_vars, read_ephemeral_gh_token,
 };
 use tmate_devcontainer::inspect_workspace_devcontainer;
 use tmate_domain::{
@@ -112,7 +113,7 @@ impl DaemonConfig {
         let mesh_listen_addr = if sandbox_mode {
             "127.0.0.1:0".to_string()
         } else {
-            "0.0.0.0:47200".to_string()
+            "0.0.0.0:9876".to_string()
         };
 
         Self {
@@ -648,6 +649,13 @@ pub struct TmatedEngine {
     pub mesh: MeshSyncEngine,
     pub cred_proxy_state: Arc<RwLock<CredentialProxyStore>>,
     pub cred_proxy: Option<CredentialForwardingProxy>,
+    /// Ephemeral dynamic credential vars (e.g. `GH_TOKEN` from `gh auth token`) forwarded
+    /// strictly in memory to remote Mesh peers. Never written to SQLite/disk or logged.
+    forwarded_dynamic_vars: Arc<RwLock<BTreeMap<String, String>>>,
+    /// Last synced remote env generation per online peer `server_id` (cleared when offline).
+    peer_env_sync_gen: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// Monotonic generation bumped on `.env` save or forwarded dynamic credential change.
+    remote_env_generation: AtomicU64,
     pub started_at: DateTime<Utc>,
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
@@ -733,6 +741,9 @@ impl TmatedEngine {
             mesh,
             cred_proxy_state,
             cred_proxy,
+            forwarded_dynamic_vars: Arc::new(RwLock::new(BTreeMap::new())),
+            peer_env_sync_gen: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            remote_env_generation: AtomicU64::new(initial_dotenv.generation.max(1)),
             started_at: Utc::now(),
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
@@ -1027,12 +1038,15 @@ impl TmatedEngine {
     }
 
     fn seed_dynamic_credentials(&self) -> Result<(), ServerError> {
+        let existing_list = self.store.list_dynamic_credentials().unwrap_or_default();
         let detected = detect_default_dynamic_credentials(&self.node_id);
         for mut dyn_cred in detected {
-            if let Ok(existing_list) = self.store.list_dynamic_credentials()
-                && let Some(prev) = existing_list.into_iter().find(|c| c.id == dyn_cred.id)
-            {
-                dyn_cred.enabled = prev.enabled;
+            if let Some(prev) = existing_list.iter().find(|c| c.id == dyn_cred.id) {
+                // Preserve an explicit user toggle once already detected; when transitioning
+                // from not-detected -> detected (e.g. user just ran `gh auth login`), auto-enable.
+                if prev.detected_locally {
+                    dyn_cred.enabled = prev.enabled;
+                }
             }
             self.store.upsert_dynamic_credential(&dyn_cred)?;
         }
@@ -1520,6 +1534,7 @@ impl TmatedEngine {
             );
         }
         self.trigger_pending_peer_auto_upgrades();
+        self.sync_peer_envs(false).await;
         Ok(report)
     }
 
@@ -2231,11 +2246,14 @@ impl TmatedEngine {
                 } => self.handle_link_pr(repo, number, title, branch, workspace_id, session_id),
                 ClientRequest::SyncPrs { repo } => self.handle_sync_prs(repo).await,
                 ClientRequest::ListCredentials => match self.credential_catalog_view() {
-                    Ok(view) => ClientResponse::Credentials(view),
+                    Ok(view) => {
+                        self.refresh_dynamic_gh_token_and_sync(false).await;
+                        ClientResponse::Credentials(view)
+                    }
                     Err(e) => err_resp("storage", e),
                 },
                 ClientRequest::ToggleDynamicCredential { kind, enabled } => {
-                    self.handle_toggle_dynamic_cred(kind, enabled)
+                    self.handle_toggle_dynamic_cred(kind, enabled).await
                 }
                 ClientRequest::RequestDynamicCredentialUse {
                     kind,
@@ -4830,17 +4848,16 @@ impl TmatedEngine {
             env_vars.insert("TMATE_TEAM_ALIAS".to_string(), alias);
             env_vars.insert("TMATE_TEAM_HOP_DEPTH".to_string(), "0".to_string());
         }
-        let (dotenv_active_here, dotenv_gen, dotenv_token) = {
+        let (dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
-            let active = guard.dotenv_enabled;
-            if active {
+            if guard.dotenv_enabled {
                 env_vars.extend(guard.dotenv_vars.clone());
             }
-            (active, guard.dotenv_generation, guard.dotenv_token.clone())
+            (guard.dotenv_generation, guard.dotenv_token.clone())
         };
-        // Attach zero-fork dynamic dotenv shell hook for plain Login Shells when enabled.
-        if dotenv_active_here
-            && runtime == tmate_domain::RuntimeKind::LoginShell
+        // Attach zero-fork dynamic env shell hook for plain Login Shells whenever the loopback
+        // proxy is active so later `.env` edits or forwarded dynamic credentials apply live.
+        if runtime == tmate_domain::RuntimeKind::LoginShell
             && extra_args.is_empty()
             && let Some(proxy) = &self.cred_proxy
             && let Ok(hooks) = ensure_shell_env_hooks(&self.config.data_dir)
@@ -5407,11 +5424,14 @@ impl TmatedEngine {
     fn credential_catalog_view(
         &self,
     ) -> Result<CredentialCatalogView, tmate_storage::StorageError> {
+        // Re-probe local metadata (named pipe / hosts.yml) so newly installed/authenticated
+        // tools like `gh` appear without restarting `tmated`.
+        let _ = self.seed_dynamic_credentials();
         let dynamic = self.store.list_dynamic_credentials()?;
         Ok(CredentialCatalogView { dynamic })
     }
 
-    fn handle_toggle_dynamic_cred(
+    async fn handle_toggle_dynamic_cred(
         &self,
         kind: tmate_domain::DynamicCredentialKind,
         enabled: bool,
@@ -5444,6 +5464,9 @@ impl TmatedEngine {
             format!("Toggled {} -> {}", cred.display_name, enabled),
             serde_json::json!({ "enabled": enabled }),
         );
+        if kind == tmate_domain::DynamicCredentialKind::GithubCli {
+            self.refresh_dynamic_gh_token_and_sync(true).await;
+        }
         match self.credential_catalog_view() {
             Ok(view) => ClientResponse::Credentials(view),
             Err(e) => err_resp("storage", e),
@@ -6152,28 +6175,12 @@ impl TmatedEngine {
         }
         let _ = write_dotenv_gen_file(&self.config.data_dir, config.generation);
 
-        // Push in-memory dotenv updates to all online Mesh peers (never persisted to remote disk).
-        if let Ok(servers) = self.store.list_servers() {
-            for srv in servers {
-                if srv.id == "local" || srv.status != ServerStatus::Online {
-                    continue;
-                }
-                if let Some(peer_addr) = self.peer_mesh_addr(&srv.id) {
-                    let enabled_for_peer = config.is_enabled_for_server(&srv.id);
-                    let peer_vars = config.effective_vars_for(&srv.id);
-                    let _ = self
-                        .forward_request_to_peer(
-                            &peer_addr,
-                            ClientRequest::SyncRemoteDotenv {
-                                enabled: enabled_for_peer,
-                                vars: peer_vars,
-                                generation: config.generation,
-                            },
-                        )
-                        .await;
-                }
-            }
-        }
+        // Bump monotonic remote env generation and push merged (.env + ephemeral dynamic vars)
+        // to all online Mesh peers (never persisted to remote disk).
+        self.remote_env_generation
+            .fetch_max(config.generation, Ordering::SeqCst);
+        self.remote_env_generation.fetch_add(1, Ordering::SeqCst);
+        self.sync_peer_envs(true).await;
 
         self.emit_event(
             "env.dotenv_updated",
@@ -6219,6 +6226,108 @@ impl TmatedEngine {
         ClientResponse::Ok {
             message: format!("synced dotenv v{next_gen}"),
         }
+    }
+
+    fn is_dynamic_gh_enabled(&self) -> bool {
+        self.store
+            .list_dynamic_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.kind == tmate_domain::DynamicCredentialKind::GithubCli)
+            .map(|c| c.enabled && c.detected_locally)
+            .unwrap_or(false)
+    }
+
+    /// Update the in-memory ephemeral dynamic credential map forwarded to remote peers.
+    /// Returns `(changed, effective_generation)`.
+    pub fn set_forwarded_dynamic_vars(&self, vars: BTreeMap<String, String>) -> (bool, u64) {
+        let mut guard = self
+            .forwarded_dynamic_vars
+            .write()
+            .expect("forwarded_dynamic_vars lock");
+        if *guard == vars {
+            return (false, self.remote_env_generation.load(Ordering::SeqCst));
+        }
+        *guard = vars;
+        let next_gen = self
+            .remote_env_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        (true, next_gen)
+    }
+
+    /// Push merged `.env` + ephemeral dynamic credential vars (e.g. `GH_TOKEN`) strictly in memory
+    /// to online Mesh peers. Skips peers already at `current_gen` unless `force_all` is true, and
+    /// clears sync tracking for offline peers so reconnecting/restarted peers re-sync automatically.
+    pub async fn sync_peer_envs(&self, force_all: bool) {
+        let config = self.load_dotenv_config();
+        let dyn_vars = self
+            .forwarded_dynamic_vars
+            .read()
+            .expect("forwarded_dynamic_vars lock")
+            .clone();
+        let current_gen = self.remote_env_generation.load(Ordering::SeqCst);
+
+        let Ok(servers) = self.store.list_servers() else {
+            return;
+        };
+
+        let mut targets: Vec<(String, String)> = Vec::new();
+        {
+            let mut synced = self
+                .peer_env_sync_gen
+                .lock()
+                .expect("peer_env_sync_gen lock");
+            for srv in servers {
+                if srv.id == "local" {
+                    continue;
+                }
+                if srv.status != ServerStatus::Online {
+                    synced.remove(&srv.id);
+                    continue;
+                }
+                if !force_all && synced.get(&srv.id) == Some(&current_gen) {
+                    continue;
+                }
+                if let Some(peer_addr) = self.peer_mesh_addr(&srv.id) {
+                    targets.push((srv.id, peer_addr));
+                }
+            }
+        }
+
+        for (srv_id, peer_addr) in targets {
+            let (enabled_for_peer, peer_vars) = merge_peer_env_vars(&config, &srv_id, &dyn_vars);
+            let resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::SyncRemoteDotenv {
+                        enabled: enabled_for_peer,
+                        vars: peer_vars,
+                        generation: current_gen,
+                    },
+                )
+                .await;
+            if matches!(resp, ClientResponse::Ok { .. }) {
+                self.peer_env_sync_gen
+                    .lock()
+                    .expect("peer_env_sync_gen lock")
+                    .insert(srv_id, current_gen);
+            }
+        }
+    }
+
+    /// Re-read the local `gh auth token` strictly in memory when `GitHub CLI (gh)` is enabled
+    /// (or clear it when disabled / logged out), and push updates to online Mesh peers if the
+    /// token changed (e.g. scope refresh, expiring token rotation, logout) or `force_push` is set.
+    pub async fn refresh_dynamic_gh_token_and_sync(&self, force_push: bool) {
+        let mut next_vars = BTreeMap::new();
+        if self.is_dynamic_gh_enabled()
+            && let Ok(Some(tok)) = tokio::task::spawn_blocking(read_ephemeral_gh_token).await
+        {
+            next_vars.insert("GH_TOKEN".to_string(), tok);
+        }
+        let (changed, _) = self.set_forwarded_dynamic_vars(next_vars);
+        self.sync_peer_envs(changed || force_push).await;
     }
 
     fn handle_get_memory_config(&self) -> ClientResponse {
@@ -6466,7 +6575,7 @@ fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths>
   [ -r "${TMATE_ENV_GEN_FILE:-}" ] && read -r __g < "$TMATE_ENV_GEN_FILE" 2>/dev/null || return 0
   [ -n "$__g" ] && [ "$__g" != "${TMATE_ENV_GEN:-}" ] || return 0
   local __s
-  __s="$(curl -fsS --max-time 0.5 -H "Authorization: Bearer ${TMATE_ENV_TOKEN:-}" "${TMATE_ENV_URL:-}" 2>/dev/null)" || return 0
+  __s="$(curl --noproxy '*' -fsS --max-time 0.5 -H "Authorization: Bearer ${TMATE_ENV_TOKEN:-}" "${TMATE_ENV_URL:-}" 2>/dev/null)" || return 0
   eval "$__s"
   TMATE_ENV_GEN="$__g"
 }
@@ -6783,6 +6892,41 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
 
     // 3. Start lightweight background Bot scheduler (evaluates enabled scheduled rules with
     //    deterministic minute-slot deduplication and zero-token Precheck gates).
+    {
+        let gh_engine = Arc::clone(&engine);
+        let mut gh_shutdown = engine.subscribe_shutdown();
+        tokio::spawn(async move {
+            // Initial startup sync (wait briefly for Mesh peers to connect, then refresh every 60s
+            // so expiring `gh` tokens or `gh auth refresh -s ...` scope updates propagate automatically).
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                    gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
+                }
+                _ = gh_shutdown.changed() => {
+                    if *gh_shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = gh_engine.seed_dynamic_credentials();
+                        gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
+                    }
+                    _ = gh_shutdown.changed() => {
+                        if *gh_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     {
         let sched_engine = Arc::clone(&engine);
         let mut sched_shutdown = engine.subscribe_shutdown();

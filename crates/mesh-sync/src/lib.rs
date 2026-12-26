@@ -1275,7 +1275,7 @@ mod tests {
         let engine =
             MeshSyncEngine::new(id, "local".into(), "0.1.0".into(), store.clone()).unwrap();
 
-        engine.forget_peer("dvt02", Some("node-remote-1"), Some("10.0.0.2:47200"));
+        engine.forget_peer("dvt02", Some("node-remote-1"), Some("10.0.0.2:9876"));
 
         // Incoming GossipPeers advertising raw hostname `jf-aifw2` with the same node_id/mesh_addr
         // must be ignored instead of spawning a ghost node.
@@ -1286,7 +1286,7 @@ mod tests {
                 display_name: "jf-aifw2".into(),
                 source: ServerSource::MeshPeer,
                 status: ServerStatus::Online,
-                mesh_addr: Some("10.0.0.2:47200".into()),
+                mesh_addr: Some("10.0.0.2:9876".into()),
                 ..Default::default()
             }],
         };
@@ -1295,7 +1295,7 @@ mod tests {
         assert!(store.get_server("dvt02").unwrap().is_none());
 
         // Explicitly re-adding clears the tombstone.
-        engine.unforget_peer(Some("dvt02"), Some("node-remote-1"), Some("10.0.0.2:47200"));
+        engine.unforget_peer(Some("dvt02"), Some("node-remote-1"), Some("10.0.0.2:9876"));
         let gossip2 = MeshFrame::GossipPeers {
             peers: vec![ServerRecord {
                 id: "dvt02".into(),
@@ -1303,7 +1303,7 @@ mod tests {
                 display_name: "dvt02".into(),
                 source: ServerSource::MeshPeer,
                 status: ServerStatus::Online,
-                mesh_addr: Some("10.0.0.2:47200".into()),
+                mesh_addr: Some("10.0.0.2:9876".into()),
                 ..Default::default()
             }],
         };

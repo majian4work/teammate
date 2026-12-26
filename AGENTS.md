@@ -57,6 +57,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 
 ## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 
+- **Product Positioning — Visual & Interactive Craft First**: Teammate is positioned to deliver a superior native visual and interactive workbench experience, not merely a checklist of features. When evaluating any addition or change, prioritize visual clarity, low-latency responsiveness, restraint, and daily-driver polish over accumulating redundant feature menus or capabilities that agents already handle naturally.
 - **Mandatory UI Craft Skill & Design System**: Before designing, implementing, or polishing any UI in `apps/desktop` (GPUI) or any future Web UI, invoke the **`ui-craft`** skill (`.agents/skills/ui-craft/SKILL.md`) and follow **`docs/DESIGN.md`** as the single source of truth (semantic token contract, zero title duplication, Tier 1/2/3 action placement with infrequent/destructive actions in context menus, subtraction pass, and real-screenshot redline review).
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`) on GPUI (or `--tm-*` CSS variables on Web UI). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.

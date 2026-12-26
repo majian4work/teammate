@@ -134,6 +134,7 @@ pub enum TextKey {
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
     LabsSection,
+    LabsPrsDesc,
     LabsSyncDesc,
     LabsBotsDesc,
     UpdatesTitle,
@@ -604,6 +605,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::LabsSection) => "Labs",
         (Locale::ZhCn, TextKey::LabsSection) => "实验室",
+
+        (Locale::En, TextKey::LabsPrsDesc) => {
+            "GitHub pull request tracking and workspace linking via gh CLI."
+        }
+        (Locale::ZhCn, TextKey::LabsPrsDesc) => {
+            "通过 gh CLI 同步 GitHub Pull Requests 并关联工作区。"
+        }
 
         (Locale::En, TextKey::LabsSyncDesc) => {
             "Cross-server workspace sync status and shared agent memory."

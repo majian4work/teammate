@@ -93,12 +93,114 @@ pub fn detect_gh_cli_authenticated() -> bool {
                 .join("hosts.yml"),
         );
     }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        candidates.push(
+            PathBuf::from(profile)
+                .join(".config")
+                .join("gh")
+                .join("hosts.yml"),
+        );
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         candidates.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
     }
     candidates
         .into_iter()
         .any(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+}
+
+/// Locate the `gh` CLI executable on `PATH` or standard OS install directories
+/// (covers newly installed `gh` before an existing daemon inherits an updated `PATH`).
+pub fn resolve_gh_cli_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "gh.exe" } else { "gh" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "LOCALAPPDATA", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let p = if env_key == "LOCALAPPDATA" {
+                    PathBuf::from(base)
+                        .join("Programs")
+                        .join("GitHub CLI")
+                        .join("gh.exe")
+                } else {
+                    PathBuf::from(base).join("GitHub CLI").join("gh.exe")
+                };
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for p in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
+            let cand = PathBuf::from(p);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Read the active GitHub CLI auth token strictly into memory (`gh auth token`).
+/// Never writes to disk, never logs token material, and never flashes a console window on Windows.
+pub fn read_ephemeral_gh_token() -> Option<String> {
+    if let Some(gh_bin) = resolve_gh_cli_binary() {
+        let mut cmd = std::process::Command::new(gh_bin);
+        cmd.args(["auth", "token"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+        {
+            let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Merge ephemeral dynamic credential vars (e.g. `GH_TOKEN`) with user `.env` config for a remote
+/// peer. Explicit `.env` entries always take precedence over dynamic defaults, and dynamic vars
+/// still sync when `.env` is disabled for that peer.
+pub fn merge_peer_env_vars(
+    dotenv: &tmate_domain::DotenvConfig,
+    server_id: &str,
+    dynamic_vars: &BTreeMap<String, String>,
+) -> (bool, BTreeMap<String, String>) {
+    let mut merged = dynamic_vars.clone();
+    let dotenv_enabled_for_peer = dotenv.is_enabled_for_server(server_id);
+    if dotenv_enabled_for_peer {
+        merged.extend(dotenv.effective_vars_for(server_id));
+    }
+    let effective_enabled = dotenv_enabled_for_peer || !merged.is_empty();
+    (effective_enabled, merged)
 }
 
 // ============================================================================
@@ -376,5 +478,78 @@ mod tests {
         assert!(body3.contains("unset GREETING"));
 
         proxy.shutdown();
+    }
+
+    #[test]
+    fn merge_peer_env_vars_merges_dynamic_gh_token_and_respects_explicit_dotenv_override() {
+        let mut cfg = tmate_domain::DotenvConfig {
+            enabled: true,
+            raw_dotenv: "HTTP_PROXY=http://proxy:914\n".to_string(),
+            ..Default::default()
+        };
+        let dyn_vars = BTreeMap::from([("GH_TOKEN".to_string(), "gho_dynamic_v1".to_string())]);
+
+        // 1. Dynamic GH_TOKEN merges alongside .env vars.
+        let (en, merged) = merge_peer_env_vars(&cfg, "bmg-dev", &dyn_vars);
+        assert!(en);
+        assert_eq!(
+            merged.get("HTTP_PROXY").map(String::as_str),
+            Some("http://proxy:914")
+        );
+        assert_eq!(
+            merged.get("GH_TOKEN").map(String::as_str),
+            Some("gho_dynamic_v1")
+        );
+
+        // 2. Explicit GH_TOKEN in .env overrides forwarded dynamic GH_TOKEN.
+        cfg.raw_dotenv = "HTTP_PROXY=http://proxy:914\nGH_TOKEN=ghp_explicit_override\n".into();
+        let (en2, merged2) = merge_peer_env_vars(&cfg, "bmg-dev", &dyn_vars);
+        assert!(en2);
+        assert_eq!(
+            merged2.get("GH_TOKEN").map(String::as_str),
+            Some("ghp_explicit_override")
+        );
+
+        // 3. Even if .env is disabled for bmg-dev, dynamic GH_TOKEN still syncs.
+        cfg.disabled_servers.push("bmg-dev".to_string());
+        let (en3, merged3) = merge_peer_env_vars(&cfg, "bmg-dev", &dyn_vars);
+        assert!(en3);
+        assert!(!merged3.contains_key("HTTP_PROXY"));
+        assert_eq!(
+            merged3.get("GH_TOKEN").map(String::as_str),
+            Some("gho_dynamic_v1")
+        );
+
+        // 4. Toggling dynamic GH_TOKEN off when .env is disabled yields empty + disabled.
+        let (en4, merged4) = merge_peer_env_vars(&cfg, "bmg-dev", &BTreeMap::new());
+        assert!(!en4);
+        assert!(merged4.is_empty());
+    }
+
+    #[test]
+    fn dynamic_gh_token_rotation_and_unset_renders_clean_shell_script() {
+        let mut store = CredentialProxyStore::default();
+        store.set_dotenv_vars(
+            BTreeMap::from([("GH_TOKEN".into(), "gho_scope_v1".into())]),
+            1,
+        );
+        let s1 = store.render_dotenv_shell_script();
+        assert!(s1.contains("export GH_TOKEN='gho_scope_v1'"));
+        assert!(!s1.contains("unset GH_TOKEN"));
+
+        // User runs `gh auth refresh -s workflow` -> rotated token replaces old one.
+        store.set_dotenv_vars(
+            BTreeMap::from([("GH_TOKEN".into(), "gho_scope_v2_workflow".into())]),
+            2,
+        );
+        let s2 = store.render_dotenv_shell_script();
+        assert!(s2.contains("export GH_TOKEN='gho_scope_v2_workflow'"));
+        assert!(!s2.contains("gho_scope_v1"));
+
+        // User toggles GitHub CLI OFF or runs `gh auth logout` -> emits `unset GH_TOKEN`.
+        store.set_dotenv_vars(BTreeMap::new(), 3);
+        let s3 = store.render_dotenv_shell_script();
+        assert!(s3.contains("unset GH_TOKEN"));
+        assert!(!s3.contains("export GH_TOKEN"));
     }
 }

@@ -37,7 +37,7 @@ After the feature works, run one deliberate **Subtraction Pass** before reportin
 1. For every visible badge, counter, chip strip, divider, and button, ask: *"If I delete this, does the user lose any capability or essential context?"* If not, delete it immediately.
 2. Cut any border, divider, or background tint that does not clarify hierarchy.
 3. Cut any text badge or label that repeats what an icon, sidebar, or container already states.
-4. Verify spacing alignment (peer buttons same height/width and right-aligned across rows, scrollbar right-padding `pr_3`/`p_4`, bottom-aligned composer button).
+4. Verify spacing alignment (peer buttons same height/width, **always-present elements anchored on the right edge and conditional/optional icons or buttons placed to their left** so columns never jitter across rows, scrollbar right-padding `pr_3`/`p_4`, bottom-aligned composer button).
 5. **Report what you cut**: In your final summary to the user, explicitly list every element removed or simplified during the subtraction pass so the user can see the cleanup at a glance.
 
 ## 4. Real-Screenshot Redline Review
