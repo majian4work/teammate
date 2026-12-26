@@ -84,6 +84,7 @@ pub enum TextKey {
     FilterSshConfigPlaceholder,
     NoMatchingSshServers,
     SetupServer,
+    ActionReconnectServer,
     ConnectingToServer,
     ConnectedToServer,
     ConnectFailed,
@@ -407,6 +408,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::SetupServer) => "Connect",
         (Locale::ZhCn, TextKey::SetupServer) => "连接",
+
+        (Locale::En, TextKey::ActionReconnectServer) => "Reconnect",
+        (Locale::ZhCn, TextKey::ActionReconnectServer) => "重连",
 
         (Locale::En, TextKey::ConnectingToServer) => "Connecting to",
         (Locale::ZhCn, TextKey::ConnectingToServer) => "正在连接",

@@ -3673,12 +3673,30 @@ impl TmateApp {
         let sid = server_id.clone();
         let default_os = self.bootstrap_os.clone();
         let default_arch = self.bootstrap_arch.clone();
+        let try_mesh_reconnect_first = self.snapshot.servers.iter().any(|s| {
+            s.id == server_id
+                && s.status == tmate_domain::ServerStatus::Offline
+                && s.mesh_addr.is_some()
+        });
 
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
+                        // Fast path for offline paired Mesh peers: bypass offline backoff
+                        // and attempt direct mTLS reconnect before falling back to SSH.
+                        if try_mesh_reconnect_first {
+                            let _ = client.sync_mesh_now().await;
+                            if let Ok(servers) = client.list_servers().await
+                                && servers.iter().any(|s| {
+                                    s.id == sid && s.status == tmate_domain::ServerStatus::Online
+                                })
+                            {
+                                return (None, default_os, default_arch, None, Ok(None));
+                            }
+                        }
+
                         let probe = client.probe_remote_ssh(sid.clone()).await.ok();
                         let os = probe
                             .as_ref()
@@ -3703,10 +3721,11 @@ impl TmateApp {
                         let outcome_res = client
                             .execute_remote_bootstrap(sid.clone(), os.clone(), arch.clone(), None)
                             .await
+                            .map(Some)
                             .map_err(|e| e.to_string());
                         let plan = match &outcome_res {
-                            Ok(o) => Some(o.plan.clone()),
-                            Err(_) => client
+                            Ok(Some(o)) => Some(o.plan.clone()),
+                            _ => client
                                 .build_bootstrap_plan(sid, os.clone(), arch.clone(), None)
                                 .await
                                 .ok(),
@@ -3728,7 +3747,28 @@ impl TmateApp {
                 }
 
                 match outcome_res {
-                    Ok(outcome) if outcome.succeeded => {
+                    Ok(None) => {
+                        this.refresh_sync();
+                        let chained_switch = match this.pending_switch_after_connect.take() {
+                            Some((pending_sid, pending_mode)) if pending_sid == server_id => {
+                                Some(pending_mode)
+                            }
+                            other => {
+                                this.pending_switch_after_connect = other;
+                                None
+                            }
+                        };
+                        if let Some(pending_mode) = chained_switch {
+                            this.connect_notice = None;
+                            this.switch_to_server(server_id.clone(), pending_mode, cx);
+                        } else {
+                            this.connect_notice = Some(ServerConnectNotice::Connected {
+                                server_id: server_id.clone(),
+                            });
+                            succeeded_sid = Some(server_id.clone());
+                        }
+                    }
+                    Ok(Some(outcome)) if outcome.succeeded => {
                         this.bootstrap_outcome = Some(outcome);
                         this.refresh_sync();
                         let chained_switch = match this.pending_switch_after_connect.take() {
@@ -3750,7 +3790,7 @@ impl TmateApp {
                             succeeded_sid = Some(server_id.clone());
                         }
                     }
-                    Ok(outcome) => {
+                    Ok(Some(outcome)) => {
                         if this
                             .pending_switch_after_connect
                             .as_ref()

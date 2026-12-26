@@ -1203,12 +1203,16 @@ impl TmateApp {
                 );
             }
 
-            // Layer 1: Servers (local pinned at top, all other online servers sorted by name).
+            // Layer 1: Servers (local pinned at top, online servers next, then offline paired peers).
             let mut server_ids: Vec<String> = self
                 .snapshot
                 .servers
                 .iter()
-                .filter(|s| s.status == ServerStatus::Online)
+                .filter(|s| {
+                    s.status == ServerStatus::Online
+                        || (s.source == tmate_domain::ServerSource::MeshPeer
+                            && s.status == ServerStatus::Offline)
+                })
                 .map(|s| s.id.clone())
                 .collect();
             for &(_, sess) in &active_sessions {
@@ -1221,6 +1225,12 @@ impl TmateApp {
                 let b_rec = self.snapshot.servers.iter().find(|s| &s.id == b);
                 let a_local = a == "local" || a_rec.map(|s| s.is_local_alias).unwrap_or(false);
                 let b_local = b == "local" || b_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let a_online = a_rec
+                    .map(|s| s.status == ServerStatus::Online)
+                    .unwrap_or(a == "local");
+                let b_online = b_rec
+                    .map(|s| s.status == ServerStatus::Online)
+                    .unwrap_or(b == "local");
                 let a_name = a_rec
                     .map(|s| s.display_name.to_lowercase())
                     .unwrap_or_else(|| a.to_lowercase());
@@ -1229,6 +1239,7 @@ impl TmateApp {
                     .unwrap_or_else(|| b.to_lowercase());
                 b_local
                     .cmp(&a_local)
+                    .then_with(|| b_online.cmp(&a_online))
                     .then_with(|| a_name.cmp(&b_name))
                     .then_with(|| a.cmp(b))
             });
@@ -1259,10 +1270,16 @@ impl TmateApp {
                     gpui_kit::assets::IconName::Server
                 };
                 let add_server_id = server_id.clone();
+                let reconnect_server_id = server_id.clone();
                 let is_switching_target = self
                     .switching_server
                     .as_ref()
                     .is_some_and(|sw| sw.target_server == server_id);
+                let is_reconnecting = matches!(
+                    &self.connect_notice,
+                    Some(crate::ServerConnectNotice::Connecting { server_id: cur })
+                        if cur == &server_id
+                );
 
                 session_list = session_list.child(
                     h_flex()
@@ -1288,7 +1305,11 @@ impl TmateApp {
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(cx.theme().foreground)
+                                        .text_color(if srv_online {
+                                            cx.theme().foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
                                         .truncate()
                                         .child(srv_label.clone()),
                                 ),
@@ -1298,7 +1319,7 @@ impl TmateApp {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1p5()
-                                .child(
+                                .child(if srv_online {
                                     Button::new(("srv-group-add", srv_idx))
                                         .ghost()
                                         .xsmall()
@@ -1313,8 +1334,27 @@ impl TmateApp {
                                                 cx,
                                             );
                                             window.focus(&this.term_focus_handle, cx);
-                                        })),
-                                )
+                                        }))
+                                        .into_any_element()
+                                } else if is_reconnecting {
+                                    gpui_kit::component::spinner::Spinner::new()
+                                        .xsmall()
+                                        .color(cx.theme().primary)
+                                        .into_any_element()
+                                } else {
+                                    Button::new(("srv-group-reconnect", srv_idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip(format!(
+                                            "{} ({srv_label})",
+                                            t(loc, TextKey::ActionReconnectServer)
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.connect_server(reconnect_server_id.clone(), cx);
+                                        }))
+                                        .into_any_element()
+                                })
                                 .child(if is_switching_target {
                                     gpui_kit::component::spinner::Spinner::new()
                                         .xsmall()
@@ -1328,7 +1368,7 @@ impl TmateApp {
                                         .bg(if srv_online {
                                             cx.theme().green
                                         } else {
-                                            cx.theme().muted_foreground
+                                            cx.theme().red
                                         })
                                         .into_any_element()
                                 }),
@@ -3346,7 +3386,11 @@ impl TmateApp {
                                         .small()
                                         .w(px(NODE_CHIP_W))
                                         .h(px(NODE_CHIP_H))
-                                        .label(t(loc, TextKey::SetupServer))
+                                        .label(if srv.status == ServerStatus::Offline {
+                                            t(loc, TextKey::ActionReconnectServer)
+                                        } else {
+                                            t(loc, TextKey::SetupServer)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.connect_server(sid.clone(), cx);
                                         })),
