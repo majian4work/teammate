@@ -580,6 +580,8 @@ impl TmateApp {
                             this.right_panel_open = !this.right_panel_open;
                             if this.right_panel_open {
                                 this.refresh_workspace_inspector();
+                            } else {
+                                this.preview = None;
                             }
                             cx.notify();
                         })),
@@ -1977,27 +1979,59 @@ impl TmateApp {
 
         let body = match self.right_tab {
             RightInspectorTab::Files => {
-                // Breadcrumb bar: click `/` or any ancestor segment to navigate back up.
-                let mut crumbs = h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_0p5()
-                    .px_1()
-                    .py_1()
-                    .bg(cx.theme().secondary)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        Button::new("ws-crumb-root")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.current_files_dir.is_empty())
-                            .label("/")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.enter_workspace_dir(String::new(), cx);
-                            })),
-                    );
+                let filter_query = self.files_filter_input.read(cx).value().to_string();
+                let filter_active = !filter_query.trim().is_empty();
 
-                if !self.current_files_dir.is_empty() {
+                let filter_bar = h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.files_filter_input).xsmall()),
+                    )
+                    .when(filter_active, |el| {
+                        el.child(
+                            Button::new("ws-files-filter-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.files_filter_input.update(cx, |inp, cx| {
+                                        inp.set_value(String::new(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    });
+
+                // Only show breadcrumb bar when inside a subdirectory (no lone `/` at root, no `//`).
+                let crumbs = if self.current_files_dir.is_empty() {
+                    None
+                } else {
+                    let mut bar = h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .py_0p5()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            Button::new("ws-crumb-root")
+                                .ghost()
+                                .xsmall()
+                                .label("~")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.enter_workspace_dir_clearing_filter(
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
                     let mut accum = String::new();
                     for (seg_idx, seg) in self.current_files_dir.split('/').enumerate() {
                         if !accum.is_empty() {
@@ -2006,7 +2040,7 @@ impl TmateApp {
                         accum.push_str(seg);
                         let target_dir = accum.clone();
                         let is_last = target_dir == self.current_files_dir;
-                        crumbs = crumbs
+                        bar = bar
                             .child(
                                 div()
                                     .text_xs()
@@ -2019,12 +2053,17 @@ impl TmateApp {
                                     .xsmall()
                                     .selected(is_last)
                                     .label(seg.to_string())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.enter_workspace_dir(target_dir.clone(), cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_workspace_dir_clearing_filter(
+                                            target_dir.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             );
                     }
-                }
+                    Some(bar)
+                };
 
                 let mut list = v_flex()
                     .flex_1()
@@ -2034,7 +2073,7 @@ impl TmateApp {
                     .gap_0p5()
                     .overflow_y_scrollbar();
 
-                if !self.current_files_dir.is_empty() {
+                if !self.current_files_dir.is_empty() && !filter_active {
                     list = list.child(
                         Button::new("ws-dir-up")
                             .ghost()
@@ -2053,12 +2092,13 @@ impl TmateApp {
                                             .child(".."),
                                     ),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_workspace_dir_up(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate_workspace_dir_up(window, cx);
                             })),
                     );
                 }
 
+                let visible_entries = self.filtered_workspace_files(cx);
                 if self.workspace_files.is_empty() {
                     list = list.child(
                         div()
@@ -2067,14 +2107,23 @@ impl TmateApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(t(loc, TextKey::EmptyNoFiles)),
                     );
+                } else if visible_entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoMatchingFiles)),
+                    );
                 } else {
-                    for (idx, entry) in self.workspace_files.iter().take(400).enumerate() {
+                    for (idx, entry) in visible_entries.into_iter().enumerate() {
                         let display_name = entry
                             .relative_path
                             .rsplit('/')
                             .next()
                             .unwrap_or(&entry.relative_path)
                             .to_string();
+                        let is_top_match = filter_active && idx == 0;
 
                         if entry.is_dir {
                             let target_dir = entry.relative_path.clone();
@@ -2083,6 +2132,7 @@ impl TmateApp {
                                     .ghost()
                                     .xsmall()
                                     .w_full()
+                                    .selected(is_top_match)
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -2110,8 +2160,12 @@ impl TmateApp {
                                                     .text_color(cx.theme().muted_foreground),
                                             ),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.enter_workspace_dir(target_dir.clone(), cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_workspace_dir_clearing_filter(
+                                            target_dir.clone(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             );
                         } else {
@@ -2122,7 +2176,7 @@ impl TmateApp {
                                     .ghost()
                                     .xsmall()
                                     .w_full()
-                                    .selected(is_open)
+                                    .selected(is_open || is_top_match)
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -2146,7 +2200,8 @@ impl TmateApp {
                     .min_h_0()
                     .gap_1p5()
                     .overflow_hidden()
-                    .child(crumbs)
+                    .child(filter_bar)
+                    .when_some(crumbs, |el, bar| el.child(bar))
                     .child(list)
                     .into_any_element()
             }
@@ -2193,208 +2248,6 @@ impl TmateApp {
                 }
                 col.into_any_element()
             }
-            RightInspectorTab::Env => {
-                let active = self.active_session();
-                let srv = active
-                    .and_then(|s| self.snapshot.servers.iter().find(|x| x.id == s.server_id))
-                    .or_else(|| self.snapshot.servers.iter().find(|x| x.id == "local"));
-
-                let mut col = v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .pr_3()
-                    .gap_2()
-                    .overflow_y_scrollbar();
-                if let Some(s) = srv {
-                    col = col
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child(format!("Host: {}", s.display_name)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "OS/Arch: {}/{} · Shell: {}",
-                                    s.capabilities.os,
-                                    s.capabilities.arch,
-                                    s.capabilities.default_shell
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "Probed: copilot={} · opencode={} · docker={}",
-                                    if s.capabilities.copilot_cli.installed {
-                                        "yes"
-                                    } else {
-                                        "no"
-                                    },
-                                    if s.capabilities.opencode.installed {
-                                        "yes"
-                                    } else {
-                                        "no"
-                                    },
-                                    if s.capabilities.docker_daemon_running {
-                                        "live"
-                                    } else {
-                                        "off"
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .pt_1()
-                                .text_xs()
-                                .font_semibold()
-                                .child("Server-Local Path Aliases (never synced)"),
-                        );
-                    if s.path_aliases.is_empty() {
-                        col = col.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("None configured on this server."),
-                        );
-                    } else {
-                        for alias in &s.path_aliases {
-                            col = col.child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .child(format!(
-                                        ".tm/{} (${}) -> {}",
-                                        alias.name,
-                                        alias.env_var_name(),
-                                        alias.local_path
-                                    )),
-                            );
-                        }
-                    }
-                }
-
-                let ws_name = self.active_workspace_name();
-                if let Some(dc) = &self.workspace_devcontainer {
-                    let ports_str = if dc.forward_ports.is_empty() {
-                        "none".to_string()
-                    } else {
-                        dc.forward_ports
-                            .iter()
-                            .map(|p| p.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    col = col
-                        .child(
-                            div()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .text_xs()
-                                .font_semibold()
-                                .child(format!(
-                                    "Dev Container · {}",
-                                    if dc.detected {
-                                        "devcontainer.json detected"
-                                    } else {
-                                        "Default image"
-                                    }
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "Image: {} · Ports: {} · Running: {}",
-                                    dc.image,
-                                    ports_str,
-                                    dc.running_container.as_deref().unwrap_or("none")
-                                )),
-                        );
-                }
-
-                let hs_enabled = self
-                    .snapshot
-                    .memory_config
-                    .as_ref()
-                    .map(|c| c.hindsight.enabled)
-                    .unwrap_or(false);
-                col = col
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .text_xs()
-                            .font_semibold()
-                            .child(format!(
-                                "Workspace Memory ({}) · {}",
-                                ws_name,
-                                if hs_enabled {
-                                    "FTS5 + Hindsight"
-                                } else {
-                                    "Local FTS5"
-                                }
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.memory_note_input).xsmall()),
-                            )
-                            .child(
-                                Button::new("env-remember-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(t(loc, TextKey::ActionRemember))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_remember_note(window, cx);
-                                    })),
-                            ),
-                    );
-
-                let ws_notes: Vec<_> = self
-                    .snapshot
-                    .recent_memories
-                    .iter()
-                    .filter(|m| m.workspace_name == ws_name)
-                    .take(5)
-                    .collect();
-                if ws_notes.is_empty() {
-                    col = col.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No saved notes yet (auto-bundled into HANDOFF.md on server switch)."),
-                    );
-                } else {
-                    for note in ws_notes {
-                        col = col.child(
-                            div()
-                                .p_1p5()
-                                .text_xs()
-                                .bg(cx.theme().secondary)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .rounded(cx.theme().radius)
-                                .child(format!("[{:?}] {}", note.kind, note.content)),
-                        );
-                    }
-                }
-                col.into_any_element()
-            }
         };
 
         v_flex()
@@ -2423,6 +2276,10 @@ impl TmateApp {
                                     .label(t(loc, TextKey::TabFiles))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.right_tab = RightInspectorTab::Files;
+                                        if matches!(this.preview, Some(PreviewContent::Diff { .. }))
+                                        {
+                                            this.preview = None;
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -2434,17 +2291,12 @@ impl TmateApp {
                                     .label(changes_label)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.right_tab = RightInspectorTab::Changes;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("rp-env")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.right_tab == RightInspectorTab::Env)
-                                    .label(t(loc, TextKey::TabEnv))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.right_tab = RightInspectorTab::Env;
+                                        if !matches!(
+                                            this.preview,
+                                            Some(PreviewContent::Diff { .. })
+                                        ) {
+                                            this.preview = None;
+                                        }
                                         cx.notify();
                                     })),
                             ),

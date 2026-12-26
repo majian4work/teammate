@@ -47,6 +47,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
 - **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip).
+- **UI coherence & self-consistency (协调自洽)**:
+  - Eliminate redundant controls and duplicate entry points (e.g., no extra footer `Close` button when header `×` and `Esc` already dismiss a modal; do not duplicate a feature inside a sub-tab if it already owns a dedicated primary panel).
+  - Keep state transitions tightly coupled and predictable: switching tabs (`Files` ↔ `Changes`), collapsing an inspector, or switching workspaces MUST clear or close stale previews, filters, and breadcrumbs from the previous context.
+  - Keep labels, paths, and controls minimal and natural (e.g., no lone `/` root bar or `//` double slashes in breadcrumbs; support direct keyboard/fuzzy input where users expect to filter and confirm).
 - **Modal & scroll polish**:
   - Keep modal headers concise (title + close button only; avoid redundant explanatory subtitle paragraphs).
   - Every modal MUST be dismissible with `Esc` regardless of focus.
@@ -78,7 +82,7 @@ After implementing any user-facing feature or fix, **do not rely solely on unit 
 
 - **Design & run end-to-end test cases** covering happy paths, edge cases, empty/error states, and cross-view / CLI ↔ Desktop consistency.
 - **Verify live Desktop UI via Computer Use** (launch a debug build during fast iteration, then a `--release` build for final performance & responsiveness verification once obvious bugs are resolved):
-  - **UX consistency**: Check title bars / secondary titles, sidebar hierarchy, button sizing, spacing, scroll behavior, dark-theme tokens, and `en` / `zh-CN` localization across panels.
+  - **UX coherence & consistency**: Check title bars / secondary titles, sidebar hierarchy, button sizing, spacing, scroll behavior, dark-theme tokens, `en` / `zh-CN` localization, and **cross-tab / cross-panel state transitions** (opening a preview then switching tabs/workspaces/collapsing panels, modal open/close/Esc, filter/input/Enter flows, and absence of redundant controls or stale UI state).
   - **Functional completeness**: Exercise real clicks, keyboard input, modals, live state transitions (online/offline, queued/running/done/cancelled), and cross-machine Mesh flows when peers are available; clean up temporary test records afterward.
   - **Process hygiene**: Only stop/restart Teammate-owned processes (`tmated`, `tmate-desktop`, `tmate-runner`) when rebuilding/restarting binaries.
 

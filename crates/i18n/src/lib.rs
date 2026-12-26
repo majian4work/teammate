@@ -195,6 +195,8 @@ pub enum TextKey {
     EmptyNoSessions,
     EmptyNoWorkspaces,
     EmptyNoFiles,
+    FilesFilterPlaceholder,
+    EmptyNoMatchingFiles,
     EmptyNoChanges,
     EmptyNoApprovals,
     EmptyNoPrs,
@@ -783,6 +785,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::EmptyNoFiles) => "No workspace files listed yet.",
         (Locale::ZhCn, TextKey::EmptyNoFiles) => "当前目录暂无可展示的文件。",
+
+        (Locale::En, TextKey::FilesFilterPlaceholder) => "Filter files… (Enter to open)",
+        (Locale::ZhCn, TextKey::FilesFilterPlaceholder) => "模糊筛选文件…（回车打开）",
+
+        (Locale::En, TextKey::EmptyNoMatchingFiles) => "No matching files.",
+        (Locale::ZhCn, TextKey::EmptyNoMatchingFiles) => "没有匹配的文件。",
 
         (Locale::En, TextKey::EmptyNoChanges) => "Working tree clean across workspace repos.",
         (Locale::ZhCn, TextKey::EmptyNoChanges) => "工作区下各仓库均无未提交变更。",

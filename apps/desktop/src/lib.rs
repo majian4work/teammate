@@ -37,14 +37,13 @@ use term::{
 use tmate_client::TmateClient;
 use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, MemoryEntry,
-    MemoryKind, PrRecord, RuntimeKind, ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord,
-    new_id,
+    PrRecord, RuntimeKind, ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
 };
 use tmate_i18n::{Locale, TextKey, t};
 use tmate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, DevContainerInfoView, HandoffReport,
-    MemoryConfigView, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
-    SelfEvolvePlanView, UpdateSource, WorkspaceFileEntry,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport, MemoryConfigView,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, UpdateSource,
+    WorkspaceFileEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +62,6 @@ pub enum ActiveView {
 pub enum RightInspectorTab {
     Files,
     Changes,
-    Env,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,9 +835,9 @@ pub struct TmateApp {
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
+    pub(crate) files_filter_input: Entity<InputState>,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
-    pub(crate) workspace_devcontainer: Option<DevContainerInfoView>,
     pub(crate) preview: Option<PreviewContent>,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) banner_message: Option<String>,
@@ -924,7 +922,6 @@ pub struct TmateApp {
     pub(crate) bot_name_input: Entity<InputState>,
     pub(crate) bot_cron_input: Entity<InputState>,
     // Agent Memory & Hindsight inputs
-    pub(crate) memory_note_input: Entity<InputState>,
     pub(crate) hindsight_url_input: Entity<InputState>,
     pub(crate) hindsight_prefix_input: Entity<InputState>,
 
@@ -1020,10 +1017,6 @@ impl TmateApp {
             InputState::new(window, cx).placeholder("Optional Precheck command (exit 0 to run)")
         });
 
-        let memory_note_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Save workspace decision/fact (secrets auto-redacted)")
-        });
         let hindsight_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("http://localhost:8888")
@@ -1553,6 +1546,23 @@ impl TmateApp {
             },
         );
 
+        let files_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::FilesFilterPlaceholder))
+        });
+        let files_filter_sub = cx.subscribe_in(
+            &files_filter_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_files_filter(window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
         let rename_sub = cx.subscribe_in(
             &rename_session_input,
             window,
@@ -1677,9 +1687,9 @@ impl TmateApp {
             rename_session_input,
             poll_boost,
             current_files_dir: String::new(),
+            files_filter_input,
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
-            workspace_devcontainer: None,
             preview: None,
             snapshot: WorkbenchSnapshot::default(),
             banner_message: None,
@@ -1718,7 +1728,6 @@ impl TmateApp {
             virtual_session_groups: ui_prefs.virtual_session_groups,
             unlinked_group_ids: ui_prefs.unlinked_group_ids,
             verify_cmd_input,
-            memory_note_input,
             hindsight_url_input,
             hindsight_prefix_input,
             last_handoff_report: None,
@@ -1760,6 +1769,7 @@ impl TmateApp {
                 add_srv_search_sub,
                 team_chat_sub,
                 team_new_name_sub,
+                files_filter_sub,
             ],
             _poll_task: poll_task,
             _event_task: event_task,
@@ -2297,21 +2307,19 @@ impl TmateApp {
         let srv = self.active_server_id();
         let sub = self.current_files_dir.clone();
         let client = Arc::clone(&self.client);
-        let (files, diffs, dc) = self.runtime.block_on(async move {
+        let (files, diffs) = self.runtime.block_on(async move {
             let files = client
                 .list_workspace_files(dir.clone(), srv.clone(), Some(sub), Some(400))
                 .await
                 .unwrap_or_default();
             let diffs = client
-                .get_workspace_diff(dir.clone(), srv.clone())
+                .get_workspace_diff(dir, srv)
                 .await
                 .unwrap_or_default();
-            let dc = client.inspect_devcontainer(dir, srv).await.ok();
-            (files, diffs, dc)
+            (files, diffs)
         });
         self.workspace_files = files;
         self.workspace_diffs = diffs;
-        self.workspace_devcontainer = dc;
     }
 
     pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {
@@ -2320,10 +2328,33 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn navigate_workspace_dir_up(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn enter_workspace_dir_clearing_filter(
+        &mut self,
+        rel_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_filter_input.update(cx, |inp, cx| {
+            if !inp.value().is_empty() {
+                inp.set_value(String::new(), window, cx);
+            }
+        });
+        self.enter_workspace_dir(rel_dir, cx);
+    }
+
+    pub(crate) fn navigate_workspace_dir_up(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.current_files_dir.is_empty() {
             return;
         }
+        self.files_filter_input.update(cx, |inp, cx| {
+            if !inp.value().is_empty() {
+                inp.set_value(String::new(), window, cx);
+            }
+        });
         match self.current_files_dir.rsplit_once('/') {
             Some((parent, _)) => self.current_files_dir = parent.to_string(),
             None => self.current_files_dir.clear(),
@@ -2332,11 +2363,100 @@ impl TmateApp {
         cx.notify();
     }
 
+    /// Fuzzy match score for file/folder names (lower is better; `None` = no match).
+    pub(crate) fn fuzzy_file_score(query: &str, candidate: &str) -> Option<u32> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Some(0);
+        }
+        let c = candidate.to_ascii_lowercase();
+        if c == q {
+            return Some(1);
+        }
+        if c.starts_with(&q) {
+            return Some(2);
+        }
+        if let Some(pos) = c.find(&q) {
+            return Some(10 + pos as u32);
+        }
+        // Ordered subsequence match (e.g. `tcr` -> `team_chat.rs`).
+        let mut c_chars = c.char_indices();
+        let mut prev_idx: Option<usize> = None;
+        let mut gap_penalty: u32 = 0;
+        for qc in q.chars() {
+            let mut found = None;
+            for (idx, cc) in c_chars.by_ref() {
+                if cc == qc {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            let idx = found?;
+            if let Some(prev) = prev_idx {
+                gap_penalty = gap_penalty.saturating_add(idx.saturating_sub(prev + 1) as u32);
+            } else {
+                gap_penalty = gap_penalty.saturating_add(idx as u32);
+            }
+            prev_idx = Some(idx);
+        }
+        Some(1000 + gap_penalty)
+    }
+
+    /// Return current directory entries filtered & ranked by `files_filter_input`.
+    pub(crate) fn filtered_workspace_files<'a>(
+        &'a self,
+        cx: &Context<Self>,
+    ) -> Vec<&'a WorkspaceFileEntry> {
+        let query = self.files_filter_input.read(cx).value().to_string();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.workspace_files.iter().take(400).collect();
+        }
+        let mut scored: Vec<(u32, usize, &WorkspaceFileEntry)> = self
+            .workspace_files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let name = entry
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&entry.relative_path);
+                let score = Self::fuzzy_file_score(trimmed, name)
+                    .or_else(|| Self::fuzzy_file_score(trimmed, &entry.relative_path))?;
+                Some((score, idx, entry))
+            })
+            .collect();
+        scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+        scored.into_iter().take(400).map(|(_, _, e)| e).collect()
+    }
+
+    pub(crate) fn confirm_files_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self
+            .filtered_workspace_files(cx)
+            .into_iter()
+            .next()
+            .cloned()
+        else {
+            return;
+        };
+        if first.is_dir {
+            self.enter_workspace_dir_clearing_filter(first.relative_path, window, cx);
+        } else {
+            self.open_workspace_file_preview(first.relative_path, cx);
+        }
+    }
+
     pub(crate) fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
+        let prev_group = self.active_session_group_id();
         self.open_session_tab(sid);
+        let next_group = self.active_session_group_id();
         self.poll_boost
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.current_files_dir.clear();
+        if prev_group != next_group {
+            self.current_files_dir.clear();
+            self.preview = None;
+        }
         if self.right_panel_open {
             self.refresh_workspace_inspector();
         }
@@ -5607,47 +5727,6 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn active_workspace_name(&self) -> String {
-        if let Some(sess) = self.active_session()
-            && let Some(ws) = self
-                .snapshot
-                .workspaces
-                .iter()
-                .find(|w| w.id == sess.workspace_id)
-        {
-            return ws.name.clone();
-        }
-        std::path::Path::new(&self.active_working_dir())
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "default".to_string())
-    }
-
-    pub(crate) fn submit_remember_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let note = self.memory_note_input.read(cx).value().trim().to_string();
-        if note.is_empty() {
-            return;
-        }
-        let ws_name = self.active_workspace_name();
-        let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .remember_note(ws_name, MemoryKind::Decision, note, vec!["ui".to_string()])
-                .await
-        });
-        match res {
-            Ok(_) => {
-                self.memory_note_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.banner_message =
-                    Some("Saved scrubbed memory note (Layer 1 SQLite FTS5)".to_string());
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Memory save failed: {e}")),
-        }
-        cx.notify();
-    }
-
     pub(crate) fn toggle_hindsight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut cfg = self
             .snapshot
@@ -6707,13 +6786,26 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedSshTarget, WorkbenchSnapshot, parse_ssh_command};
+    use super::{ParsedSshTarget, TmateApp, WorkbenchSnapshot, parse_ssh_command};
     use tmate_domain::{
         CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
         RuntimeKind, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
     };
     use tmate_i18n::{Locale, TextKey, t};
     use tmate_protocol::CredentialCatalogView;
+
+    #[test]
+    fn fuzzy_file_score_ranks_exact_prefix_substring_and_subsequence() {
+        let exact = TmateApp::fuzzy_file_score("Cargo.toml", "Cargo.toml").unwrap();
+        let prefix = TmateApp::fuzzy_file_score("cargo", "Cargo.toml").unwrap();
+        let substr = TmateApp::fuzzy_file_score("chat", "team_chat.rs").unwrap();
+        let subseq = TmateApp::fuzzy_file_score("tcr", "team_chat.rs").unwrap();
+        assert!(exact < prefix);
+        assert!(prefix < substr);
+        assert!(substr < subseq);
+        assert_eq!(TmateApp::fuzzy_file_score("xyz", "team_chat.rs"), None);
+        assert_eq!(TmateApp::fuzzy_file_score("", "anything.rs"), Some(0));
+    }
 
     #[test]
     fn workbench_snapshot_models_two_zone_creds_and_repo_prs() {
