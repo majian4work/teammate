@@ -1178,12 +1178,22 @@ fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
                 && let Some(rest) = raw.strip_prefix("file://")
                 && let Some(slash) = rest.find('/')
             {
-                let decoded = percent_decode(&rest[slash..]);
-                let trimmed = if decoded.len() > 1 {
-                    decoded.trim_end_matches('/').to_string()
-                } else {
-                    decoded
-                };
+                let mut decoded = percent_decode(&rest[slash..]);
+                // Windows file URLs arrive as `file:///C:/Users/...` -> strip leading `/` before `C:`.
+                let bytes = decoded.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0] == b'/'
+                    && bytes[1].is_ascii_alphabetic()
+                    && bytes[2] == b':'
+                {
+                    decoded.remove(0);
+                }
+                let trimmed =
+                    if decoded.len() > 1 && !(decoded.len() == 3 && decoded.ends_with(":/")) {
+                        decoded.trim_end_matches('/').to_string()
+                    } else {
+                        decoded
+                    };
                 if !trimmed.is_empty() {
                     last = Some(trimmed);
                 }
@@ -1272,6 +1282,8 @@ mod tests {
         let mut grid = TermGrid::new(80, 24);
         grid.feed(b"\x1b]7;file://majian-desk/home/majian/my%20repo/\x1b\\");
         assert_eq!(grid.cwd(), Some("/home/majian/my repo"));
+        grid.feed(b"\x1b]7;file:///C:/Users/majian/code/teammate/\x07");
+        assert_eq!(grid.cwd(), Some("C:/Users/majian/code/teammate"));
     }
 
     #[test]

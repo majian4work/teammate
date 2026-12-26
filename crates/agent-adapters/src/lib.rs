@@ -74,8 +74,32 @@ impl AgentAdapter for LoginShellAdapter {
         };
 
         let mut args = Vec::new();
-        if !cfg!(windows) && extra_args.is_empty() {
-            args.push("-l".to_string());
+        let mut env = BTreeMap::new();
+        let shell_stem = std::path::Path::new(&program)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if extra_args.is_empty() {
+            if matches!(shell_stem.as_str(), "pwsh" | "powershell") {
+                // Wrap the user's prompt (after $PROFILE loads) so every prompt emits OSC 7
+                // (`file:///C:/...`) without disrupting Starship / Oh-My-Posh / custom prompts.
+                const PS_OSC7_HOOK: &str = r#"$__tm_p = $function:prompt; function global:prompt { $p = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath; if ($p) { [Console]::Write("$([char]27)]7;file:///$($p -replace '\\','/')$([char]7)") }; if ($__tm_p) { & $__tm_p } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " } }"#;
+                args.push("-NoLogo".to_string());
+                args.push("-NoExit".to_string());
+                args.push("-Command".to_string());
+                args.push(PS_OSC7_HOOK.to_string());
+            } else if !cfg!(windows) {
+                args.push("-l".to_string());
+                if shell_stem == "bash" {
+                    env.insert(
+                        "PROMPT_COMMAND".to_string(),
+                        "printf '\\033]7;file://%s%s\\007' \"${HOSTNAME:-localhost}\" \"$PWD\""
+                            .to_string(),
+                    );
+                }
+            }
         } else {
             args.extend(extra_args.iter().cloned());
         }
@@ -83,7 +107,7 @@ impl AgentAdapter for LoginShellAdapter {
         Ok(LaunchCommand {
             program,
             args,
-            env: BTreeMap::new(),
+            env,
             agent_label: self.label().to_string(),
         })
     }

@@ -1,0 +1,80 @@
+# Teammate User Guide
+
+Welcome to **Teammate** — a native, low-memory, multi-machine coding-agent workbench for Windows and Linux.
+
+> **Consistency guarantee**: Every rule in this guide reflects the current implemented behavior of Teammate. Whenever a user-facing rule or workflow changes, this document is updated in the same change.
+
+---
+
+## 1. Core Concepts & Addressing
+
+Teammate organizes all local and remote work into a strict four-level hierarchy:
+
+```text
+Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ...)
+```
+
+- **Server (`server_id`)**: A machine running `tmated` — either `local` (this computer) or a remote Mesh peer (e.g., `bmg-dev`, `dvt02`).
+- **Workspace (`w1`, `w2`, …)**: A project working directory on a Server. Owns its terminal Tabs, Git status, and right-hand `Files` / `Changes` view.
+- **Tab (`t1`, `t2`, …)**: An interactive terminal or coding-agent session inside a Workspace.
+- **Pane (`p1`, `p2`, …)**: An individual PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab.
+- **Hierarchical Address (`server_id/wx/ty/pz`)**: Indices `x`, `y`, `z` are 1-based and monotonically increasing per parent (never recycled after deletion), so CLI automation and cross-machine agents always target the exact intended session.
+
+---
+
+## 2. Workspaces & Directory Rules
+
+### Creating a Workspace
+- Click **`+`** next to any online Server in the left `Workspaces` sidebar to open a new Workspace immediately in that server's home directory (`~`) — no modal interruption.
+- Offline servers display a **Reconnect** button (`↻`) with a red status dot; clicking it attempts direct Mesh mTLS reconnection first and falls back to SSH bootstrap if needed.
+
+### How Workspace Path (`root_path`) Follows and Locks
+Teammate automatically injects **OSC 7** directory reporting into launched Login Shells (PowerShell `pwsh`/`powershell` and `bash`) without breaking custom prompts (Starship, Oh-My-Posh, etc.).
+
+1. **Single-Tab Exploration (Auto-Follow)**:
+   - While a Workspace has **only 1 active Tab** and has not been locked, running `cd` in that Tab automatically updates the Workspace's `root_path`, sidebar display name (folder basename, or `~` for your home directory), and right-hand `Files` / `Changes` panel.
+   - You can `cd` multiple times (e.g., `cd code` -> `ls` -> `cd teammate`) and the Workspace follows naturally.
+2. **Multi-Tab Graduation (Auto-Lock)**:
+   - When you click **`+`** in the top terminal tab bar to open a **2nd Tab** inside that Workspace, the new Tab opens in the Workspace's current `root_path` and **locks `root_path` onto the Workspace itself**.
+   - Once locked, closing Tab 1 or running `cd` in any Tab will **never** hijack the Workspace's name or `Files` / `Changes` root.
+3. **Manual Override Anytime**:
+   - Right-click any Workspace in the left sidebar and choose **Use current tab folder** (`设为当前标签目录`) to bind and lock the Workspace's `root_path` to the active Tab's current directory.
+   - Right-click also provides **Switch Server** (Handoff / Remote Verify), **Rename**, and **Close workspace**.
+
+---
+
+## 3. Right Inspector (`Files` & `Changes`)
+
+Toggle the right inspector from the top-right panel icon (`Toggle inspector panel`).
+
+- **`Files` tab**:
+  - **Fuzzy filter input**: Type any exact name, prefix, substring, or ordered subsequence (e.g., `crgt` -> `Cargo.toml`) to filter and rank entries in the current directory. Press **`Enter`** to enter the top-matched folder or open the top-matched file preview. Click `×` to clear.
+  - **Clean breadcrumbs**: Shown only inside subdirectories as `~ / dir / subdir` (click `~` or any ancestor segment to jump back).
+- **`Changes` tab**:
+  - Lists Git modifications in the Workspace's `root_path`. Click an entry to open the native Diff preview and send inline review comments directly to the active agent.
+- **Coherent preview lifecycle**:
+  - Switching `Files` <-> `Changes`, collapsing the right inspector, or switching to another Workspace automatically closes stale file/diff previews.
+
+---
+
+## 4. Multi-Machine Servers & Environment
+
+- **Servers -> Nodes**: Manage `local` and remote Mesh peers, reconnect offline machines, or click **Add Server** to connect via SSH command, read-only `~/.ssh/config` discovery (Teammate never modifies `~/.ssh/config`), or Mesh pairing.
+- **Servers -> Environment**: Dedicated panel for global and per-server `.env` variables, server-local path aliases (`.tm/<alias>` / `$TM_<ALIAS>`, never synced across machines), and dynamic credential toggles (`Local SSH Agent`, `GitHub CLI (gh)` — On/Off only, key/token material is never read or stored).
+- **Servers -> Version**: Inspect versions across Mesh nodes and trigger coordinated online upgrades (running sessions stay alive via `tmate-runner`).
+
+---
+
+## 5. Teams & Team Chat (`@mention` Dispatch)
+
+- **Teams** group 1 or more Workspaces across local and remote Servers.
+- In **Team Chat**, type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert, `Esc` to dismiss) targeting any member Workspace or `@all`.
+- **Loop & Hop Safety**: Self-mentions are ignored, and cross-agent relays enforce a configurable hop limit (default `max_hops = 3`) with visible `hop X/3` and `Hop limit reached` badges.
+
+---
+
+## 6. Keyboard & Ergonomics
+
+- **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
+- **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard, `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-` font scaling.
+- **Language**: Switch between English (default) and Simplified Chinese (`zh-CN`) in **Settings**.

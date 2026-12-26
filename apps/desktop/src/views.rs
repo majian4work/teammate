@@ -124,6 +124,8 @@ impl TmateApp {
         let menu = self.session_context_menu.clone()?;
         let loc = self.locale;
         let switch_sid = menu.target_sid.clone();
+        let bind_gid = menu.group_id.clone();
+        let bind_sid = menu.target_sid.clone();
         let rename_gid = menu.group_id.clone();
         let close_gid = menu.group_id.clone();
 
@@ -213,6 +215,35 @@ impl TmateApp {
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_rename_session_modal(rename_gid.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("ctx-sess-use-cwd")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size(px(13.0))
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .child(t(loc, TextKey::ActionUseCurrentFolder)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_workspace_root_from_tab(
+                                        bind_gid.clone(),
+                                        bind_sid.clone(),
+                                        cx,
+                                    );
                                 })),
                         )
                         .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))

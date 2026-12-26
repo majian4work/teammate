@@ -528,6 +528,8 @@ fn ui_prefs_path() -> Option<std::path::PathBuf> {
 struct UiPrefs {
     terminal_font_size: f32,
     session_group_aliases: BTreeMap<String, String>,
+    workspace_root_paths: BTreeMap<String, String>,
+    locked_workspace_paths: std::collections::BTreeSet<String>,
     virtual_session_groups: Vec<VirtualSessionGroup>,
     unlinked_group_ids: std::collections::BTreeSet<String>,
 }
@@ -536,6 +538,8 @@ fn load_ui_prefs() -> UiPrefs {
     let mut prefs = UiPrefs {
         terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
         session_group_aliases: BTreeMap::new(),
+        workspace_root_paths: BTreeMap::new(),
+        locked_workspace_paths: std::collections::BTreeSet::new(),
         virtual_session_groups: Vec::new(),
         unlinked_group_ids: std::collections::BTreeSet::new(),
     };
@@ -560,6 +564,21 @@ fn load_ui_prefs() -> UiPrefs {
                 prefs
                     .session_group_aliases
                     .insert(gid.to_string(), name.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("workspace_root.")
+            && let Some((gid, root)) = rest.split_once('=')
+        {
+            let gid = gid.trim();
+            let root = root.trim();
+            if !gid.is_empty() && !root.is_empty() {
+                prefs
+                    .workspace_root_paths
+                    .insert(gid.to_string(), root.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("workspace_locked=") {
+            let gid = rest.trim();
+            if !gid.is_empty() {
+                prefs.locked_workspace_paths.insert(gid.to_string());
             }
         } else if let Some(rest) = line.strip_prefix("unlinked_group=") {
             let gid = rest.trim();
@@ -609,6 +628,8 @@ fn load_ui_prefs() -> UiPrefs {
 fn save_ui_prefs(
     font_size: f32,
     aliases: &BTreeMap<String, String>,
+    workspace_root_paths: &BTreeMap<String, String>,
+    locked_workspace_paths: &std::collections::BTreeSet<String>,
     virtual_groups: &[VirtualSessionGroup],
     unlinked_group_ids: &std::collections::BTreeSet<String>,
 ) {
@@ -624,6 +645,19 @@ fn save_ui_prefs(
         let trimmed = clean.trim();
         if !gid.is_empty() && !trimmed.is_empty() {
             out.push_str(&format!("session_name.{gid}={trimmed}\n"));
+        }
+    }
+    for (gid, root) in workspace_root_paths {
+        let clean = root.replace(['\r', '\n'], " ");
+        let trimmed = clean.trim();
+        if !gid.is_empty() && !trimmed.is_empty() {
+            out.push_str(&format!("workspace_root.{gid}={trimmed}\n"));
+        }
+    }
+    for gid in locked_workspace_paths {
+        let trimmed = gid.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!("workspace_locked={trimmed}\n"));
         }
     }
     for gid in unlinked_group_ids {
@@ -832,6 +866,8 @@ pub struct TmateApp {
     pub(crate) session_context_menu: Option<SessionContextMenu>,
     pub(crate) notifications_open: bool,
     pub(crate) session_group_aliases: BTreeMap<String, String>,
+    pub(crate) workspace_root_paths: BTreeMap<String, String>,
+    pub(crate) locked_workspace_paths: std::collections::BTreeSet<String>,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
@@ -1233,6 +1269,7 @@ impl TmateApp {
                     let answerbacks = weak.update(cx, |this, cx| {
                         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
                         let viewport_size = this.last_viewport_size;
+                        let mut cwd_updates: Vec<(String, String)> = Vec::new();
                         for chunk in &chunks {
                             let buf = this
                                 .terminal_buffers
@@ -1247,6 +1284,7 @@ impl TmateApp {
                             }
                             if chunk.next_offset > buf.next_offset {
                                 let is_initial_replay = buf.next_offset == 0;
+                                let prev_cwd = buf.grid.cwd().map(str::to_string);
                                 let generated = buf.grid.feed(&chunk.data);
                                 // Never echo historical terminal query answerbacks (e.g. DSR/OSC)
                                 // back into a live PTY during initial ring-buffer replay.
@@ -1254,6 +1292,12 @@ impl TmateApp {
                                     for bytes in generated {
                                         all_answerbacks.push((chunk.session_id.clone(), bytes));
                                     }
+                                }
+                                let next_cwd = buf.grid.cwd().map(str::to_string);
+                                if next_cwd != prev_cwd
+                                    && let Some(cwd) = next_cwd
+                                {
+                                    cwd_updates.push((chunk.session_id.clone(), cwd));
                                 }
                                 buf.next_offset = chunk.next_offset;
                             }
@@ -1286,6 +1330,39 @@ impl TmateApp {
                                     this.warming_tabs.remove(&chunk.session_id);
                                 }
                             }
+                        }
+                        // Single-tab follow: while a workspace has <= 1 active tab and is not
+                        // locked, let `cd` (OSC 7) naturally update the workspace's root_path.
+                        let mut prefs_changed = false;
+                        let mut refresh_inspector = false;
+                        let active_gid = this.active_session_group_id();
+                        for (sid, cwd) in cwd_updates {
+                            if let Some(gid) = this
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == sid)
+                                .map(|s| s.workspace_key().to_string())
+                                && !this.locked_workspace_paths.contains(&gid)
+                                && this.workspace_tab_count(&gid) <= 1
+                                && this.workspace_root_paths.get(&gid).map(String::as_str)
+                                    != Some(cwd.as_str())
+                            {
+                                this.workspace_root_paths.insert(gid.clone(), cwd);
+                                prefs_changed = true;
+                                if active_gid.as_deref() == Some(gid.as_str())
+                                    && this.right_panel_open
+                                {
+                                    this.current_files_dir.clear();
+                                    refresh_inspector = true;
+                                }
+                            }
+                        }
+                        if prefs_changed {
+                            this.persist_ui_prefs();
+                        }
+                        if refresh_inspector {
+                            this.refresh_workspace_inspector();
                         }
                         cx.notify();
                         (
@@ -1684,6 +1761,8 @@ impl TmateApp {
             session_context_menu: None,
             notifications_open: false,
             session_group_aliases: ui_prefs.session_group_aliases,
+            workspace_root_paths: ui_prefs.workspace_root_paths,
+            locked_workspace_paths: ui_prefs.locked_workspace_paths,
             rename_session_input,
             poll_boost,
             current_files_dir: String::new(),
@@ -1902,9 +1981,37 @@ impl TmateApp {
         detect_agent_from_title(&sess.title).map(ToString::to_string)
     }
 
+    pub(crate) fn workspace_tab_count(&self, group_id: &str) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.workspace_key() == group_id
+                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                    && !Self::is_self_evolve_session(s)
+            })
+            .count()
+    }
+
+    /// Resolve a Workspace's canonical root directory: prefers the Workspace's own stored
+    /// `root_path` (updated while single-tab, locked when multi-tab or explicitly bound),
+    /// falling back to the session's live/initial working directory.
+    pub(crate) fn workspace_root_dir(
+        &self,
+        group_id: &str,
+        fallback_sess: &SessionRecord,
+    ) -> String {
+        if let Some(root) = self.workspace_root_paths.get(group_id)
+            && !root.trim().is_empty()
+        {
+            return root.clone();
+        }
+        self.session_display_cwd(fallback_sess)
+    }
+
     pub(crate) fn active_working_dir(&self) -> String {
         if let Some(sess) = self.active_session() {
-            return self.session_display_cwd(sess);
+            return self.workspace_root_dir(sess.workspace_key(), sess);
         }
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
@@ -2090,6 +2197,12 @@ impl TmateApp {
     /// associated with a closed logical session group.
     pub(crate) fn purge_session_group_prefs(&mut self, group_id: &str) {
         let mut changed = self.session_group_aliases.remove(group_id).is_some();
+        if self.workspace_root_paths.remove(group_id).is_some() {
+            changed = true;
+        }
+        if self.locked_workspace_paths.remove(group_id) {
+            changed = true;
+        }
         if self.unlinked_group_ids.remove(group_id) {
             changed = true;
         }
@@ -2281,7 +2394,7 @@ impl TmateApp {
         {
             return custom.clone();
         }
-        let cwd = self.session_display_cwd(first_tab);
+        let cwd = self.workspace_root_dir(first_tab.workspace_key(), first_tab);
         let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
         if trimmed.is_empty() || trimmed == "~" {
             return "~".to_string();
@@ -2289,8 +2402,16 @@ impl TmateApp {
         if first_tab.server_id == "local"
             && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
         {
-            let home_s = home.to_string_lossy();
-            if trimmed == home_s.trim_end_matches(['/', '\\']) {
+            let home_norm = home
+                .to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .replace('\\', "/");
+            let cwd_norm = trimmed.replace('\\', "/");
+            if if cfg!(windows) {
+                cwd_norm.eq_ignore_ascii_case(&home_norm)
+            } else {
+                cwd_norm == home_norm
+            } {
                 return "~".to_string();
             }
         }
@@ -2300,6 +2421,41 @@ impl TmateApp {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| trimmed.to_string())
+    }
+
+    pub(crate) fn set_workspace_root_from_tab(
+        &mut self,
+        group_id: String,
+        target_sid: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        let cwd = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == target_sid)
+            .or_else(|| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.workspace_key() == group_id)
+            })
+            .map(|s| self.session_display_cwd(s));
+        if let Some(dir) = cwd
+            && !dir.trim().is_empty()
+        {
+            self.workspace_root_paths.insert(group_id.clone(), dir);
+            self.locked_workspace_paths.insert(group_id.clone());
+            self.persist_ui_prefs();
+            if self.active_session_group_id().as_deref() == Some(group_id.as_str()) {
+                self.current_files_dir.clear();
+                if self.right_panel_open {
+                    self.refresh_workspace_inspector();
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn refresh_workspace_inspector(&mut self) {
@@ -2793,6 +2949,8 @@ impl TmateApp {
         save_ui_prefs(
             self.terminal_font_size,
             &self.session_group_aliases,
+            &self.workspace_root_paths,
+            &self.locked_workspace_paths,
             &self.virtual_session_groups,
             &self.unlinked_group_ids,
         );
@@ -3652,28 +3810,39 @@ impl TmateApp {
     /// same server as the currently active session (or the last-picked new-session server,
     /// falling back to `local`) without going through the full New Session modal.
     /// Create a brand-new logical Session (with its first Login Shell tab in `$HOME`) on `server_id`.
+    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
+        let active_info = self.active_session().map(|s| {
+            let gid = s.workspace_key().to_string();
+            let root = self.workspace_root_dir(&gid, s);
+            (s.server_id.clone(), gid, root)
+        });
+        let (server_id, workspace_id, working_dir) = match active_info {
+            Some((srv, gid, root)) => {
+                // Graduating to a multi-tab workspace: lock root_path onto the Workspace itself
+                // so closing Tab 1 or `cd`ing in any tab never hijacks the workspace identity.
+                self.workspace_root_paths.insert(gid.clone(), root.clone());
+                self.locked_workspace_paths.insert(gid.clone());
+                self.persist_ui_prefs();
+                (srv, Some(gid), root)
+            }
+            None => ("local".to_string(), None, "~".to_string()),
+        };
+        self.spawn_shell_tab(server_id, workspace_id, working_dir, cx);
+    }
+
     pub(crate) fn create_new_session_on_server(
         &mut self,
         server_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.spawn_shell_tab(server_id, None, cx);
-    }
-
-    /// Create a new Login Shell tab inside the currently active Workspace (or a new Workspace on `local`
-    /// if none is active), defaulting to `$HOME`.
-    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
-        let (server_id, workspace_id) = match self.active_session() {
-            Some(s) => (s.server_id.clone(), Some(s.workspace_key().to_string())),
-            None => ("local".to_string(), None),
-        };
-        self.spawn_shell_tab(server_id, workspace_id, cx);
+        self.spawn_shell_tab(server_id, None, "~".to_string(), cx);
     }
 
     fn spawn_shell_tab(
         &mut self,
         server_id: String,
         workspace_id: Option<String>,
+        working_dir: String,
         cx: &mut Context<Self>,
     ) {
         let viewport_size = self.last_viewport_size;
@@ -3686,7 +3855,7 @@ impl TmateApp {
             client
                 .create_session_with_size(
                     server_id,
-                    "~".to_string(),
+                    working_dir,
                     None,
                     None,
                     RuntimeKind::LoginShell,

@@ -72,6 +72,7 @@ pub enum TextKey {
     SwitchServer,
     RenameSession,
     RenameSessionPlaceholder,
+    ActionUseCurrentFolder,
     CloseSession,
     RemoteVerify,
     AddServer,
@@ -374,6 +375,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::RenameSessionPlaceholder) => "Workspace name",
         (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "工作区名称",
+
+        (Locale::En, TextKey::ActionUseCurrentFolder) => "Use current tab folder",
+        (Locale::ZhCn, TextKey::ActionUseCurrentFolder) => "设为当前标签目录",
 
         (Locale::En, TextKey::CloseSession) => "Close workspace",
         (Locale::ZhCn, TextKey::CloseSession) => "关闭工作区",
