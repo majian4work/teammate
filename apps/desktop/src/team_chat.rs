@@ -1980,134 +1980,6 @@ impl TmateApp {
         }
     }
 
-    pub(crate) fn is_cross_server_team(&self, team: &Team) -> bool {
-        let local_nid = self.snapshot.status.as_ref().map(|d| d.node_id.as_str());
-        let mut servers: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for m in &team.members {
-            let sid = m.server_id.trim();
-            if sid.is_empty() {
-                continue;
-            }
-            if sid == "local" || local_nid == Some(sid) {
-                servers.insert("local");
-            } else {
-                servers.insert(sid);
-            }
-        }
-        servers.len() >= 2
-    }
-
-    /// Deterministic distinct semantic color per cross-server Team so `Link2` icons in
-    /// Workspaces, Teams sidebar, and Team Chat header visually pair up.
-    /// The first 6 cross-server teams use curated theme tokens; subsequent teams derive
-    /// distinct hues via golden-angle HSLA rotation anchored to `theme.cyan`'s saturation
-    /// and lightness (zero hardcoded hex, unlimited non-colliding groups).
-    pub(crate) fn team_sync_link_color(
-        &self,
-        team_id: &str,
-        theme: &gpui_kit::component::Theme,
-    ) -> gpui::Hsla {
-        let palette = [
-            theme.cyan,
-            theme.green,
-            theme.magenta,
-            theme.yellow,
-            theme.blue,
-            theme.primary,
-        ];
-        let mut cross_ids: Vec<&str> = self
-            .snapshot
-            .teams
-            .iter()
-            .filter(|t| self.is_cross_server_team(t))
-            .map(|t| t.id.as_str())
-            .collect();
-        cross_ids.sort_unstable();
-        cross_ids.dedup();
-        let idx = cross_ids
-            .iter()
-            .position(|id| *id == team_id)
-            .unwrap_or_else(|| {
-                team_id.bytes().fold(0usize, |acc, b| {
-                    acc.wrapping_mul(31).wrapping_add(b as usize)
-                })
-            });
-        if let Some(&color) = palette.get(idx) {
-            color
-        } else {
-            let base = theme.cyan;
-            let step = (idx - palette.len() + 1) as f32;
-            let h = (base.h + step * 0.381_966_02).rem_euclid(1.0);
-            gpui::Hsla {
-                h,
-                s: base.s,
-                l: base.l,
-                a: 1.0,
-            }
-        }
-    }
-
-    /// Returns true if the team currently has live (non-exited) members on 2+ distinct servers.
-    pub(crate) fn is_live_cross_server_team(&self, team: &Team) -> bool {
-        let local_nid = self.snapshot.status.as_ref().map(|d| d.node_id.as_str());
-        let mut live_servers: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for m in &team.members {
-            let is_live = self.snapshot.sessions.iter().any(|s| {
-                matches!(
-                    s.status,
-                    SessionStatus::Running
-                        | SessionStatus::Starting
-                        | SessionStatus::NeedsApproval
-                        | SessionStatus::WaitingCredential
-                ) && (m.session_id.as_deref() == Some(s.id.as_str())
-                    || (m.session_id.is_none()
-                        && !m.workspace_id.is_empty()
-                        && s.workspace_id == m.workspace_id))
-            });
-            if !is_live {
-                continue;
-            }
-            let sid = m.server_id.trim();
-            if sid.is_empty() {
-                continue;
-            }
-            if sid == "local" || local_nid == Some(sid) {
-                live_servers.insert("local");
-            } else {
-                live_servers.insert(sid);
-            }
-        }
-        live_servers.len() >= 2
-    }
-
-    /// Returns the deterministic cross-server `Link2` color for a single Tab/Pane if it belongs
-    /// to a live cross-server Team.
-    pub(crate) fn session_cross_server_link_color(
-        &self,
-        sess: &SessionRecord,
-        theme: &gpui_kit::component::Theme,
-    ) -> Option<gpui::Hsla> {
-        let mut cross_teams: Vec<&Team> = self
-            .snapshot
-            .teams
-            .iter()
-            .filter(|t| self.is_live_cross_server_team(t))
-            .collect();
-        cross_teams.sort_by(|a, b| a.id.cmp(&b.id));
-        for team in cross_teams {
-            let matched = team.members.iter().any(|m| {
-                m.session_id.as_deref() == Some(sess.id.as_str())
-                    || (m.session_id.is_none()
-                        && !m.workspace_id.is_empty()
-                        && sess.workspace_id == m.workspace_id)
-            });
-            if matched {
-                return Some(self.team_sync_link_color(&team.id, theme));
-            }
-        }
-        None
-    }
-
     fn render_teams_sidebar(&self, active_id: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let loc = self.locale;
         let mut list = v_flex()
@@ -2133,7 +2005,6 @@ impl TmateApp {
                 let is_active = active_id == Some(team.id.as_str());
                 let effective_kind = self.effective_team_kind(team);
                 let is_agent_team = effective_kind == Some(TeamKind::Agent);
-                let is_cross_server = self.is_cross_server_team(team);
                 let live_count = team
                     .members
                     .iter()
@@ -2189,26 +2060,6 @@ impl TmateApp {
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 };
-
-                // Orthogonal vivid sync badge when team spans 2+ distinct servers
-                let sync_badge = is_cross_server.then(|| {
-                    let link_color = self.team_sync_link_color(&team.id, cx.theme());
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(18.0))
-                        .flex_shrink_0()
-                        .rounded(px(4.0))
-                        .bg(link_color.opacity(0.20))
-                        .border_1()
-                        .border_color(link_color.opacity(0.65))
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::Link2)
-                                .size(px(11.0))
-                                .text_color(link_color),
-                        )
-                });
 
                 let ctx_team_id = team_id.clone();
                 let add_team_id = team_id.clone();
@@ -2280,7 +2131,6 @@ impl TmateApp {
                                 .items_center()
                                 .gap_1()
                                 .flex_shrink_0()
-                                .children(sync_badge)
                                 .child(
                                     div()
                                         .px_1p5()
@@ -2628,7 +2478,7 @@ impl TmateApp {
                         .p_6()
                         .bg(cx.theme().background)
                         .child(
-                            Icon::new(gpui_kit::assets::IconName::Link2)
+                            Icon::new(IconName::Bot)
                                 .size(px(28.0))
                                 .text_color(cx.theme().muted_foreground),
                         )
@@ -2715,32 +2565,6 @@ impl TmateApp {
         };
 
         let effective_kind = self.effective_team_kind(&team);
-        let is_cross_server = self.is_cross_server_team(&team);
-
-        let team_sync_badge = is_cross_server.then(|| {
-            let link_color = self.team_sync_link_color(&team.id, cx.theme());
-            h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(link_color.opacity(0.18))
-                .border_1()
-                .border_color(link_color.opacity(0.65))
-                .child(
-                    Icon::new(gpui_kit::assets::IconName::Link2)
-                        .size(px(12.0))
-                        .text_color(link_color),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(link_color)
-                        .child(t(loc, TextKey::TeamCrossServerSync)),
-                )
-        });
 
         h_flex()
             .flex_1()
@@ -2787,8 +2611,7 @@ impl TmateApp {
                                                 .text_base()
                                                 .font_semibold()
                                                 .child(team.name.clone()),
-                                        )
-                                        .children(team_sync_badge),
+                                        ),
                                 ),
                             ),
                     )

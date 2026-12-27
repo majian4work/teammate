@@ -4,8 +4,7 @@
 
 use crate::gpui::prelude::FluentBuilder as _;
 use crate::{
-    ActiveView, PreviewContent, RightInspectorTab, SelfImproveSubTab, ServerSubTab, SwitchMode,
-    SyncSubTab, TmateApp,
+    ActiveView, PreviewContent, RightInspectorTab, SelfImproveSubTab, ServerSubTab, TmateApp,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -123,9 +122,6 @@ impl TmateApp {
     pub(crate) fn render_session_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.session_context_menu.clone()?;
         let loc = self.locale;
-        let switch_sid = menu.target_sid.clone();
-        let bind_gid = menu.group_id.clone();
-        let bind_sid = menu.target_sid.clone();
         let rename_gid = menu.group_id.clone();
         let close_gid = menu.group_id.clone();
 
@@ -170,31 +166,6 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .child(
-                            Button::new("ctx-sess-switch")
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(gpui_kit::assets::IconName::Server)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(
-                                            div().text_xs().child(t(loc, TextKey::SwitchServer)),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.session_context_menu = None;
-                                    this.select_session(switch_sid.clone(), cx);
-                                    this.open_switch_server_modal(SwitchMode::Handoff, cx);
-                                })),
-                        )
-                        .child(
                             Button::new("ctx-sess-rename")
                                 .ghost()
                                 .small()
@@ -215,35 +186,6 @@ impl TmateApp {
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_rename_session_modal(rename_gid.clone(), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("ctx-sess-use-cwd")
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Folder)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .child(t(loc, TextKey::ActionUseCurrentFolder)),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_workspace_root_from_tab(
-                                        bind_gid.clone(),
-                                        bind_sid.clone(),
-                                        cx,
-                                    );
                                 })),
                         )
                         .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
@@ -412,13 +354,7 @@ impl TmateApp {
                         None => cx.theme().muted_foreground,
                     },
                 };
-                let is_warming = self.warming_tabs.contains_key(tab_sid);
-                let tab_icon = if is_warming {
-                    gpui_kit::component::spinner::Spinner::new()
-                        .xsmall()
-                        .color(cx.theme().primary)
-                        .into_any_element()
-                } else if tab_agent.is_some() {
+                let tab_icon = if tab_agent.is_some() {
                     Icon::new(IconName::Bot)
                         .size(px(13.0))
                         .text_color(tab_icon_color)
@@ -519,8 +455,6 @@ impl TmateApp {
                         .into_any_element()
                 };
 
-                let cwd_warning_tip = self.tab_cwd_warning_tooltip(sess);
-                let tab_link_color = self.session_cross_server_link_color(sess, cx.theme());
                 let attention_indicator =
                     crate::session_attention_dot_kind(sess).map(|kind| match kind {
                         crate::AttentionDotKind::NeedsApproval => (
@@ -565,26 +499,6 @@ impl TmateApp {
                                     gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                         .build(window, cx)
                                 }),
-                        )
-                    })
-                    .when_some(tab_link_color, |el, link_color| {
-                        el.child(
-                            Icon::new(gpui_kit::assets::IconName::Link2)
-                                .size(px(11.0))
-                                .text_color(link_color),
-                        )
-                    })
-                    .when_some(cwd_warning_tip, |el, tip| {
-                        el.child(
-                            Button::new(("term-tab-cwd-warn", idx))
-                                .ghost()
-                                .xsmall()
-                                .tooltip(tip)
-                                .icon(
-                                    Icon::new(IconName::TriangleAlert)
-                                        .size(px(12.0))
-                                        .text_color(cx.theme().yellow),
-                                ),
                         )
                     })
                     .child(
@@ -920,36 +834,6 @@ impl TmateApp {
 
         // Build per-server workspace rows (Teams live in their own dedicated Teams view).
         {
-            // Workspaces participating in live cross-server Teams -> all distinct sync link colors.
-            let mut linked_group_colors: std::collections::BTreeMap<String, Vec<Hsla>> =
-                std::collections::BTreeMap::new();
-            let mut cross_teams: Vec<&tmate_domain::Team> = self
-                .snapshot
-                .teams
-                .iter()
-                .filter(|team| self.is_live_cross_server_team(team))
-                .collect();
-            cross_teams.sort_by(|a, b| a.id.cmp(&b.id));
-            for team in cross_teams {
-                let link_color = self.team_sync_link_color(&team.id, cx.theme());
-                let mut seen_ws: std::collections::BTreeSet<String> =
-                    std::collections::BTreeSet::new();
-                for member in &team.members {
-                    for (_, s) in &active_sessions {
-                        if member.session_id.as_deref() == Some(s.id.as_str())
-                            || (member.session_id.is_none()
-                                && !member.workspace_id.is_empty()
-                                && s.workspace_id == member.workspace_id)
-                        {
-                            let key = s.workspace_key().to_string();
-                            if seen_ws.insert(key.clone()) {
-                                linked_group_colors.entry(key).or_default().push(link_color);
-                            }
-                        }
-                    }
-                }
-            }
-
             // Layer 1: Servers (local pinned at top, online servers next, then offline paired peers).
             let mut server_ids: Vec<String> = self
                 .snapshot
@@ -1023,10 +907,6 @@ impl TmateApp {
                 };
                 let add_server_id = server_id.clone();
                 let reconnect_server_id = server_id.clone();
-                let is_switching_target = self
-                    .switching_server
-                    .as_ref()
-                    .is_some_and(|sw| sw.target_server == server_id);
                 let is_reconnecting = matches!(
                     &self.connect_notice,
                     Some(crate::ServerConnectNotice::Connecting { server_id: cur })
@@ -1107,23 +987,13 @@ impl TmateApp {
                                         }))
                                         .into_any_element()
                                 })
-                                .child(if is_switching_target {
-                                    gpui_kit::component::spinner::Spinner::new()
-                                        .xsmall()
-                                        .color(cx.theme().primary)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(if srv_online {
-                                            cx.theme().green
-                                        } else {
-                                            cx.theme().red
-                                        })
-                                        .into_any_element()
-                                }),
+                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                                    if srv_online {
+                                        cx.theme().green
+                                    } else {
+                                        cx.theme().red
+                                    },
+                                )),
                         ),
                 );
 
@@ -1156,13 +1026,6 @@ impl TmateApp {
                 for (gid, tabs) in grouped {
                     let (first_idx, first_tab) = tabs[0];
                     let selected = active_group_id.as_deref() == Some(gid.as_str());
-                    let linked_colors: &[Hsla] = linked_group_colors
-                        .get(&gid)
-                        .map(|v| v.as_slice())
-                        .unwrap_or(&[]);
-                    let has_cwd_warn = tabs
-                        .iter()
-                        .any(|(_, s)| self.tab_cwd_warning_tooltip(s).is_some());
                     let target_sid = if selected {
                         self.selected_session_id
                             .clone()
@@ -1209,12 +1072,6 @@ impl TmateApp {
                         None
                     };
                     let ctx_group_id = first_tab.workspace_key().to_string();
-                    let ctx_target_sid = target_sid.clone();
-                    let is_switching_source = self
-                        .switching_server
-                        .as_ref()
-                        .and_then(|sw| sw.source_group_id.as_deref())
-                        == Some(gid.as_str());
 
                     let session_block = v_flex().pl_3().gap(px(2.0)).child(
                         div()
@@ -1225,7 +1082,6 @@ impl TmateApp {
                                     cx.stop_propagation();
                                     this.session_context_menu = Some(crate::SessionContextMenu {
                                         group_id: ctx_group_id.clone(),
-                                        target_sid: ctx_target_sid.clone(),
                                         position: ev.position,
                                     });
                                     cx.notify();
@@ -1250,12 +1106,7 @@ impl TmateApp {
                                                     .items_center()
                                                     .gap_1p5()
                                                     .overflow_hidden()
-                                                    .child(if is_switching_source {
-                                                        gpui_kit::component::spinner::Spinner::new()
-                                                            .xsmall()
-                                                            .color(cx.theme().primary)
-                                                            .into_any_element()
-                                                    } else if has_agents {
+                                                    .child(if has_agents {
                                                         Icon::new(IconName::Bot)
                                                             .size(px(12.0))
                                                             .text_color(term_icon_color)
@@ -1312,22 +1163,6 @@ impl TmateApp {
                                                             )
                                                         },
                                                     )
-                                                    .when(has_cwd_warn, |el| {
-                                                        el.child(
-                                                            Icon::new(IconName::TriangleAlert)
-                                                                .size(px(11.0))
-                                                                .text_color(cx.theme().yellow),
-                                                        )
-                                                    })
-                                                    .children(linked_colors.iter().copied().map(
-                                                        |link_color| {
-                                                            Icon::new(
-                                                                gpui_kit::assets::IconName::Link2,
-                                                            )
-                                                            .size(px(11.0))
-                                                            .text_color(link_color)
-                                                        },
-                                                    ))
                                                     .child(render_addr_chip(
                                                         ws_num_label,
                                                         cx.theme().blue,
@@ -2746,24 +2581,47 @@ impl TmateApp {
         let loc = self.locale;
         let is_nodes = self.server_sub_tab == ServerSubTab::Nodes;
         let is_env = self.server_sub_tab == ServerSubTab::Environment;
-        let is_updates = self.server_sub_tab == ServerSubTab::Updates;
 
+        let (local_rel_outdated, remote_rel_outdated) = self.outdated_release_targets();
+        let has_outdated_node = local_rel_outdated || !remote_rel_outdated.is_empty();
+        let has_idle_release_outdated = (local_rel_outdated && !self.is_node_updating("local"))
+            || remote_rel_outdated
+                .iter()
+                .any(|id| !self.is_node_updating(id));
+
+        let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
         let local_daemon_ver = self
             .snapshot
             .status
             .as_ref()
-            .map(|s| s.daemon_version.as_str())
-            .unwrap_or(tmate_domain::BUILD_VERSION);
-        let has_outdated_node = local_daemon_ver != tmate_domain::BUILD_VERSION
-            || self.snapshot.servers.iter().any(|srv| {
-                srv.id != "local"
-                    && !srv.is_local_alias
-                    && srv
-                        .daemon_version
-                        .as_deref()
-                        .is_some_and(|v| v != local_daemon_ver)
+            .map(|s| s.daemon_version.clone())
+            .unwrap_or_else(|| desktop_ver.clone());
+        let check_report = self.update_check.as_ref();
+        let latest_release_ver = check_report.and_then(|r| r.latest_release_version.as_deref());
+        let latest_release_tag = check_report.and_then(|r| r.latest_release_tag.clone());
+        let check_error = check_report.and_then(|r| r.error.as_deref());
+        let local_dev_ver = check_report
+            .and_then(|r| r.local_dev_build_version.clone())
+            .unwrap_or_else(|| desktop_ver.clone());
+        let local_dev_dir = check_report.and_then(|r| r.local_dev_build_dir.clone());
+        let local_dev_newer = check_report
+            .and_then(|r| r.local_dev_build_version.as_deref())
+            .is_some_and(|dev_v| {
+                latest_release_ver
+                    .is_none_or(|rel_v| tmate_protocol::is_version_older(rel_v, dev_v))
             });
 
+        let release_summary = if self.checking_updates {
+            t(loc, TextKey::UpdatesCheckingStatus).to_string()
+        } else if let Some(tag) = latest_release_tag.as_deref() {
+            format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
+        } else if let Some(err) = check_error {
+            err.to_string()
+        } else {
+            String::new()
+        };
+
+        let release_tag_for_all = latest_release_tag.clone();
         let tab_bar = h_flex()
             .flex_shrink_0()
             .h(px(38.0))
@@ -2804,10 +2662,21 @@ impl TmateApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.server_sub_tab = ServerSubTab::Nodes;
+                                    if this.update_check.is_none() && !this.checking_updates {
+                                        this.trigger_check_updates(false, cx);
+                                    }
                                     cx.notify();
                                 }),
                             )
-                            .child(t(loc, TextKey::TabServerNodes)),
+                            .child(t(loc, TextKey::TabServerNodes))
+                            .when(
+                                has_outdated_node || self.snapshot.incompatible.total_count() > 0,
+                                |el| {
+                                    el.child(
+                                        div().size(px(6.)).rounded_full().bg(cx.theme().yellow),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         h_flex()
@@ -2840,47 +2709,67 @@ impl TmateApp {
                                 }),
                             )
                             .child(t(loc, TextKey::TabEnvironment)),
-                    )
-                    .child(
-                        h_flex()
-                            .id("srv-tab-updates")
-                            .h_full()
-                            .px_4()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_2()
-                            .when(is_updates, |el| {
-                                el.bg(cx.theme().background)
-                                    .border_color(cx.theme().primary)
-                                    .text_color(cx.theme().foreground)
-                                    .font_semibold()
-                            })
-                            .when(!is_updates, |el| {
-                                el.border_color(gpui::transparent_black())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
-                                    })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.server_sub_tab = ServerSubTab::Updates;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(t(loc, TextKey::TabServerUpdates))
-                            .when(
-                                has_outdated_node || self.snapshot.incompatible.total_count() > 0,
-                                |el| {
-                                    el.child(
-                                        div().size(px(6.)).rounded_full().bg(cx.theme().yellow),
-                                    )
-                                },
-                            ),
                     ),
-            );
+            )
+            .when(is_nodes, |bar| {
+                bar.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(!release_summary.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .text_color(if check_error.is_some() {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(release_summary),
+                            )
+                        })
+                        .child(
+                            Button::new("srv-check-updates-btn")
+                                .outline()
+                                .small()
+                                .h(px(24.0))
+                                .disabled(self.checking_updates)
+                                .label(if self.checking_updates {
+                                    t(loc, TextKey::UpdatesCheckingStatus)
+                                } else {
+                                    t(loc, TextKey::UpdatesCheckNowAction)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_check_updates(true, cx);
+                                })),
+                        )
+                        .when(has_outdated_node, |el| {
+                            el.child(
+                                Button::new("srv-update-all-btn")
+                                    .primary()
+                                    .small()
+                                    .h(px(24.0))
+                                    .disabled(!has_idle_release_outdated)
+                                    .label(t(loc, TextKey::UpdateAllAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let (local_needs, remotes) =
+                                            this.outdated_release_targets();
+                                        this.trigger_upgrade_all_nodes(
+                                            tmate_protocol::UpdateSource::GithubRelease,
+                                            local_needs,
+                                            remotes,
+                                            None,
+                                            release_tag_for_all.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                )
+            });
 
         if is_env {
             return v_flex()
@@ -2894,18 +2783,6 @@ impl TmateApp {
                 .child(self.render_credentials_view(window, cx));
         }
 
-        if is_updates {
-            return v_flex()
-                .flex_1()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(cx.theme().background)
-                .child(tab_bar)
-                .child(self.render_server_updates_view(cx));
-        }
-
         let mut col = v_flex()
             .flex_1()
             .w_full()
@@ -2916,7 +2793,7 @@ impl TmateApp {
             .overflow_y_scrollbar();
 
         match self.server_sub_tab {
-            ServerSubTab::Environment | ServerSubTab::Updates => {}
+            ServerSubTab::Environment => {}
             ServerSubTab::Nodes => {
                 let mut node_idx: Vec<usize> = self
                     .snapshot
@@ -3016,6 +2893,115 @@ impl TmateApp {
                                 .any(|d| d == &srv.id);
                         let mut right = h_flex().gap_2().items_center();
 
+                        let node_ver_opt: Option<&str> = if srv.id == "local" {
+                            Some(local_daemon_ver.as_str())
+                        } else {
+                            srv.daemon_version.as_deref()
+                        };
+                        let node_is_updating = self.is_node_updating(&srv.id);
+                        let needs_rel_update =
+                            srv.status == ServerStatus::Online
+                                && !srv.is_local_alias
+                                && latest_release_ver.zip(node_ver_opt).is_some_and(
+                                    |(latest, cur)| tmate_protocol::is_version_older(cur, latest),
+                                );
+                        let same_plat = srv.id == "local"
+                            || (srv.capabilities.os == std::env::consts::OS
+                                && srv.capabilities.arch == std::env::consts::ARCH);
+                        let needs_dev_sync = local_dev_newer
+                            && srv.status == ServerStatus::Online
+                            && !srv.is_local_alias
+                            && same_plat
+                            && node_ver_opt != Some(local_dev_ver.as_str());
+
+                        match self.node_update_status.get(&srv.id) {
+                            Some(crate::NodeUpdateUiStatus::Updating) => {
+                                right = right.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t(loc, TextKey::UpdateStatusUpdating)),
+                                        ),
+                                );
+                            }
+                            Some(crate::NodeUpdateUiStatus::Done(done_detail)) => {
+                                right = right.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().success)
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {done_detail}",
+                                            t(loc, TextKey::UpdateStatusDone)
+                                        )),
+                                );
+                            }
+                            Some(crate::NodeUpdateUiStatus::Failed(err)) => {
+                                right = right.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .max_w(px(240.))
+                                        .truncate()
+                                        .child(format!(
+                                            "{}: {err}",
+                                            t(loc, TextKey::UpdateStatusFailed)
+                                        )),
+                                );
+                            }
+                            None => {}
+                        }
+
+                        if needs_rel_update && !node_is_updating {
+                            let target_id = srv.id.clone();
+                            let tag_clone = latest_release_tag.clone();
+                            right = right.child(
+                                Button::new(("srv-rel-update", idx))
+                                    .primary()
+                                    .small()
+                                    .h(px(NODE_CHIP_H))
+                                    .label(t(loc, TextKey::UpdateNodeAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_upgrade_node(
+                                            target_id.clone(),
+                                            tmate_protocol::UpdateSource::GithubRelease,
+                                            None,
+                                            tag_clone.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+
+                        if needs_dev_sync && !node_is_updating {
+                            let target_id = srv.id.clone();
+                            let dir_clone = local_dev_dir.clone();
+                            right = right.child(
+                                Button::new(("srv-dev-sync", idx))
+                                    .outline()
+                                    .small()
+                                    .h(px(NODE_CHIP_H))
+                                    .label(t(loc, TextKey::UpdatesDevSyncAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_upgrade_node(
+                                            target_id.clone(),
+                                            tmate_protocol::UpdateSource::LocalCopy,
+                                            dir_clone.clone(),
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+
                         let is_connecting = matches!(
                             &self.connect_notice,
                             Some(crate::ServerConnectNotice::Connecting { server_id })
@@ -3113,11 +3099,6 @@ impl TmateApp {
                         };
                         right = right.child(env_btn);
 
-                        let is_switching_srv = self
-                            .switching_server
-                            .as_ref()
-                            .is_some_and(|sw| sw.target_server == srv.id);
-
                         let mut row = h_flex()
                             .px_3()
                             .py_2()
@@ -3147,18 +3128,7 @@ impl TmateApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(if is_switching_srv {
-                                        gpui_kit::component::spinner::Spinner::new()
-                                            .xsmall()
-                                            .color(cx.theme().primary)
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .size_2()
-                                            .rounded_full()
-                                            .bg(dot_color)
-                                            .into_any_element()
-                                    })
+                                    .child(div().size_2().rounded_full().bg(dot_color))
                                     .child(
                                         v_flex()
                                             .gap_0p5()
@@ -3200,6 +3170,82 @@ impl TmateApp {
                             })),
                     ),
                 );
+
+                if local_dev_newer {
+                    let (dev_local_needs, dev_remotes) = self.outdated_dev_sync_targets();
+                    let has_idle_dev_targets = (dev_local_needs && !self.is_node_updating("local"))
+                        || dev_remotes.iter().any(|id| !self.is_node_updating(id));
+                    let dev_disp = format_version_for_display(&local_dev_ver);
+                    let dev_sub = match &local_dev_dir {
+                        Some(dir) => format!(
+                            "v{dev_disp} ({}/{}) · {dir}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                        None => format!(
+                            "v{dev_disp} ({}/{})",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                    };
+                    let dir_for_all = local_dev_dir.clone();
+                    col = col.child(
+                        h_flex()
+                            .mt_2()
+                            .px_3()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(t(loc, TextKey::UpdatesDevSyncSectionTitle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(dev_sub),
+                                    ),
+                            )
+                            .child(
+                                Button::new("dev-sync-all-btn")
+                                    .outline()
+                                    .small()
+                                    .disabled(!has_idle_dev_targets)
+                                    .label(t(loc, TextKey::UpdatesDevSyncAllAction))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let (local_needs, remotes) =
+                                            this.outdated_dev_sync_targets();
+                                        this.trigger_upgrade_all_nodes(
+                                            tmate_protocol::UpdateSource::LocalCopy,
+                                            local_needs,
+                                            remotes,
+                                            dir_for_all.clone(),
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    );
+                }
+
+                if self.snapshot.incompatible.total_count() > 0 {
+                    col = col.child(self.render_compatibility_cleanup_card(cx));
+                }
             }
         }
 
@@ -3299,228 +3345,6 @@ impl TmateApp {
                 )
                 .into_any_element(),
         )
-    }
-
-    pub(crate) fn render_server_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loc = self.locale;
-
-        let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
-        let local_daemon_ver = self
-            .snapshot
-            .status
-            .as_ref()
-            .map(|s| s.daemon_version.clone())
-            .unwrap_or_else(|| desktop_ver.clone());
-        let ref_ver = local_daemon_ver.clone();
-        let local_outdated = local_daemon_ver != desktop_ver;
-
-        let mut nodes_list = v_flex().gap_1p5();
-        let local_daemon_disp = format_version_for_display(&local_daemon_ver);
-        let desktop_disp = format_version_for_display(&desktop_ver);
-        // (sid, label, ver, up_to_date, is_online, target_id)
-        let mut all_nodes: Vec<(String, String, String, Option<bool>, bool, String)> = vec![(
-            "local".to_string(),
-            format!(
-                "Local ({}/{})",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ),
-            if local_outdated {
-                format!("tmated v{local_daemon_disp} · UI v{desktop_disp}")
-            } else {
-                format!("v{local_daemon_disp}")
-            },
-            Some(!local_outdated),
-            true,
-            "local".to_string(),
-        )];
-        let mut remote_servers: Vec<&tmate_domain::ServerRecord> = self
-            .snapshot
-            .servers
-            .iter()
-            .filter(|srv| {
-                !(srv.id == "local"
-                    || srv.is_local_alias
-                    || (srv.mesh_addr.is_none()
-                        && srv.daemon_version.is_none()
-                        && srv.status == ServerStatus::NotInitialized))
-            })
-            .collect();
-        remote_servers.sort_by(|a, b| {
-            a.display_name
-                .to_ascii_lowercase()
-                .cmp(&b.display_name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        for srv in remote_servers {
-            let plat = if !srv.capabilities.os.is_empty() && !srv.capabilities.arch.is_empty() {
-                format!("{}/{}", srv.capabilities.os, srv.capabilities.arch)
-            } else {
-                "ssh".to_string()
-            };
-            let (ver_text, up_to_date) = match &srv.daemon_version {
-                Some(v) => (
-                    format!("v{}", format_version_for_display(v)),
-                    Some(v == &ref_ver),
-                ),
-                None => ("not initialized".to_string(), None),
-            };
-            all_nodes.push((
-                srv.id.clone(),
-                format!("{} ({plat})", srv.display_name),
-                ver_text,
-                up_to_date,
-                srv.status == ServerStatus::Online,
-                srv.id.clone(),
-            ));
-        }
-
-        for (row_idx, (sid, label, ver, up_to_date, is_online, target_id)) in
-            all_nodes.into_iter().enumerate()
-        {
-            let version_badge: Option<AnyElement> = (up_to_date == Some(true)).then(|| {
-                let color = cx.theme().success;
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(color)
-                    .text_size(px(10.))
-                    .text_color(color)
-                    .child(t(loc, TextKey::UpdateBadgeUpToDate))
-                    .into_any_element()
-            });
-
-            let status_el: Option<AnyElement> = match self.node_update_status.get(&sid) {
-                Some(crate::NodeUpdateUiStatus::Updating) => Some(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(gpui_kit::component::spinner::Spinner::new().xsmall())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t(loc, TextKey::UpdateStatusUpdating)),
-                        )
-                        .into_any_element(),
-                ),
-                Some(crate::NodeUpdateUiStatus::Done(detail)) => Some(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().success)
-                        .child(format!("{} · {detail}", t(loc, TextKey::UpdateStatusDone)))
-                        .into_any_element(),
-                ),
-                Some(crate::NodeUpdateUiStatus::Failed(err)) => Some(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .max_w(px(320.))
-                        .truncate()
-                        .child(format!("{}: {err}", t(loc, TextKey::UpdateStatusFailed)))
-                        .into_any_element(),
-                ),
-                None => None,
-            };
-
-            let mut version_row = h_flex().gap_1p5().items_center().child(
-                div()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(ver),
-            );
-            if let Some(badge) = version_badge {
-                version_row = version_row.child(badge);
-            }
-
-            let mut right_row = h_flex().gap_2().items_center();
-            if let Some(st_el) = status_el {
-                right_row = right_row.child(st_el);
-            }
-            if is_online && up_to_date != Some(true) {
-                let node_updating = self.is_node_updating(&sid);
-                right_row = right_row.child(
-                    Button::new(("srv-update-node", row_idx))
-                        .primary()
-                        .small()
-                        .w(px(96.))
-                        .disabled(node_updating)
-                        .label(t(loc, TextKey::UpdateNodeAction))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trigger_upgrade_node(target_id.clone(), cx);
-                        })),
-                );
-            }
-
-            nodes_list = nodes_list.child(
-                h_flex()
-                    .px_2p5()
-                    .py_1p5()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(label),
-                            )
-                            .child(version_row),
-                    )
-                    .child(right_row),
-            );
-        }
-
-        let (local_needs_update, outdated_remotes) = self.outdated_update_targets();
-        let has_idle_outdated = (local_needs_update && !self.is_node_updating("local"))
-            || outdated_remotes.iter().any(|id| !self.is_node_updating(id));
-
-        v_flex()
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .p_4()
-            .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(t(loc, TextKey::UpdatesTitle)),
-                    )
-                    .child(nodes_list)
-                    .child(
-                        h_flex().px_2p5().justify_end().pt_1().child(
-                            Button::new("srv-update-all-btn")
-                                .primary()
-                                .small()
-                                .w(px(96.))
-                                .disabled(!has_idle_outdated)
-                                .label(t(loc, TextKey::UpdateAllAction))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_upgrade_all(cx);
-                                })),
-                        ),
-                    ),
-            )
-            .child(self.render_compatibility_cleanup_card(cx))
     }
 
     fn render_compatibility_cleanup_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4099,9 +3923,12 @@ impl TmateApp {
                             .child(
                                 Switch::new("labs-sync-sw")
                                     .small()
-                                    .checked(self.labs_sync_enabled)
+                                    .checked(self.labs_memory_enabled)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_sync_enabled = *checked;
+                                        this.labs_memory_enabled = *checked;
+                                        if !*checked && this.active_view == ActiveView::Memory {
+                                            this.active_view = ActiveView::Settings;
+                                        }
                                         this.persist_ui_prefs();
                                         cx.notify();
                                     })),
@@ -4150,120 +3977,40 @@ impl TmateApp {
             )
     }
 
-    pub(crate) fn render_sync_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_memory_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let is_memory = self.sync_sub_tab == SyncSubTab::Memory;
-        let is_sync = self.sync_sub_tab == SyncSubTab::Sync;
+        let (hs_enabled, local_mem_count) = self
+            .snapshot
+            .memory_config
+            .as_ref()
+            .map(|c| (c.hindsight.enabled, c.local_entries_count))
+            .unwrap_or((false, 0));
 
-        let mut tab_bar = h_flex()
+        let header = h_flex()
             .flex_shrink_0()
             .h(px(38.0))
-            .pr_3()
-            .justify_between()
+            .px_4()
             .items_center()
-            .gap_3()
             .bg(cx.theme().tab_bar)
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                h_flex()
-                    .h_full()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .id("sync-tab-memory")
-                            .h_full()
-                            .px_4()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_2()
-                            .when(is_memory, |el| {
-                                el.bg(cx.theme().background)
-                                    .border_color(cx.theme().primary)
-                                    .text_color(cx.theme().foreground)
-                                    .font_semibold()
-                            })
-                            .when(!is_memory, |el| {
-                                el.border_color(gpui::transparent_black())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
-                                    })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sync_sub_tab = SyncSubTab::Memory;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(t(loc, TextKey::TabMemory)),
-                    )
-                    .child(
-                        h_flex()
-                            .id("sync-tab-sync")
-                            .h_full()
-                            .px_4()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_2()
-                            .when(is_sync, |el| {
-                                el.bg(cx.theme().background)
-                                    .border_color(cx.theme().primary)
-                                    .text_color(cx.theme().foreground)
-                                    .font_semibold()
-                            })
-                            .when(!is_sync, |el| {
-                                el.border_color(gpui::transparent_black())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
-                                    })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.sync_sub_tab = SyncSubTab::Sync;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(t(loc, TextKey::TabSync)),
-                    ),
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(t(loc, TextKey::TabMemory)),
             );
 
-        if is_sync {
-            tab_bar = tab_bar.child(
-                Button::new("sync-view-mesh-now")
-                    .outline()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .label(t(loc, TextKey::ActionSyncMesh))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync_mesh_now(cx);
-                    })),
-            );
-        }
-
-        let mut col = v_flex()
+        let col = v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
-            .overflow_y_scrollbar();
-
-        if is_memory {
-            let (hs_enabled, local_mem_count) = self
-                .snapshot
-                .memory_config
-                .as_ref()
-                .map(|c| (c.hindsight.enabled, c.local_entries_count))
-                .unwrap_or((false, 0));
-
-            col = col.child(
+            .overflow_y_scrollbar()
+            .child(
                 v_flex()
                     .p_3()
                     .gap_2()
@@ -4334,202 +4081,6 @@ impl TmateApp {
                             ),
                     ),
             );
-        } else {
-            // Background Auto-Checkpointing (per-workspace, OFF by default)
-            let mut auto_cp_card = v_flex()
-                .p_3()
-                .gap_2()
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(cx.theme().radius)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .child(t(loc, TextKey::AutoCheckpointSetting)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::AutoCheckpointOffNote)),
-                );
-
-            if self.snapshot.workspaces.is_empty() {
-                auto_cp_card = auto_cp_card.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::EmptyNoWorkspaces)),
-                );
-            } else {
-                // Deduplicate by (primary_server_id, normalized root_path), keeping the newest record
-                let mut dedup_map: HashMap<(String, String), &tmate_domain::WorkspaceRecord> =
-                    HashMap::new();
-                for ws in &self.snapshot.workspaces {
-                    let norm_path = ws
-                        .root_path
-                        .trim()
-                        .trim_end_matches(['/', '\\'])
-                        .to_string();
-                    let key = (ws.primary_server_id.clone(), norm_path);
-                    dedup_map
-                        .entry(key)
-                        .and_modify(|cur| {
-                            if ws.updated_at > cur.updated_at {
-                                *cur = ws;
-                            }
-                        })
-                        .or_insert(ws);
-                }
-                let mut unique_workspaces: Vec<&tmate_domain::WorkspaceRecord> =
-                    dedup_map.into_values().collect();
-                unique_workspaces.sort_by(|a, b| {
-                    a.primary_server_id
-                        .cmp(&b.primary_server_id)
-                        .then_with(|| a.root_path.cmp(&b.root_path))
-                });
-
-                let ws_by_id: std::collections::HashMap<&str, &tmate_domain::WorkspaceRecord> =
-                    unique_workspaces
-                        .iter()
-                        .map(|ws| (ws.id.as_str(), *ws))
-                        .collect();
-                let mut team_sections: Vec<(String, Vec<&tmate_domain::WorkspaceRecord>)> =
-                    Vec::new();
-
-                // Cross-server Teams (members spanning 2+ distinct servers)
-                for team in &self.snapshot.teams {
-                    let mut group_ws: Vec<&tmate_domain::WorkspaceRecord> = Vec::new();
-                    let mut seen_in_group: std::collections::HashSet<&str> =
-                        std::collections::HashSet::new();
-                    let mut distinct_servers: std::collections::HashSet<&str> =
-                        std::collections::HashSet::new();
-                    for member in &team.members {
-                        let resolved_ws_id = member
-                            .session_id
-                            .as_deref()
-                            .and_then(|sid| self.snapshot.sessions.iter().find(|s| s.id == sid))
-                            .map(|s| s.workspace_id.as_str())
-                            .unwrap_or(member.workspace_id.as_str());
-                        if let Some(ws) = ws_by_id.get(resolved_ws_id).copied()
-                            && seen_in_group.insert(ws.id.as_str())
-                        {
-                            distinct_servers.insert(ws.primary_server_id.as_str());
-                            group_ws.push(ws);
-                        }
-                    }
-                    if distinct_servers.len() >= 2 && !group_ws.is_empty() {
-                        team_sections.push((team.name.clone(), group_ws));
-                    }
-                }
-
-                // Only cross-server Teams need cross-machine sync
-                if team_sections.is_empty() {
-                    auto_cp_card = auto_cp_card.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::EmptyNoWorkspaces)),
-                    );
-                }
-
-                let server_label = |sid: &str| -> String {
-                    if sid == "local" {
-                        "Local".to_string()
-                    } else {
-                        self.snapshot
-                            .servers
-                            .iter()
-                            .find(|s| s.id == sid)
-                            .map(|s| s.display_name.clone())
-                            .unwrap_or_else(|| sid.to_string())
-                    }
-                };
-
-                let mut switch_idx = 0usize;
-                for (group_name, workspaces) in team_sections {
-                    let mut group_box = v_flex()
-                        .p_2p5()
-                        .gap_1p5()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().foreground)
-                                .child(group_name),
-                        );
-
-                    for ws in workspaces {
-                        let wid = ws.id.clone();
-                        let enabled = ws.auto_checkpoint_enabled;
-                        let srv_name = server_label(&ws.primary_server_id);
-                        let ws_addr = ws.addr().to_string();
-                        let row_idx = switch_idx;
-                        switch_idx += 1;
-                        group_box = group_box.child(
-                            h_flex()
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .justify_between()
-                                .items_center()
-                                .rounded(cx.theme().radius)
-                                .bg(cx.theme().background)
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(cx.theme().foreground)
-                                                .child(srv_name),
-                                        )
-                                        .child(render_addr_chip(
-                                            ws_addr,
-                                            cx.theme().blue,
-                                            cx.theme().mono_font_family.clone(),
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(ws.root_path.clone()),
-                                        ),
-                                )
-                                .child(
-                                    Switch::new(("ws-auto-cp", row_idx))
-                                        .checked(enabled)
-                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
-                                            this.toggle_workspace_auto_checkpoint(
-                                                wid.clone(),
-                                                *next,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        );
-                    }
-
-                    auto_cp_card = auto_cp_card.child(group_box);
-                }
-            }
-
-            col = col.child(auto_cp_card);
-        }
 
         v_flex()
             .flex_1()
@@ -4538,7 +4089,7 @@ impl TmateApp {
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(tab_bar)
+            .child(header)
             .child(col)
     }
 

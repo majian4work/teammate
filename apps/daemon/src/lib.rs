@@ -43,8 +43,9 @@ use tmate_protocol::{
     MemoryConfigView, MeshFrame, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION,
     PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor,
     RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest,
-    TerminalChunk, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, classify_compatibility,
-    is_compatible_version, read_frame, send_runner_request, write_frame,
+    TerminalChunk, UpdateCheckReport, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry,
+    classify_compatibility, is_compatible_version, is_version_newer, read_frame,
+    send_runner_request, write_frame,
 };
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
@@ -331,7 +332,7 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
                 // Fall back to PowerShell Invoke-WebRequest which honors Windows WPAD/PAC system proxy.
                 let ps_cmd = format!(
                     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                     Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
+                     Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri '{}' -OutFile '{}'",
                     url.replace('\'', "''"),
                     dest.to_string_lossy().replace('\'', "''"),
                 );
@@ -356,7 +357,7 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
             {
                 let ps_cmd = format!(
                     "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                     Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
+                     Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri '{}' -OutFile '{}'",
                     url.replace('\'', "''"),
                     dest.to_string_lossy().replace('\'', "''"),
                 );
@@ -377,6 +378,71 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
             Err(format!("curl failed for {url}: {e}"))
         }
     }
+}
+
+fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
+    const API_URL: &str = "https://api.github.com/repos/majian4work/teammate/releases/latest";
+    let curl_res = hidden_command("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: tmated",
+            API_URL,
+        ])
+        .stdin(Stdio::null())
+        .output();
+
+    let body = match curl_res {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _curl_fail => {
+            #[cfg(windows)]
+            {
+                let ps_cmd = format!(
+                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                     (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Headers @{{'User-Agent'='tmated';'Accept'='application/vnd.github+json'}} -Uri '{API_URL}').Content"
+                );
+                let ps_out = hidden_command("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| format!("Failed to check GitHub Releases: {e}"))?;
+                if !ps_out.status.success() {
+                    let err = String::from_utf8_lossy(&ps_out.stderr).trim().to_string();
+                    return Err(format!("Failed to check GitHub Releases: {err}"));
+                }
+                String::from_utf8_lossy(&ps_out.stdout).into_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                let msg = match curl_fail {
+                    Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    Err(e) => e.to_string(),
+                };
+                return Err(format!("Failed to check GitHub Releases: {msg}"));
+            }
+        }
+    };
+
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid GitHub Releases API response: {e}"))?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub Releases response missing tag_name".to_string())?
+        .to_string();
+    let html_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok((tag, html_url))
 }
 
 fn download_and_extract_github_release(
@@ -679,6 +745,8 @@ pub struct TmatedEngine {
     session_restore_history: Arc<Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>>,
     /// Sessions currently being restored so concurrent probes never spawn duplicate runners.
     restoring_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Cached GitHub Releases latest version check (10-minute TTL).
+    cached_release_check: Arc<Mutex<Option<(std::time::Instant, UpdateCheckReport)>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -772,6 +840,7 @@ impl TmatedEngine {
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
             session_restore_history: Arc::new(Mutex::new(std::collections::HashMap::new())),
             restoring_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            cached_release_check: Arc::new(Mutex::new(None)),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -2179,6 +2248,9 @@ impl TmatedEngine {
                 } => {
                     self.handle_upgrade_node(server_id, source, local_bin_dir, release_tag)
                         .await
+                }
+                ClientRequest::CheckUpdates { force_refresh } => {
+                    self.handle_check_updates(force_refresh).await
                 }
                 ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
                     Ok(ws) => {
@@ -3908,6 +3980,83 @@ impl TmatedEngine {
             restarting,
             error: None,
         }
+    }
+
+    async fn handle_check_updates(&self, force_refresh: bool) -> ClientResponse {
+        const RELEASE_CACHE_TTL_SECS: u64 = 600;
+        let mut report = if !force_refresh {
+            self.cached_release_check
+                .lock()
+                .expect("cached_release_check lock")
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed().as_secs() < RELEASE_CACHE_TTL_SECS)
+                .map(|(_, rep)| rep.clone())
+        } else {
+            None
+        };
+
+        if report.is_none() {
+            let fetched = tokio::task::spawn_blocking(fetch_latest_github_release)
+                .await
+                .unwrap_or_else(|e| Err(format!("release check task failed: {e}")));
+            let now = Utc::now();
+            let rep = match fetched {
+                Ok((tag, html_url)) => {
+                    let norm_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
+                    UpdateCheckReport {
+                        latest_release_tag: Some(tag),
+                        latest_release_version: Some(norm_ver),
+                        latest_release_url: html_url,
+                        checked_at: Some(now),
+                        error: None,
+                        ..Default::default()
+                    }
+                }
+                Err(err) => UpdateCheckReport {
+                    checked_at: Some(now),
+                    error: Some(err),
+                    ..Default::default()
+                },
+            };
+            if rep.error.is_none() {
+                *self
+                    .cached_release_check
+                    .lock()
+                    .expect("cached_release_check lock") =
+                    Some((std::time::Instant::now(), rep.clone()));
+            }
+            report = Some(rep);
+        }
+
+        let mut report = report.unwrap_or_default();
+
+        // Always inspect local developer build artifacts so newly compiled `target/release` or
+        // `target/debug` binaries surface the Dev Build Sync section immediately.
+        let (local_dir, local_ver) = match self.discover_upgrade_source_binaries(None, false) {
+            Ok((dir, bins)) => {
+                let ver = bins
+                    .iter()
+                    .find(|(n, _)| n == "tmated" || n == "tmated.exe")
+                    .and_then(|(_, p)| probe_binary_version(p))
+                    .or_else(|| Some(DAEMON_VERSION.to_string()));
+                (Some(dir.to_string_lossy().to_string()), ver)
+            }
+            Err(_) => (None, Some(DAEMON_VERSION.to_string())),
+        };
+        let has_newer_dev = match (
+            local_ver.as_deref(),
+            report.latest_release_version.as_deref(),
+        ) {
+            (Some(dev_v), Some(rel_v)) => {
+                is_version_newer(dev_v, rel_v) || is_version_newer(DAEMON_VERSION, rel_v)
+            }
+            _ => false,
+        };
+        report.local_dev_build_dir = local_dir;
+        report.local_dev_build_version = local_ver;
+        report.has_newer_local_dev_build = has_newer_dev;
+
+        ClientResponse::UpdateCheck(report)
     }
 
     async fn handle_upgrade_node(

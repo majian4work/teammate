@@ -10,6 +10,11 @@ use gpui::Keystroke;
 pub fn encode_keystroke(keystroke: &Keystroke, app_cursor_keys: bool) -> Option<Vec<u8>> {
     let m = &keystroke.modifiers;
 
+    // Shift+Tab sends standard CSI Z (backtab) for reverse completion / TUI navigation.
+    if keystroke.key == "tab" && m.shift && !m.control && !m.alt && !m.platform {
+        return Some(vec![0x1b, b'[', b'Z']);
+    }
+
     // Named (non-printable) keys first - these ignore `key_char` entirely.
     if let Some(bytes) = encode_named_key(&keystroke.key, app_cursor_keys) {
         return Some(bytes);
@@ -165,5 +170,23 @@ mod tests {
         };
         let k = keystroke("b", Some("b"), m);
         assert_eq!(encode_keystroke(&k, false), Some(vec![0x1b, b'b']));
+    }
+
+    #[test]
+    fn tab_and_shift_tab_encode_correctly() {
+        let tab = keystroke("tab", None, Modifiers::default());
+        assert_eq!(encode_keystroke(&tab, false), Some(vec![b'\t']));
+        let shift_tab = keystroke(
+            "tab",
+            None,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            encode_keystroke(&shift_tab, false),
+            Some(vec![0x1b, b'[', b'Z'])
+        );
     }
 }

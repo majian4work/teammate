@@ -160,6 +160,15 @@ pub enum TextKey {
     UpdateStatusUpdating,
     UpdateStatusDone,
     UpdateStatusFailed,
+    UpdatesReleaseSectionTitle,
+    UpdatesLatestReleaseLabel,
+    UpdatesCheckNowAction,
+    UpdatesCheckingStatus,
+    UpdatesDevSyncSectionTitle,
+    UpdatesDevSyncAction,
+    UpdatesDevSyncAllAction,
+    UpdatesCrossPlatformBadge,
+    UpdatesAheadOfReleaseBadge,
     UpdateBadgeUpToDate,
     UpdateBadgeOutdated,
     RestartingDesktopNotice,
@@ -308,8 +317,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::NavServers) => "Servers",
         (Locale::ZhCn, TextKey::NavServers) => "服务器",
 
-        (Locale::En, TextKey::NavSync) => "Sync & Memory",
-        (Locale::ZhCn, TextKey::NavSync) => "跨机同步",
+        (Locale::En, TextKey::NavSync) => "Memory",
+        (Locale::ZhCn, TextKey::NavSync) => "记忆",
 
         (Locale::En, TextKey::NavCredentials) => "Credentials",
         (Locale::ZhCn, TextKey::NavCredentials) => "凭据管理",
@@ -638,10 +647,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "通过 gh CLI 同步 GitHub Pull Requests 并关联工作区。"
         }
 
-        (Locale::En, TextKey::LabsSyncDesc) => {
-            "Cross-server workspace sync status and shared agent memory."
-        }
-        (Locale::ZhCn, TextKey::LabsSyncDesc) => "跨机工作区同步状态与共享 Agent 记忆。",
+        (Locale::En, TextKey::LabsSyncDesc) => "Shared local and Hindsight agent memory.",
+        (Locale::ZhCn, TextKey::LabsSyncDesc) => "共享本地与 Hindsight Agent 记忆。",
 
         (Locale::En, TextKey::LabsBotsDesc) => {
             "Scheduled bots and automated rule triggers across workspaces."
@@ -696,6 +703,24 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::UpdateStatusUpdating) => "Updating…",
         (Locale::ZhCn, TextKey::UpdateStatusUpdating) => "更新中…",
+        (Locale::En, TextKey::UpdatesReleaseSectionTitle) => "Release Updates",
+        (Locale::ZhCn, TextKey::UpdatesReleaseSectionTitle) => "正式版更新",
+        (Locale::En, TextKey::UpdatesLatestReleaseLabel) => "Latest GitHub Release",
+        (Locale::ZhCn, TextKey::UpdatesLatestReleaseLabel) => "GitHub 最新正式版",
+        (Locale::En, TextKey::UpdatesCheckNowAction) => "Check for Updates",
+        (Locale::ZhCn, TextKey::UpdatesCheckNowAction) => "检查更新",
+        (Locale::En, TextKey::UpdatesCheckingStatus) => "Checking…",
+        (Locale::ZhCn, TextKey::UpdatesCheckingStatus) => "检查中…",
+        (Locale::En, TextKey::UpdatesDevSyncSectionTitle) => "Dev Build Sync (Local)",
+        (Locale::ZhCn, TextKey::UpdatesDevSyncSectionTitle) => "开发版同步（本地构建）",
+        (Locale::En, TextKey::UpdatesDevSyncAction) => "Sync Build",
+        (Locale::ZhCn, TextKey::UpdatesDevSyncAction) => "同步构建",
+        (Locale::En, TextKey::UpdatesDevSyncAllAction) => "Sync All Compatible",
+        (Locale::ZhCn, TextKey::UpdatesDevSyncAllAction) => "同步同平台节点",
+        (Locale::En, TextKey::UpdatesCrossPlatformBadge) => "Cross-platform",
+        (Locale::ZhCn, TextKey::UpdatesCrossPlatformBadge) => "跨平台",
+        (Locale::En, TextKey::UpdatesAheadOfReleaseBadge) => "Dev build",
+        (Locale::ZhCn, TextKey::UpdatesAheadOfReleaseBadge) => "开发版",
 
         (Locale::En, TextKey::UpdateStatusDone) => "Updated",
         (Locale::ZhCn, TextKey::UpdateStatusDone) => "已更新",

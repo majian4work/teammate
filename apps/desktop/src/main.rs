@@ -8,7 +8,7 @@ use gpui_kit::*;
 use tmate_client::TmateClient;
 use tmate_desktop::TmateApp;
 
-icon_assets!(ExtraIcons, [Laptop, Server, Terminal, Link2]);
+icon_assets!(ExtraIcons, [Laptop, Server, Terminal]);
 
 const TEAMMATE_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate-128.png");
 
@@ -74,8 +74,13 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
-            gpui_kit::open_window(opts, cx, |window, cx| {
+            gpui_kit::open_window(opts, cx, move |window, cx| {
                 window.set_window_title("Teammate");
+                tmate_desktop::window_state::schedule_initial_size_reconcile(
+                    window_bounds,
+                    window,
+                    cx,
+                );
                 window.on_window_should_close(cx, |window, cx| {
                     if let Some(st) = tmate_desktop::window_state::capture_window_state(window, cx)
                     {

@@ -25,8 +25,8 @@ use tmate_protocol::{
     DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, IncompatibleEntitiesReport,
     MemoryConfigView, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport,
     RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView,
-    SelfEvolvePlanView, TerminalChunk, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry,
-    read_frame, write_frame,
+    SelfEvolvePlanView, TerminalChunk, UpdateCheckReport, UpdateSource, WorkspaceFileContent,
+    WorkspaceFileEntry, read_frame, write_frame,
 };
 use uuid::Uuid;
 
@@ -379,6 +379,20 @@ impl TmateClient {
             .await?
         {
             ClientResponse::UpgradeNodeOutcome(o) => Ok(o),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn check_updates(
+        &self,
+        force_refresh: bool,
+    ) -> Result<UpdateCheckReport, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::CheckUpdates { force_refresh })
+            .await?
+        {
+            ClientResponse::UpdateCheck(r) => Ok(r),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

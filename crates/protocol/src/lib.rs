@@ -247,6 +247,12 @@ pub enum ClientRequest {
         #[serde(default)]
         release_tag: Option<String>,
     },
+    /// Check GitHub Releases latest version (cached unless `force_refresh` is true) and
+    /// inspect whether a newer local developer build exists on this machine.
+    CheckUpdates {
+        #[serde(default)]
+        force_refresh: bool,
+    },
     ListWorkspaces,
     ScanWorkspace {
         server_id: ServerId,
@@ -730,6 +736,68 @@ pub struct NodeUpgradeOutcome {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateCheckReport {
+    /// Latest official GitHub Release tag (e.g. `"v0.2.4"`).
+    #[serde(default)]
+    pub latest_release_tag: Option<String>,
+    /// Normalized latest official GitHub Release version without leading `v` (e.g. `"0.2.4"`).
+    #[serde(default)]
+    pub latest_release_version: Option<String>,
+    #[serde(default)]
+    pub latest_release_url: Option<String>,
+    #[serde(default)]
+    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Discovered local build directory (`target/release`, `target/debug`, etc.) if present.
+    #[serde(default)]
+    pub local_dev_build_dir: Option<String>,
+    /// Version reported by the local build's `tmated` binary (if discovered).
+    #[serde(default)]
+    pub local_dev_build_version: Option<String>,
+    /// True when the local build (or running daemon) is strictly newer than the latest GitHub Release.
+    #[serde(default)]
+    pub has_newer_local_dev_build: bool,
+}
+
+/// Parse a Teammate version string (`v0.2.4`, `0.3.0-dev+20260420.abc`, `0.2.4+...`) into
+/// `((major, minor, patch), is_prerelease)`.
+pub fn parse_semver_key(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_pre) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(((major, minor, patch), is_pre))
+}
+
+/// Compare two Teammate version strings according to semver precedence
+/// (build metadata after `+` ignored; prerelease `<` final release for the same `M.m.p`).
+pub fn compare_semver_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (ka, pre_a) = parse_semver_key(a)?;
+    let (kb, pre_b) = parse_semver_key(b)?;
+    Some(ka.cmp(&kb).then_with(|| (!pre_a).cmp(&(!pre_b))))
+}
+
+/// Returns `true` when `current` is strictly older than `target`.
+pub fn is_version_older(current: &str, target: &str) -> bool {
+    compare_semver_versions(current, target) == Some(std::cmp::Ordering::Less)
+}
+
+/// Returns `true` when `candidate` is strictly newer than `baseline`.
+pub fn is_version_newer(candidate: &str, baseline: &str) -> bool {
+    compare_semver_versions(candidate, baseline) == Some(std::cmp::Ordering::Greater)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteBootstrapOutcome {
     pub succeeded: bool,
@@ -866,6 +934,7 @@ pub enum ClientResponse {
     BootstrapPlan(BootstrapPlanSummary),
     BootstrapOutcome(RemoteBootstrapOutcome),
     UpgradeNodeOutcome(NodeUpgradeOutcome),
+    UpdateCheck(UpdateCheckReport),
     Workspaces(Vec<WorkspaceRecord>),
     Workspace(WorkspaceRecord),
     WorkspaceFiles(Vec<WorkspaceFileEntry>),

@@ -323,6 +323,114 @@ pub fn resolve_initial_window_placement(cx: &App) -> (Option<DisplayId>, WindowB
     resolve_placement_from_displays(saved.as_ref(), &displays)
 }
 
+fn needs_size_reconcile(expected: Size<Pixels>, actual: Size<Pixels>) -> bool {
+    (f32::from(actual.width) - f32::from(expected.width)).abs() > 2.0
+        || (f32::from(actual.height) - f32::from(expected.height)).abs() > 2.0
+}
+
+#[cfg(target_os = "windows")]
+fn resize_hwnd_sync(window: &Window, expected_size: Size<Pixels>) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+
+    unsafe extern "system" {
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = win32.hwnd.get() as *mut c_void;
+    let mut wr = Rect::default();
+    let mut cr = Rect::default();
+    let scale = window.scale_factor();
+    if scale <= 0.0 || !scale.is_finite() {
+        return false;
+    }
+    unsafe {
+        if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+            return false;
+        }
+        let frame_w = (wr.right - wr.left) - (cr.right - cr.left);
+        let frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+        let target_w = (f32::from(expected_size.width) * scale).round() as i32 + frame_w;
+        let target_h = (f32::from(expected_size.height) * scale).round() as i32 + frame_h;
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            target_w,
+            target_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) != 0
+    }
+}
+
+/// Guards against Windows mixed-DPI initial placement where `CreateWindowExW` or
+/// `ShowWindow` fires `WM_DPICHANGED` on a secondary monitor and scales the
+/// requested logical size a second time by `target_dpi / primary_dpi`.
+pub fn schedule_initial_size_reconcile(expected: WindowBounds, window: &mut Window, cx: &mut App) {
+    let WindowBounds::Windowed(expected_bounds) = expected else {
+        return;
+    };
+    let expected_size = expected_bounds.size;
+
+    if let WindowBounds::Windowed(actual) = window.window_bounds()
+        && needs_size_reconcile(expected_size, actual.size)
+    {
+        // Resize synchronously before `show_initially()` paints and calls `ShowWindow`
+        // so the window never visibly flashes at the double-scaled size.
+        #[cfg(target_os = "windows")]
+        let synced = resize_hwnd_sync(window, expected_size);
+        #[cfg(not(target_os = "windows"))]
+        let synced = false;
+        if !synced {
+            window.resize(expected_size);
+        }
+    }
+
+    let bg = cx.background_executor().clone();
+    window
+        .spawn(cx, async move |cx| {
+            bg.timer(std::time::Duration::from_millis(120)).await;
+            let _ = cx.update(|window, _| {
+                if let WindowBounds::Windowed(actual) = window.window_bounds()
+                    && needs_size_reconcile(expected_size, actual.size)
+                {
+                    window.resize(expected_size);
+                }
+            });
+        })
+        .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +508,12 @@ mod tests {
             }
             other => panic!("expected Maximized on primary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn detects_mixed_dpi_window_size_drift() {
+        let expected = size(px(1442.4), px(988.0));
+        assert!(!needs_size_reconcile(expected, size(px(1443.0), px(988.5))));
+        assert!(needs_size_reconcile(expected, size(px(1804.8), px(1236.0))));
     }
 }

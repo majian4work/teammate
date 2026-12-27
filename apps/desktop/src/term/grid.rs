@@ -1154,54 +1154,72 @@ impl TermGrid {
 }
 
 fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
-    let prefix = b"\x1b]7;";
+    let osc7 = b"\x1b]7;";
+    let osc99 = b"\x1b]9;9;";
     let mut last = None;
     let mut i = 0;
-    while i + prefix.len() <= bytes.len() {
-        if &bytes[i..i + prefix.len()] == prefix {
-            let start = i + prefix.len();
-            let mut end = start;
-            let mut terminated = false;
-            while end < bytes.len() {
-                if bytes[end] == 0x07 {
-                    terminated = true;
-                    break;
-                }
-                if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
-                    terminated = true;
-                    break;
-                }
-                end += 1;
-            }
-            if terminated
-                && let Ok(raw) = std::str::from_utf8(&bytes[start..end])
-                && let Some(rest) = raw.strip_prefix("file://")
-                && let Some(slash) = rest.find('/')
-            {
-                let mut decoded = percent_decode(&rest[slash..]);
-                // Windows file URLs arrive as `file:///C:/Users/...` -> strip leading `/` before `C:`.
-                let bytes = decoded.as_bytes();
-                if bytes.len() >= 3
-                    && bytes[0] == b'/'
-                    && bytes[1].is_ascii_alphabetic()
-                    && bytes[2] == b':'
-                {
-                    decoded.remove(0);
-                }
-                let trimmed =
-                    if decoded.len() > 1 && !(decoded.len() == 3 && decoded.ends_with(":/")) {
-                        decoded.trim_end_matches('/').to_string()
-                    } else {
-                        decoded
-                    };
-                if !trimmed.is_empty() {
-                    last = Some(trimmed);
-                }
-            }
-            i = end + 1;
+    while i < bytes.len() {
+        let (is_osc7, start) = if bytes[i..].starts_with(osc7) {
+            (true, i + osc7.len())
+        } else if bytes[i..].starts_with(osc99) {
+            (false, i + osc99.len())
         } else {
             i += 1;
+            continue;
+        };
+
+        let mut end = start;
+        let mut terminated = false;
+        while end < bytes.len() {
+            if bytes[end] == 0x07 {
+                terminated = true;
+                break;
+            }
+            if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
+                terminated = true;
+                break;
+            }
+            end += 1;
         }
+        if terminated && let Ok(raw) = std::str::from_utf8(&bytes[start..end]) {
+            if is_osc7 {
+                if let Some(rest) = raw.strip_prefix("file://")
+                    && let Some(slash) = rest.find('/')
+                {
+                    let mut decoded = percent_decode(&rest[slash..]);
+                    // Windows file URLs arrive as `file:///C:/Users/...` -> strip leading `/` before `C:`.
+                    let decoded_bytes = decoded.as_bytes();
+                    if decoded_bytes.len() >= 3
+                        && decoded_bytes[0] == b'/'
+                        && decoded_bytes[1].is_ascii_alphabetic()
+                        && decoded_bytes[2] == b':'
+                    {
+                        decoded.remove(0);
+                    }
+                    let trimmed =
+                        if decoded.len() > 1 && !(decoded.len() == 3 && decoded.ends_with(":/")) {
+                            decoded.trim_end_matches('/').to_string()
+                        } else {
+                            decoded
+                        };
+                    if !trimmed.is_empty() {
+                        last = Some(trimmed);
+                    }
+                }
+            } else {
+                // Windows Terminal / PowerShell OSC 9;9: optional quotes around path.
+                let unquoted = raw.trim().trim_matches('"');
+                let trimmed = if unquoted.len() > 3 {
+                    unquoted.trim_end_matches(['\\', '/'])
+                } else {
+                    unquoted
+                };
+                if !trimmed.is_empty() {
+                    last = Some(trimmed.to_string());
+                }
+            }
+        }
+        i = end + 1;
     }
     last
 }
@@ -1284,6 +1302,8 @@ mod tests {
         assert_eq!(grid.cwd(), Some("/home/majian/my repo"));
         grid.feed(b"\x1b]7;file:///C:/Users/majian/code/teammate/\x07");
         assert_eq!(grid.cwd(), Some("C:/Users/majian/code/teammate"));
+        grid.feed(b"\x1b]9;9;\"C:\\Users\\majian\\code\\other\\\"\x07");
+        assert_eq!(grid.cwd(), Some("C:\\Users\\majian\\code\\other"));
     }
 
     #[test]

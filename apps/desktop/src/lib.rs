@@ -42,7 +42,7 @@ use tmate_domain::{
 };
 use tmate_i18n::{Locale, TextKey, t};
 use tmate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, HandoffReport, MemoryConfigView,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, MemoryConfigView,
     RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, UpdateSource,
     WorkspaceFileEntry,
 };
@@ -54,7 +54,7 @@ pub enum ActiveView {
     PullRequests,
     Bots,
     Servers,
-    Sync,
+    Memory,
     Settings,
     SelfImproveDebug,
 }
@@ -69,19 +69,6 @@ pub enum RightInspectorTab {
 pub enum ServerSubTab {
     Nodes,
     Environment,
-    Updates,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncSubTab {
-    Memory,
-    Sync,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchMode {
-    Handoff,
-    RemoteVerify,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +93,6 @@ pub enum ActiveModal {
         server_id: String,
     },
     PairMesh,
-    SwitchServer {
-        mode: SwitchMode,
-    },
     RenameSession {
         group_id: String,
     },
@@ -122,7 +106,6 @@ pub enum ActiveModal {
 #[derive(Debug, Clone)]
 pub(crate) struct SessionContextMenu {
     pub(crate) group_id: String,
-    pub(crate) target_sid: String,
     pub(crate) position: Point<Pixels>,
 }
 
@@ -138,27 +121,6 @@ pub(crate) struct ServerContextMenu {
     pub(crate) server_id: String,
     pub(crate) position: Point<Pixels>,
     pub(crate) confirming_remove: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActiveServerSwitch {
-    pub(crate) source_group_id: Option<String>,
-    pub(crate) target_server: String,
-    pub(crate) mode: SwitchMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TabCwdWarning {
-    pub(crate) expected_cwd: String,
-    pub(crate) actual_cwd: String,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TabWarmingState {
-    /// If the source tab was running an agent (e.g. "Copilot"), keep the tab spinner running
-    /// until that agent is actually detected (or fallback timeout / process exit).
-    pub(crate) expected_agent: Option<String>,
-    pub(crate) started_at: std::time::Instant,
 }
 
 /// Case-insensitive multi-token fuzzy matcher (prefix > substring > ordered subsequence).
@@ -229,95 +191,15 @@ pub(crate) fn fuzzy_match_score(query: &str, haystack: &str) -> Option<i32> {
 
 /// Convert a path inside `home_dir` (e.g. `/home/majian/teammate`) into a portable
 /// home-relative path (`~/teammate`). Returns `None` for paths outside `$HOME`.
-pub(crate) fn to_home_relative_path(path: &str, home_dir: Option<&str>) -> Option<String> {
-    let norm_path = path.trim().trim_end_matches(['/', '\\']);
-    if norm_path.is_empty() {
-        return None;
-    }
-    if norm_path == "~" || norm_path.starts_with("~/") || norm_path.starts_with("~\\") {
-        return Some(norm_path.replace('\\', "/"));
-    }
-    let home = home_dir?.trim().trim_end_matches(['/', '\\']);
-    if home.is_empty() || home == "~" {
-        return None;
-    }
-    if norm_path == home {
-        return Some("~".to_string());
-    }
-    norm_path
-        .strip_prefix(home)
-        .and_then(|rest| rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')))
-        .map(|rest| format!("~/{}", rest.replace('\\', "/")))
-}
-
-/// Compute candidate target CWD for a switched tab.
-///
-/// Maps paths inside `source_root` onto `handoff_target_root`, preserving relative subdirectories.
-/// Paths outside `source_root` are kept as-is for existence probing on the target server.
-pub(crate) fn map_tab_cwd_for_target(
-    tab_cwd: &str,
-    source_root: &str,
-    handoff_target_root: &str,
-) -> String {
-    let norm_tab = tab_cwd.trim().trim_end_matches(['/', '\\']);
-    let norm_src = source_root.trim().trim_end_matches(['/', '\\']);
-    let norm_dst = handoff_target_root.trim().trim_end_matches(['/', '\\']);
-    if !norm_src.is_empty() && !norm_dst.is_empty() {
-        if norm_tab == norm_src {
-            return norm_dst.to_string();
-        }
-        if let Some(rest) = norm_tab
-            .strip_prefix(norm_src)
-            .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
-        {
-            return format!("{norm_dst}/{rest}");
-        }
-    }
-    tab_cwd.trim().to_string()
-}
-
-/// Map a detected coding agent label to its CLI launch command on the target server.
-pub(crate) fn agent_launch_command(agent: &str) -> Option<&'static str> {
-    match agent {
-        "Copilot" => Some("copilot"),
-        "OpenCode" => Some("opencode"),
-        "Claude" => Some("claude"),
-        "Codex" => Some("codex"),
-        "Gemini" => Some("gemini"),
-        "Aider" => Some("aider"),
-        "Goose" => Some("goose"),
-        "Amp" => Some("amp"),
-        _ => None,
-    }
-}
-
-/// Detect a coding agent from a live terminal OSC title (used as a zero-latency fallback
-/// for remote Mesh sessions where local process-tree inspection is not available).
 pub(crate) fn detect_agent_from_title(title: &str) -> Option<&'static str> {
     tmate_domain::detect_agent_from_title(title)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServerConnectNotice {
-    Connecting {
-        server_id: String,
-    },
-    Connected {
-        server_id: String,
-    },
-    Failed {
-        server_id: String,
-        detail: String,
-    },
-    Switched {
-        server_id: String,
-        detail: String,
-    },
-    SwitchFailed {
-        server_id: String,
-        mode: SwitchMode,
-        detail: String,
-    },
+    Connecting { server_id: String },
+    Connected { server_id: String },
+    Failed { server_id: String, detail: String },
 }
 
 #[derive(Debug, Clone)]
@@ -371,9 +253,9 @@ struct UiPrefs {
     terminal_font_size: f32,
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
-    locked_workspace_paths: std::collections::BTreeSet<String>,
+    workspace_lead_sessions: BTreeMap<String, String>,
     labs_prs_enabled: bool,
-    labs_sync_enabled: bool,
+    labs_memory_enabled: bool,
     labs_bots_enabled: bool,
     labs_agent_diagnostics_enabled: bool,
 }
@@ -383,9 +265,9 @@ fn load_ui_prefs() -> UiPrefs {
         terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
         session_group_aliases: BTreeMap::new(),
         workspace_root_paths: BTreeMap::new(),
-        locked_workspace_paths: std::collections::BTreeSet::new(),
+        workspace_lead_sessions: BTreeMap::new(),
         labs_prs_enabled: false,
-        labs_sync_enabled: false,
+        labs_memory_enabled: false,
         labs_bots_enabled: false,
         labs_agent_diagnostics_enabled: false,
     };
@@ -403,8 +285,11 @@ fn load_ui_prefs() -> UiPrefs {
             }
         } else if let Some(v) = line.strip_prefix("labs_prs_enabled=") {
             prefs.labs_prs_enabled = matches!(v.trim(), "true" | "1");
-        } else if let Some(v) = line.strip_prefix("labs_sync_enabled=") {
-            prefs.labs_sync_enabled = matches!(v.trim(), "true" | "1");
+        } else if let Some(v) = line
+            .strip_prefix("labs_memory_enabled=")
+            .or_else(|| line.strip_prefix("labs_sync_enabled="))
+        {
+            prefs.labs_memory_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_agent_diagnostics_enabled=") {
@@ -429,10 +314,15 @@ fn load_ui_prefs() -> UiPrefs {
                     .workspace_root_paths
                     .insert(gid.to_string(), root.to_string());
             }
-        } else if let Some(rest) = line.strip_prefix("workspace_locked=") {
-            let gid = rest.trim();
-            if !gid.is_empty() {
-                prefs.locked_workspace_paths.insert(gid.to_string());
+        } else if let Some(rest) = line.strip_prefix("workspace_lead.")
+            && let Some((gid, sid)) = rest.split_once('=')
+        {
+            let gid = gid.trim();
+            let sid = sid.trim();
+            if !gid.is_empty() && !sid.is_empty() {
+                prefs
+                    .workspace_lead_sessions
+                    .insert(gid.to_string(), sid.to_string());
             }
         }
     }
@@ -444,9 +334,9 @@ fn save_ui_prefs(
     font_size: f32,
     aliases: &BTreeMap<String, String>,
     workspace_root_paths: &BTreeMap<String, String>,
-    locked_workspace_paths: &std::collections::BTreeSet<String>,
+    workspace_lead_sessions: &BTreeMap<String, String>,
     labs_prs_enabled: bool,
-    labs_sync_enabled: bool,
+    labs_memory_enabled: bool,
     labs_bots_enabled: bool,
     labs_agent_diagnostics_enabled: bool,
 ) {
@@ -457,7 +347,7 @@ fn save_ui_prefs(
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = format!(
-        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_agent_diagnostics_enabled={labs_agent_diagnostics_enabled}\n"
+        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_memory_enabled={labs_memory_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_agent_diagnostics_enabled={labs_agent_diagnostics_enabled}\n"
     );
     for (gid, name) in aliases {
         let clean = name.replace(['\r', '\n'], " ");
@@ -473,10 +363,10 @@ fn save_ui_prefs(
             out.push_str(&format!("workspace_root.{gid}={trimmed}\n"));
         }
     }
-    for gid in locked_workspace_paths {
-        let trimmed = gid.trim();
-        if !trimmed.is_empty() {
-            out.push_str(&format!("workspace_locked={trimmed}\n"));
+    for (gid, sid) in workspace_lead_sessions {
+        let trimmed = sid.trim();
+        if !gid.is_empty() && !trimmed.is_empty() {
+            out.push_str(&format!("workspace_lead.{gid}={trimmed}\n"));
         }
     }
     let _ = std::fs::write(path, out);
@@ -634,7 +524,6 @@ pub struct TmateApp {
     pub(crate) right_tab: RightInspectorTab,
     pub(crate) right_panel_open: bool,
     pub(crate) server_sub_tab: ServerSubTab,
-    pub(crate) sync_sub_tab: SyncSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) compat_modal_dismissed: bool,
     pub(crate) selected_session_id: Option<String>,
@@ -660,9 +549,11 @@ pub struct TmateApp {
     pub(crate) notifications_open: bool,
     pub(crate) session_group_aliases: BTreeMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
-    pub(crate) locked_workspace_paths: std::collections::BTreeSet<String>,
+    /// Per-workspace Lead session (Pane or single-pane Tab) whose `cd` updates the workspace root
+    /// and default display name.
+    pub(crate) workspace_lead_sessions: BTreeMap<String, String>,
     pub(crate) labs_prs_enabled: bool,
-    pub(crate) labs_sync_enabled: bool,
+    pub(crate) labs_memory_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) labs_agent_diagnostics_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
@@ -685,8 +576,9 @@ pub struct TmateApp {
     pub(crate) status_notice_last: Option<String>,
     pub(crate) status_notice_shown_at: Option<std::time::Instant>,
     pub(crate) last_recorded_banner: Option<String>,
-    pub(crate) update_source: UpdateSource,
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
+    pub(crate) update_check: Option<tmate_protocol::UpdateCheckReport>,
+    pub(crate) checking_updates: bool,
 
     // Interactive inputs
     pub(crate) diff_comment_input: Entity<InputState>,
@@ -715,18 +607,6 @@ pub struct TmateApp {
     pub(crate) bootstrap_busy: Option<String>,
     pub(crate) bootstrap_commands_expanded: bool,
     pub(crate) connect_notice: Option<ServerConnectNotice>,
-
-    // Switch Server / Remote Verify modal state
-    pub(crate) switch_target_server: String,
-    pub(crate) pending_switch_after_connect: Option<(String, SwitchMode)>,
-    pub(crate) switching_server: Option<ActiveServerSwitch>,
-    pub(crate) tab_cwd_warnings: BTreeMap<String, TabCwdWarning>,
-    /// Tabs recently created by Switch Server that are still completing their switch work
-    /// (waiting for shell prompt or expected coding agent launch). Rendered with a per-tab
-    /// spinner and polled concurrently until finished.
-    pub(crate) warming_tabs: BTreeMap<String, TabWarmingState>,
-    pub(crate) verify_cmd_input: Entity<InputState>,
-    pub(crate) last_handoff_report: Option<HandoffReport>,
 
     // Self-Improve & Debug panel state
     pub(crate) self_improve_tab: SelfImproveSubTab,
@@ -828,11 +708,6 @@ impl TmateApp {
                 .placeholder(t(Locale::En, TextKey::FilterSshConfigPlaceholder))
         });
 
-        let verify_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("e.g. cargo test")
-                .default_value("cargo test")
-        });
         let evolve_idea_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("e.g. Add a filter in the PR panel to hide Draft PRs")
@@ -942,22 +817,6 @@ impl TmateApp {
                             if offset > 0 || has_viewport {
                                 let local = is_session_local(&sid);
                                 targets.push((sid, offset, local));
-                            }
-                        }
-                        // Concurrently pre-warm any newly switched tabs so secondary tabs display
-                        // their shell/agent prompts immediately without waiting for round-robin ticks.
-                        if has_viewport && !this.warming_tabs.is_empty() {
-                            for warm_sid in this.warming_tabs.keys() {
-                                if targets.iter().any(|(id, _, _)| id == warm_sid) {
-                                    continue;
-                                }
-                                let offset = this
-                                    .terminal_buffers
-                                    .get(warm_sid)
-                                    .map(|b| b.next_offset)
-                                    .unwrap_or(0);
-                                let local = is_session_local(warm_sid);
-                                targets.push((warm_sid.clone(), offset, local));
                             }
                         }
                         // Also round-robin poll one background open tab every 8 ticks so its
@@ -1121,34 +980,10 @@ impl TmateApp {
                             if chunk.exited {
                                 buf.grid.set_exited(true);
                             }
-                            // Clear per-tab switch spinner only once ALL switch work for this tab
-                            // is finished:
-                            // - Agent tabs: once the expected coding agent is actually detected
-                            //   (or process exited / 20s safety timeout).
-                            // - Plain shell tabs: once initial prompt output arrives (or exited).
-                            if let Some(warm) = this.warming_tabs.get(&chunk.session_id) {
-                                let done = if buf.exited
-                                    || warm.started_at.elapsed() >= Duration::from_secs(20)
-                                {
-                                    true
-                                } else if warm.expected_agent.is_some() {
-                                    buf.grid
-                                        .title()
-                                        .as_deref()
-                                        .and_then(detect_agent_from_title)
-                                        .is_some()
-                                        || String::from_utf8_lossy(&chunk.data)
-                                            .contains("not installed on this server")
-                                } else {
-                                    buf.next_offset > 0
-                                };
-                                if done {
-                                    this.warming_tabs.remove(&chunk.session_id);
-                                }
-                            }
                         }
-                        // Single-tab follow: while a workspace has <= 1 active tab and is not
-                        // locked, let `cd` (OSC 7) naturally update the workspace's root_path.
+                        // Lead-session follow: `cd` (OSC 7) inside a Workspace's Lead tab/pane
+                        // automatically updates that Workspace's root path, Files/Git inspector,
+                        // and default display name; non-lead tabs/panes stay independent.
                         let mut prefs_changed = false;
                         let mut refresh_inspector = false;
                         let active_gid = this.active_session_group_id();
@@ -1159,8 +994,7 @@ impl TmateApp {
                                 .iter()
                                 .find(|s| s.id == sid)
                                 .map(|s| s.workspace_key().to_string())
-                                && !this.locked_workspace_paths.contains(&gid)
-                                && this.workspace_tab_count(&gid) <= 1
+                                && this.is_workspace_lead_session(&gid, &sid)
                                 && this.workspace_root_paths.get(&gid).map(String::as_str)
                                     != Some(cwd.as_str())
                             {
@@ -1214,14 +1048,6 @@ impl TmateApp {
                                 changed = true;
                             }
                             if buf.grid.expire_stale_predictions() {
-                                changed = true;
-                            }
-                        }
-                        if poll_tick.is_multiple_of(10) {
-                            let before = this.warming_tabs.len();
-                            this.warming_tabs
-                                .retain(|_, w| w.started_at.elapsed() < Duration::from_secs(20));
-                            if this.warming_tabs.len() != before {
                                 changed = true;
                             }
                         }
@@ -1521,6 +1347,46 @@ impl TmateApp {
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
             let mods = &event.keystroke.modifiers;
+
+            // Intercept Tab / Shift+Tab before `gpui-base` Root's global focus-traversal
+            // KeyBinding (`root::Tab` / `root::TabPrev`) steals focus away from the terminal.
+            if key == "tab" && !mods.control && !mods.alt && !mods.platform {
+                let intercepted_for_term = weak_self
+                    .update(cx, |this, cx| {
+                        if this.active_view == ActiveView::Sessions
+                            && this.active_modal.is_none()
+                            && !this.term_search_open
+                            && this.term_focus_handle.is_focused(window)
+                            && let Some(sid) = this.selected_session_id.clone()
+                        {
+                            let app_cursor = this
+                                .terminal_buffers
+                                .get(&sid)
+                                .map(|b| b.grid.app_cursor_keys())
+                                .unwrap_or(false);
+                            if let Some(bytes) =
+                                crate::term::encode_keystroke(&event.keystroke, app_cursor)
+                            {
+                                if let Some(buf) = this.terminal_buffers.get_mut(&sid) {
+                                    buf.selection = None;
+                                    if buf.grid.display_offset() > 0 {
+                                        buf.grid.scroll_to_bottom();
+                                    }
+                                }
+                                this.send_terminal_bytes(&sid, bytes, cx);
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if intercepted_for_term {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+            }
+
             if !mods.control
                 && !mods.alt
                 && !mods.platform
@@ -1631,7 +1497,6 @@ impl TmateApp {
             right_tab: RightInspectorTab::Files,
             right_panel_open: false,
             server_sub_tab: ServerSubTab::Nodes,
-            sync_sub_tab: SyncSubTab::Memory,
             active_modal: None,
             compat_modal_dismissed: false,
             selected_session_id: None,
@@ -1652,9 +1517,9 @@ impl TmateApp {
             notifications_open: false,
             session_group_aliases: ui_prefs.session_group_aliases,
             workspace_root_paths: ui_prefs.workspace_root_paths,
-            locked_workspace_paths: ui_prefs.locked_workspace_paths,
+            workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
             labs_prs_enabled: ui_prefs.labs_prs_enabled,
-            labs_sync_enabled: ui_prefs.labs_sync_enabled,
+            labs_memory_enabled: ui_prefs.labs_memory_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             labs_agent_diagnostics_enabled: ui_prefs.labs_agent_diagnostics_enabled,
             agent_diagnostics: None,
@@ -1673,8 +1538,9 @@ impl TmateApp {
             status_notice_last: None,
             status_notice_shown_at: None,
             last_recorded_banner: None,
-            update_source: UpdateSource::Auto,
             node_update_status: BTreeMap::new(),
+            update_check: None,
+            checking_updates: false,
             diff_comment_input,
             ns_server_id: "local".to_string(),
             ns_cwd_input,
@@ -1694,15 +1560,8 @@ impl TmateApp {
             bootstrap_busy: None,
             bootstrap_commands_expanded: false,
             connect_notice: None,
-            switch_target_server: "local".to_string(),
-            pending_switch_after_connect: None,
-            switching_server: None,
-            tab_cwd_warnings: BTreeMap::new(),
-            warming_tabs: BTreeMap::new(),
-            verify_cmd_input,
             hindsight_url_input,
             hindsight_prefix_input,
-            last_handoff_report: None,
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             self_evolve_session_id: None,
             self_evolve_agent_id: "copilot".to_string(),
@@ -1967,21 +1826,78 @@ impl TmateApp {
         detect_agent_from_title(&sess.title).map(ToString::to_string)
     }
 
-    pub(crate) fn workspace_tab_count(&self, group_id: &str) -> usize {
-        self.snapshot
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.workspace_key() == group_id
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && !Self::is_self_evolve_session(s)
-            })
-            .count()
+    /// Returns true if `session_id` is currently the Lead tab/pane for `group_id`.
+    pub(crate) fn is_workspace_lead_session(&self, group_id: &str, session_id: &str) -> bool {
+        if let Some(lead) = self.workspace_lead_sessions.get(group_id) {
+            return lead == session_id;
+        }
+        elect_workspace_lead_session(&self.snapshot.sessions, group_id, None).as_deref()
+            == Some(session_id)
     }
 
-    /// Resolve a Workspace's canonical root directory: prefers the Workspace's own stored
-    /// `root_path` (updated while single-tab, locked when multi-tab or explicitly bound),
-    /// falling back to the session's live/initial working directory.
+    /// Re-elects Lead tab/pane for every live workspace and syncs `workspace_root_paths` whenever
+    /// leadership transfers (e.g. previous Lead pane/tab closed). Returns `true` if the active
+    /// workspace's root path changed so callers can refresh the Files/Git inspector.
+    pub(crate) fn sync_workspace_leads(&mut self, sessions: &[SessionRecord]) -> bool {
+        let active_gid = self.active_session_group_id();
+        let mut live_gids = std::collections::BTreeSet::new();
+        for s in sessions {
+            if !Self::is_self_evolve_session(s)
+                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            {
+                live_gids.insert(s.workspace_key().to_string());
+            }
+        }
+
+        let mut prefs_changed = false;
+        let mut active_root_changed = false;
+
+        let stale_gids: Vec<String> = self
+            .workspace_lead_sessions
+            .keys()
+            .filter(|gid| !live_gids.contains(*gid))
+            .cloned()
+            .collect();
+        for gid in stale_gids {
+            self.workspace_lead_sessions.remove(&gid);
+            prefs_changed = true;
+        }
+
+        for gid in live_gids {
+            let prev = self.workspace_lead_sessions.get(&gid).cloned();
+            let elected = elect_workspace_lead_session(sessions, &gid, prev.as_deref());
+            if let Some(new_sid) = elected {
+                if prev.as_deref() != Some(new_sid.as_str()) {
+                    self.workspace_lead_sessions
+                        .insert(gid.clone(), new_sid.clone());
+                    prefs_changed = true;
+                }
+
+                // Always keep the workspace root aligned with the Lead's live CWD
+                // (covers both leadership handoff and runner `/proc/<pid>/cwd` updates).
+                if let Some(lead_sess) = sessions.iter().find(|s| s.id == new_sid) {
+                    let new_cwd = self.session_display_cwd(lead_sess);
+                    if !new_cwd.trim().is_empty()
+                        && self.workspace_root_paths.get(&gid).map(String::as_str)
+                            != Some(new_cwd.as_str())
+                    {
+                        self.workspace_root_paths.insert(gid.clone(), new_cwd);
+                        prefs_changed = true;
+                        if active_gid.as_deref() == Some(gid.as_str()) {
+                            active_root_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if prefs_changed {
+            self.persist_ui_prefs();
+        }
+        active_root_changed
+    }
+
+    /// Resolve a Workspace's canonical root directory: follows its Lead tab/pane's live CWD.
     pub(crate) fn workspace_root_dir(
         &self,
         group_id: &str,
@@ -1991,6 +1907,11 @@ impl TmateApp {
             && !root.trim().is_empty()
         {
             return root.clone();
+        }
+        if let Some(lead_id) = self.workspace_lead_sessions.get(group_id)
+            && let Some(lead_sess) = self.snapshot.sessions.iter().find(|s| &s.id == lead_id)
+        {
+            return self.session_display_cwd(lead_sess);
         }
         self.session_display_cwd(fallback_sess)
     }
@@ -2151,6 +2072,8 @@ impl TmateApp {
                 self.selected_session_id = self.open_terminal_tabs.first().cloned();
             }
         }
+
+        self.sync_workspace_leads(&snap.sessions);
     }
 
     pub(crate) fn open_session_tab(&mut self, sid: String) {
@@ -2197,8 +2120,6 @@ impl TmateApp {
             self.open_terminal_tabs.retain(|id| id != &sid);
             self.terminal_buffers.remove(&sid);
             self.input_txs.remove(&sid);
-            self.tab_cwd_warnings.remove(&sid);
-            self.warming_tabs.remove(&sid);
             // Optimistically mark completed so the sidebar & tabs update immediately without
             // waiting on remote Mesh/SSH stop round-trips.
             if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid) {
@@ -2272,7 +2193,7 @@ impl TmateApp {
         if self.workspace_root_paths.remove(group_id).is_some() {
             changed = true;
         }
-        if self.locked_workspace_paths.remove(group_id) {
+        if self.workspace_lead_sessions.remove(group_id).is_some() {
             changed = true;
         }
         if changed {
@@ -2324,8 +2245,6 @@ impl TmateApp {
         if let Some(idx) = removed_idx {
             self.open_terminal_tabs.remove(idx);
         }
-        self.tab_cwd_warnings.remove(&sid);
-        self.warming_tabs.remove(&sid);
         self.input_txs.remove(&sid);
 
         let closed_group_id = self
@@ -2354,7 +2273,9 @@ impl TmateApp {
         }
         self.terminal_buffers.remove(&sid);
 
-        // If this was the last live tab in its logical session group, purge persisted switch/alias prefs.
+        // If this was the last live tab in its logical session group, purge persisted prefs;
+        // otherwise re-elect the Workspace's Lead tab/pane and sync its root path if it changed.
+        let mut lead_root_changed = false;
         if let Some(ref gid) = closed_group_id {
             let group_still_live = self.snapshot.sessions.iter().any(|s| {
                 !Self::is_self_evolve_session(s)
@@ -2363,6 +2284,9 @@ impl TmateApp {
             });
             if !group_still_live {
                 self.purge_session_group_prefs(gid);
+            } else {
+                let sessions_clone = self.snapshot.sessions.clone();
+                lead_root_changed = self.sync_workspace_leads(&sessions_clone);
             }
         }
 
@@ -2402,6 +2326,11 @@ impl TmateApp {
                 }
             });
             self.selected_session_id = next_sid;
+        }
+
+        if lead_root_changed && self.right_panel_open {
+            self.current_files_dir.clear();
+            self.refresh_workspace_inspector(cx);
         }
 
         self.poll_boost
@@ -2479,41 +2408,6 @@ impl TmateApp {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| trimmed.to_string())
-    }
-
-    pub(crate) fn set_workspace_root_from_tab(
-        &mut self,
-        group_id: String,
-        target_sid: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.session_context_menu = None;
-        let cwd = self
-            .snapshot
-            .sessions
-            .iter()
-            .find(|s| s.id == target_sid)
-            .or_else(|| {
-                self.snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| s.workspace_key() == group_id)
-            })
-            .map(|s| self.session_display_cwd(s));
-        if let Some(dir) = cwd
-            && !dir.trim().is_empty()
-        {
-            self.workspace_root_paths.insert(group_id.clone(), dir);
-            self.locked_workspace_paths.insert(group_id.clone());
-            self.persist_ui_prefs();
-            if self.active_session_group_id().as_deref() == Some(group_id.as_str()) {
-                self.current_files_dir.clear();
-                if self.right_panel_open {
-                    self.refresh_workspace_inspector(cx);
-                }
-            }
-        }
-        cx.notify();
     }
 
     /// On-demand, non-blocking workspace inspector refresh:
@@ -2820,11 +2714,67 @@ impl TmateApp {
         )
     }
 
-    pub(crate) fn trigger_upgrade_node(&mut self, server_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_check_updates(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if self.checking_updates {
+            return;
+        }
+        self.checking_updates = true;
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = rt
+                .spawn(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        client.check_updates(force_refresh),
+                    )
+                    .await
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.checking_updates = false;
+                match res {
+                    Ok(Ok(Ok(report))) => {
+                        this.update_check = Some(report);
+                    }
+                    Ok(Ok(Err(e))) => {
+                        this.update_check = Some(tmate_protocol::UpdateCheckReport {
+                            error: Some(e.to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    Ok(Err(_)) => {
+                        this.update_check = Some(tmate_protocol::UpdateCheckReport {
+                            error: Some("Timed out checking GitHub Releases".to_string()),
+                            ..Default::default()
+                        });
+                    }
+                    Err(e) => {
+                        this.update_check = Some(tmate_protocol::UpdateCheckReport {
+                            error: Some(e.to_string()),
+                            ..Default::default()
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_upgrade_node(
+        &mut self,
+        server_id: String,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_node_updating(&server_id) {
             return;
         }
-        let source = self.update_source;
         self.node_update_status
             .insert(server_id.clone(), NodeUpdateUiStatus::Updating);
         self.banner_message = Some(format!("Updating {server_id}…"));
@@ -2841,7 +2791,27 @@ impl TmateApp {
                     } else {
                         None
                     };
-                    let out = client.upgrade_node(sid.clone(), source, None, None).await;
+                    let out = match tokio::time::timeout(
+                        Duration::from_secs(240),
+                        client.upgrade_node(sid.clone(), source, local_bin_dir, release_tag),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => {
+                            return Ok(tmate_protocol::NodeUpgradeOutcome {
+                                server_id: sid,
+                                succeeded: false,
+                                method: "timeout".to_string(),
+                                previous_version: None,
+                                new_version: None,
+                                restarted_daemon: false,
+                                desktop_updated: false,
+                                desktop_bin_path: None,
+                                message: "Update timed out after 240s".to_string(),
+                            });
+                        }
+                    };
                     if let Ok(ref o) = out
                         && sid == "local"
                         && o.restarted_daemon
@@ -2903,23 +2873,57 @@ impl TmateApp {
         .detach();
     }
 
-    /// Returns `(local_needs_update, outdated_online_remote_ids)` matching the
-    /// per-node `Up to date` badges in the Updates view so `Update All` skips
-    /// nodes that are already up to date.
-    pub(crate) fn outdated_update_targets(&self) -> (bool, Vec<String>) {
-        let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
+    /// Returns `(local_needs_update, outdated_online_remote_ids)` against the latest
+    /// official GitHub Release version.
+    pub(crate) fn outdated_release_targets(&self) -> (bool, Vec<String>) {
+        let Some(latest) = self
+            .update_check
+            .as_ref()
+            .and_then(|r| r.latest_release_version.as_deref())
+        else {
+            return (false, Vec::new());
+        };
         let local_daemon_ver = self
             .snapshot
             .status
             .as_ref()
-            .map(|s| s.daemon_version.clone())
-            .unwrap_or_else(|| desktop_ver.clone());
-        compute_outdated_update_targets(&desktop_ver, &local_daemon_ver, &self.snapshot.servers)
+            .map(|s| s.daemon_version.as_str())
+            .unwrap_or(tmate_domain::BUILD_VERSION);
+        compute_outdated_release_targets(latest, local_daemon_ver, &self.snapshot.servers)
     }
 
-    pub(crate) fn trigger_upgrade_all(&mut self, cx: &mut Context<Self>) {
-        let source = self.update_source;
-        let (local_needs_update, remote_ids) = self.outdated_update_targets();
+    /// Returns `(local_needs_sync, outdated_same_platform_remote_ids)` against the
+    /// discovered local developer build version.
+    pub(crate) fn outdated_dev_sync_targets(&self) -> (bool, Vec<String>) {
+        let dev_ver = self
+            .update_check
+            .as_ref()
+            .and_then(|r| r.local_dev_build_version.as_deref())
+            .unwrap_or(tmate_domain::BUILD_VERSION);
+        let local_daemon_ver = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.daemon_version.as_str())
+            .unwrap_or(tmate_domain::BUILD_VERSION);
+        compute_outdated_dev_sync_targets(
+            dev_ver,
+            local_daemon_ver,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            &self.snapshot.servers,
+        )
+    }
+
+    pub(crate) fn trigger_upgrade_all_nodes(
+        &mut self,
+        source: UpdateSource,
+        local_needs_update: bool,
+        remote_ids: Vec<String>,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let local_needs_update = local_needs_update && !self.is_node_updating("local");
         let remote_ids: Vec<String> = remote_ids
             .into_iter()
@@ -2949,23 +2953,32 @@ impl TmateApp {
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |weak, cx| {
-            // Step 1: Upgrade outdated remote nodes concurrently over Mesh mTLS (or Release/SSH fallback).
+            // Step 1: Upgrade outdated remote nodes concurrently.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
                 String,
                 Result<tmate_protocol::NodeUpgradeOutcome, String>,
             )>();
             let client_remotes = Arc::clone(&client);
             let remote_count = remote_ids.len();
+            let remote_bin_dir = local_bin_dir.clone();
+            let remote_tag = release_tag.clone();
             let remotes_handle = rt.spawn(async move {
                 let mut set = tokio::task::JoinSet::new();
                 for sid in remote_ids {
                     let c = Arc::clone(&client_remotes);
                     let tx_i = tx.clone();
+                    let bin_dir = remote_bin_dir.clone();
+                    let tag = remote_tag.clone();
                     set.spawn(async move {
-                        let r = c
-                            .upgrade_node(sid.clone(), source, None, None)
-                            .await
-                            .map_err(|e| e.to_string());
+                        let r = match tokio::time::timeout(
+                            Duration::from_secs(240),
+                            c.upgrade_node(sid.clone(), source, bin_dir, tag),
+                        )
+                        .await
+                        {
+                            Ok(res) => res.map_err(|e| e.to_string()),
+                            Err(_) => Err("Update timed out after 240s".to_string()),
+                        };
                         let _ = tx_i.send((sid, r));
                     });
                 }
@@ -3009,9 +3022,32 @@ impl TmateApp {
                 Some(
                     rt.spawn(async move {
                         let prev_pid = client.status().await.ok().map(|s| s.pid);
-                        let out = client
-                            .upgrade_node("local".to_string(), source, None, None)
-                            .await;
+                        let out = match tokio::time::timeout(
+                            Duration::from_secs(240),
+                            client.upgrade_node(
+                                "local".to_string(),
+                                source,
+                                local_bin_dir,
+                                release_tag,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => {
+                                return Ok(tmate_protocol::NodeUpgradeOutcome {
+                                    server_id: "local".to_string(),
+                                    succeeded: false,
+                                    method: "timeout".to_string(),
+                                    previous_version: None,
+                                    new_version: None,
+                                    restarted_daemon: false,
+                                    desktop_updated: false,
+                                    desktop_bin_path: None,
+                                    message: "Update timed out after 240s".to_string(),
+                                });
+                            }
+                        };
                         if let Ok(ref o) = out
                             && o.restarted_daemon
                         {
@@ -3088,9 +3124,9 @@ impl TmateApp {
             self.terminal_font_size,
             &self.session_group_aliases,
             &self.workspace_root_paths,
-            &self.locked_workspace_paths,
+            &self.workspace_lead_sessions,
             self.labs_prs_enabled,
-            self.labs_sync_enabled,
+            self.labs_memory_enabled,
             self.labs_bots_enabled,
             self.labs_agent_diagnostics_enabled,
         );
@@ -3998,14 +4034,7 @@ impl TmateApp {
             (s.server_id.clone(), gid, root)
         });
         let (server_id, workspace_id, working_dir) = match active_info {
-            Some((srv, gid, root)) => {
-                // Graduating to a multi-tab workspace: lock root_path onto the Workspace itself
-                // so closing Tab 1 or `cd`ing in any tab never hijacks the workspace identity.
-                self.workspace_root_paths.insert(gid.clone(), root.clone());
-                self.locked_workspace_paths.insert(gid.clone());
-                self.persist_ui_prefs();
-                (srv, Some(gid), root)
-            }
+            Some((srv, gid, root)) => (srv, Some(gid), root),
             None => ("local".to_string(), None, "~".to_string()),
         };
         self.spawn_shell_tab(server_id, workspace_id, working_dir, cx);
@@ -4254,55 +4283,20 @@ impl TmateApp {
                 match outcome_res {
                     Ok(None) => {
                         this.refresh_async(cx);
-                        let chained_switch = match this.pending_switch_after_connect.take() {
-                            Some((pending_sid, pending_mode)) if pending_sid == server_id => {
-                                Some(pending_mode)
-                            }
-                            other => {
-                                this.pending_switch_after_connect = other;
-                                None
-                            }
-                        };
-                        if let Some(pending_mode) = chained_switch {
-                            this.connect_notice = None;
-                            this.switch_to_server(server_id.clone(), pending_mode, cx);
-                        } else {
-                            this.connect_notice = Some(ServerConnectNotice::Connected {
-                                server_id: server_id.clone(),
-                            });
-                            succeeded_sid = Some(server_id.clone());
-                        }
+                        this.connect_notice = Some(ServerConnectNotice::Connected {
+                            server_id: server_id.clone(),
+                        });
+                        succeeded_sid = Some(server_id.clone());
                     }
                     Ok(Some(outcome)) if outcome.succeeded => {
                         this.bootstrap_outcome = Some(outcome);
                         this.refresh_async(cx);
-                        let chained_switch = match this.pending_switch_after_connect.take() {
-                            Some((pending_sid, pending_mode)) if pending_sid == server_id => {
-                                Some(pending_mode)
-                            }
-                            other => {
-                                this.pending_switch_after_connect = other;
-                                None
-                            }
-                        };
-                        if let Some(pending_mode) = chained_switch {
-                            this.connect_notice = None;
-                            this.switch_to_server(server_id.clone(), pending_mode, cx);
-                        } else {
-                            this.connect_notice = Some(ServerConnectNotice::Connected {
-                                server_id: server_id.clone(),
-                            });
-                            succeeded_sid = Some(server_id.clone());
-                        }
+                        this.connect_notice = Some(ServerConnectNotice::Connected {
+                            server_id: server_id.clone(),
+                        });
+                        succeeded_sid = Some(server_id.clone());
                     }
                     Ok(Some(outcome)) => {
-                        if this
-                            .pending_switch_after_connect
-                            .as_ref()
-                            .is_some_and(|(sid, _)| sid == &server_id)
-                        {
-                            this.pending_switch_after_connect = None;
-                        }
                         let first_err = outcome
                             .stderr
                             .lines()
@@ -4317,13 +4311,6 @@ impl TmateApp {
                         });
                     }
                     Err(detail) => {
-                        if this
-                            .pending_switch_after_connect
-                            .as_ref()
-                            .is_some_and(|(sid, _)| sid == &server_id)
-                        {
-                            this.pending_switch_after_connect = None;
-                        }
                         this.connect_notice = Some(ServerConnectNotice::Failed {
                             server_id: server_id.clone(),
                             detail,
@@ -4479,901 +4466,6 @@ impl TmateApp {
                 }
                 cx.notify();
             });
-        })
-        .detach();
-    }
-
-    pub(crate) fn open_switch_server_modal(&mut self, mode: SwitchMode, cx: &mut Context<Self>) {
-        self.last_handoff_report = None;
-        self.add_srv_scroll_handle
-            .set_offset(point(px(0.0), px(0.0)));
-        if let Some(other) = self.snapshot.servers.iter().find(|s| s.id != "local") {
-            self.switch_target_server = other.id.clone();
-        }
-        self.active_modal = Some(ActiveModal::SwitchServer { mode });
-        cx.notify();
-    }
-
-    pub(crate) fn switch_to_server(
-        &mut self,
-        server_id: String,
-        mode: SwitchMode,
-        cx: &mut Context<Self>,
-    ) {
-        self.switch_target_server = server_id;
-        self.execute_server_switch(mode, cx);
-    }
-
-    pub(crate) fn connect_and_switch_server(
-        &mut self,
-        server_id: String,
-        mode: SwitchMode,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_switch_after_connect = Some((server_id.clone(), mode));
-        self.connect_server(server_id, cx);
-    }
-
-    pub(crate) fn submit_switch_custom_server(
-        &mut self,
-        mode: SwitchMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let raw = self.add_srv_ssh_cmd_input.read(cx).value().to_string();
-        if let Some(parsed) = parse_ssh_command(&raw) {
-            if let Some(existing) = self.snapshot.servers.iter().find(|s| {
-                s.status == tmate_domain::ServerStatus::Online
-                    && (s.id == parsed.id
-                        || s.display_name == parsed.id
-                        || s.ssh
-                            .as_ref()
-                            .is_some_and(|ssh| ssh.hostname == parsed.hostname))
-            }) {
-                let sid = existing.id.clone();
-                self.add_srv_ssh_cmd_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.switch_to_server(sid, mode, cx);
-                return;
-            }
-            self.pending_switch_after_connect = Some((parsed.id, mode));
-        }
-        self.submit_add_custom_server(true, window, cx);
-    }
-
-    /// Return a CWD mismatch tooltip if this tab fell back during a server switch
-    /// and its live working directory still differs from the expected directory.
-    pub(crate) fn tab_cwd_warning_tooltip(&self, sess: &SessionRecord) -> Option<String> {
-        let warn = self.tab_cwd_warnings.get(&sess.id)?;
-        let live = self.session_display_cwd(sess);
-        let norm_live = live.trim().trim_end_matches(['/', '\\']);
-        let norm_expected = warn.expected_cwd.trim().trim_end_matches(['/', '\\']);
-        if !norm_expected.is_empty() && norm_live == norm_expected {
-            return None;
-        }
-        Some(format!(
-            "{}: {} → {}",
-            t(self.locale, TextKey::TabCwdMismatchTooltip),
-            shorten_path_display(&warn.expected_cwd),
-            shorten_path_display(&warn.actual_cwd)
-        ))
-    }
-
-    /// Find an existing Team that already contains the source pane (or its workspace) and is
-    /// compatible with `switch_kind`. Used so repeated `Switch Server` hops append the new
-    /// server's pane into the same Team instead of creating duplicate Teams.
-    pub(crate) fn find_switch_target_team<'a>(
-        teams: &'a [tmate_domain::Team],
-        source_session_id: &str,
-        source_workspace_id: &str,
-        switch_kind: tmate_domain::TeamKind,
-    ) -> Option<&'a tmate_domain::Team> {
-        // 1. Exact pane match first
-        if let Some(team) = teams.iter().find(|tm| {
-            (tm.kind.is_none() || tm.kind == Some(switch_kind))
-                && tm
-                    .members
-                    .iter()
-                    .any(|m| m.session_id.as_deref() == Some(source_session_id))
-        }) {
-            return Some(team);
-        }
-        // 2. Fallback: workspace match in a compatible Team
-        if !source_workspace_id.is_empty() {
-            return teams.iter().find(|tm| {
-                (tm.kind.is_none() || tm.kind == Some(switch_kind))
-                    && tm
-                        .members
-                        .iter()
-                        .any(|m| m.workspace_id == source_workspace_id)
-            });
-        }
-        None
-    }
-
-    /// Build a `TeamMember` for a switched pane with a unique `@server/workspace` alias.
-    fn build_switch_team_member(
-        &self,
-        sess: &SessionRecord,
-        used_aliases: &mut std::collections::BTreeSet<String>,
-    ) -> tmate_domain::TeamMember {
-        let srv_label = self
-            .team_server_label(&sess.server_id)
-            .replace([' ', '\t'], "-");
-        let ws_label = self
-            .session_group_display_name(sess)
-            .replace([' ', '\t'], "-");
-        let base_alias = format!("{srv_label}/{ws_label}");
-        let mut alias = base_alias.clone();
-        if used_aliases.contains(&alias) {
-            alias = format!("{base_alias}/{}", sess.tab_label());
-        }
-        let mut suffix = 2usize;
-        while used_aliases.contains(&alias) {
-            alias = format!("{base_alias}-{suffix}");
-            suffix += 1;
-        }
-        used_aliases.insert(alias.clone());
-        tmate_domain::TeamMember {
-            id: tmate_domain::new_id("tm"),
-            workspace_id: sess.workspace_id.clone(),
-            server_id: sess.server_id.clone(),
-            session_id: Some(sess.id.clone()),
-            alias,
-            role_label: String::new(),
-            synced_generation: 0,
-            local_dirty: false,
-        }
-    }
-
-    /// Unify `Switch Server` with `Team`:
-    /// - If the source pane already belongs to a compatible Team, append the target pane to it.
-    /// - Otherwise, create a new 2-member Team (`[source, target]`) typed as `Agent Team` or
-    ///   `Shell Team`.
-    pub(crate) fn link_switch_into_team(
-        &mut self,
-        team_name: String,
-        source_sess: SessionRecord,
-        target_sess: SessionRecord,
-        switch_kind: tmate_domain::TeamKind,
-        cx: &mut Context<Self>,
-    ) {
-        let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
-
-        if let Some(existing_team) = Self::find_switch_target_team(
-            &self.snapshot.teams,
-            &source_sess.id,
-            &source_sess.workspace_id,
-            switch_kind,
-        )
-        .cloned()
-        {
-            let already_present = existing_team.members.iter().any(|m| {
-                m.session_id.as_deref() == Some(target_sess.id.as_str())
-                    || (m.server_id == target_sess.server_id
-                        && m.workspace_id == target_sess.workspace_id)
-            });
-            self.active_team_id = Some(existing_team.id.clone());
-            if already_present {
-                cx.notify();
-                return;
-            }
-            let mut used_aliases: std::collections::BTreeSet<String> = existing_team
-                .members
-                .iter()
-                .map(|m| m.alias.clone())
-                .collect();
-            let member = self.build_switch_team_member(&target_sess, &mut used_aliases);
-            let tid = existing_team.id.clone();
-            cx.spawn(async move |weak, cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { rt.block_on(client.add_team_member(tid, member)) })
-                    .await;
-                let _ = weak.update(cx, |this, cx| {
-                    if let Ok(updated) = res {
-                        if let Some(slot) = this
-                            .snapshot
-                            .teams
-                            .iter_mut()
-                            .find(|tm| tm.id == updated.id)
-                        {
-                            *slot = updated;
-                        }
-                        this.refresh_async(cx);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        let mut used_aliases = std::collections::BTreeSet::new();
-        let src_member = self.build_switch_team_member(&source_sess, &mut used_aliases);
-        let tgt_member = self.build_switch_team_member(&target_sess, &mut used_aliases);
-        let final_name = if team_name.trim().is_empty() {
-            "team".to_string()
-        } else {
-            team_name.trim().to_string()
-        };
-        let members = vec![src_member, tgt_member];
-
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    rt.block_on(client.create_team(final_name, String::new(), members))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Ok(created) = res {
-                    let cid = created.id.clone();
-                    if !this.snapshot.teams.iter().any(|tm| tm.id == cid) {
-                        this.snapshot.teams.push(created);
-                    }
-                    this.active_team_id = Some(cid);
-                    this.refresh_async(cx);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Return an existing live `workspace_id` on `target_server` that should be reused during
-    /// Switch Server (Handoff) instead of creating a duplicate Workspace:
-    /// 1. Same Team member on `target_server`.
-    /// 2. Live Workspace on `target_server` with the same project directory (non-bare `$HOME`).
-    pub(crate) fn reusable_team_member_on_server(
-        &self,
-        source_session_id: Option<&str>,
-        source_group_id: &str,
-        target_server: &str,
-    ) -> Option<String> {
-        // 1. Check explicit Team membership first.
-        for team in &self.snapshot.teams {
-            let contains_source = team.members.iter().any(|m| {
-                source_session_id.is_some_and(|sid| m.session_id.as_deref() == Some(sid))
-                    || m.workspace_id == source_group_id
-            });
-            if !contains_source {
-                continue;
-            }
-            for m in &team.members {
-                if m.workspace_id == source_group_id {
-                    continue;
-                }
-                if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-                    !Self::is_self_evolve_session(s)
-                        && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                        && s.server_id == target_server
-                        && (m.session_id.as_deref() == Some(s.id.as_str())
-                            || s.workspace_id == m.workspace_id)
-                }) {
-                    return Some(sess.workspace_key().to_string());
-                }
-            }
-        }
-
-        // 2. Fallback: reuse an existing live Workspace on `target_server` at the same concrete
-        //    project directory (skip bare `$HOME` / `/` so users can still open multiple shell
-        //    workspaces in `~`).
-        let source_sess = self.snapshot.sessions.iter().find(|s| {
-            !Self::is_self_evolve_session(s)
-                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                && s.workspace_key() == source_group_id
-        })?;
-        let norm_project_key = |cwd: &str, home: Option<&str>| -> Option<String> {
-            let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
-            if trimmed.is_empty() || trimmed == "/" || trimmed == "~" {
-                return None;
-            }
-            if let Some(h) = home {
-                let nh = h.trim().trim_end_matches(['/', '\\']);
-                if !nh.is_empty() {
-                    if trimmed == nh {
-                        return None;
-                    }
-                    if let Some(rel) = trimmed
-                        .strip_prefix(nh)
-                        .and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\')))
-                        && !rel.is_empty()
-                    {
-                        return Some(format!("~/{rel}"));
-                    }
-                }
-            }
-            Some(trimmed.to_string())
-        };
-        let server_home = |sid: &str| -> Option<String> {
-            if sid == "local" {
-                std::env::var("HOME")
-                    .ok()
-                    .or_else(|| std::env::var("USERPROFILE").ok())
-            } else {
-                let def = self.default_cwd_for_server(sid);
-                (!def.is_empty() && def != "~").then_some(def)
-            }
-        };
-        let src_home = server_home(&source_sess.server_id);
-        let src_cwd = self.session_display_cwd(source_sess);
-        let src_key = norm_project_key(&src_cwd, src_home.as_deref())?;
-        let tgt_home = server_home(target_server);
-
-        self.snapshot
-            .sessions
-            .iter()
-            .find(|s| {
-                !Self::is_self_evolve_session(s)
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.server_id == target_server
-                    && s.workspace_key() != source_group_id
-                    && norm_project_key(&self.session_display_cwd(s), tgt_home.as_deref())
-                        .as_deref()
-                        == Some(src_key.as_str())
-            })
-            .map(|s| s.workspace_key().to_string())
-    }
-
-    /// Return the first live session ID belonging to `group_id`.
-    pub(crate) fn first_live_session_in_group(&self, group_id: &str) -> Option<String> {
-        let mut rows: Vec<&SessionRecord> = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|s| {
-                !Self::is_self_evolve_session(s)
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.workspace_key() == group_id
-            })
-            .collect();
-        rows.sort_by_key(|s| s.created_at);
-        rows.first().map(|s| s.id.clone())
-    }
-
-    pub(crate) fn execute_server_switch(&mut self, mode: SwitchMode, cx: &mut Context<Self>) {
-        let target_server = self.switch_target_server.clone();
-        self.execute_server_switch_from(None, target_server, mode, cx);
-    }
-
-    pub(crate) fn execute_server_switch_from(
-        &mut self,
-        source_group_id_override: Option<String>,
-        target_server: String,
-        mode: SwitchMode,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .switching_server
-            .as_ref()
-            .is_some_and(|s| s.target_server == target_server)
-        {
-            return;
-        }
-
-        let source_group_id = source_group_id_override.or_else(|| self.active_session_group_id());
-        let source_group_first_sess = source_group_id.as_deref().and_then(|gid| {
-            self.snapshot.sessions.iter().find(|s| {
-                !Self::is_self_evolve_session(s)
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.workspace_key() == gid
-            })
-        });
-        let source_root = source_group_first_sess
-            .map(|s| self.session_display_cwd(s))
-            .unwrap_or_else(|| self.active_working_dir());
-        let source_server = source_group_first_sess
-            .map(|s| s.server_id.clone())
-            .or_else(|| self.active_server_id())
-            .unwrap_or_else(|| "local".to_string());
-        let selected_sid = self.selected_session_id.clone();
-        let source_active_sess: Option<SessionRecord> = selected_sid
-            .as_deref()
-            .and_then(|sid| self.snapshot.sessions.iter().find(|s| s.id == sid))
-            .filter(|s| source_group_id.as_deref() == Some(s.workspace_key()))
-            .or(source_group_first_sess)
-            .cloned();
-        let source_is_agent = source_active_sess
-            .as_ref()
-            .and_then(|s| self.session_detected_agent(s))
-            .is_some();
-
-        // Check whether the target server already has a live member in the same Team
-        // (e.g. multi-hop `A -> B -> C -> A`). If so, sync the latest delta and reuse it!
-        let reusable_target_gid = if mode == SwitchMode::Handoff {
-            source_group_id.as_deref().and_then(|gid| {
-                self.reusable_team_member_on_server(
-                    source_active_sess.as_ref().map(|s| s.id.as_str()),
-                    gid,
-                    &target_server,
-                )
-            })
-        } else {
-            None
-        };
-
-        // Snapshot every tab in the active logical Session so Switch operates at Session granularity.
-        #[derive(Clone)]
-        struct SwitchTabSpec {
-            title: String,
-            cwd: String,
-            detected_agent: Option<String>,
-            is_active: bool,
-        }
-
-        let mut source_tabs: Vec<SwitchTabSpec> = if let Some(ref gid) = source_group_id {
-            let mut rows: Vec<&SessionRecord> = self
-                .snapshot
-                .sessions
-                .iter()
-                .filter(|s| {
-                    !Self::is_self_evolve_session(s)
-                        && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                        && s.workspace_key() == gid
-                })
-                .collect();
-            rows.sort_by_key(|s| s.created_at);
-            rows.into_iter()
-                .map(|s| SwitchTabSpec {
-                    title: self.session_display_title(s),
-                    cwd: self.session_display_cwd(s),
-                    detected_agent: self.session_detected_agent(s),
-                    is_active: selected_sid.as_deref() == Some(s.id.as_str()),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if source_tabs.is_empty() {
-            source_tabs.push(SwitchTabSpec {
-                title: String::new(),
-                cwd: source_root.clone(),
-                detected_agent: None,
-                is_active: true,
-            });
-        }
-        let source_alias = source_group_id
-            .as_deref()
-            .and_then(|gid| self.session_group_aliases.get(gid).cloned());
-        let source_display_name = source_group_id
-            .as_deref()
-            .and_then(|gid| {
-                self.snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| s.workspace_key() == gid)
-                    .map(|s| self.session_group_display_name(s))
-            })
-            .unwrap_or_default();
-
-        let verify_cmd = self.verify_cmd_input.read(cx).value().trim().to_string();
-        let viewport_size = self.last_viewport_size;
-        let (init_cols, init_rows) = match viewport_size {
-            Some((c, r)) => (Some(c), Some(r)),
-            None => (None, None),
-        };
-        let fallback_cwd = self.default_cwd_for_server(&target_server);
-        let client = Arc::clone(&self.client);
-        let runtime = Arc::clone(&self.runtime);
-
-        self.switching_server = Some(ActiveServerSwitch {
-            source_group_id: source_group_id.clone(),
-            target_server: target_server.clone(),
-            mode,
-        });
-        self.active_modal = None;
-        self.connect_notice = None;
-        cx.notify();
-
-        let target_bg = target_server.clone();
-        let source_server_bg = source_server.clone();
-        let source_root_bg = source_root.clone();
-        let source_home_bg = if source_server == "local" {
-            std::env::var("HOME")
-                .ok()
-                .or_else(|| std::env::var("USERPROFILE").ok())
-        } else {
-            let def = self.default_cwd_for_server(&source_server);
-            (!def.is_empty() && def != "~").then_some(def)
-        };
-        let desired_target_root_bg =
-            to_home_relative_path(&source_root_bg, source_home_bg.as_deref());
-        let reusable_target_bg = reusable_target_gid.clone();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    runtime.block_on(async move {
-                        let ws = client
-                            .scan_workspace(source_server_bg, source_root_bg.clone(), None)
-                            .await?;
-                        let ws_name = ws.name.clone();
-                        let report = match mode {
-                            SwitchMode::Handoff => {
-                                client
-                                    .handoff_workspace(
-                                        ws.id,
-                                        target_bg.clone(),
-                                        desired_target_root_bg.clone(),
-                                    )
-                                    .await?
-                            }
-                            SwitchMode::RemoteVerify => {
-                                client
-                                    .remote_verify(
-                                        ws.id,
-                                        target_bg.clone(),
-                                        if verify_cmd.is_empty() {
-                                            "cargo test".into()
-                                        } else {
-                                            verify_cmd
-                                        },
-                                    )
-                                    .await?
-                            }
-                        };
-
-                        struct CreatedSwitchTab {
-                            tab_idx: usize,
-                            sess: SessionRecord,
-                            is_active: bool,
-                            cwd_warning: Option<TabCwdWarning>,
-                            expected_agent: Option<String>,
-                        }
-
-                        // On Handoff, recreate every tab of the logical Session inside one shared
-                        // target `session_group_id` unless we are reusing an existing live member
-                        // on `target_bg` from a prior hop in the same Virtual Group.
-                        let mut created_tabs: Vec<CreatedSwitchTab> = Vec::new();
-                        if mode == SwitchMode::Handoff && reusable_target_bg.is_none() {
-                            let handoff_fell_back_isolated = desired_target_root_bg.is_some()
-                                && (report.target_path.contains("/tmate/workspaces/")
-                                    || report.target_path.contains("\\tmate\\workspaces\\")
-                                    || report.target_path.contains("/handoff-targets/")
-                                    || report.target_path.contains("\\handoff-targets\\"));
-
-                            let default_fallback = if !report.target_path.is_empty() {
-                                report.target_path.clone()
-                            } else {
-                                fallback_cwd.clone()
-                            };
-
-                            // Create the first tab on `target_bg` so the target daemon allocates
-                            // its authoritative `WorkspaceRecord` (`wX` + `workspace_id`), then
-                            // spawn remaining tabs concurrently inside that exact `workspace_id`
-                            // so every tab lands in the same Workspace (`t1..tN`).
-                            let spawn_tab = |tab_idx: usize,
-                                             tab: SwitchTabSpec,
-                                             ws_id_opt: Option<String>| {
-                                let client = Arc::clone(&client);
-                                let target_bg = target_bg.clone();
-                                let ws_name = ws_name.clone();
-                                let source_root_bg = source_root_bg.clone();
-                                let source_home_bg = source_home_bg.clone();
-                                let report_target_path = report.target_path.clone();
-                                let default_fallback = default_fallback.clone();
-                                let fallback_cwd = fallback_cwd.clone();
-                                async move {
-                                    // CWD resolution rules:
-                                    // 1. If inside `$HOME` (portable `~/...`) and handoff did not
-                                    //    fall back to isolated, pass `~/...` directly — target
-                                    //    `handle_create_session` expands `~/` and auto-creates it
-                                    //    without needing an extra probe round-trip!
-                                    // 2. Otherwise probe exact original CWD on target.
-                                    // 3. If outside `$HOME` and missing on target, never create it —
-                                    //    fall back and attach a yellow CWD warning icon.
-                                    let exact_cwd = tab.cwd.trim().to_string();
-                                    let home_rel = to_home_relative_path(
-                                        &exact_cwd,
-                                        source_home_bg.as_deref(),
-                                    );
-
-                                    let (actual_cwd, mut cwd_warning) =
-                                        if let Some(ref rel) = home_rel
-                                            && !handoff_fell_back_isolated
-                                        {
-                                            (rel.clone(), None)
-                                        } else {
-                                            let exact_exists = !exact_cwd.is_empty()
-                                                && !handoff_fell_back_isolated
-                                                && client
-                                                    .list_workspace_files(
-                                                        exact_cwd.clone(),
-                                                        Some(target_bg.clone()),
-                                                        Some(".".into()),
-                                                        Some(1),
-                                                    )
-                                                    .await
-                                                    .is_ok();
-                                            if exact_exists {
-                                                (exact_cwd, None)
-                                            } else {
-                                                let mapped_cwd = map_tab_cwd_for_target(
-                                                    &tab.cwd,
-                                                    &source_root_bg,
-                                                    &report_target_path,
-                                                );
-                                                let mapped_exists = !mapped_cwd.is_empty()
-                                                    && mapped_cwd != exact_cwd
-                                                    && client
-                                                        .list_workspace_files(
-                                                            mapped_cwd.clone(),
-                                                            Some(target_bg.clone()),
-                                                            Some(".".into()),
-                                                            Some(1),
-                                                        )
-                                                        .await
-                                                        .is_ok();
-                                                let chosen = if mapped_exists {
-                                                    mapped_cwd
-                                                } else {
-                                                    default_fallback
-                                                };
-                                                (
-                                                    chosen.clone(),
-                                                    Some(TabCwdWarning {
-                                                        expected_cwd: tab.cwd.clone(),
-                                                        actual_cwd: chosen,
-                                                    }),
-                                                )
-                                            }
-                                        };
-
-                                    let title_arg = if tab.title.trim().is_empty() {
-                                        Some(ws_name.clone())
-                                    } else {
-                                        Some(tab.title.clone())
-                                    };
-
-                                    let created = client
-                                        .create_session_with_size(
-                                            target_bg.clone(),
-                                            actual_cwd,
-                                            Some(ws_name.clone()),
-                                            title_arg.clone(),
-                                            RuntimeKind::LoginShell,
-                                            false,
-                                            Vec::new(),
-                                            None,
-                                            Vec::new(),
-                                            ws_id_opt.clone(),
-                                            None,
-                                            init_cols,
-                                            init_rows,
-                                        )
-                                        .await;
-
-                                    let sess = match created {
-                                        Ok(s) => s,
-                                        Err(_) => {
-                                            cwd_warning = Some(TabCwdWarning {
-                                                expected_cwd: tab.cwd.clone(),
-                                                actual_cwd: fallback_cwd.clone(),
-                                            });
-                                            client
-                                                .create_session_with_size(
-                                                    target_bg,
-                                                    fallback_cwd,
-                                                    Some(ws_name),
-                                                    title_arg,
-                                                    RuntimeKind::LoginShell,
-                                                    false,
-                                                    Vec::new(),
-                                                    None,
-                                                    Vec::new(),
-                                                    ws_id_opt,
-                                                    None,
-                                                    init_cols,
-                                                    init_rows,
-                                                )
-                                                .await?
-                                        }
-                                    };
-
-                                    // Restore what this tab was doing if a coding agent was running.
-                                    if let Some(agent) = tab.detected_agent.as_deref()
-                                        && let Some(cmd) = agent_launch_command(agent)
-                                    {
-                                        let launch = format!(
-                                            "command -v {cmd} >/dev/null 2>&1 && {cmd} || echo '[teammate] {agent} ({cmd}) not installed on this server'\n"
-                                        );
-                                        let _ = client
-                                            .write_terminal(sess.id.clone(), launch.into_bytes())
-                                            .await;
-                                    }
-
-                                    Ok::<_, tmate_client::ClientError>(CreatedSwitchTab {
-                                        tab_idx,
-                                        sess,
-                                        is_active: tab.is_active,
-                                        cwd_warning,
-                                        expected_agent: tab.detected_agent,
-                                    })
-                                }
-                            };
-
-                            let mut tabs_iter = source_tabs.into_iter().enumerate();
-                            let mut shared_workspace_id: Option<String> = None;
-                            if let Some((first_idx, first_tab)) = tabs_iter.next() {
-                                let first = spawn_tab(first_idx, first_tab, None).await?;
-                                if !first.sess.workspace_id.is_empty() {
-                                    shared_workspace_id = Some(first.sess.workspace_id.clone());
-                                }
-                                created_tabs.push(first);
-                            }
-
-                            let mut join_set = tokio::task::JoinSet::new();
-                            for (tab_idx, tab) in tabs_iter {
-                                join_set.spawn(spawn_tab(
-                                    tab_idx,
-                                    tab,
-                                    shared_workspace_id.clone(),
-                                ));
-                            }
-
-                            while let Some(joined) = join_set.join_next().await {
-                                if let Ok(res) = joined {
-                                    created_tabs.push(res?);
-                                }
-                            }
-                            created_tabs.sort_by_key(|t| t.tab_idx);
-                        }
-
-                        Ok::<_, tmate_client::ClientError>((ws_name, report, created_tabs))
-                    })
-                })
-                .await;
-
-            let mut switched_sid: Option<String> = None;
-            let _ = weak.update(cx, |this, cx| {
-                this.switching_server = None;
-                match res {
-                    Ok((ws_name, report, created_tabs)) => {
-                        let mut active_new_sid: Option<String> = None;
-                        let mut active_new_sess: Option<SessionRecord> = None;
-                        let mut target_gid: Option<String> = reusable_target_gid.clone();
-                        let mut cwd_warn_count: usize = 0;
-                        let tab_count = created_tabs.len();
-                        let reused_existing = reusable_target_gid.is_some();
-
-                        if let Some(ref reused_gid) = reusable_target_gid {
-                            active_new_sid = this.first_live_session_in_group(reused_gid);
-                            active_new_sess = active_new_sid.as_deref().and_then(|sid| {
-                                this.snapshot.sessions.iter().find(|s| s.id == sid).cloned()
-                            });
-                        }
-
-                        for tab in created_tabs {
-                            let sess = tab.sess;
-                            if target_gid.is_none() {
-                                target_gid = Some(sess.workspace_key().to_string());
-                            }
-                            if let Some(warn) = tab.cwd_warning {
-                                cwd_warn_count += 1;
-                                this.tab_cwd_warnings.insert(sess.id.clone(), warn);
-                            }
-                            if !this.open_terminal_tabs.contains(&sess.id) {
-                                this.open_terminal_tabs.push(sess.id.clone());
-                            }
-                            this.warming_tabs.insert(
-                                sess.id.clone(),
-                                TabWarmingState {
-                                    expected_agent: tab.expected_agent,
-                                    started_at: std::time::Instant::now(),
-                                },
-                            );
-                            if tab.is_active || active_new_sid.is_none() {
-                                active_new_sid = Some(sess.id.clone());
-                                active_new_sess = Some(sess);
-                            }
-                        }
-                        if tab_count > 0 {
-                            this.poll_boost
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-
-                        if let Some(new_gid) = target_gid
-                            && !reused_existing
-                            && let Some(alias) = source_alias.clone()
-                        {
-                            this.session_group_aliases.insert(new_gid, alias);
-                            this.persist_ui_prefs();
-                        }
-
-                        if let (Some(src_sess), Some(tgt_sess)) =
-                            (source_active_sess.clone(), active_new_sess)
-                        {
-                            let team_name = if !source_display_name.trim().is_empty() {
-                                source_display_name.clone()
-                            } else {
-                                ws_name.clone()
-                            };
-                            let switch_kind = if source_is_agent {
-                                tmate_domain::TeamKind::Agent
-                            } else {
-                                tmate_domain::TeamKind::Shell
-                            };
-                            this.link_switch_into_team(
-                                team_name,
-                                src_sess,
-                                tgt_sess,
-                                switch_kind,
-                                cx,
-                            );
-                        }
-
-                        if let Some(sid) = active_new_sid {
-                            this.open_session_tab_with_size(sid, viewport_size);
-                            this.active_view = ActiveView::Sessions;
-                        }
-
-                        let mut detail = if reused_existing {
-                            format!(
-                                "{} · {} patch(es), {} bytes",
-                                t(this.locale, TextKey::ReusedSessionDetail),
-                                report.patches_packaged,
-                                report.delta_bytes
-                            )
-                        } else if tab_count > 1 {
-                            format!(
-                                "{tab_count} tabs · {} patch(es), {} bytes",
-                                report.patches_packaged, report.delta_bytes
-                            )
-                        } else {
-                            format!(
-                                "{} patch(es), {} bytes",
-                                report.patches_packaged, report.delta_bytes
-                            )
-                        };
-                        if cwd_warn_count > 0 {
-                            detail.push_str(&format!(" · {cwd_warn_count} CWD warning"));
-                        }
-                        let srv_id = report.to_server_id.clone();
-                        let srv_display = this.server_display_label(&srv_id);
-                        this.snapshot.last_error = None;
-                        this.banner_message = Some(format!(
-                            "{} {srv_display} ({detail})",
-                            t(this.locale, TextKey::SwitchedToServer)
-                        ));
-                        this.connect_notice = Some(ServerConnectNotice::Switched {
-                            server_id: srv_display.clone(),
-                            detail,
-                        });
-                        this.last_handoff_report = Some(report);
-                        this.refresh_async(cx);
-                        switched_sid = Some(srv_display);
-                    }
-                    Err(e) => {
-                        let detail = e.to_string();
-                        let msg =
-                            format!("{}: {detail}", t(this.locale, TextKey::SwitchServerFailed));
-                        this.snapshot.last_error = Some(msg.clone());
-                        this.banner_message = Some(msg);
-                        this.connect_notice = Some(ServerConnectNotice::SwitchFailed {
-                            server_id: target_server.clone(),
-                            mode,
-                            detail,
-                        });
-                    }
-                }
-                cx.notify();
-            });
-
-            if let Some(done_sid) = switched_sid {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = weak.update(cx, |this, cx| {
-                    if matches!(
-                        &this.connect_notice,
-                        Some(ServerConnectNotice::Switched { server_id, .. })
-                            if server_id == &done_sid
-                    ) {
-                        this.connect_notice = None;
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -6355,37 +5447,6 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn toggle_workspace_auto_checkpoint(
-        &mut self,
-        workspace_id: String,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |weak, cx| {
-            let maybe_snap = cx
-                .background_executor()
-                .spawn(async move {
-                    rt.block_on(async move {
-                        let _ = client
-                            .set_workspace_auto_checkpoint(workspace_id, enabled)
-                            .await;
-                        fetch_snapshot(client).await.ok()
-                    })
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(snap) = maybe_snap {
-                    this.sync_tabs_with_snapshot(&snap);
-                    this.snapshot = snap;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn toggle_hindsight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut cfg = self
             .snapshot
@@ -6649,11 +5710,11 @@ impl TmateApp {
                 t(loc, TextKey::NavBots),
             ));
         }
-        if self.labs_sync_enabled {
+        if self.labs_memory_enabled {
             items.push((
-                "nav-sync",
-                ActiveView::Sync,
-                IconName::RefreshCw,
+                "nav-memory",
+                ActiveView::Memory,
+                IconName::BookOpen,
                 t(loc, TextKey::NavSync),
             ));
         }
@@ -6684,10 +5745,12 @@ impl TmateApp {
                     this.active_view = view;
                     if view == ActiveView::TeamChat {
                         this.ensure_active_team_selected(cx);
-                    } else if view == ActiveView::Servers
-                        && this.server_sub_tab == ServerSubTab::Environment
-                    {
-                        this.reprobe_dynamic_credentials(cx);
+                    } else if view == ActiveView::Servers {
+                        if this.server_sub_tab == ServerSubTab::Environment {
+                            this.reprobe_dynamic_credentials(cx);
+                        } else if this.update_check.is_none() && !this.checking_updates {
+                            this.trigger_check_updates(false, cx);
+                        }
                     }
                     cx.notify();
                 }));
@@ -6895,141 +5958,6 @@ impl TmateApp {
                                         this.open_setup_server_modal(sid_manual.clone(), cx);
                                     })),
                             ),
-                    )
-                    .into_any_element()
-            }
-            ServerConnectNotice::Switched { server_id, detail } => h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py_2p5()
-                .w(px(340.0))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().green)
-                .rounded(cx.theme().radius_lg)
-                .shadow_md()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::CircleCheck)
-                                .small()
-                                .text_color(cx.theme().green),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(cx.theme().foreground)
-                                        .truncate()
-                                        .child(format!(
-                                            "{} {server_id}",
-                                            t(loc, TextKey::SwitchedToServer)
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(detail.clone()),
-                                ),
-                        ),
-                )
-                .child(
-                    Button::new("toast-switch-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.connect_notice = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-            ServerConnectNotice::SwitchFailed {
-                server_id,
-                mode,
-                detail,
-            } => {
-                let sid_retry = server_id.clone();
-                let retry_mode = *mode;
-                v_flex()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .w(px(360.0))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().red)
-                    .rounded(cx.theme().radius_lg)
-                    .shadow_md()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .small()
-                                            .text_color(cx.theme().red),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(format!(
-                                                "{}: {server_id}",
-                                                t(loc, TextKey::SwitchServerFailed)
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Button::new("toast-switch-err-dismiss")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.connect_notice = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail.clone()),
-                    )
-                    .child(
-                        h_flex().justify_end().gap_1p5().child(
-                            Button::new("toast-switch-retry")
-                                .primary()
-                                .xsmall()
-                                .label(t(loc, TextKey::RetryAction))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.connect_notice = None;
-                                    this.switch_to_server(sid_retry.clone(), retry_mode, cx);
-                                })),
-                        ),
                     )
                     .into_any_element()
             }
@@ -7268,10 +6196,10 @@ impl Render for TmateApp {
                 self.render_bots_view(cx).into_any_element()
             }
             ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
-            ActiveView::Sync if self.labs_sync_enabled => {
-                self.render_sync_view(cx).into_any_element()
+            ActiveView::Memory if self.labs_memory_enabled => {
+                self.render_memory_view(cx).into_any_element()
             }
-            ActiveView::PullRequests | ActiveView::Bots | ActiveView::Sync => {
+            ActiveView::PullRequests | ActiveView::Bots | ActiveView::Memory => {
                 self.render_sessions_view(cx).into_any_element()
             }
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
@@ -7619,26 +6547,108 @@ fn clean_terminal_tab_title(raw: &str) -> String {
 
 /// Computes `(local_needs_update, outdated_online_remote_ids)` matching the
 /// per-node `Up to date` badges in `render_servers_updates_tab`.
-pub(crate) fn compute_outdated_update_targets(
-    desktop_ver: &str,
+/// Elects the Lead tab/pane for a Workspace:
+/// 1. Keeps `current_lead_id` if it is still live in `group_id`.
+/// 2. If the previous Lead closed/exited and other live panes remain in the same `tab_num`,
+///    promotes the next pane (`pane_num > prev.pane_num`, else lowest remaining `pane_num`).
+/// 3. If that tab has no live panes left, promotes the first pane of the next live tab
+///    (`tab_num > prev.tab_num`, else lowest remaining `(tab_num, pane_num)`).
+/// 4. On initial election (no previous Lead), picks the lowest live `(tab_num, pane_num)`.
+pub(crate) fn elect_workspace_lead_session(
+    sessions: &[SessionRecord],
+    group_id: &str,
+    current_lead_id: Option<&str>,
+) -> Option<String> {
+    let mut live: Vec<&SessionRecord> = sessions
+        .iter()
+        .filter(|s| {
+            !TmateApp::is_self_evolve_session(s)
+                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                && s.workspace_key() == group_id
+        })
+        .collect();
+    if live.is_empty() {
+        return None;
+    }
+
+    if let Some(cur) = current_lead_id
+        && live.iter().any(|s| s.id == cur)
+    {
+        return Some(cur.to_string());
+    }
+
+    live.sort_by(|a, b| {
+        a.tab_num
+            .cmp(&b.tab_num)
+            .then(a.pane_num.cmp(&b.pane_num))
+            .then(a.created_at.cmp(&b.created_at))
+            .then(a.id.cmp(&b.id))
+    });
+
+    if let Some(prev_id) = current_lead_id
+        && let Some(prev) = sessions.iter().find(|s| s.id == prev_id)
+    {
+        // Rule 1: Next pane within the same tab.
+        let same_tab: Vec<&&SessionRecord> =
+            live.iter().filter(|s| s.tab_num == prev.tab_num).collect();
+        if !same_tab.is_empty() {
+            if let Some(next_pane) = same_tab.iter().find(|s| s.pane_num > prev.pane_num) {
+                return Some(next_pane.id.clone());
+            }
+            return Some(same_tab[0].id.clone());
+        }
+
+        // Rule 2: First pane of the next tab in this workspace.
+        if let Some(next_tab) = live.iter().find(|s| s.tab_num > prev.tab_num) {
+            return Some(next_tab.id.clone());
+        }
+    }
+
+    live.first().map(|s| s.id.clone())
+}
+
+pub(crate) fn compute_outdated_release_targets(
+    latest_release_ver: &str,
     local_daemon_ver: &str,
     servers: &[tmate_domain::ServerRecord],
 ) -> (bool, Vec<String>) {
-    let local_needs_update = local_daemon_ver != desktop_ver;
+    let local_needs_update = tmate_protocol::is_version_older(local_daemon_ver, latest_release_ver);
     let remote_ids = servers
         .iter()
         .filter(|s| {
             s.id != "local"
                 && !s.is_local_alias
                 && s.status == tmate_domain::ServerStatus::Online
-                && (s.mesh_addr.is_some()
-                    || s.daemon_version.is_some()
-                    || s.status != tmate_domain::ServerStatus::NotInitialized)
-                && s.daemon_version.as_deref() != Some(local_daemon_ver)
+                && s.daemon_version
+                    .as_deref()
+                    .is_some_and(|v| tmate_protocol::is_version_older(v, latest_release_ver))
         })
         .map(|s| s.id.clone())
         .collect();
     (local_needs_update, remote_ids)
+}
+
+pub(crate) fn compute_outdated_dev_sync_targets(
+    local_dev_ver: &str,
+    local_daemon_ver: &str,
+    local_os: &str,
+    local_arch: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> (bool, Vec<String>) {
+    let local_needs_sync = local_daemon_ver != local_dev_ver;
+    let remote_ids = servers
+        .iter()
+        .filter(|s| {
+            s.id != "local"
+                && !s.is_local_alias
+                && s.status == tmate_domain::ServerStatus::Online
+                && s.capabilities.os == local_os
+                && s.capabilities.arch == local_arch
+                && s.daemon_version.as_deref() != Some(local_dev_ver)
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    (local_needs_sync, remote_ids)
 }
 
 /// Restrained Attention Flow indicator priority for a session tab / workspace row.
@@ -7717,8 +6727,9 @@ pub(crate) fn next_attention_session_id(
 mod tests {
     use super::{
         AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
-        compute_outdated_update_targets, format_short_tool_label, next_attention_session_id,
-        parse_ssh_command, session_attention_dot_kind,
+        compute_outdated_dev_sync_targets, compute_outdated_release_targets,
+        format_short_tool_label, next_attention_session_id, parse_ssh_command,
+        session_attention_dot_kind,
     };
     use tmate_domain::{
         CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
@@ -7758,51 +6769,48 @@ mod tests {
     }
 
     #[test]
-    fn compute_outdated_update_targets_skips_up_to_date_local_and_remotes() {
-        let servers = vec![
-            ServerRecord {
-                id: "local".into(),
-                status: ServerStatus::Online,
-                daemon_version: Some("0.2.5+aaa".into()),
-                ..Default::default()
-            },
-            ServerRecord {
-                id: "bmg-dev".into(),
-                status: ServerStatus::Online,
-                daemon_version: Some("0.2.5+old".into()),
-                ..Default::default()
-            },
-            ServerRecord {
-                id: "dvt02".into(),
-                status: ServerStatus::Online,
-                daemon_version: Some("0.2.5+aaa".into()),
-                ..Default::default()
-            },
-            ServerRecord {
-                id: "offline-box".into(),
-                status: ServerStatus::Offline,
-                daemon_version: Some("0.2.5+old".into()),
-                ..Default::default()
-            },
-        ];
+    fn compute_release_and_dev_sync_targets_separate_release_from_cross_platform_dev() {
+        let mut linux_srv = ServerRecord {
+            id: "bmg-dev".into(),
+            status: ServerStatus::Online,
+            daemon_version: Some("0.2.4".into()),
+            ..Default::default()
+        };
+        linux_srv.capabilities.os = "linux".into();
+        linux_srv.capabilities.arch = "x86_64".into();
 
-        // Local is already up to date -> only outdated online remote `bmg-dev` is targeted.
-        let (local_outdated, remotes) =
-            compute_outdated_update_targets("0.2.5+aaa", "0.2.5+aaa", &servers);
-        assert!(!local_outdated);
-        assert_eq!(remotes, vec!["bmg-dev".to_string()]);
+        let mut win_peer = ServerRecord {
+            id: "win-lab".into(),
+            status: ServerStatus::Online,
+            daemon_version: Some("0.2.3".into()),
+            ..Default::default()
+        };
+        win_peer.capabilities.os = "windows".into();
+        win_peer.capabilities.arch = "x86_64".into();
 
-        // All online nodes up to date -> nothing to update.
-        let (local_outdated, remotes) =
-            compute_outdated_update_targets("0.2.5+aaa", "0.2.5+aaa", &servers[2..]);
-        assert!(!local_outdated);
-        assert!(remotes.is_empty());
+        let servers = vec![linux_srv, win_peer];
 
-        // Local daemon lags behind desktop -> local is targeted alongside outdated remotes.
-        let (local_outdated, remotes) =
-            compute_outdated_update_targets("0.2.5+new", "0.2.5+aaa", &servers);
-        assert!(local_outdated);
-        assert_eq!(remotes, vec!["bmg-dev".to_string()]);
+        // Release Updates against GitHub v0.2.4:
+        // - Windows dev 0.3.0-dev is NOT outdated
+        // - Linux 0.2.4 is Up to date (NOT outdated!)
+        // - win-lab 0.2.3 IS outdated
+        let (local_rel, remote_rel) =
+            compute_outdated_release_targets("0.2.4", "0.3.0-dev+abc", &servers);
+        assert!(!local_rel);
+        assert_eq!(remote_rel, vec!["win-lab".to_string()]);
+
+        // Dev Build Sync from Windows x86_64 0.3.0-dev:
+        // - Linux bmg-dev is cross-platform -> skipped!
+        // - win-lab is same-platform windows/x86_64 -> targeted!
+        let (local_dev, remote_dev) = compute_outdated_dev_sync_targets(
+            "0.3.0-dev+new",
+            "0.3.0-dev+new",
+            "windows",
+            "x86_64",
+            &servers,
+        );
+        assert!(!local_dev);
+        assert_eq!(remote_dev, vec!["win-lab".to_string()]);
     }
 
     #[test]
@@ -7977,144 +6985,64 @@ mod tests {
     }
 
     #[test]
-    fn map_tab_cwd_for_target_maps_workspace_subpaths_and_preserves_external_paths() {
-        use crate::{agent_launch_command, detect_agent_from_title, map_tab_cwd_for_target};
-        assert_eq!(
-            map_tab_cwd_for_target(
-                "/home/alice/teammate",
-                "/home/alice/teammate",
-                "/srv/handoff/teammate"
-            ),
-            "/srv/handoff/teammate"
-        );
-        assert_eq!(
-            map_tab_cwd_for_target(
-                "/home/alice/teammate/crates/ui",
-                "/home/alice/teammate/",
-                "/srv/handoff/teammate/"
-            ),
-            "/srv/handoff/teammate/crates/ui"
-        );
-        assert_eq!(
-            map_tab_cwd_for_target(
-                "/data/models/llama",
-                "/home/alice/teammate",
-                "/srv/handoff/teammate"
-            ),
-            "/data/models/llama"
-        );
-        assert_eq!(agent_launch_command("Copilot"), Some("copilot"));
-        assert_eq!(agent_launch_command("OpenCode"), Some("opencode"));
-        assert_eq!(agent_launch_command("Unknown"), None);
-        assert_eq!(detect_agent_from_title("GitHub Copilot"), Some("Copilot"));
-        assert_eq!(detect_agent_from_title("OpenCode · repo"), Some("OpenCode"));
-        assert_eq!(detect_agent_from_title("majian@desk:~"), None);
+    fn workspace_lead_election_follows_pane_then_next_tab_then_wraps() {
+        use crate::elect_workspace_lead_session;
 
-        use crate::to_home_relative_path;
+        let mk = |id: &str, tab: u32, pane: u32, status: SessionStatus| SessionRecord {
+            id: id.into(),
+            workspace_id: "ws-1".into(),
+            tab_num: tab,
+            pane_num: pane,
+            status,
+            ..Default::default()
+        };
+
+        // Initial election picks t1/p1.
+        let mut sessions = vec![
+            mk("s-t1-p1", 1, 1, SessionStatus::Running),
+            mk("s-t1-p2", 1, 2, SessionStatus::Running),
+            mk("s-t2-p1", 2, 1, SessionStatus::Running),
+            mk("s-t3-p1", 3, 1, SessionStatus::Running),
+        ];
         assert_eq!(
-            to_home_relative_path("/home/majian/teammate", Some("/home/majian")),
-            Some("~/teammate".into())
+            elect_workspace_lead_session(&sessions, "ws-1", None).as_deref(),
+            Some("s-t1-p1")
         );
+
+        // Current lead stays lead while live.
         assert_eq!(
-            to_home_relative_path("/home/majian", Some("/home/majian/")),
-            Some("~".into())
+            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
+            Some("s-t1-p1")
         );
+
+        // Closing Lead pane t1/p1 promotes next pane in same tab (t1/p2).
+        sessions[0].status = SessionStatus::Completed;
         assert_eq!(
-            to_home_relative_path("/opt/shared/data", Some("/home/majian")),
-            None
+            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
+            Some("s-t1-p2")
         );
+
+        // Closing last pane of t1 (t1/p2) promotes first pane of next tab (t2/p1).
+        sessions[1].status = SessionStatus::Completed;
         assert_eq!(
-            to_home_relative_path("~/work/sub", None),
-            Some("~/work/sub".into())
+            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p2")).as_deref(),
+            Some("s-t2-p1")
+        );
+
+        // Closing t3/p1 when t2/p1 is the only earlier remaining tab wraps cleanly to t2/p1.
+        sessions[3].status = SessionStatus::Completed;
+        assert_eq!(
+            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t3-p1")).as_deref(),
+            Some("s-t2-p1")
         );
     }
 
     #[test]
-    fn switch_server_team_lookup_creates_then_appends_and_respects_kind() {
-        use tmate_domain::{Team, TeamKind, TeamMember};
-
-        let shell_team = Team {
-            id: "team-shell".into(),
-            name: "shell-ops".into(),
-            description: String::new(),
-            kind: Some(TeamKind::Shell),
-            members: vec![TeamMember {
-                id: "tm-shell-1".into(),
-                workspace_id: "ws-local".into(),
-                server_id: "local".into(),
-                session_id: Some("sess-shell-1".into()),
-                alias: "local/app".into(),
-                role_label: String::new(),
-                ..Default::default()
-            }],
-            handoff_generation: 0,
-            active_group_id: None,
-            require_chain_approval: false,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-        };
-        let agent_team = Team {
-            id: "team-agent".into(),
-            name: "teammate".into(),
-            description: String::new(),
-            kind: Some(TeamKind::Agent),
-            members: vec![
-                TeamMember {
-                    id: "tm-agent-1".into(),
-                    workspace_id: "ws-local".into(),
-                    server_id: "local".into(),
-                    session_id: Some("sess-agent-1".into()),
-                    alias: "local/teammate".into(),
-                    role_label: String::new(),
-                    ..Default::default()
-                },
-                TeamMember {
-                    id: "tm-agent-2".into(),
-                    workspace_id: "ws-bmg".into(),
-                    server_id: "bmg-dev".into(),
-                    session_id: Some("sess-agent-2".into()),
-                    alias: "bmg-dev/teammate".into(),
-                    role_label: String::new(),
-                    ..Default::default()
-                },
-            ],
-            handoff_generation: 0,
-            active_group_id: None,
-            require_chain_approval: false,
-            created_at_ms: 0,
-            updated_at_ms: 0,
-        };
-
-        // First switch from an ungrouped pane returns None -> creates a new 2-member Team.
-        assert!(
-            crate::TmateApp::find_switch_target_team(
-                &[],
-                "sess-agent-1",
-                "ws-local",
-                TeamKind::Agent,
-            )
-            .is_none()
-        );
-
-        // Subsequent switch from either member of agent_team finds agent_team (not shell_team)
-        // so the 3rd server's pane is appended to it.
-        let teams = vec![shell_team, agent_team];
-        let found = crate::TmateApp::find_switch_target_team(
-            &teams,
-            "sess-agent-2",
-            "ws-bmg",
-            TeamKind::Agent,
-        );
-        assert_eq!(found.map(|t| t.id.as_str()), Some("team-agent"));
-
-        // Opposite kind never collides even on the same workspace.
-        let found_shell = crate::TmateApp::find_switch_target_team(
-            &teams,
-            "sess-shell-1",
-            "ws-local",
-            TeamKind::Shell,
-        );
-        assert_eq!(found_shell.map(|t| t.id.as_str()), Some("team-shell"));
+    fn detect_agent_from_title_identifies_known_agents() {
+        use crate::detect_agent_from_title;
+        assert_eq!(detect_agent_from_title("GitHub Copilot"), Some("Copilot"));
+        assert_eq!(detect_agent_from_title("OpenCode · repo"), Some("OpenCode"));
+        assert_eq!(detect_agent_from_title("majian@desk:~"), None);
     }
 
     #[test]
