@@ -6,10 +6,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 
 - **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `Team`)**:
   - **Server** (`server_id`, slug-safe `[a-zA-Z0-9._-]`, never contains `/`): a machine running `tmated` (`local` or a remote Mesh peer).
-  - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, and its Tabs.
+  - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, its Tabs, and an automatically elected **Lead Tab/Pane** whose live `cd` (OSC 7 / Windows OSC 9;9 / Linux `/proc/<pid>/cwd`) tracks the Workspace's `root_path` and sidebar name.
   - **Tab** (`t1`, `t2`, …): an interactive view inside a Workspace.
   - **Pane** (`p1`, `p2`, …): a single PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab (an unsplit Tab has one Pane `p1`).
-  - **Team**: a daemon-managed, Mesh-synced group linking 1+ Workspaces across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch) and cross-machine sync (`Handoff`, `Remote Verify`, and opt-in `Auto-Checkpoint`).
+  - **Team**: a daemon-managed, Mesh-synced group linking Panes across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch). Cross-machine handoff and remote verification are performed directly by agents via MCP Mesh tools rather than static workspace links.
   - **Hierarchical Address (`server_id/wx/ty/pz`)**:
     - `server_id` → whole Server
     - `server_id/w1` → Workspace #1 on that Server
@@ -32,8 +32,8 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Environment & Dynamic Credentials**:
   - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
   - User environment variables live in the `Environment` `.env` configuration (global + per-server overrides) with live Login Shell refresh.
-- **Background Auto-Checkpointing OFF by Default**:
-  - Server switching (`Handoff` and `Remote Verify`) is on-demand by default. Any periodic background checkpointing belongs strictly to `Team` members and stays opt-in and OFF by default.
+- **Agent-Driven Cross-Machine Mesh & Memory**:
+  - Cross-machine delegation, handoff, and remote verification are performed on-demand by coding agents through Teammate's MCP Mesh tools rather than background auto-sync links. Shared local SQLite FTS5 + optional Hindsight agent memory is managed in the Labs **Memory** view.
 
 ## 2. Protocol, Migration & Compatibility Sunset Discipline
 
