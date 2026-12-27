@@ -300,9 +300,9 @@ impl PtySessionHost {
         let end = st.ring.end_offset();
         let (data, next_offset) = if end == 0 {
             (Vec::new(), 0)
-        } else if since_offset == 0 || since_offset < st.ring.start_offset() {
-            // Initial attach/reconnect or evicted offset: return a clean, self-contained ANSI
-            // snapshot of the live VT screen state (zero truncation, zero TUI scrambling).
+        } else if since_offset == 0 || since_offset < st.ring.start_offset() || since_offset > end {
+            // Initial attach/reconnect, evicted offset, or client offset from a prior runner
+            // before reboot/crash restore: return a clean, self-contained ANSI VT snapshot.
             (st.vt.serialize_ansi_snapshot(), end)
         } else {
             st.ring.read_since(since_offset)
@@ -995,6 +995,22 @@ mod tests {
                 other => panic!("unexpected response: {other:?}"),
             }
         }
+        // Simulate a client reconnecting after reboot/crash restore with a stale pre-reboot
+        // offset larger than the fresh runner's `end_offset`: runner must return a VT snapshot.
+        match host.read_output(last_offset + 50_000) {
+            RunnerResponse::Output {
+                data, next_offset, ..
+            } => {
+                assert_eq!(next_offset, last_offset);
+                let text = String::from_utf8_lossy(&data);
+                assert!(
+                    text.contains("hello-tmate"),
+                    "expected fresh VT snapshot for stale since_offset > end, got: {text:?}"
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
         if cfg!(windows) {
             host.terminate();
         }

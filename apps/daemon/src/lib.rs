@@ -675,8 +675,18 @@ pub struct TmatedEngine {
     ignore_incompatible_policy: Arc<std::sync::atomic::AtomicBool>,
     /// Per-peer cooldown timestamps for rolling auto-upgrade attempts (prevents upgrade loops).
     auto_upgrade_last_attempt: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Per-session auto-restore timestamps (60s sliding window) to prevent crash-loops.
+    session_restore_history: Arc<Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>>,
+    /// Sessions currently being restored so concurrent probes never spawn duplicate runners.
+    restoring_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+struct SpawnedRunner {
+    runner_id: String,
+    runner_endpoint: String,
+    agent_label: String,
 }
 
 impl TmatedEngine {
@@ -760,6 +770,8 @@ impl TmatedEngine {
             incompatible_runners: Arc::new(Mutex::new(Vec::new())),
             ignore_incompatible_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            session_restore_history: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            restoring_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -1164,17 +1176,10 @@ impl TmatedEngine {
                         continue;
                     }
                     Err(_) => {
-                        // Stale descriptor from a dead process: clean up safely.
+                        // Stale descriptor from a dead process (e.g. OS reboot or runner crash):
+                        // remove the stale file and let the orphan-restore pass below respawn the
+                        // session in place so non-user-closed Workspaces/Tabs/Panes auto-recover.
                         let _ = std::fs::remove_file(&path);
-                        if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id)
-                            && session.status == SessionStatus::Running
-                        {
-                            session.status = SessionStatus::Completed;
-                            session.runner_socket = None;
-                            session.updated_at = Utc::now();
-                            let _ = self.store.upsert_session(&session);
-                            self.prune_closed_session_from_teams(&session.id);
-                        }
                         continue;
                     }
                     Ok(_) => {}
@@ -1219,46 +1224,274 @@ impl TmatedEngine {
                         );
                     }
                     Err(_) => {
-                        // Stale descriptor from a dead process: clean up safely.
+                        // Stale descriptor from a dead process: remove it so orphan-restore
+                        // respawns the session below.
                         let _ = std::fs::remove_file(&path);
-                        if let Ok(Some(mut session)) = self.store.get_session(&desc.session_id)
-                            && session.status == SessionStatus::Running
-                        {
-                            session.status = SessionStatus::Completed;
-                            session.runner_socket = None;
-                            session.updated_at = Utc::now();
-                            let _ = self.store.upsert_session(&session);
-                            self.prune_closed_session_from_teams(&session.id);
-                        }
                     }
                     Ok(_) => {}
                 }
             }
         }
 
-        // Reconcile orphaned local sessions (whose runner exited before a reboot without leaving
-        // a descriptor) so they never linger as blank, unresponsive "Running" tabs.
+        // Automatically restore all orphaned local sessions that were still Running/Starting
+        // (i.e. NOT explicitly closed by the user or exited normally with `exit`) after an OS
+        // reboot, power loss, or runner crash. Restores run concurrently so startup stays fast.
         if let Ok(sessions) = self.store.list_sessions() {
-            for mut sess in sessions {
-                if self.is_local_server_id(&sess.server_id)
-                    && matches!(
-                        sess.status,
-                        SessionStatus::Running | SessionStatus::Starting
-                    )
-                    && !live_session_ids.contains(&sess.id)
-                {
-                    tracing::info!(
-                        session_id = %sess.id,
-                        "marking orphaned local session without a live runner as completed"
-                    );
-                    sess.status = SessionStatus::Completed;
-                    sess.runner_socket = None;
-                    sess.updated_at = Utc::now();
-                    let _ = self.store.upsert_session(&sess);
-                    self.prune_closed_session_from_teams(&sess.id);
+            let orphaned: Vec<SessionRecord> = sessions
+                .into_iter()
+                .filter(|sess| {
+                    self.is_local_server_id(&sess.server_id)
+                        && matches!(
+                            sess.status,
+                            SessionStatus::Running | SessionStatus::Starting
+                        )
+                        && !live_session_ids.contains(&sess.id)
+                        && !self.is_session_isolated(sess)
+                })
+                .collect();
+
+            if !orphaned.is_empty() {
+                if let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) {
+                    let mut restore_set = tokio::task::JoinSet::new();
+                    for sess in orphaned {
+                        let eng = engine.clone();
+                        restore_set.spawn(async move {
+                            eng.restore_orphaned_session(sess, "daemon_startup").await;
+                        });
+                    }
+                    while restore_set.join_next().await.is_some() {}
+                } else {
+                    for sess in orphaned {
+                        self.restore_orphaned_session(sess, "daemon_startup").await;
+                    }
                 }
             }
         }
+    }
+
+    /// Automatically respawn a detached `tmate-runner` for an unexpectedly terminated local
+    /// session (OS reboot, crash, OOM/SIGKILL) while preserving its exact `session.id`,
+    /// `workspace_id`, `wX/tY/pZ` address, title, runtime, aliases, and venv.
+    ///
+    /// Sessions explicitly closed by the user (`StopSession`) or exited normally (`exit` /
+    /// `Ctrl-D`) already have `status = Completed/Failed` and are never passed here.
+    pub async fn restore_orphaned_session(&self, mut sess: SessionRecord, reason: &str) -> bool {
+        // Deduplicate concurrent restore attempts for the same session.
+        {
+            let mut in_flight = self
+                .restoring_sessions
+                .lock()
+                .expect("restoring_sessions lock");
+            if !in_flight.insert(sess.id.clone()) {
+                return false;
+            }
+        }
+        struct RestoreGuard<'a> {
+            set: &'a Mutex<std::collections::HashSet<String>>,
+            id: String,
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.set.lock() {
+                    guard.remove(&self.id);
+                }
+            }
+        }
+        let _guard = RestoreGuard {
+            set: &self.restoring_sessions,
+            id: sess.id.clone(),
+        };
+
+        // Guard against infinite crash-loops (max 3 automatic respawns within 60 seconds).
+        const MAX_RESTORES_PER_WINDOW: usize = 3;
+        const RESTORE_WINDOW_SECS: u64 = 60;
+        let now_instant = std::time::Instant::now();
+        let rate_limited = {
+            let mut hist = self
+                .session_restore_history
+                .lock()
+                .expect("session_restore_history lock");
+            let entry = hist.entry(sess.id.clone()).or_default();
+            entry.retain(|t| now_instant.duration_since(*t).as_secs() < RESTORE_WINDOW_SECS);
+            if entry.len() >= MAX_RESTORES_PER_WINDOW {
+                true
+            } else {
+                entry.push(now_instant);
+                false
+            }
+        };
+        if rate_limited {
+            tracing::warn!(
+                session_id = %sess.id,
+                reason,
+                "skipping auto-restore after repeated runner crashes within 60s"
+            );
+            sess.status = SessionStatus::Failed;
+            sess.runner_socket = None;
+            sess.updated_at = Utc::now();
+            sess.version += 1;
+            let _ = self.store.upsert_session(&sess);
+            self.prune_closed_session_from_teams(&sess.id);
+            return false;
+        }
+
+        // Headless unit tests without a built `tmate-runner` binary fall back cleanly to Completed.
+        if self.config.runner_binary.is_none() {
+            tracing::info!(
+                session_id = %sess.id,
+                reason,
+                "no runner binary configured; marking orphaned local session completed"
+            );
+            sess.status = SessionStatus::Completed;
+            sess.runner_socket = None;
+            sess.updated_at = Utc::now();
+            sess.version += 1;
+            let _ = self.store.upsert_session(&sess);
+            self.prune_closed_session_from_teams(&sess.id);
+            return false;
+        }
+
+        // Verify the working directory still exists (never resurrect deleted worktrees/folders);
+        // if the tab's cwd vanished, fall back to its parent workspace root when still present.
+        let mut work_path = PathBuf::from(&sess.working_dir);
+        if !work_path.is_dir() {
+            let fallback = self
+                .store
+                .get_workspace(&sess.workspace_id)
+                .ok()
+                .flatten()
+                .map(|ws| PathBuf::from(ws.root_path))
+                .filter(|p| p.is_dir());
+            if let Some(ws_root) = fallback {
+                sess.working_dir = ws_root.to_string_lossy().to_string();
+                work_path = ws_root;
+            } else {
+                tracing::info!(
+                    session_id = %sess.id,
+                    working_dir = %sess.working_dir,
+                    "orphaned session directory no longer exists; marking completed"
+                );
+                sess.status = SessionStatus::Completed;
+                sess.runner_socket = None;
+                sess.updated_at = Utc::now();
+                sess.version += 1;
+                let _ = self.store.upsert_session(&sess);
+                self.prune_closed_session_from_teams(&sess.id);
+                return false;
+            }
+        }
+
+        let srv = self
+            .store
+            .get_server(&sess.server_id)
+            .ok()
+            .flatten()
+            .or_else(|| self.store.get_server("local").ok().flatten());
+        let Some(srv) = srv else {
+            sess.status = SessionStatus::Failed;
+            sess.runner_socket = None;
+            sess.updated_at = Utc::now();
+            sess.version += 1;
+            let _ = self.store.upsert_session(&sess);
+            return false;
+        };
+
+        let selected_aliases: Vec<PathAlias> = srv
+            .path_aliases
+            .iter()
+            .filter(|a| sess.attached_aliases.contains(&a.name))
+            .cloned()
+            .collect();
+        let selected_venv: Option<LocalVenv> = sess
+            .selected_venv
+            .as_deref()
+            .and_then(|vname| srv.local_venvs.iter().find(|v| v.name == vname).cloned());
+
+        let tmate_addr = format!(
+            "{}/w{}/t{}/p{}",
+            sess.server_id, sess.workspace_num, sess.tab_num, sess.pane_num
+        );
+
+        let spawned = match self
+            .spawn_runner_for_session(
+                &sess.id,
+                &sess.server_id,
+                &sess.workspace_id,
+                &sess.workspace_name,
+                &tmate_addr,
+                &work_path,
+                sess.runtime,
+                sess.use_devcontainer,
+                &srv.capabilities,
+                &selected_aliases,
+                selected_venv.as_ref(),
+                &[],
+                120,
+                32,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                tracing::warn!(
+                    session_id = %sess.id,
+                    reason,
+                    code,
+                    error = %msg,
+                    "failed to auto-restore orphaned session"
+                );
+                sess.status = SessionStatus::Failed;
+                sess.runner_socket = None;
+                sess.updated_at = Utc::now();
+                sess.version += 1;
+                let _ = self.store.upsert_session(&sess);
+                self.prune_closed_session_from_teams(&sess.id);
+                return false;
+            }
+        };
+
+        // Guard against race: if the user explicitly closed this session while we were respawning,
+        // terminate the freshly spawned runner and honor the user's close.
+        if let Ok(Some(current)) = self.store.get_session(&sess.id)
+            && !matches!(
+                current.status,
+                SessionStatus::Running | SessionStatus::Starting
+            )
+        {
+            let _ = send_runner_request(&spawned.runner_endpoint, &RunnerRequest::Terminate).await;
+            return false;
+        }
+
+        sess.status = SessionStatus::Running;
+        sess.runner_id = Some(spawned.runner_id.clone());
+        sess.runner_socket = Some(spawned.runner_endpoint.clone());
+        sess.detected_agent = None;
+        sess.active_tool = None;
+        sess.updated_at = Utc::now();
+        sess.version += 1;
+        let _ = self.store.upsert_session(&sess);
+
+        tracing::info!(
+            session_id = %sess.id,
+            addr = %tmate_addr,
+            runner_id = %spawned.runner_id,
+            reason,
+            "auto-restored orphaned local session"
+        );
+        self.emit_event(
+            "session.restored",
+            &sess.id,
+            format!(
+                "Restored {} ({}) on {} after {}",
+                sess.title, tmate_addr, sess.server_id, reason
+            ),
+            serde_json::json!({
+                "runner_id": spawned.runner_id,
+                "addr": tmate_addr,
+                "reason": reason,
+            }),
+        );
+        true
     }
 
     /// Collapse `ServerRecord`s that all refer to this same physical machine into a tidy
@@ -2159,9 +2392,30 @@ impl TmatedEngine {
                             usize,
                             tmate_protocol::RunnerInfo,
                         > = std::collections::HashMap::new();
+                        let mut dead_runner_indices: Vec<usize> = Vec::new();
                         while let Some(res) = probe_set.join_next().await {
-                            if let Ok((idx, Some(info))) = res {
-                                live_infos.insert(idx, info);
+                            match res {
+                                Ok((idx, Some(info))) => {
+                                    live_infos.insert(idx, info);
+                                }
+                                Ok((idx, None)) => {
+                                    dead_runner_indices.push(idx);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if !dead_runner_indices.is_empty()
+                            && self.config.runner_binary.is_some()
+                            && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
+                        {
+                            for idx in dead_runner_indices {
+                                if let Some(dead_sess) = sessions.get(idx).cloned() {
+                                    let eng = engine.clone();
+                                    tokio::spawn(async move {
+                                        eng.restore_orphaned_session(dead_sess, "runner_crash")
+                                            .await;
+                                    });
+                                }
                             }
                         }
                         for (idx, sess) in sessions.iter_mut().enumerate() {
@@ -4865,29 +5119,6 @@ impl TmatedEngine {
             .and_then(|vname| srv.local_venvs.iter().find(|v| v.name == vname).cloned());
 
         let session_id = new_id("sess");
-        let runner_id = new_id("run");
-
-        let launch = match resolve_launch_command(
-            &session_id,
-            runtime,
-            use_devcontainer,
-            &work_path,
-            &selected_aliases,
-            &srv.capabilities,
-            &extra_args,
-        ) {
-            Ok(cmd) => cmd,
-            Err(e) => return err_resp("runtime_unavailable", e),
-        };
-
-        let projection = match project_server_local_environment(
-            &work_path,
-            &selected_aliases,
-            selected_venv.as_ref(),
-        ) {
-            Ok(p) => p,
-            Err(e) => return err_resp("alias_projection", e),
-        };
 
         // Resolve the existing Workspace when `workspace_id` is explicitly provided (new Tab/Pane
         // inside an existing Workspace), or always allocate a brand-new Workspace when `None`
@@ -4929,13 +5160,125 @@ impl TmatedEngine {
             server_id, workspace.workspace_num, resolved_tab_num, resolved_pane_num
         );
 
+        let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
+        let initial_cols = cols.unwrap_or(120).max(20);
+        let initial_rows = rows.unwrap_or(32).max(8);
+
+        let spawned = match self
+            .spawn_runner_for_session(
+                &session_id,
+                &server_id,
+                &workspace.id,
+                &ws_name,
+                &tmate_addr,
+                &work_path,
+                runtime,
+                use_devcontainer,
+                &srv.capabilities,
+                &selected_aliases,
+                selected_venv.as_ref(),
+                &extra_args,
+                initial_cols,
+                initial_rows,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err((code, message)) => return ClientResponse::Error { code, message },
+        };
+
+        let session_title =
+            title.unwrap_or_else(|| format!("{} · {}", spawned.agent_label, ws_name));
+        let now = Utc::now();
+        let session = SessionRecord {
+            id: session_id.clone(),
+            title: session_title,
+            workspace_id: workspace.id.clone(),
+            workspace_num: workspace.workspace_num,
+            tab_num: resolved_tab_num,
+            pane_num: resolved_pane_num,
+            workspace_name: ws_name,
+            server_id,
+            working_dir: resolved_working_dir,
+            task_folder_path: None,
+            runtime,
+            agent_label: spawned.agent_label,
+            use_devcontainer,
+            status: SessionStatus::Running,
+            runner_id: Some(spawned.runner_id),
+            runner_socket: Some(spawned.runner_endpoint),
+            attached_aliases: selected_aliases.into_iter().map(|a| a.name).collect(),
+            selected_venv: selected_venv.map(|v| v.name),
+            created_at: now,
+            updated_at: now,
+            version: 1,
+            detected_agent: None,
+            runner_version: None,
+            runner_pid: None,
+            runner_vt_snapshot: None,
+            runner_started_at: None,
+            runner_build_mtime: None,
+            active_tool: None,
+            unread_completed: false,
+        };
+
+        if let Err(e) = self.store.upsert_session(&session) {
+            return err_resp("storage", e);
+        }
+        self.emit_event(
+            "session.created",
+            &session.id,
+            format!(
+                "Started {} ({}) on {}",
+                session.title, tmate_addr, session.server_id
+            ),
+            serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
+        );
+        ClientResponse::Session(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_runner_for_session(
+        &self,
+        session_id: &str,
+        server_id: &str,
+        workspace_id: &str,
+        workspace_name: &str,
+        tmate_addr: &str,
+        work_path: &Path,
+        runtime: tmate_domain::RuntimeKind,
+        use_devcontainer: bool,
+        capabilities: &tmate_domain::ServerCapabilities,
+        selected_aliases: &[PathAlias],
+        selected_venv: Option<&LocalVenv>,
+        extra_args: &[String],
+        initial_cols: u16,
+        initial_rows: u16,
+    ) -> Result<SpawnedRunner, (String, String)> {
+        let runner_id = new_id("run");
+
+        let launch = resolve_launch_command(
+            session_id,
+            runtime,
+            use_devcontainer,
+            work_path,
+            selected_aliases,
+            capabilities,
+            extra_args,
+        )
+        .map_err(|e| ("runtime_unavailable".to_string(), e.to_string()))?;
+
+        let projection =
+            project_server_local_environment(work_path, selected_aliases, selected_venv)
+                .map_err(|e| ("alias_projection".to_string(), e.to_string()))?;
+
         let mut launch_args = launch.args.clone();
         let mut env_vars = projection.env_vars;
         env_vars.extend(launch.env);
-        env_vars.insert("TMATE_ADDR".to_string(), tmate_addr.clone());
-        env_vars.insert("TMATE_SERVER_ID".to_string(), server_id.clone());
-        env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace.id.clone());
-        env_vars.insert("TMATE_SESSION_ID".to_string(), session_id.clone());
+        env_vars.insert("TMATE_ADDR".to_string(), tmate_addr.to_string());
+        env_vars.insert("TMATE_SERVER_ID".to_string(), server_id.to_string());
+        env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace_id.to_string());
+        env_vars.insert("TMATE_SESSION_ID".to_string(), session_id.to_string());
 
         // Layer 1 & Layer 2 non-invasive agent hook & MCP loopback wiring.
         if let Some(ctrl) = self.agent_control_server.get() {
@@ -4951,9 +5294,9 @@ impl TmatedEngine {
                 hook_url: ctrl.hook_url(),
                 mcp_url: ctrl.mcp_url(),
                 token: ctrl.token.clone(),
-                session_id: session_id.clone(),
+                session_id: session_id.to_string(),
                 tmate_bin,
-                state_dir: self.config.data_dir.join("agent-hooks").join(&session_id),
+                state_dir: self.config.data_dir.join("agent-hooks").join(session_id),
             };
             if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
             {
@@ -4969,15 +5312,15 @@ impl TmatedEngine {
                 env_vars.extend(wiring.env);
             }
         }
-        if let Ok(Some(team)) = self.store.find_team_by_workspace(&workspace.id) {
+        if let Ok(Some(team)) = self.store.find_team_by_workspace(workspace_id) {
             env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
             let alias = team
                 .members
                 .iter()
-                .find(|m| m.workspace_id == workspace.id)
+                .find(|m| m.workspace_id == workspace_id)
                 .map(|m| m.alias.clone())
                 .filter(|a| !a.trim().is_empty())
-                .unwrap_or_else(|| workspace.name.clone());
+                .unwrap_or_else(|| workspace_name.to_string());
             env_vars.insert("TMATE_TEAM_ALIAS".to_string(), alias);
             env_vars.insert("TMATE_TEAM_HOP_DEPTH".to_string(), "0".to_string());
         }
@@ -5032,14 +5375,14 @@ impl TmatedEngine {
         }
         let hs_cfg = self.load_hindsight_config();
         if hs_cfg.enabled {
-            let ws_key = workspace_name
-                .clone()
-                .or_else(|| {
-                    work_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                })
-                .unwrap_or_else(|| "default".to_string());
+            let ws_key = if !workspace_name.trim().is_empty() {
+                workspace_name.to_string()
+            } else {
+                work_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "default".to_string())
+            };
             let provider = HindsightProvider::new(hs_cfg, None);
             env_vars.extend(provider.build_agent_env_vars(&ws_key));
         }
@@ -5051,89 +5394,39 @@ impl TmatedEngine {
             .join("runners")
             .join(format!("{runner_id}.json"));
 
-        let initial_cols = cols.unwrap_or(120).max(20);
-        let initial_rows = rows.unwrap_or(32).max(8);
-
         // Always spawn a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades.
         let Some(runner_bin) = &self.config.runner_binary else {
-            return ClientResponse::Error {
-                code: "runner_missing".into(),
-                message: "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".into(),
-            };
+            return Err((
+                "runner_missing".to_string(),
+                "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".to_string(),
+            ));
         };
-        if let Err(e) = spawn_detached_runner(
+        spawn_detached_runner(
             runner_bin,
             &runner_id,
-            &session_id,
+            session_id,
             &runner_endpoint,
             &descriptor_path,
-            &work_path,
+            work_path,
             &launch.program,
             &launch_args,
             &env_vars,
             initial_cols,
             initial_rows,
-        ) {
-            return err_resp("runner_spawn", e);
-        }
+        )
+        .map_err(|e| ("runner_spawn".to_string(), e.to_string()))?;
         if !wait_for_runner_ready(&runner_endpoint).await {
-            return ClientResponse::Error {
-                code: "runner_timeout".into(),
-                message: format!(
-                    "detached tmate-runner failed to become ready at {runner_endpoint}"
-                ),
-            };
+            return Err((
+                "runner_timeout".to_string(),
+                format!("detached tmate-runner failed to become ready at {runner_endpoint}"),
+            ));
         }
 
-        let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
-        let session_title =
-            title.unwrap_or_else(|| format!("{} · {}", launch.agent_label, ws_name));
-        let now = Utc::now();
-        let session = SessionRecord {
-            id: session_id.clone(),
-            title: session_title,
-            workspace_id: workspace.id.clone(),
-            workspace_num: workspace.workspace_num,
-            tab_num: resolved_tab_num,
-            pane_num: resolved_pane_num,
-            workspace_name: ws_name,
-            server_id,
-            working_dir: resolved_working_dir,
-            task_folder_path: None,
-            runtime,
+        Ok(SpawnedRunner {
+            runner_id,
+            runner_endpoint,
             agent_label: launch.agent_label,
-            use_devcontainer,
-            status: SessionStatus::Running,
-            runner_id: Some(runner_id),
-            runner_socket: Some(runner_endpoint),
-            attached_aliases: selected_aliases.into_iter().map(|a| a.name).collect(),
-            selected_venv: selected_venv.map(|v| v.name),
-            created_at: now,
-            updated_at: now,
-            version: 1,
-            detected_agent: None,
-            runner_version: None,
-            runner_pid: None,
-            runner_vt_snapshot: None,
-            runner_started_at: None,
-            runner_build_mtime: None,
-            active_tool: None,
-            unread_completed: false,
-        };
-
-        if let Err(e) = self.store.upsert_session(&session) {
-            return err_resp("storage", e);
-        }
-        self.emit_event(
-            "session.created",
-            &session.id,
-            format!(
-                "Started {} ({}) on {}",
-                session.title, tmate_addr, session.server_id
-            ),
-            serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
-        );
-        ClientResponse::Session(session)
+        })
     }
 
     async fn handle_stop_session(&self, session_id: String, is_forwarded: bool) -> ClientResponse {

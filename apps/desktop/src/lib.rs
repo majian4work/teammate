@@ -1085,6 +1085,19 @@ impl TmateApp {
                             {
                                 buf.grid.resize(cols as usize, rows as usize);
                             }
+                            if chunk.next_offset < buf.next_offset {
+                                // Runner was restored/restarted (e.g. after server reboot or crash):
+                                // reset local VT grid & re-negotiate viewport size so the new stream
+                                // replays cleanly without leaving stale pre-reboot output.
+                                let (cols, rows) = viewport_size.unwrap_or((120, 32));
+                                buf.grid = TermGrid::new(cols as usize, rows as usize);
+                                buf.next_offset = 0;
+                                buf.negotiated_cols = 0;
+                                buf.negotiated_rows = 0;
+                                buf.selection = None;
+                                buf.selecting = false;
+                                buf.selection_anchor = None;
+                            }
                             if chunk.next_offset > buf.next_offset {
                                 let is_initial_replay = buf.next_offset == 0;
                                 let prev_cwd = buf.grid.cwd().map(str::to_string);

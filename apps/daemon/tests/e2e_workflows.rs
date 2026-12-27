@@ -828,3 +828,191 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
     client.shutdown_daemon().await.unwrap();
     daemon_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let ws_live_dir = tmp.path().join("ws-live");
+    let ws_closed_dir = tmp.path().join("ws-closed");
+    let ws_gone_dir = tmp.path().join("ws-gone");
+    std::fs::create_dir_all(&ws_live_dir).unwrap();
+    std::fs::create_dir_all(&ws_closed_dir).unwrap();
+    std::fs::create_dir_all(&ws_gone_dir).unwrap();
+
+    let runner_bin = tmated::find_sibling_runner_binary();
+
+    // Phase 1: Start daemon, create 3 sessions, user-close 1 of them, simulate reboot by
+    // stopping the other 2 runners out-of-band (leaving their SQLite rows as `Running`),
+    // and delete `ws_gone_dir` to test missing-directory cleanup.
+    let (live_sess, closed_sess_id, gone_sess_id, old_live_runner_id) = {
+        let cfg = DaemonConfig {
+            data_dir: data_dir.clone(),
+            config_dir: config_dir.clone(),
+            ipc_endpoint: ipc.clone(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: None,
+            runner_binary: runner_bin.clone(),
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let client = TmateClient::new(ClientOptions {
+            ipc_endpoint: ipc.clone(),
+            data_dir: Some(data_dir.clone()),
+            sandbox_mode: true,
+            auto_spawn: false,
+            daemon_binary: None,
+        });
+
+        let s_live = client
+            .create_session(
+                "local".into(),
+                ws_live_dir.to_string_lossy().to_string(),
+                Some("live-ws".into()),
+                Some("keep-me".into()),
+                RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        let s_closed = client
+            .create_session(
+                "local".into(),
+                ws_closed_dir.to_string_lossy().to_string(),
+                Some("closed-ws".into()),
+                Some("user-closed".into()),
+                RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+        let s_gone = client
+            .create_session(
+                "local".into(),
+                ws_gone_dir.to_string_lossy().to_string(),
+                Some("gone-ws".into()),
+                Some("deleted-dir".into()),
+                RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        // Explicit user close for s_closed.
+        client.stop_session(s_closed.id.clone()).await.unwrap();
+
+        // Simulate OS reboot: terminate the underlying runners directly WITHOUT calling
+        // StopSession so SQLite still records s_live and s_gone as `Running`.
+        for sock in [
+            s_live.runner_socket.as_deref(),
+            s_gone.runner_socket.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = tmate_protocol::send_runner_request(
+                sock,
+                &tmate_protocol::RunnerRequest::Terminate,
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        client.shutdown_daemon().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+
+        // Delete ws_gone_dir while the machine is "down".
+        let _ = std::fs::remove_dir_all(&ws_gone_dir);
+
+        (
+            s_live.clone(),
+            s_closed.id.clone(),
+            s_gone.id.clone(),
+            s_live.runner_id.clone(),
+        )
+    };
+
+    // Phase 2: Boot a fresh daemon against the same SQLite store (simulating post-reboot boot).
+    let cfg2 = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: runner_bin.clone(),
+        repo_root_hint: None,
+    };
+    let engine2 = TmatedEngine::initialize(cfg2).await.unwrap();
+    let daemon_task2 = tokio::spawn(run_daemon(engine2.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client2 = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    let sessions = client2.list_sessions().await.unwrap();
+    let restored = sessions
+        .iter()
+        .find(|s| s.id == live_sess.id)
+        .expect("orphaned Running session must still exist");
+    let closed = sessions
+        .iter()
+        .find(|s| s.id == closed_sess_id)
+        .expect("user-closed session must still exist");
+    let gone = sessions
+        .iter()
+        .find(|s| s.id == gone_sess_id)
+        .expect("deleted-dir session must still exist");
+
+    // 1. User-closed session MUST remain Completed and NEVER auto-restore.
+    assert_eq!(closed.status, tmate_domain::SessionStatus::Completed);
+
+    // 2. Deleted-directory session MUST transition to Completed without recreating the dir.
+    assert_eq!(gone.status, tmate_domain::SessionStatus::Completed);
+    assert!(!ws_gone_dir.exists());
+
+    // 3. Orphaned Running session with existing directory MUST be auto-restored in place!
+    assert_eq!(restored.status, tmate_domain::SessionStatus::Running);
+    assert_eq!(restored.workspace_id, live_sess.workspace_id);
+    assert_eq!(restored.workspace_num, live_sess.workspace_num);
+    assert_eq!(restored.tab_num, live_sess.tab_num);
+    assert_eq!(restored.pane_num, live_sess.pane_num);
+    assert_eq!(restored.title, "keep-me");
+    assert_ne!(
+        restored.runner_id, old_live_runner_id,
+        "restored session should be backed by a brand-new tmate-runner"
+    );
+
+    // Verify reading terminal with a stale pre-reboot offset (50_000) succeeds cleanly.
+    let chunk = client2
+        .read_terminal(restored.id.clone(), 50_000)
+        .await
+        .unwrap();
+    assert!(!chunk.exited);
+
+    // Clean up restored runner & daemon.
+    client2.stop_session(restored.id.clone()).await.unwrap();
+    client2.shutdown_daemon().await.unwrap();
+    daemon_task2.await.unwrap().unwrap();
+}
