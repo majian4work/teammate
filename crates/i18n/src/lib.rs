@@ -144,8 +144,6 @@ pub enum TextKey {
     LabsPrsDesc,
     LabsSyncDesc,
     LabsBotsDesc,
-    LabsAcpView,
-    LabsAcpViewDesc,
     LabsAgentDiagnostics,
     LabsAgentDiagnosticsDesc,
     NeedsYouJump,
@@ -652,15 +650,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::LabsBotsDesc) => "跨工作区的定时机器人与自动化规则触发。",
 
-        (Locale::En, TextKey::LabsAcpView) => "Structured Agent View (ACP)",
-        (Locale::ZhCn, TextKey::LabsAcpView) => "结构化 Agent 视图 (ACP)",
-
-        (Locale::En, TextKey::LabsAcpViewDesc) => {
-            "Experimental Layer 3 native GPUI transcript view for ACP-capable agents (Copilot, Gemini, OpenCode)."
-        }
-        (Locale::ZhCn, TextKey::LabsAcpViewDesc) => {
-            "实验性 Layer 3：为支持 ACP 协议的 Agent（Copilot、Gemini、OpenCode）提供原生 GPUI 结构化对话视图。"
-        }
         (Locale::En, TextKey::LabsAgentDiagnostics) => "Agent Hook & MCP Diagnostics",
         (Locale::ZhCn, TextKey::LabsAgentDiagnostics) => "Agent Hook 与 MCP 本地诊断",
         (Locale::En, TextKey::LabsAgentDiagnosticsDesc) => {

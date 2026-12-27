@@ -4123,43 +4123,6 @@ impl TmateApp {
                                         div()
                                             .text_sm()
                                             .font_semibold()
-                                            .child(t(loc, TextKey::LabsAcpView)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::LabsAcpViewDesc)),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("labs-acp-view-sw")
-                                    .small()
-                                    .checked(self.labs_acp_view_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_acp_view_enabled = *checked;
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
                                             .child(t(loc, TextKey::LabsAgentDiagnostics)),
                                     )
                                     .child(

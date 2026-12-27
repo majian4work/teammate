@@ -1,8 +1,8 @@
 # TODO: Multi-Agent Hooks, Status, Context Injection & Remote Orchestration
 
-Status: **Layer 1 (Hooks & Context Injection) + Layer 2 (Loopback MCP Server) + Layer 3 Labs Toggle Implemented & Verified**
+Status: **Layer 1 (Hooks & Context Injection) + Layer 2 (Loopback MCP Server) Implemented & Verified**
 
-Goal: Enable Teammate (`tmated` + `tmate-desktop`) to observe live status, intercept approvals, inject dynamic context, and orchestrate multi-machine collaboration across mainstream coding CLI agents **without breaking each agent's native TUI** — while placing optional structured **ACP** views behind **Settings → Labs** for safe evaluation.
+Goal: Enable Teammate (`tmated` + `tmate-desktop`) to observe live status, intercept approvals, inject dynamic context, and orchestrate multi-machine collaboration across mainstream coding CLI agents **without breaking each agent's native TUI**.
 
 ---
 
@@ -20,12 +20,12 @@ Goal: Enable Teammate (`tmated` + `tmate-desktop`) to observe live status, inter
 
 - **Hooks**: Keep the agent's native TUI intact while giving Teammate deterministic status, approval interception, and invisible `additionalContext` injection. **Best primary path for TUI-first Teammate.**
 - **MCP**: Universal across all 5 agents for giving agents Teammate-native cross-machine tools (`tmate_team_post`, `tmate_read_pane`, etc.).
-- **ACP**: Closest thing to a full programmatic control protocol for local coding agents, **but replaces the agent's TUI** (host must render the UI). Ideal as an **optional structured GPUI view** in Phase 3.
+- **ACP**: Replaces the agent's native TUI (requiring the host to reimplement a full chat UI and track per-agent protocol churn). **Out of scope** for TUI-first Teammate.
 - **A2A**: Remote service-to-service agent delegation (`AgentCard` + HTTP/SSE tasks). Not suited for local CLI workbench control; only relevant later if Teams bridges to external cloud/enterprise agents.
 
 ---
 
-## 2. Teammate Unified 3-Layer Agent Control Plane
+## 2. Teammate Unified 2-Layer Agent Control Plane
 
 ### Layer 1: Unified Loopback Hook Ingress (`tmated`)
 
@@ -54,11 +54,7 @@ Expose a lightweight loopback MCP server inside `tmated` (auto-wired via `--mcp-
 - `tmate_team_post(team_id, body)` — post to Team Chat / trigger `@mention` chains with built-in hop guard.
 - `tmate_dispatch_pane(addr, prompt)` — enqueue a prompt to another pane (subject to Team approval policy).
 
-### Layer 3: Hybrid Execution Modes — Labs Experimental (`Settings → Labs`)
-
-- **Track A (Default — Native TUI + Hook + MCP)**: Every agent runs in `tmate-runner` PTY so users keep 100% of native TUI fidelity, shortcuts, and rendering, while `tmated` gets deterministic status, `Needs You` approvals, context injection, and reliable multi-agent turn handoffs.
-- **Track B (Labs Opt-In — ACP / `codex app-server` Structured Panes)**: Gated behind **Settings → Labs → Structured Agent View (ACP)** (`labs_acp_view_enabled`, OFF by default) so users can evaluate native GPUI structured transcript/card views alongside classic PTY terminal tabs without risking native TUI ergonomics.
-- **A2A (Out of Scope for Local Workbench)**: Google's Agent2Agent (`A2A`) protocol targets remote service-to-service delegation (`AgentCard` + HTTP/SSE tasks) rather than local CLI workbench control; deferred unless Teams later bridges to external cloud/enterprise agent services.
+- **Out of Scope for Local Workbench**: Both **ACP** structured chat panes (replace native TUI and add heavy per-agent UI maintenance) and Google's **A2A** protocol (remote service-to-service delegation) are intentionally out of scope.
 
 ---
 
@@ -73,9 +69,7 @@ Expose a lightweight loopback MCP server inside `tmated` (auto-wired via `--mcp-
    - Implement per-session `pending_context_queue` drained via hook `additionalContext` on every turn (`EnqueueSessionContext` IPC + `tmate sessions inject-context`).
 3. **Phase 3 (Layer 2 — P2): Embedded Loopback MCP Server (`POST /mcp`)**
    - Expose JSON-RPC 2.0 MCP tools (`tmate_list_panes`, `tmate_read_pane`, `tmate_team_post`, `tmate_dispatch_pane`) directly from `tmated` so any agent can natively coordinate across Mesh peers.
-4. **Phase 4 (Layer 3 — Labs Experimental): Optional ACP / `codex app-server` Structured View**
-   - Add `Settings → Labs → Structured Agent View (ACP)` toggle (`labs_acp_view_enabled`) and prototype native GPUI structured agent card view behind Labs.
-5. **Phase 5 (Scenario-Aware Dynamic Injection, Zero-Noise Lazy Mesh & UI Live Status)**
+4. **Phase 4 (Scenario-Aware Dynamic Injection, Zero-Noise Lazy Mesh & UI Live Status)**
    - **Dynamic Scenario Injection (first-turn bootstrap)**:
      - Daily sessions receive a concise 1-line interop hint (`server/w/t/p` + pull-on-demand `tmate_list_servers` / `tmate_list_panes`).
      - Self-Evolve sessions dynamically receive crate-boundary & sandbox-trial rules only when in Self-Evolve mode.
