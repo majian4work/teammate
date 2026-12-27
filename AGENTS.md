@@ -58,6 +58,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 ## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 
 - **Product Positioning — Visual & Interactive Craft First**: Teammate is positioned to deliver a superior native visual and interactive workbench experience, not merely a checklist of features. When evaluating any addition or change, prioritize visual clarity, low-latency responsiveness, restraint, and daily-driver polish over accumulating redundant feature menus or capabilities that agents already handle naturally.
+- **UI Smoothness & Zero UI-Thread Blocking (Hard Red Line)**:
+  - **Never block the GPUI UI thread**: Never call `self.runtime.block_on(...)`, synchronous `refresh_sync()`, blocking IPC, subprocesses (`std::process::Command`), or blocking filesystem syscalls inside GPUI `render()`, event listeners, or `weak.update(...)` callbacks. Always offload IPC, Git, and filesystem work to `cx.background_executor()` via `cx.spawn` / `cx.spawn_in` and apply results back on the UI thread with stale-result guards. (The only permitted synchronous IPC is Stage-1 core startup `fetch_core_snapshot` before first paint so the window opens populated without flashing empty.)
+  - **On-demand & cached panel fetching**: Never fetch data for closed panels or inactive sub-tabs (e.g., do not run `git diff` when the right inspector is closed or on the `Files` tab; do not stat binaries inside `render()`). Cache static metadata with `OnceLock` and trigger refreshes only when a panel/tab is actually visible.
+  - This invariant is enforced by unit test `ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync` in `apps/desktop/src/lib.rs`.
 - **Mandatory UI Craft Skill & Design System**: Before designing, implementing, or polishing any UI in `apps/desktop` (GPUI) or any future Web UI, invoke the **`ui-craft`** skill (`.agents/skills/ui-craft/SKILL.md`) and follow **`docs/DESIGN.md`** as the single source of truth (semantic token contract, zero title duplication, Tier 1/2/3 action placement with infrequent/destructive actions in context menus, subtraction pass, and real-screenshot redline review).
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`) on GPUI (or `--tm-*` CSS variables on Web UI). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
@@ -109,3 +113,30 @@ After implementing any user-facing feature or fix, **do not rely solely on unit 
 - UI-only changes (`apps/desktop`, `crates/i18n`, `apps/cli`) trial via a Preview Build binary connecting to the live local `tmated` when protocol-compatible.
 - Protocol / `tmated` / `storage` changes MUST trial inside an isolated `--sandbox` `tmated` instance (dedicated IPC socket & temporary SQLite copy) before promotion.
 - Never auto-push or auto-merge PRs without explicit user confirmation.
+
+## 6. Hard-Won Engineering Lessons & Anti-Patterns
+
+Every contributor and agent MUST check these concrete anti-patterns before marking any task done:
+
+1. **Zero UI-Thread Blocking (`apps/desktop`)**:
+   - **Never** call `self.runtime.block_on(...)`, synchronous `refresh_sync()`, subprocesses (`git` / `ssh`), or `std::fs::metadata` inside GPUI `render()`, click handlers, or `weak.update(...)` callbacks.
+   - Always run IPC / Git / I/O on `cx.background_executor()` via `cx.spawn` / `cx.spawn_in`, apply results in `weak.update(...)` with stale-context guards, and show an immediate inline loading state for multi-second operations (e.g. `git worktree add`).
+2. **Fetch Strictly On-Demand + Cache Static Metadata**:
+   - Never run expensive RPCs (`get_workspace_diff`, `list_workspace_files`, diagnostics) for **closed panels or inactive sub-tabs**.
+   - Never perform filesystem `stat` / `current_exe()` inside `render()`; cache process-lifetime metadata in `std::sync::OnceLock`.
+   - When switching tabs/workspaces, fetch only the newly visible tab's data and discard out-of-order responses.
+3. **Never Busy-Poll Idle Streams or Pipes**:
+   - Tight `sleep(3ms)` loops reconnecting to idle named pipes / sockets burn ~15–20% CPU per idle terminal.
+   - Always use event-driven wakeups (`tokio::sync::Notify` + long-poll `wait_ms`) and adaptive exponential backoff for legacy peers.
+4. **Two-Stage Startup — Fast AND Populated First Paint**:
+   - Do not block startup on 10+ sequential RPCs, and do not swing to the opposite extreme of opening an empty window that flashes blank for seconds.
+   - Synchronously load only the minimal core snapshot (`status`, `servers`, `workspaces`, `sessions`) for frame 1, then hydrate secondary panels asynchronously in the background.
+5. **No Unwired Placeholder Toggles & Strict Visual Alignment**:
+   - Never ship a Labs/Settings toggle that only saves a boolean without an actual wired view.
+   - Peer rows in the same list/card (e.g. `Settings → Labs`) MUST share the exact same padding, border, and `flex_1 min_w_0` layout helper so rows never misalign.
+6. **Cross-Platform CI Discipline (`Linux` + `Windows`)**:
+   - Always mentally expand `#[cfg(target_os = ...)]` branches on *both* OSes so Linux/Windows clippy `-D warnings` never hits dead `.or_else(|| None)` or unused variables.
+   - Never assume CI runners have a local SSH agent or desktop services when preserving persisted user toggles.
+7. **Always Add a Regression Guard**:
+   - Whenever fixing a structural bug (UI-thread blocking, protocol compatibility, credential persistence), add an automated unit/static test (like `ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync`) so the same mistake cannot silently regress.
+

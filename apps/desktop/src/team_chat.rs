@@ -663,7 +663,7 @@ impl TmateApp {
                         this.snapshot.teams.push(team);
                         this.open_team_chat(id, cx);
                         this.team_add_member_picker_open = !has_initial_members;
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                     });
                 }
                 Ok(Err(err)) => {
@@ -718,7 +718,7 @@ impl TmateApp {
                         {
                             *slot = updated;
                         }
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         cx.notify();
                     });
                 }
@@ -767,7 +767,7 @@ impl TmateApp {
                         {
                             *slot = updated;
                         }
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         cx.notify();
                     });
                 }
@@ -809,7 +809,7 @@ impl TmateApp {
                 if let Ok(Err(err)) = res {
                     this.banner_message = Some(format!("Delete team failed: {err}"));
                 }
-                this.refresh_sync();
+                this.refresh_async(cx);
                 this.refresh_active_team_messages(cx);
                 cx.notify();
             });
@@ -841,7 +841,7 @@ impl TmateApp {
                 if let Ok(Err(err)) = res {
                     this.banner_message = Some(format!("Update team policy failed: {err}"));
                 }
-                this.refresh_sync();
+                this.refresh_async(cx);
                 cx.notify();
             });
         })
@@ -884,7 +884,7 @@ impl TmateApp {
         {
             self.selected_session_id = Some(sess.id);
             self.active_view = ActiveView::Sessions;
-            self.refresh_workspace_inspector();
+            self.refresh_workspace_inspector(cx);
             cx.notify();
         }
     }

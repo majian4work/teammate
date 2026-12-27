@@ -738,6 +738,7 @@ pub struct TmateApp {
     pub(crate) self_improve_tab: SelfImproveSubTab,
     pub(crate) self_evolve_session_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
+    pub(crate) self_evolve_launching: bool,
     #[allow(dead_code)]
     pub(crate) evolve_idea_input: Entity<InputState>,
     pub(crate) last_evolve_plan: Option<SelfEvolvePlanView>,
@@ -1169,7 +1170,7 @@ impl TmateApp {
                             this.persist_ui_prefs();
                         }
                         if refresh_inspector {
-                            this.refresh_workspace_inspector();
+                            this.refresh_workspace_inspector(cx);
                         }
                         cx.notify();
                         (
@@ -1680,6 +1681,7 @@ impl TmateApp {
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             self_evolve_session_id: None,
             self_evolve_agent_id: "copilot".to_string(),
+            self_evolve_launching: false,
             evolve_idea_input,
             last_evolve_plan: None,
             env_key_input,
@@ -1741,7 +1743,8 @@ impl TmateApp {
                 app.snapshot.last_error = Some(err.to_string());
             }
         }
-        app.refresh_workspace_inspector();
+        // Populate Files/Git inspector asynchronously right after first paint.
+        app.refresh_workspace_inspector(cx);
 
         // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
         // audit log, teams) right after first paint without slowing down window open.
@@ -1984,7 +1987,7 @@ impl TmateApp {
                 .spawn(async move { client.set_incompatible_policy(true).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.refresh_sync();
+                this.refresh_async(cx);
                 cx.notify();
             });
         })
@@ -2004,7 +2007,7 @@ impl TmateApp {
                 .spawn(async move { client.cleanup_incompatible_runner(session_id).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.refresh_sync();
+                this.refresh_async(cx);
                 match res {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => this.snapshot.last_error = Some(format!("Cleanup failed: {e}")),
@@ -2028,7 +2031,7 @@ impl TmateApp {
                 .spawn(async move { client.forget_incompatible_peer(node_id).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.refresh_sync();
+                this.refresh_async(cx);
                 match res {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
@@ -2042,19 +2045,29 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn refresh_sync(&mut self) {
+    /// Non-blocking snapshot refresh that runs all IPC calls off the UI thread.
+    pub(crate) fn refresh_async(&self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(fetch_snapshot(client));
-
-        match res {
-            Ok(snap) => {
-                self.sync_tabs_with_snapshot(&snap);
-                self.snapshot = snap;
-            }
-            Err(err) => {
-                self.snapshot.last_error = Some(err.to_string());
-            }
-        }
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(fetch_snapshot(client)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(snap) => {
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                    }
+                    Err(err) => {
+                        this.snapshot.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
@@ -2469,36 +2482,81 @@ impl TmateApp {
             if self.active_session_group_id().as_deref() == Some(group_id.as_str()) {
                 self.current_files_dir.clear();
                 if self.right_panel_open {
-                    self.refresh_workspace_inspector();
+                    self.refresh_workspace_inspector(cx);
                 }
             }
         }
         cx.notify();
     }
 
-    pub(crate) fn refresh_workspace_inspector(&mut self) {
+    /// On-demand, non-blocking workspace inspector refresh:
+    /// - No-op when the right inspector panel is closed.
+    /// - Only fetches data for the currently active tab (`Files` vs `Changes`) so `git diff`
+    ///   is never spawned when the Changes panel isn't open.
+    pub(crate) fn refresh_workspace_inspector(&mut self, cx: &mut Context<Self>) {
+        if !self.right_panel_open {
+            return;
+        }
+        let tab = self.right_tab;
         let dir = self.active_working_dir();
         let srv = self.active_server_id();
         let sub = self.current_files_dir.clone();
+        let expected_dir = dir.clone();
+        let expected_srv = srv.clone();
+        let expected_sub = sub.clone();
         let client = Arc::clone(&self.client);
-        let (files, diffs) = self.runtime.block_on(async move {
-            let files = client
-                .list_workspace_files(dir.clone(), srv.clone(), Some(sub), Some(400))
-                .await
-                .unwrap_or_default();
-            let diffs = client
-                .get_workspace_diff(dir, srv)
-                .await
-                .unwrap_or_default();
-            (files, diffs)
-        });
-        self.workspace_files = files;
-        self.workspace_diffs = diffs;
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| match tab {
+            RightInspectorTab::Files => {
+                let files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client
+                                .list_workspace_files(dir, srv, Some(sub), Some(400))
+                                .await
+                                .unwrap_or_default()
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_working_dir() == expected_dir
+                        && this.active_server_id() == expected_srv
+                        && this.current_files_dir == expected_sub
+                    {
+                        this.workspace_files = files;
+                        cx.notify();
+                    }
+                });
+            }
+            RightInspectorTab::Changes => {
+                let diffs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client
+                                .get_workspace_diff(dir, srv)
+                                .await
+                                .unwrap_or_default()
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_working_dir() == expected_dir
+                        && this.active_server_id() == expected_srv
+                    {
+                        this.workspace_diffs = diffs;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {
         self.current_files_dir = rel_dir.trim_matches('/').to_string();
-        self.refresh_workspace_inspector();
+        self.refresh_workspace_inspector(cx);
         cx.notify();
     }
 
@@ -2533,7 +2591,7 @@ impl TmateApp {
             Some((parent, _)) => self.current_files_dir = parent.to_string(),
             None => self.current_files_dir.clear(),
         }
-        self.refresh_workspace_inspector();
+        self.refresh_workspace_inspector(cx);
         cx.notify();
     }
 
@@ -2643,7 +2701,7 @@ impl TmateApp {
             self.preview = None;
         }
         if self.right_panel_open {
-            self.refresh_workspace_inspector();
+            self.refresh_workspace_inspector(cx);
         }
         cx.notify();
     }
@@ -2806,7 +2864,7 @@ impl TmateApp {
                         return;
                     }
                 }
-                this.refresh_sync();
+                this.refresh_async(cx);
                 cx.notify();
             });
         })
@@ -2986,7 +3044,7 @@ impl TmateApp {
                         return;
                     }
                 }
-                this.refresh_sync();
+                this.refresh_async(cx);
                 cx.notify();
             });
         })
@@ -3007,17 +3065,30 @@ impl TmateApp {
         );
     }
 
-    /// On-demand fetch of local, metadata-only Hook & MCP diagnostics.
+    /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics.
     /// No-op when `Settings -> Labs -> Agent Hook & MCP Diagnostics` is disabled (default).
-    pub(crate) fn refresh_agent_diagnostics(&mut self) {
+    pub(crate) fn refresh_agent_diagnostics(&mut self, cx: &mut Context<Self>) {
         if !self.labs_agent_diagnostics_enabled {
             self.agent_diagnostics = None;
             return;
         }
         let client = Arc::clone(&self.client);
-        if let Ok(snap) = self.runtime.block_on(client.get_agent_diagnostics()) {
-            self.agent_diagnostics = Some(snap);
-        }
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.get_agent_diagnostics()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.labs_agent_diagnostics_enabled
+                    && let Ok(snap) = res
+                {
+                    this.agent_diagnostics = Some(snap);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn copy_terminal_selection(
@@ -3434,39 +3505,48 @@ impl TmateApp {
         let dir = self.active_working_dir();
         let srv = self.active_server_id();
         let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
         let rel = rel_path.clone();
-        let res = self
-            .runtime
-            .block_on(async move { client.read_workspace_file(dir, srv, rel).await });
-
-        match res {
-            Ok(file) => {
-                let lower = file.relative_path.to_ascii_lowercase();
-                self.preview = Some(if lower.ends_with(".md") || lower.ends_with(".markdown") {
-                    PreviewContent::Markdown {
-                        path: file.relative_path,
-                        content: file.content,
-                        truncated: file.truncated,
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.read_workspace_file(dir, srv, rel).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(file) => {
+                        let lower = file.relative_path.to_ascii_lowercase();
+                        this.preview =
+                            Some(if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                                PreviewContent::Markdown {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+                                PreviewContent::Html {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            } else {
+                                PreviewContent::Code {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            });
                     }
-                } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-                    PreviewContent::Html {
-                        path: file.relative_path,
-                        content: file.content,
-                        truncated: file.truncated,
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to open {rel_path}: {e}"));
                     }
-                } else {
-                    PreviewContent::Code {
-                        path: file.relative_path,
-                        content: file.content,
-                        truncated: file.truncated,
-                    }
-                });
-            }
-            Err(e) => {
-                self.banner_message = Some(format!("Failed to open {rel_path}: {e}"));
-            }
-        }
-        cx.notify();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn send_text_to_active_session(&mut self, text: String, cx: &mut Context<Self>) {
@@ -3478,13 +3558,22 @@ impl TmateApp {
         let mut bytes = text.into_bytes();
         bytes.push(b'\n');
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.write_terminal(sid, bytes).await });
-        if let Err(e) = res {
-            self.banner_message = Some(format!("Send failed: {e}"));
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.write_terminal(sid, bytes).await })
+                })
+                .await;
+            if let Err(e) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.banner_message = Some(format!("Send failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Send raw, unbuffered bytes straight to a session's PTY — used by the terminal canvas
@@ -3812,41 +3901,59 @@ impl TmateApp {
             None => (None, None),
         };
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .create_session_with_size(
-                    server_id,
-                    if cwd.is_empty() { ".".into() } else { cwd },
-                    None,
-                    title,
-                    runtime,
-                    use_devcontainer,
-                    aliases,
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    cols,
-                    rows,
-                )
-                .await
-        });
-
-        match res {
-            Ok(sess) => {
-                self.open_session_tab_with_size(sess.id.clone(), viewport_size);
-                self.active_modal = None;
-                self.ns_title_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.banner_message = None;
-                self.refresh_sync();
-                self.refresh_workspace_inspector();
-            }
-            Err(e) => {
-                self.banner_message = Some(format!("Failed to start workspace: {e}"));
-            }
-        }
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        self.active_modal = None;
+        self.ns_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.banner_message = None;
         cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let sess = client
+                            .create_session_with_size(
+                                server_id,
+                                if cwd.is_empty() { ".".into() } else { cwd },
+                                None,
+                                title,
+                                runtime,
+                                use_devcontainer,
+                                aliases,
+                                None,
+                                Vec::new(),
+                                None,
+                                None,
+                                cols,
+                                rows,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((sess, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((sess, maybe_snap)) => {
+                        this.open_session_tab_with_size(sess.id.clone(), viewport_size);
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.refresh_workspace_inspector(cx);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to start workspace: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Fast path for the center pane's `+` button: start a new Login Shell terminal on the
@@ -3894,46 +4001,63 @@ impl TmateApp {
             None => (None, None),
         };
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .create_session_with_size(
-                    server_id,
-                    working_dir,
-                    None,
-                    None,
-                    RuntimeKind::LoginShell,
-                    false,
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                    workspace_id,
-                    None,
-                    cols,
-                    rows,
-                )
-                .await
-        });
-
-        match res {
-            Ok(sess) => {
-                self.open_session_tab_with_size(sess.id.clone(), viewport_size);
-                self.banner_message = None;
-                self.refresh_sync();
-                self.refresh_workspace_inspector();
-            }
-            Err(e) => {
-                self.banner_message = Some(format!("Failed to start terminal: {e}"));
-            }
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let sess = client
+                            .create_session_with_size(
+                                server_id,
+                                working_dir,
+                                None,
+                                None,
+                                RuntimeKind::LoginShell,
+                                false,
+                                Vec::new(),
+                                None,
+                                Vec::new(),
+                                workspace_id,
+                                None,
+                                cols,
+                                rows,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((sess, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((sess, maybe_snap)) => {
+                        this.open_session_tab_with_size(sess.id.clone(), viewport_size);
+                        this.banner_message = None;
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.refresh_workspace_inspector(cx);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to start terminal: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_add_machine_modal(&mut self, cx: &mut Context<Self>) {
-        // Trigger a fresh `ListServers` call so `tmated` rescans `~/.ssh/config` live.
-        self.refresh_sync();
+        // Trigger a fresh `ListServers` call asynchronously so `tmated` rescans `~/.ssh/config` live
+        // without blocking modal open.
         self.add_srv_scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
         self.active_modal = Some(ActiveModal::AddServer);
+        self.refresh_async(cx);
         cx.notify();
     }
 
@@ -3951,32 +4075,50 @@ impl TmateApp {
             return;
         };
         let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
         let id = parsed.id.clone();
         let display_name = parsed.id.clone();
         let host = parsed.hostname.clone();
         let user = parsed.user.clone();
         let port = parsed.port;
         let identity = parsed.identity_file.clone();
-        let res = self.runtime.block_on(async move {
-            client
-                .add_custom_server(id, display_name, host, user, port, identity, None)
-                .await
-        });
-        match res {
-            Ok(srv) => {
-                self.add_srv_ssh_cmd_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.refresh_sync();
-                if open_setup {
-                    self.connect_server(srv.id, cx);
-                    return;
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let srv = client
+                            .add_custom_server(id, display_name, host, user, port, identity, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((srv, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((srv, maybe_snap)) => {
+                        this.add_srv_ssh_cmd_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        if open_setup {
+                            this.connect_server(srv.id, cx);
+                            return;
+                        }
+                        this.active_modal = None;
+                        this.banner_message =
+                            Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
+                    }
+                    Err(e) => this.banner_message = Some(format!("Add server failed: {e}")),
                 }
-                self.active_modal = None;
-                self.banner_message = Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
-            }
-            Err(e) => self.banner_message = Some(format!("Add server failed: {e}")),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Direct one-click server connection: closes any open modal, shows a non-blocking
@@ -4080,7 +4222,7 @@ impl TmateApp {
 
                 match outcome_res {
                     Ok(None) => {
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         let chained_switch = match this.pending_switch_after_connect.take() {
                             Some((pending_sid, pending_mode)) if pending_sid == server_id => {
                                 Some(pending_mode)
@@ -4102,7 +4244,7 @@ impl TmateApp {
                     }
                     Ok(Some(outcome)) if outcome.succeeded => {
                         this.bootstrap_outcome = Some(outcome);
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         let chained_switch = match this.pending_switch_after_connect.take() {
                             Some((pending_sid, pending_mode)) if pending_sid == server_id => {
                                 Some(pending_mode)
@@ -4180,7 +4322,7 @@ impl TmateApp {
         if self.bootstrap_plan.as_ref().map(|p| p.server_id.as_str()) != Some(server_id.as_str()) {
             self.bootstrap_probe = None;
             self.bootstrap_outcome = None;
-            self.refresh_bootstrap_plan(&server_id);
+            self.refresh_bootstrap_plan(&server_id, cx);
         }
         self.bootstrap_busy = None;
         self.bootstrap_commands_expanded = true;
@@ -4188,15 +4330,28 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn refresh_bootstrap_plan(&mut self, server_id: &str) {
+    pub(crate) fn refresh_bootstrap_plan(&mut self, server_id: &str, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
         let sid = server_id.to_string();
         let os = self.bootstrap_os.clone();
         let arch = self.bootstrap_arch.clone();
-        self.bootstrap_plan = self
-            .runtime
-            .block_on(async move { client.build_bootstrap_plan(sid, os, arch, None).await })
-            .ok();
+        cx.spawn(async move |weak, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(
+                        async move { client.build_bootstrap_plan(sid, os, arch, None).await },
+                    )
+                    .ok()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bootstrap_plan = plan;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn run_remote_ssh_probe(&mut self, server_id: String, cx: &mut Context<Self>) {
@@ -4229,7 +4384,7 @@ impl TmateApp {
                         }
                         this.banner_message = Some(probe.detail.clone());
                         this.bootstrap_probe = Some(probe);
-                        this.refresh_bootstrap_plan(&server_id);
+                        this.refresh_bootstrap_plan(&server_id, cx);
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("SSH probe error: {e}"));
@@ -4285,7 +4440,7 @@ impl TmateApp {
                             )
                         });
                         this.bootstrap_outcome = Some(outcome);
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Bootstrap error: {e}"));
@@ -4495,7 +4650,7 @@ impl TmateApp {
                         {
                             *slot = updated;
                         }
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         cx.notify();
                     }
                 });
@@ -4528,7 +4683,7 @@ impl TmateApp {
                         this.snapshot.teams.push(created);
                     }
                     this.active_team_id = Some(cid);
-                    this.refresh_sync();
+                    this.refresh_async(cx);
                     cx.notify();
                 }
             });
@@ -5156,7 +5311,7 @@ impl TmateApp {
                             detail,
                         });
                         this.last_handoff_report = Some(report);
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                         switched_sid = Some(srv_display);
                     }
                     Err(e) => {
@@ -5239,24 +5394,29 @@ impl TmateApp {
         fallback
     }
 
-    /// Enter the Self-Improve tab:
+    /// Enter the Self-Improve tab without blocking the UI thread:
     /// - If a live `tmate-runner` Self-Improve session already exists, resume & focus it.
-    /// - Otherwise, if exactly one coding agent is detected locally, auto-launch it immediately.
+    /// - Otherwise, if exactly one coding agent is detected locally, auto-launch it in the background.
     /// - If multiple agents are detected (or none), show the centered chooser card.
     pub(crate) fn maybe_auto_launch_self_evolve(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.refresh_sync();
+        if self.self_evolve_launching {
+            return;
+        }
         if self.active_self_evolve_session().is_some() {
             window.focus(&self.term_focus_handle, cx);
+            self.refresh_async(cx);
             return;
         }
         let detected = self.detected_local_self_improve_agents();
         if detected.len() == 1 {
             let agent_id = detected[0].0.to_string();
             self.launch_interactive_self_evolve_with_agent(agent_id, window, cx);
+        } else {
+            self.refresh_async(cx);
         }
     }
 
@@ -5275,6 +5435,14 @@ impl TmateApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.self_evolve_launching {
+            return;
+        }
+        self.self_evolve_launching = true;
+        self.self_improve_tab = SelfImproveSubTab::SelfImprove;
+        self.active_view = ActiveView::SelfImproveDebug;
+        cx.notify();
+
         let profile_id = self.self_evolve_agent_id.clone();
         let fallback_runtime = match profile_id.as_str() {
             "copilot" => RuntimeKind::CopilotCli,
@@ -5285,51 +5453,90 @@ impl TmateApp {
             _ => RuntimeKind::LoginShell,
         };
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .launch_self_evolve_with_profile(
-                    String::new(),
-                    fallback_runtime,
-                    "local".into(),
-                    Some(profile_id),
-                )
-                .await
-        });
-        match res {
-            Ok(launched) => {
-                self.banner_message = Some(format!(
-                    "Self-Improve worktree ready ({}) — agent started!",
-                    launched.plan.branch
-                ));
-                self.last_evolve_plan = Some(launched.plan);
-                self.self_evolve_session_id = Some(launched.session.id.clone());
-                self.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                self.active_view = ActiveView::SelfImproveDebug;
-                self.poll_boost
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                self.refresh_sync();
-                self.term_focus_handle.focus(window, cx);
-            }
-            Err(e) => self.banner_message = Some(format!("Self-Improve launch failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let launched = client
+                            .launch_self_evolve_with_profile(
+                                String::new(),
+                                fallback_runtime,
+                                "local".into(),
+                                Some(profile_id),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((launched, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.self_evolve_launching = false;
+                match res {
+                    Ok((launched, maybe_snap)) => {
+                        this.banner_message = Some(format!(
+                            "Self-Improve worktree ready ({}) — agent started!",
+                            launched.plan.branch
+                        ));
+                        this.last_evolve_plan = Some(launched.plan);
+                        this.self_evolve_session_id = Some(launched.session.id.clone());
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.poll_boost
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        if this.active_view == ActiveView::SelfImproveDebug
+                            && this.self_improve_tab == SelfImproveSubTab::SelfImprove
+                        {
+                            this.term_focus_handle.focus(window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Self-Improve launch failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn stop_self_evolve_session(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.active_self_evolve_session().map(|s| s.id.clone()) else {
             return;
         };
-        let client = Arc::clone(&self.client);
-        let stop_id = sid.clone();
-        let _ = self
-            .runtime
-            .block_on(async move { client.stop_session(stop_id).await });
         self.terminal_buffers.remove(&sid);
         if self.self_evolve_session_id.as_deref() == Some(sid.as_str()) {
             self.self_evolve_session_id = None;
         }
-        self.refresh_sync();
         cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let stop_id = sid;
+        cx.spawn(async move |weak, cx| {
+            let maybe_snap = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let _ = client.stop_session(stop_id).await;
+                        fetch_snapshot(client).await.ok()
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(dead_code)]
@@ -5341,22 +5548,33 @@ impl TmateApp {
             return;
         }
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .plan_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
-                .await
-        });
-        match res {
-            Ok(plan) => {
-                self.banner_message = Some(format!(
-                    "Self-Evolve planned: {} ({})",
-                    plan.branch, plan.trial_mode
-                ));
-                self.last_evolve_plan = Some(plan);
-            }
-            Err(e) => self.banner_message = Some(format!("Self-Evolve error: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        client
+                            .plan_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
+                            .await
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(plan) => {
+                        this.banner_message = Some(format!(
+                            "Self-Evolve planned: {} ({})",
+                            plan.branch, plan.trial_mode
+                        ));
+                        this.last_evolve_plan = Some(plan);
+                    }
+                    Err(e) => this.banner_message = Some(format!("Self-Evolve error: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(dead_code)]
@@ -5368,30 +5586,49 @@ impl TmateApp {
             return;
         }
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .launch_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
-                .await
-        });
-        match res {
-            Ok(launched) => {
-                self.banner_message = Some(format!(
-                    "Self-Evolve worktree ready ({}) — workspace launched!",
-                    launched.plan.branch
-                ));
-                self.last_evolve_plan = Some(launched.plan);
-                self.self_evolve_session_id = Some(launched.session.id.clone());
-                self.terminal_buffers
-                    .entry(launched.session.id.clone())
-                    .or_insert_with(SessionTerminalBuffer::new);
-                self.active_view = ActiveView::SelfImproveDebug;
-                self.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                self.active_modal = None;
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Self-Evolve launch failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let launched = client
+                            .launch_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((launched, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((launched, maybe_snap)) => {
+                        this.banner_message = Some(format!(
+                            "Self-Evolve worktree ready ({}) — workspace launched!",
+                            launched.plan.branch
+                        ));
+                        this.last_evolve_plan = Some(launched.plan);
+                        this.self_evolve_session_id = Some(launched.session.id.clone());
+                        this.terminal_buffers
+                            .entry(launched.session.id.clone())
+                            .or_insert_with(SessionTerminalBuffer::new);
+                        this.active_view = ActiveView::SelfImproveDebug;
+                        this.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                        this.active_modal = None;
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Self-Evolve launch failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_dynamic_cred(
@@ -5401,11 +5638,26 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.toggle_dynamic_credential(kind, enabled).await });
-        self.refresh_sync();
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let maybe_snap = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let _ = client.toggle_dynamic_credential(kind, enabled).await;
+                        fetch_snapshot(client).await.ok()
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Asynchronously re-probe local dynamic credentials (`Local SSH Agent`, `GitHub CLI (gh)`)
@@ -5778,19 +6030,28 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        match self
-            .runtime
-            .block_on(async move { client.save_dotenv_config(config).await })
-        {
-            Ok(saved) => {
-                self.snapshot.dotenv_config = saved;
-                self.snapshot.last_error = None;
-            }
-            Err(err) => {
-                self.snapshot.last_error = Some(err.to_string());
-            }
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.save_dotenv_config(config).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(saved) => {
+                        this.snapshot.dotenv_config = saved;
+                        this.snapshot.last_error = None;
+                    }
+                    Err(err) => {
+                        this.snapshot.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn submit_link_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5806,46 +6067,79 @@ impl TmateApp {
             return;
         }
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .link_pr(repo, number, title, "main".into(), None, None)
-                .await
-        });
-        if res.is_ok() {
-            self.pr_number_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.pr_title_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.refresh_sync();
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let pr = client
+                            .link_pr(repo, number, title, "main".into(), None, None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((pr, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if let Ok((_, maybe_snap)) = res {
+                    this.pr_number_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.pr_title_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    if let Some(snap) = maybe_snap {
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn sync_github_prs(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.sync_prs(None).await });
-        match res {
-            Ok(report) => {
-                if let Some(warn) = report.warning {
-                    self.banner_message = Some(format!(
-                        "PR sync: {} updated across {} repo(s) ({warn})",
-                        report.prs_updated,
-                        report.repos_synced.len()
-                    ));
-                } else {
-                    self.banner_message = Some(format!(
-                        "Synced {} PRs across {} GitHub repo(s).",
-                        report.prs_updated,
-                        report.repos_synced.len()
-                    ));
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let report = client.sync_prs(None).await.map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((report, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((report, maybe_snap)) => {
+                        if let Some(warn) = report.warning {
+                            this.banner_message = Some(format!(
+                                "PR sync: {} updated across {} repo(s) ({warn})",
+                                report.prs_updated,
+                                report.repos_synced.len()
+                            ));
+                        } else {
+                            this.banner_message = Some(format!(
+                                "Synced {} PRs across {} GitHub repo(s).",
+                                report.prs_updated,
+                                report.repos_synced.len()
+                            ));
+                        }
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("PR sync failed: {e}")),
                 }
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("PR sync failed: {e}")),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn submit_add_bot_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5870,18 +6164,35 @@ impl TmateApp {
             instructions_md: "Review failing checks and propose minimal fix.".into(),
             ..Default::default()
         };
-        let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.upsert_bot_rule(rule).await });
         self.bot_name_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.bot_cron_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.bot_precheck_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.refresh_sync();
         cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let maybe_snap = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let _ = client.upsert_bot_rule(rule).await;
+                        fetch_snapshot(client).await.ok()
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_bot_rule_enabled(
@@ -5893,41 +6204,94 @@ impl TmateApp {
         rule.enabled = enabled;
         let name = rule.name.clone();
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.upsert_bot_rule(rule).await });
-        match res {
-            Ok(_) => {
-                self.banner_message = Some(format!(
-                    "Bot '{name}' {}",
-                    if enabled { "enabled" } else { "paused" }
-                ));
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Bot update failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        client
+                            .upsert_bot_rule(rule)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(fetch_snapshot(client).await.ok())
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(maybe_snap) => {
+                        this.banner_message = Some(format!(
+                            "Bot '{name}' {}",
+                            if enabled { "enabled" } else { "paused" }
+                        ));
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("Bot update failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn delete_bot_rule_by_id(&mut self, rule_id: String, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let _ = self
-            .runtime
-            .block_on(async move { client.delete_bot_rule(rule_id).await });
-        self.refresh_sync();
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let maybe_snap = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let _ = client.delete_bot_rule(rule_id).await;
+                        fetch_snapshot(client).await.ok()
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn trigger_bot_rule_now(&mut self, rule_id: String, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.trigger_bot_now(rule_id).await });
-        if let Ok(run) = res {
-            self.banner_message = Some(format!("Bot run {:?}: {}", run.status, run.summary));
-            self.refresh_sync();
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let run = client
+                            .trigger_bot_now(rule_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((run, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok((run, maybe_snap)) = res {
+                    this.banner_message =
+                        Some(format!("Bot run {:?}: {}", run.status, run.summary));
+                    if let Some(snap) = maybe_snap {
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn resolve_approval_item(
@@ -5938,16 +6302,34 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let res = self.runtime.block_on(async move {
-            client
-                .resolve_approval(id, approved, expected_version)
-                .await
-        });
-        match res {
-            Ok(_) => self.refresh_sync(),
-            Err(e) => self.banner_message = Some(format!("Approval conflict: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        client
+                            .resolve_approval(id, approved, expected_version)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(fetch_snapshot(client).await.ok())
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(maybe_snap) => {
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("Approval conflict: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_workspace_auto_checkpoint(
@@ -5957,13 +6339,28 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
-        let _ = self.runtime.block_on(async move {
-            client
-                .set_workspace_auto_checkpoint(workspace_id, enabled)
-                .await
-        });
-        self.refresh_sync();
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let maybe_snap = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let _ = client
+                            .set_workspace_auto_checkpoint(workspace_id, enabled)
+                            .await;
+                        fetch_snapshot(client).await.ok()
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_hindsight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -5988,20 +6385,38 @@ impl TmateApp {
             cfg.bank_prefix = prefix;
         }
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.set_memory_config(cfg).await });
-        match res {
-            Ok(_) => {
-                self.banner_message = Some(format!(
-                    "Hindsight MCP integration {}",
-                    if enabled { "enabled" } else { "disabled" }
-                ));
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Hindsight config failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        client
+                            .set_memory_config(cfg)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(fetch_snapshot(client).await.ok())
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(maybe_snap) => {
+                        this.banner_message = Some(format!(
+                            "Hindsight MCP integration {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        ));
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("Hindsight config failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn save_hindsight_settings(&mut self, cx: &mut Context<Self>) {
@@ -6016,20 +6431,39 @@ impl TmateApp {
 
     pub(crate) fn sync_mesh_now(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.sync_mesh_now().await });
-        match res {
-            Ok(rep) => {
-                self.banner_message = Some(format!(
-                    "Mesh sync complete: {}/{} peers online (pulled {}, pushed {})",
-                    rep.peers_online, rep.peers_checked, rep.events_pulled, rep.events_pushed
-                ));
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Mesh sync failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let rep = client.sync_mesh_now().await.map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((rep, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((rep, maybe_snap)) => {
+                        this.banner_message = Some(format!(
+                            "Mesh sync complete: {}/{} peers online (pulled {}, pushed {})",
+                            rep.peers_online,
+                            rep.peers_checked,
+                            rep.events_pulled,
+                            rep.events_pushed
+                        ));
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("Mesh sync failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn remove_server(&mut self, server_id: String, cx: &mut Context<Self>) {
@@ -6058,7 +6492,7 @@ impl TmateApp {
                             this.selected_session_id = None;
                         }
                         this.banner_message = Some(msg);
-                        this.refresh_sync();
+                        this.refresh_async(cx);
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Remove server failed: {e}"));
@@ -6072,18 +6506,27 @@ impl TmateApp {
 
     pub(crate) fn generate_mesh_join_token(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.create_join_token().await });
-        match res {
-            Ok((token, mesh_addr)) => {
-                self.mesh_generated_token = Some((token, mesh_addr));
-                self.banner_message =
-                    Some("Generated one-time mTLS Mesh pairing token.".to_string());
-            }
-            Err(e) => self.banner_message = Some(format!("Join token generation failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(async move { client.create_join_token().await }) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((token, mesh_addr)) => {
+                        this.mesh_generated_token = Some((token, mesh_addr));
+                        this.banner_message =
+                            Some("Generated one-time mTLS Mesh pairing token.".to_string());
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Join token generation failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn submit_join_mesh_peer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6106,22 +6549,41 @@ impl TmateApp {
             return;
         }
         let client = Arc::clone(&self.client);
-        let res = self
-            .runtime
-            .block_on(async move { client.join_peer(peer_addr, token).await });
-        match res {
-            Ok(msg) => {
-                self.mesh_peer_addr_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.mesh_peer_token_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.banner_message = Some(msg);
-                self.active_modal = None;
-                self.refresh_sync();
-            }
-            Err(e) => self.banner_message = Some(format!("Mesh join failed: {e}")),
-        }
-        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let msg = client
+                            .join_peer(peer_addr, token)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((msg, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((msg, maybe_snap)) => {
+                        this.mesh_peer_addr_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.mesh_peer_token_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.banner_message = Some(msg);
+                        this.active_modal = None;
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                    }
+                    Err(e) => this.banner_message = Some(format!("Mesh join failed: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6228,7 +6690,8 @@ impl TmateApp {
                         if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
                             this.maybe_auto_launch_self_evolve(window, cx);
                         } else {
-                            this.refresh_sync();
+                            this.refresh_async(cx);
+                            this.refresh_agent_diagnostics(cx);
                         }
                         cx.notify();
                     })),
@@ -7654,5 +8117,38 @@ mod tests {
             format_version_for_display("0.1.1+57cb0ee-dirty"),
             "0.1.1+57cb0ee-dirty"
         );
+    }
+
+    #[test]
+    fn ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "src/lib.rs",
+            "src/views.rs",
+            "src/modals.rs",
+            "src/team_chat.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            // Only inspect production code (before `#[cfg(test)]`).
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains("self.runtime.block_on("),
+                    "{rel}:{} calls `self.runtime.block_on(` on the UI thread; use `cx.spawn` + `cx.background_executor()` instead.",
+                    idx + 1
+                );
+                assert!(
+                    !trimmed.contains("refresh_sync("),
+                    "{rel}:{} calls synchronous `refresh_sync(`; use `refresh_async(cx)` instead.",
+                    idx + 1
+                );
+            }
+        }
     }
 }

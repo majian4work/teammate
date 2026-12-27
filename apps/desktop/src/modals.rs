@@ -681,7 +681,7 @@ impl TmateApp {
                                         .icon(IconName::RefreshCw)
                                         .tooltip(t(loc, TextKey::RescanSshConfig))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_sync();
+                                            this.refresh_async(cx);
                                             cx.notify();
                                         })),
                                 ),
@@ -769,7 +769,7 @@ impl TmateApp {
                                 cx.stop_propagation();
                                 this.bootstrap_os = "linux".into();
                                 this.bootstrap_arch = "x86_64".into();
-                                this.refresh_bootstrap_plan(&sid_lin64);
+                                this.refresh_bootstrap_plan(&sid_lin64, cx);
                                 cx.notify();
                             }))
                             .child("Linux x86_64"),
@@ -796,7 +796,7 @@ impl TmateApp {
                                 cx.stop_propagation();
                                 this.bootstrap_os = "linux".into();
                                 this.bootstrap_arch = "aarch64".into();
-                                this.refresh_bootstrap_plan(&sid_arm64);
+                                this.refresh_bootstrap_plan(&sid_arm64, cx);
                                 cx.notify();
                             }))
                             .child("Linux aarch64"),
@@ -823,7 +823,7 @@ impl TmateApp {
                                 cx.stop_propagation();
                                 this.bootstrap_os = "windows".into();
                                 this.bootstrap_arch = "x86_64".into();
-                                this.refresh_bootstrap_plan(&sid_win64);
+                                this.refresh_bootstrap_plan(&sid_win64, cx);
                                 cx.notify();
                             }))
                             .child("Windows x86_64"),
@@ -1743,7 +1743,7 @@ impl TmateApp {
                                     .icon(IconName::RefreshCw)
                                     .tooltip(t(loc, TextKey::RescanSshConfig))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_sync();
+                                        this.refresh_async(cx);
                                         cx.notify();
                                     })),
                             ),

@@ -732,7 +732,7 @@ impl TmateApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.right_panel_open = !this.right_panel_open;
                             if this.right_panel_open {
-                                this.refresh_workspace_inspector();
+                                this.refresh_workspace_inspector(cx);
                             } else {
                                 this.preview = None;
                             }
@@ -2078,6 +2078,7 @@ impl TmateApp {
                                         {
                                             this.preview = None;
                                         }
+                                        this.refresh_workspace_inspector(cx);
                                         cx.notify();
                                     })),
                             )
@@ -2095,6 +2096,7 @@ impl TmateApp {
                                         ) {
                                             this.preview = None;
                                         }
+                                        this.refresh_workspace_inspector(cx);
                                         cx.notify();
                                     })),
                             ),
@@ -2106,7 +2108,7 @@ impl TmateApp {
                             .icon(IconName::RefreshCw)
                             .tooltip(t(loc, TextKey::ActionRefresh))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_workspace_inspector();
+                                this.refresh_workspace_inspector(cx);
                                 cx.notify();
                             })),
                     ),
@@ -4626,7 +4628,8 @@ impl TmateApp {
                         .icon(IconName::RefreshCw)
                         .label(t(loc, TextKey::ActionRefresh))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_sync();
+                            this.refresh_async(cx);
+                            this.refresh_agent_diagnostics(cx);
                             cx.notify();
                         })),
                 );
@@ -4705,8 +4708,8 @@ impl TmateApp {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.self_improve_tab = SelfImproveSubTab::Debug;
-                                    this.refresh_sync();
-                                    this.refresh_agent_diagnostics();
+                                    this.refresh_async(cx);
+                                    this.refresh_agent_diagnostics(cx);
                                     cx.notify();
                                 }),
                             )
@@ -4736,6 +4739,41 @@ impl TmateApp {
     fn render_self_improve_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let mono = cx.theme().mono_font_family.clone();
+
+        if self.self_evolve_launching && self.active_self_evolve_session().is_none() {
+            return v_flex()
+                .flex_1()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    v_flex()
+                        .max_w(px(460.0))
+                        .p_5()
+                        .gap_2()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child("Preparing isolated Self-Improve worktree…"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Creating git worktree and starting agent session in the background."),
+                        ),
+                );
+        }
 
         if let Some(sess) = self.active_self_evolve_session() {
             let sid = sess.id.clone();
@@ -4900,21 +4938,28 @@ impl TmateApp {
         let loc = self.locale;
         let mono = cx.theme().mono_font_family.clone();
 
-        // Gather live desktop binary metadata.
-        let (desktop_exe, desktop_mtime) = std::env::current_exe()
-            .ok()
-            .map(|p| {
-                let mtime = std::fs::metadata(&p)
-                    .and_then(|m| m.modified())
+        // Cached once per process so `render()` never hits filesystem metadata syscalls.
+        static DESKTOP_EXE_META: std::sync::OnceLock<(String, Option<String>)> =
+            std::sync::OnceLock::new();
+        let (desktop_exe, desktop_mtime) = DESKTOP_EXE_META
+            .get_or_init(|| {
+                std::env::current_exe()
                     .ok()
-                    .map(|st| {
-                        chrono::DateTime::<chrono::Local>::from(st)
-                            .format("%Y-%m-%d %H:%M:%S")
-                            .to_string()
-                    });
-                (p.to_string_lossy().to_string(), mtime)
+                    .map(|p| {
+                        let mtime =
+                            std::fs::metadata(&p)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .map(|st| {
+                                    chrono::DateTime::<chrono::Local>::from(st)
+                                        .format("%Y-%m-%d %H:%M:%S")
+                                        .to_string()
+                                });
+                        (p.to_string_lossy().to_string(), mtime)
+                    })
+                    .unwrap_or_else(|| ("(unknown)".to_string(), None))
             })
-            .unwrap_or_else(|| ("(unknown)".to_string(), None));
+            .clone();
 
         let viewport_str = self
             .last_viewport_size
@@ -5196,7 +5241,7 @@ impl TmateApp {
                                 .icon(IconName::RefreshCw)
                                 .label(t(loc, TextKey::DebugRefresh))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_agent_diagnostics();
+                                    this.refresh_agent_diagnostics(cx);
                                     cx.notify();
                                 })),
                         ),
