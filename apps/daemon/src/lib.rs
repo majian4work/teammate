@@ -1062,9 +1062,9 @@ impl TmatedEngine {
         let detected = detect_default_dynamic_credentials(&self.node_id);
         for mut dyn_cred in detected {
             if let Some(prev) = existing_list.iter().find(|c| c.id == dyn_cred.id) {
-                // Preserve an explicit user toggle once already detected; when transitioning
-                // from not-detected -> detected (e.g. user just ran `gh auth login`), auto-enable.
-                if prev.detected_locally {
+                // Preserve an explicit user toggle; only auto-enable when transitioning from
+                // not-detected -> detected (e.g. user just ran `gh auth login`).
+                if prev.detected_locally || !dyn_cred.detected_locally {
                     dyn_cred.enabled = prev.enabled;
                 }
             }
@@ -2158,15 +2158,12 @@ impl TmatedEngine {
                                     sess.working_dir = info.working_dir;
                                     dirty = true;
                                 }
-                                let detected = info.detected_agent.or_else(|| {
-                                    #[cfg(target_os = "windows")]
-                                    {
-                                        if info.running && info.pid > 0 {
-                                            return detect_live_agent_windows(info.pid);
-                                        }
-                                    }
-                                    None
-                                });
+                                #[allow(unused_mut)]
+                                let mut detected = info.detected_agent;
+                                #[cfg(target_os = "windows")]
+                                if detected.is_none() && info.running && info.pid > 0 {
+                                    detected = detect_live_agent_windows(info.pid);
+                                }
                                 if detected != sess.detected_agent {
                                     sess.detected_agent = detected;
                                     dirty = true;
