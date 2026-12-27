@@ -54,6 +54,13 @@ pub enum TextKey {
     SelfImproveDebugTitle,
     SelfImproveDebugSubtitle,
     DebugVersionsTitle,
+    DebugAgentHooksTitle,
+    DebugHookConnected,
+    DebugHookSilentWarning,
+    DebugHookNone,
+    DebugRecentEvents,
+    DebugNoEventsYet,
+    DebugRefresh,
     DebugRunnersTitle,
     DebugRunnersSubtitle,
     DebugAuditTitle,
@@ -139,6 +146,8 @@ pub enum TextKey {
     LabsBotsDesc,
     LabsAcpView,
     LabsAcpViewDesc,
+    LabsAgentDiagnostics,
+    LabsAgentDiagnosticsDesc,
     NeedsYouJump,
     AgentWaitingApproval,
     AgentCompletedUnread,
@@ -349,6 +358,20 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::DebugVersionsTitle) => "Component Versions & Runtime",
         (Locale::ZhCn, TextKey::DebugVersionsTitle) => "组件版本与运行状态",
+        (Locale::En, TextKey::DebugAgentHooksTitle) => "Agent Hooks & MCP Health",
+        (Locale::ZhCn, TextKey::DebugAgentHooksTitle) => "Agent Hook 与 MCP 运行状态",
+        (Locale::En, TextKey::DebugHookConnected) => "Connected",
+        (Locale::ZhCn, TextKey::DebugHookConnected) => "已连通",
+        (Locale::En, TextKey::DebugHookSilentWarning) => "Silent >30s",
+        (Locale::ZhCn, TextKey::DebugHookSilentWarning) => "静默 >30s",
+        (Locale::En, TextKey::DebugHookNone) => "No Hooks",
+        (Locale::ZhCn, TextKey::DebugHookNone) => "未触发",
+        (Locale::En, TextKey::DebugRecentEvents) => "Recent Events (Local, Metadata-Only)",
+        (Locale::ZhCn, TextKey::DebugRecentEvents) => "最近事件（仅本地、仅元数据）",
+        (Locale::En, TextKey::DebugNoEventsYet) => "No Hook or MCP events recorded yet.",
+        (Locale::ZhCn, TextKey::DebugNoEventsYet) => "暂未收到 Hook 或 MCP 事件。",
+        (Locale::En, TextKey::DebugRefresh) => "Refresh",
+        (Locale::ZhCn, TextKey::DebugRefresh) => "刷新",
 
         (Locale::En, TextKey::DebugRunnersTitle) => "Live Runners & Tabs",
         (Locale::ZhCn, TextKey::DebugRunnersTitle) => "运行中的 Runner 与 Tab",
@@ -637,6 +660,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::LabsAcpViewDesc) => {
             "实验性 Layer 3：为支持 ACP 协议的 Agent（Copilot、Gemini、OpenCode）提供原生 GPUI 结构化对话视图。"
+        }
+        (Locale::En, TextKey::LabsAgentDiagnostics) => "Agent Hook & MCP Diagnostics",
+        (Locale::ZhCn, TextKey::LabsAgentDiagnostics) => "Agent Hook 与 MCP 本地诊断",
+        (Locale::En, TextKey::LabsAgentDiagnosticsDesc) => {
+            "Local-only, metadata-only Hook & MCP health view inside Self-Improve → Debug (off by default)."
+        }
+        (Locale::ZhCn, TextKey::LabsAgentDiagnosticsDesc) => {
+            "在自我进化 → 调试中按需查看本地脱敏的 Hook 与 MCP 运行状态（默认关闭）。"
         }
 
         (Locale::En, TextKey::NeedsYouJump) => "Needs You",

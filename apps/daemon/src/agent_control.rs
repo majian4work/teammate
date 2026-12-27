@@ -9,16 +9,20 @@
 use crate::{DAEMON_VERSION, TmatedEngine};
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tmate_agent_adapters::{
     format_agent_hook_response, parse_raw_agent_hook_payload, supports_hidden_context_injection,
 };
-use tmate_domain::{SessionRecord, SessionStatus, TargetAddr, TeamMessageAuthor, new_id};
+use tmate_domain::{
+    RuntimeKind, SessionRecord, SessionStatus, TargetAddr, TeamMessageAuthor, new_id,
+};
 use tmate_protocol::{
-    AgentHookEvent, AgentHookEventKind, AgentHookResponse, ClientEnvelope, ClientRequest,
-    ClientResponse, PROTOCOL_VERSION,
+    AgentDiagnosticEvent, AgentDiagnosticKind, AgentDiagnosticsSnapshot, AgentHookEvent,
+    AgentHookEventKind, AgentHookResponse, ClientEnvelope, ClientRequest, ClientResponse,
+    PROTOCOL_VERSION, SessionHookHealth, SessionHookHealthState,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,6 +30,8 @@ use tokio::sync::{broadcast, watch};
 
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_QUEUED_CONTEXT_PER_SESSION: usize = 16;
+const MAX_DIAGNOSTIC_EVENTS: usize = 200;
+const SILENT_HOOK_WARNING_SECS: i64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct QueuedContextItem {
@@ -33,11 +39,33 @@ pub struct QueuedContextItem {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SessionDiagnosticCounters {
+    agent_kind: String,
+    hook_count: u64,
+    injected_count: u64,
+    mcp_call_count: u64,
+    error_count: u64,
+    last_hook_at: Option<chrono::DateTime<Utc>>,
+    last_event: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticsState {
+    total_hooks: u64,
+    total_injections: u64,
+    total_mcp_calls: u64,
+    total_errors: u64,
+    per_session: HashMap<String, SessionDiagnosticCounters>,
+    recent_events: VecDeque<AgentDiagnosticEvent>,
+}
+
 /// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
 pub struct AgentControlRuntime {
     pub token: String,
     pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
     bootstrapped_sessions: Mutex<HashSet<String>>,
+    diagnostics: Mutex<DiagnosticsState>,
     turn_completed_tx: broadcast::Sender<String>,
 }
 
@@ -48,6 +76,7 @@ impl Default for AgentControlRuntime {
             token: new_id("hook"),
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_sessions: Mutex::new(HashSet::new()),
+            diagnostics: Mutex::new(DiagnosticsState::default()),
             turn_completed_tx,
         }
     }
@@ -110,6 +139,152 @@ impl AgentControlRuntime {
     pub fn subscribe_turn_completed(&self) -> broadcast::Receiver<String> {
         self.turn_completed_tx.subscribe()
     }
+
+    /// Record a strictly sanitized, metadata-only Layer 1 Hook or Layer 2 MCP diagnostic event.
+    pub fn record_diagnostic(&self, mut ev: AgentDiagnosticEvent) {
+        if ev.timestamp.is_none() {
+            ev.timestamp = Some(Utc::now());
+        }
+        let mut diag = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        match ev.kind {
+            AgentDiagnosticKind::Hook => {
+                diag.total_hooks = diag.total_hooks.saturating_add(1);
+                if ev.injected_context {
+                    diag.total_injections = diag.total_injections.saturating_add(1);
+                }
+            }
+            AgentDiagnosticKind::Mcp => {
+                diag.total_mcp_calls = diag.total_mcp_calls.saturating_add(1);
+            }
+        }
+        if !ev.ok {
+            diag.total_errors = diag.total_errors.saturating_add(1);
+        }
+
+        if !ev.session_id.is_empty() {
+            let entry = diag.per_session.entry(ev.session_id.clone()).or_default();
+            if !ev.agent_kind.is_empty() && ev.agent_kind != "unknown" {
+                entry.agent_kind = ev.agent_kind.clone();
+            }
+            match ev.kind {
+                AgentDiagnosticKind::Hook => {
+                    entry.hook_count = entry.hook_count.saturating_add(1);
+                    if ev.injected_context {
+                        entry.injected_count = entry.injected_count.saturating_add(1);
+                    }
+                    entry.last_hook_at = ev.timestamp;
+                    entry.last_event = Some(ev.action.clone());
+                }
+                AgentDiagnosticKind::Mcp => {
+                    entry.mcp_call_count = entry.mcp_call_count.saturating_add(1);
+                    if entry.last_event.is_none() {
+                        entry.last_event = Some(ev.action.clone());
+                    }
+                }
+            }
+            if !ev.ok {
+                entry.error_count = entry.error_count.saturating_add(1);
+            }
+        }
+
+        if diag.recent_events.len() >= MAX_DIAGNOSTIC_EVENTS {
+            diag.recent_events.pop_front();
+        }
+        diag.recent_events.push_back(ev);
+    }
+
+    /// Build a live, local-only Hook & MCP observability snapshot across local sessions.
+    pub fn snapshot_diagnostics(
+        &self,
+        local_sessions: &[SessionRecord],
+        endpoint_active: bool,
+    ) -> AgentDiagnosticsSnapshot {
+        let diag = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now();
+        let mut sessions = Vec::new();
+        let mut silent_warning_count = 0u64;
+
+        for sess in local_sessions {
+            let counters = diag.per_session.get(&sess.id);
+            let is_active = matches!(
+                sess.status,
+                SessionStatus::Running
+                    | SessionStatus::Idle
+                    | SessionStatus::Starting
+                    | SessionStatus::NeedsApproval
+            );
+            let hook_count = counters.map(|c| c.hook_count).unwrap_or(0);
+            let mcp_call_count = counters.map(|c| c.mcp_call_count).unwrap_or(0);
+            if !is_active && hook_count == 0 && mcp_call_count == 0 {
+                continue;
+            }
+
+            let hook_capable = is_hook_capable_session(sess);
+            let age_secs = now.signed_duration_since(sess.created_at).num_seconds();
+            let state = if hook_count > 0 {
+                SessionHookHealthState::Connected
+            } else if is_active && hook_capable && age_secs >= SILENT_HOOK_WARNING_SECS {
+                silent_warning_count = silent_warning_count.saturating_add(1);
+                SessionHookHealthState::SilentWarning
+            } else {
+                SessionHookHealthState::NoHooks
+            };
+
+            let agent_kind = counters
+                .filter(|c| !c.agent_kind.is_empty())
+                .map(|c| c.agent_kind.clone())
+                .or_else(|| sess.detected_agent.clone())
+                .unwrap_or_else(|| format!("{:?}", sess.runtime));
+
+            sessions.push(SessionHookHealth {
+                session_id: sess.id.clone(),
+                title: sess.title.clone(),
+                agent_kind,
+                state,
+                hook_count,
+                injected_count: counters.map(|c| c.injected_count).unwrap_or(0),
+                mcp_call_count,
+                error_count: counters.map(|c| c.error_count).unwrap_or(0),
+                last_hook_at: counters.and_then(|c| c.last_hook_at),
+                last_event: counters.and_then(|c| c.last_event.clone()),
+            });
+        }
+
+        // Newest events first, capped at 100 entries for responsive UI rendering.
+        let recent_events = diag.recent_events.iter().rev().take(100).cloned().collect();
+
+        AgentDiagnosticsSnapshot {
+            endpoint_active,
+            total_hooks: diag.total_hooks,
+            total_injections: diag.total_injections,
+            total_mcp_calls: diag.total_mcp_calls,
+            total_errors: diag.total_errors,
+            silent_warning_count,
+            sessions,
+            recent_events,
+        }
+    }
+}
+
+fn is_hook_capable_session(sess: &SessionRecord) -> bool {
+    if matches!(
+        sess.runtime,
+        RuntimeKind::CopilotCli
+            | RuntimeKind::ClaudeCode
+            | RuntimeKind::CodexCli
+            | RuntimeKind::GeminiCli
+            | RuntimeKind::OpenCode
+    ) {
+        return true;
+    }
+    sess.detected_agent.as_deref().is_some_and(|a| {
+        let lc = a.to_ascii_lowercase();
+        lc.contains("copilot")
+            || lc.contains("claude")
+            || lc.contains("codex")
+            || lc.contains("gemini")
+            || lc.contains("opencode")
+    })
 }
 
 /// Live handle to the loopback Agent Control HTTP server (`POST /agent-hook`, `POST /mcp`).
@@ -221,6 +396,7 @@ async fn handle_http_connection(
 
     match path {
         "/agent-hook" => {
+            let started = Instant::now();
             let params = parse_query_params(query);
             let session_hint = params
                 .get("session")
@@ -234,6 +410,20 @@ async fn handle_http_connection(
                 match serde_json::from_slice(&body) {
                     Ok(v) => v,
                     Err(e) => {
+                        engine
+                            .agent_control
+                            .record_diagnostic(AgentDiagnosticEvent {
+                                timestamp: Some(Utc::now()),
+                                kind: AgentDiagnosticKind::Hook,
+                                session_id: session_hint.unwrap_or_default().to_string(),
+                                agent_kind: agent_hint.unwrap_or("unknown").to_string(),
+                                action: "parse_error".to_string(),
+                                tool_name: None,
+                                injected_context: false,
+                                duration_ms: Some(started.elapsed().as_millis() as u64),
+                                ok: false,
+                                error_code: Some("invalid_json".to_string()),
+                            });
                         return write_http_json(
                             &mut stream,
                             400,
@@ -247,6 +437,32 @@ async fn handle_http_connection(
 
             let event = parse_raw_agent_hook_payload(agent_hint, session_hint, &raw);
             let resp = engine.process_agent_hook_event(&event);
+            let action = event
+                .kind
+                .map(hook_kind_label)
+                .unwrap_or("unknown")
+                .to_string();
+            let known_kind = event.kind.is_some();
+            engine
+                .agent_control
+                .record_diagnostic(AgentDiagnosticEvent {
+                    timestamp: Some(Utc::now()),
+                    kind: AgentDiagnosticKind::Hook,
+                    session_id: event.session_id.clone(),
+                    agent_kind: event.agent_kind.clone(),
+                    action,
+                    tool_name: event.tool_name.clone(),
+                    injected_context: resp.additional_context.is_some(),
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                    ok: resp.ok && known_kind,
+                    error_code: if !known_kind {
+                        Some("unknown_hook_event".to_string())
+                    } else if !resp.ok {
+                        Some("hook_rejected".to_string())
+                    } else {
+                        None
+                    },
+                });
             let formatted = format_agent_hook_response(
                 &event.agent_kind,
                 event.kind,
@@ -256,9 +472,25 @@ async fn handle_http_connection(
             write_http_json(&mut stream, 200, "OK", &formatted).await
         }
         "/mcp" => {
+            let started = Instant::now();
+            let caller_session = headers.get("x-tmate-session-id").cloned();
             let req: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
+                    engine
+                        .agent_control
+                        .record_diagnostic(AgentDiagnosticEvent {
+                            timestamp: Some(Utc::now()),
+                            kind: AgentDiagnosticKind::Mcp,
+                            session_id: caller_session.unwrap_or_default(),
+                            agent_kind: "mcp".to_string(),
+                            action: "parse_error".to_string(),
+                            tool_name: None,
+                            injected_context: false,
+                            duration_ms: Some(started.elapsed().as_millis() as u64),
+                            ok: false,
+                            error_code: Some("jsonrpc_parse_error".to_string()),
+                        });
                     return write_http_json(
                         &mut stream,
                         400,
@@ -272,8 +504,48 @@ async fn handle_http_connection(
                     .await;
                 }
             };
-            let caller_session = headers.get("x-tmate-session-id").cloned();
+            let mcp_method = req
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let mcp_tool = if mcp_method == "tools/call" {
+                req.get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
             let resp = handle_mcp_jsonrpc(&engine, req, caller_session.as_deref()).await;
+            let err_code = resp
+                .as_ref()
+                .and_then(|p| p.get("error"))
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64)
+                .map(|c| format!("rpc_{c}"))
+                .or_else(|| {
+                    resp.as_ref()
+                        .and_then(|p| p.get("result"))
+                        .and_then(|r| r.get("isError"))
+                        .and_then(Value::as_bool)
+                        .filter(|&is_err| is_err)
+                        .map(|_| "tool_error".to_string())
+                });
+            engine
+                .agent_control
+                .record_diagnostic(AgentDiagnosticEvent {
+                    timestamp: Some(Utc::now()),
+                    kind: AgentDiagnosticKind::Mcp,
+                    session_id: caller_session.unwrap_or_default(),
+                    agent_kind: "mcp".to_string(),
+                    action: mcp_method,
+                    tool_name: mcp_tool,
+                    injected_context: false,
+                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                    ok: err_code.is_none(),
+                    error_code: err_code,
+                });
             match resp {
                 Some(payload) => write_http_json(&mut stream, 200, "OK", &payload).await,
                 None => write_http_empty(&mut stream, 202, "Accepted").await,
@@ -485,6 +757,19 @@ impl TmatedEngine {
                 );
             }
         }
+    }
+}
+
+fn hook_kind_label(kind: AgentHookEventKind) -> &'static str {
+    match kind {
+        AgentHookEventKind::SessionStarted => "session_started",
+        AgentHookEventKind::TurnStarted => "turn_started",
+        AgentHookEventKind::ToolStarted => "tool_started",
+        AgentHookEventKind::ToolFinished => "tool_finished",
+        AgentHookEventKind::ApprovalRequested => "approval_requested",
+        AgentHookEventKind::TurnCompleted => "turn_completed",
+        AgentHookEventKind::SessionEnded => "session_ended",
+        AgentHookEventKind::Notification => "notification",
     }
 }
 

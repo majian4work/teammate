@@ -221,6 +221,8 @@ enum Commands {
         #[arg(long)]
         event: Option<String>,
     },
+    /// Inspect local, sanitized Layer 1/2 Agent Hook & MCP diagnostics.
+    Diagnostics,
 }
 
 #[derive(Debug, Subcommand)]
@@ -575,6 +577,68 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.cmd {
         Commands::HookEmit { .. } => unreachable!(),
+        Commands::Diagnostics => {
+            let snap = client.get_agent_diagnostics().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "Agent Hooks & MCP Diagnostics (endpoint: {})",
+                    if snap.endpoint_active {
+                        "active"
+                    } else {
+                        "inactive"
+                    }
+                );
+                println!(
+                    "  totals: hooks={}  injections={}  mcp={}  errors={}  silent_warnings={}",
+                    snap.total_hooks,
+                    snap.total_injections,
+                    snap.total_mcp_calls,
+                    snap.total_errors,
+                    snap.silent_warning_count
+                );
+                if !snap.sessions.is_empty() {
+                    println!("  sessions:");
+                    for s in &snap.sessions {
+                        println!(
+                            "    - {} ({}) [{}] hooks={} inj={} mcp={} err={}",
+                            s.title,
+                            s.agent_kind,
+                            format!("{:?}", s.state).to_lowercase(),
+                            s.hook_count,
+                            s.injected_count,
+                            s.mcp_call_count,
+                            s.error_count
+                        );
+                    }
+                }
+                if !snap.recent_events.is_empty() {
+                    println!("  recent events:");
+                    for ev in snap.recent_events.iter().take(15) {
+                        let ts = ev
+                            .timestamp
+                            .map(|t| t.format("%H:%M:%S").to_string())
+                            .unwrap_or_else(|| "--:--:--".to_string());
+                        let tool = ev.tool_name.as_deref().unwrap_or("-");
+                        let inj = if ev.injected_context { " [inj]" } else { "" };
+                        let status = if ev.ok {
+                            "ok".to_string()
+                        } else {
+                            ev.error_code.clone().unwrap_or_else(|| "err".to_string())
+                        };
+                        let dur = ev
+                            .duration_ms
+                            .map(|ms| format!(" {ms}ms"))
+                            .unwrap_or_default();
+                        println!(
+                            "    {ts}  [{:?}]  {}  {}  tool={tool}{inj}  {status}{dur}",
+                            ev.kind, ev.agent_kind, ev.action
+                        );
+                    }
+                }
+            }
+        }
         Commands::Status => {
             let st = client.status().await?;
             if cli.json {

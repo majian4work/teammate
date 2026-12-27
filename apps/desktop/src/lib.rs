@@ -375,6 +375,7 @@ struct UiPrefs {
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
     labs_acp_view_enabled: bool,
+    labs_agent_diagnostics_enabled: bool,
 }
 
 fn load_ui_prefs() -> UiPrefs {
@@ -387,6 +388,7 @@ fn load_ui_prefs() -> UiPrefs {
         labs_sync_enabled: false,
         labs_bots_enabled: false,
         labs_acp_view_enabled: false,
+        labs_agent_diagnostics_enabled: false,
     };
     let Some(path) = ui_prefs_path() else {
         return prefs;
@@ -408,6 +410,8 @@ fn load_ui_prefs() -> UiPrefs {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_acp_view_enabled=") {
             prefs.labs_acp_view_enabled = matches!(v.trim(), "true" | "1");
+        } else if let Some(v) = line.strip_prefix("labs_agent_diagnostics_enabled=") {
+            prefs.labs_agent_diagnostics_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(rest) = line.strip_prefix("session_name.")
             && let Some((gid, name)) = rest.split_once('=')
         {
@@ -448,6 +452,7 @@ fn save_ui_prefs(
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
     labs_acp_view_enabled: bool,
+    labs_agent_diagnostics_enabled: bool,
 ) {
     let Some(path) = ui_prefs_path() else {
         return;
@@ -456,7 +461,7 @@ fn save_ui_prefs(
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = format!(
-        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_acp_view_enabled={labs_acp_view_enabled}\n"
+        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_acp_view_enabled={labs_acp_view_enabled}\nlabs_agent_diagnostics_enabled={labs_agent_diagnostics_enabled}\n"
     );
     for (gid, name) in aliases {
         let clean = name.replace(['\r', '\n'], " ");
@@ -664,6 +669,8 @@ pub struct TmateApp {
     pub(crate) labs_sync_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) labs_acp_view_enabled: bool,
+    pub(crate) labs_agent_diagnostics_enabled: bool,
+    pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
@@ -1622,6 +1629,8 @@ impl TmateApp {
             labs_sync_enabled: ui_prefs.labs_sync_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             labs_acp_view_enabled: ui_prefs.labs_acp_view_enabled,
+            labs_agent_diagnostics_enabled: ui_prefs.labs_agent_diagnostics_enabled,
+            agent_diagnostics: None,
             dynamic_creds_probing: false,
             rename_session_input,
             poll_boost,
@@ -2964,7 +2973,21 @@ impl TmateApp {
             self.labs_sync_enabled,
             self.labs_bots_enabled,
             self.labs_acp_view_enabled,
+            self.labs_agent_diagnostics_enabled,
         );
+    }
+
+    /// On-demand fetch of local, metadata-only Hook & MCP diagnostics.
+    /// No-op when `Settings -> Labs -> Agent Hook & MCP Diagnostics` is disabled (default).
+    pub(crate) fn refresh_agent_diagnostics(&mut self) {
+        if !self.labs_agent_diagnostics_enabled {
+            self.agent_diagnostics = None;
+            return;
+        }
+        let client = Arc::clone(&self.client);
+        if let Ok(snap) = self.runtime.block_on(client.get_agent_diagnostics()) {
+            self.agent_diagnostics = Some(snap);
+        }
     }
 
     pub(crate) fn copy_terminal_selection(

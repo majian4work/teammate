@@ -721,6 +721,16 @@ impl TmateClient {
         }
     }
 
+    pub async fn get_agent_diagnostics(
+        &self,
+    ) -> Result<tmate_protocol::AgentDiagnosticsSnapshot, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::GetAgentDiagnostics).await? {
+            ClientResponse::AgentDiagnostics(snap) => Ok(snap),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn list_prs(&self) -> Result<Vec<PrRecord>, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::ListPrs).await? {

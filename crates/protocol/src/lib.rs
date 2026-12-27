@@ -517,6 +517,8 @@ pub enum ClientRequest {
     MarkSessionRead {
         session_id: SessionId,
     },
+    /// Fetch strictly local, sanitized Layer 1/2 Agent Hook & MCP observability diagnostics.
+    GetAgentDiagnostics,
     ShutdownDaemon,
 }
 
@@ -566,6 +568,77 @@ pub struct AgentHookResponse {
     pub additional_context: Option<String>,
     pub decision: Option<HookDecision>,
     pub reason: Option<String>,
+}
+
+/// Category of a strictly local, metadata-only Layer 1/2 diagnostic event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDiagnosticKind {
+    #[default]
+    Hook,
+    Mcp,
+}
+
+/// Per-session Hook connectivity health computed locally by `tmated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionHookHealthState {
+    /// At least one hook event has been received for this session.
+    Connected,
+    /// Running a hook-capable agent for > 30s with 0 hook events received.
+    SilentWarning,
+    /// Newly started session or plain shell not expected to emit hooks.
+    #[default]
+    NoHooks,
+}
+
+/// Strictly sanitized, metadata-only local diagnostic event.
+/// By design, never stores prompts, file contents, tool arguments, or environment values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentDiagnosticEvent {
+    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+    pub kind: AgentDiagnosticKind,
+    pub session_id: String,
+    pub agent_kind: String,
+    /// Canonical hook event name or MCP JSON-RPC method (e.g. `turn_started`, `tools/call`).
+    pub action: String,
+    /// Allowlisted tool identifier only (never arguments or output).
+    pub tool_name: Option<String>,
+    pub injected_context: bool,
+    pub duration_ms: Option<u64>,
+    pub ok: bool,
+    pub error_code: Option<String>,
+}
+
+/// Per-session live Hook & MCP health summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionHookHealth {
+    pub session_id: SessionId,
+    pub title: String,
+    pub agent_kind: String,
+    pub state: SessionHookHealthState,
+    pub hook_count: u64,
+    pub injected_count: u64,
+    pub mcp_call_count: u64,
+    pub error_count: u64,
+    pub last_hook_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_event: Option<String>,
+}
+
+/// Snapshot returned by `ClientRequest::GetAgentDiagnostics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentDiagnosticsSnapshot {
+    pub endpoint_active: bool,
+    pub total_hooks: u64,
+    pub total_injections: u64,
+    pub total_mcp_calls: u64,
+    pub total_errors: u64,
+    pub silent_warning_count: u64,
+    pub sessions: Vec<SessionHookHealth>,
+    pub recent_events: Vec<AgentDiagnosticEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -832,6 +905,7 @@ pub enum ClientResponse {
     TeamMessage(Box<TeamMessage>),
     TeamDispatch(Box<TeamDispatch>),
     IncompatibleEntities(IncompatibleEntitiesReport),
+    AgentDiagnostics(AgentDiagnosticsSnapshot),
     Event(DaemonEvent),
     Ok {
         message: String,

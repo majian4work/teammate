@@ -2625,6 +2625,22 @@ impl TmatedEngine {
                         message: format!("marked {session_id} read"),
                     }
                 }
+                ClientRequest::GetAgentDiagnostics => {
+                    let local_sessions: Vec<SessionRecord> = self
+                        .store
+                        .list_sessions()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|s| {
+                            self.is_local_server_id(&s.server_id) && !self.is_session_isolated(s)
+                        })
+                        .collect();
+                    let endpoint_active = self.agent_control_server.get().is_some();
+                    ClientResponse::AgentDiagnostics(
+                        self.agent_control
+                            .snapshot_diagnostics(&local_sessions, endpoint_active),
+                    )
+                }
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),

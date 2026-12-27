@@ -4138,6 +4138,43 @@ impl TmateApp {
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .p_2p5()
+                            .bg(cx.theme().secondary)
+                            .rounded(cx.theme().radius)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t(loc, TextKey::LabsAgentDiagnostics)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::LabsAgentDiagnosticsDesc)),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("labs-agent-diagnostics-sw")
+                                    .small()
+                                    .checked(self.labs_agent_diagnostics_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.labs_agent_diagnostics_enabled = *checked;
+                                        if !*checked {
+                                            this.agent_diagnostics = None;
+                                        }
+                                        this.persist_ui_prefs();
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }
@@ -4664,6 +4701,7 @@ impl TmateApp {
                                 cx.listener(|this, _, _, cx| {
                                     this.self_improve_tab = SelfImproveSubTab::Debug;
                                     this.refresh_sync();
+                                    this.refresh_agent_diagnostics();
                                     cx.notify();
                                 }),
                             )
@@ -5127,6 +5165,227 @@ impl TmateApp {
             versions_card = versions_card.child(peer_list);
         }
         col = col.child(versions_card);
+
+        // 2. Agent Hooks & MCP Health card (opt-in via Settings -> Labs, zero overhead when off).
+        if self.labs_agent_diagnostics_enabled {
+            let mut hooks_card = v_flex()
+                .p_3()
+                .gap_2()
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .child(t(loc, TextKey::DebugAgentHooksTitle)),
+                        )
+                        .child(
+                            Button::new("debug-refresh-agent-diag")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .label(t(loc, TextKey::DebugRefresh))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_agent_diagnostics();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+
+            if let Some(diag) = &self.agent_diagnostics {
+                let endpoint_color = if diag.endpoint_active {
+                    cx.theme().green
+                } else {
+                    cx.theme().yellow
+                };
+                hooks_card = hooks_card.child(
+                    h_flex()
+                        .p_2()
+                        .gap_3()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(endpoint_color)
+                                .child(if diag.endpoint_active {
+                                    "Endpoint: Active"
+                                } else {
+                                    "Endpoint: Inactive"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Hooks: {} · Injected: {} · MCP: {} · Errors: {}",
+                                    diag.total_hooks,
+                                    diag.total_injections,
+                                    diag.total_mcp_calls,
+                                    diag.total_errors
+                                )),
+                        )
+                        .when(diag.silent_warning_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().yellow)
+                                    .child(format!(
+                                        "{}: {}",
+                                        t(loc, TextKey::DebugHookSilentWarning),
+                                        diag.silent_warning_count
+                                    )),
+                            )
+                        }),
+                );
+
+                if !diag.sessions.is_empty() {
+                    let mut sess_list = v_flex().gap_1();
+                    for s in &diag.sessions {
+                        let (badge_text, badge_color) = match s.state {
+                            tmate_protocol::SessionHookHealthState::Connected => {
+                                (t(loc, TextKey::DebugHookConnected), cx.theme().green)
+                            }
+                            tmate_protocol::SessionHookHealthState::SilentWarning => {
+                                (t(loc, TextKey::DebugHookSilentWarning), cx.theme().yellow)
+                            }
+                            tmate_protocol::SessionHookHealthState::NoHooks => {
+                                (t(loc, TextKey::DebugHookNone), cx.theme().muted_foreground)
+                            }
+                        };
+                        sess_list =
+                            sess_list.child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(cx.theme().secondary)
+                                    .rounded(cx.theme().radius)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div().text_xs().font_semibold().truncate().child(
+                                                    format!("{} ({})", s.title, s.agent_kind),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(badge_color)
+                                                    .child(badge_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "hooks {} · inj {} · mcp {}",
+                                                s.hook_count, s.injected_count, s.mcp_call_count
+                                            )),
+                                    ),
+                            );
+                    }
+                    hooks_card = hooks_card.child(sess_list);
+                }
+
+                hooks_card = hooks_card.child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .pt_1()
+                        .child(t(loc, TextKey::DebugRecentEvents)),
+                );
+
+                if diag.recent_events.is_empty() {
+                    hooks_card = hooks_card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::DebugNoEventsYet)),
+                    );
+                } else {
+                    let mut ev_list = v_flex().gap_0p5();
+                    for ev in diag.recent_events.iter().take(12) {
+                        let ts = ev
+                            .timestamp
+                            .map(|t| {
+                                t.with_timezone(&chrono::Local)
+                                    .format("%H:%M:%S")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| "--:--:--".to_string());
+                        let kind_tag = match ev.kind {
+                            tmate_protocol::AgentDiagnosticKind::Hook => "HOOK",
+                            tmate_protocol::AgentDiagnosticKind::Mcp => "MCP ",
+                        };
+                        let tool_part = ev
+                            .tool_name
+                            .as_deref()
+                            .map(|n| format!(" · {n}"))
+                            .unwrap_or_default();
+                        let inj_part = if ev.injected_context { " [inj]" } else { "" };
+                        let dur_part = ev
+                            .duration_ms
+                            .map(|ms| format!(" · {ms}ms"))
+                            .unwrap_or_default();
+                        let row_color = if ev.ok {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().red
+                        };
+                        let err_part = ev
+                            .error_code
+                            .as_deref()
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default();
+                        ev_list = ev_list.child(
+                            div()
+                                .text_xs()
+                                .font_family(mono.clone())
+                                .text_color(row_color)
+                                .truncate()
+                                .child(format!(
+                                    "{ts}  {kind_tag}  {}  {}{}{}{}{}",
+                                    ev.agent_kind,
+                                    ev.action,
+                                    tool_part,
+                                    inj_part,
+                                    err_part,
+                                    dur_part
+                                )),
+                        );
+                    }
+                    hooks_card = hooks_card.child(ev_list);
+                }
+            } else {
+                hooks_card = hooks_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::DebugNoEventsYet)),
+                );
+            }
+
+            col = col.child(hooks_card);
+        }
 
         // 3. Live Runners & Tabs Inspector.
         let active_sessions: Vec<&tmate_domain::SessionRecord> = self

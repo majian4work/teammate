@@ -585,5 +585,108 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     assert!(ctx3.contains("Live Mesh peer status"));
     assert!(ctx3.contains("bmg-dev=Online"));
 
+    // 4. Verify Layer 1 local diagnostics: counts, silent-hook warning, and strict privacy!
+    let old_created = chrono::Utc::now() - chrono::Duration::seconds(90);
+    engine
+        .store
+        .upsert_session(&SessionRecord {
+            id: "sess-silent".to_string(),
+            title: "Silent Copilot".to_string(),
+            workspace_id: "ws-evolve".to_string(),
+            workspace_name: "teammate".to_string(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 1,
+            server_id: "local".to_string(),
+            working_dir: evolve_dir.to_string_lossy().into_owned(),
+            task_folder_path: None,
+            runtime: RuntimeKind::CopilotCli,
+            agent_label: "copilot".to_string(),
+            use_devcontainer: false,
+            status: SessionStatus::Running,
+            runner_id: None,
+            runner_socket: None,
+            attached_aliases: Vec::new(),
+            selected_venv: None,
+            created_at: old_created,
+            updated_at: old_created,
+            version: 1,
+            detected_agent: Some("Copilot".to_string()),
+            runner_version: None,
+            runner_pid: None,
+            runner_vt_snapshot: None,
+            runner_started_at: None,
+            runner_build_mtime: None,
+            active_tool: None,
+            unread_completed: false,
+        })
+        .unwrap();
+
+    // Also fire one MCP call + one secret-containing prompt hook to verify metadata-only sanitization.
+    let _ = http_post_json(
+        ctrl.addr,
+        "/agent-hook?session=sess-evolve&agent=copilot",
+        Some(&ctrl.token),
+        None,
+        &json!({
+            "hook_event_name": "userPromptSubmitted",
+            "prompt": "TOP_SECRET_API_KEY_12345"
+        }),
+    )
+    .await;
+    let _ = http_post_json(
+        ctrl.addr,
+        "/mcp",
+        Some(&ctrl.token),
+        Some(("X-Tmate-Session-Id", "sess-evolve")),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "tmate_list_servers", "arguments": { "secret": "NEVER_LOG_THIS_999" } }
+        }),
+    )
+    .await;
+
+    let snap = match engine
+        .handle_request(env(ClientRequest::GetAgentDiagnostics))
+        .await
+    {
+        ClientResponse::AgentDiagnostics(s) => s,
+        other => panic!("expected AgentDiagnostics, got {other:?}"),
+    };
+    assert!(snap.endpoint_active);
+    assert!(snap.total_hooks >= 4);
+    assert!(snap.total_injections >= 2);
+    assert_eq!(snap.total_mcp_calls, 1);
+    assert_eq!(snap.silent_warning_count, 1);
+
+    let connected = snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sess-evolve")
+        .expect("sess-evolve should be in diagnostics");
+    assert_eq!(
+        connected.state,
+        tmate_protocol::SessionHookHealthState::Connected
+    );
+    assert_eq!(connected.mcp_call_count, 1);
+
+    let silent = snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sess-silent")
+        .expect("sess-silent should be in diagnostics");
+    assert_eq!(
+        silent.state,
+        tmate_protocol::SessionHookHealthState::SilentWarning
+    );
+
+    // Privacy invariant: serialized diagnostics must NEVER contain prompt text or tool arguments.
+    let serialized = serde_json::to_string(&snap).unwrap();
+    assert!(!serialized.contains("TOP_SECRET_API_KEY_12345"));
+    assert!(!serialized.contains("NEVER_LOG_THIS_999"));
+    assert!(serialized.contains("tmate_list_servers"));
+
     ctrl.shutdown();
 }
