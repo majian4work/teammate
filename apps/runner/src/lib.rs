@@ -126,6 +126,7 @@ pub struct PtySessionHost {
     child_pid: u32,
     started_at: chrono::DateTime<chrono::Utc>,
     state: Arc<Mutex<SharedPtyState>>,
+    output_notify: Arc<tokio::sync::Notify>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     last_size: Mutex<(u16, u16)>,
@@ -183,7 +184,9 @@ impl PtySessionHost {
         }));
 
         // Background PTY reader thread feeding both the ring buffer and the live VT screen.
+        let output_notify = Arc::new(tokio::sync::Notify::new());
         let reader_state = Arc::clone(&state);
+        let reader_notify = Arc::clone(&output_notify);
         #[cfg(windows)]
         let reader_writer = Arc::clone(&writer);
         std::thread::Builder::new()
@@ -200,6 +203,7 @@ impl PtySessionHost {
                                 st.vt.feed(&buf[..n]);
                                 st.vt.take_pty_writes()
                             };
+                            reader_notify.notify_waiters();
                             // On Windows ConPTY, the host emits a DSR cursor-position query
                             // (`\x1b[6n`) on startup and blocks all shell output until it
                             // receives `\x1b[row;colR`. Since `read_output(0)` returns a VT
@@ -226,13 +230,17 @@ impl PtySessionHost {
 
         // Background child waiter thread updating exit status cleanly.
         let waiter_state = Arc::clone(&state);
+        let waiter_notify = Arc::clone(&output_notify);
         std::thread::Builder::new()
             .name(format!("pty-wait-{}", spec.runner_id))
             .spawn(move || {
                 let code = child.wait().ok().map(|status| status.exit_code() as i32);
-                let mut st = waiter_state.lock().expect("pty state lock");
-                st.running = false;
-                st.exit_code = code;
+                {
+                    let mut st = waiter_state.lock().expect("pty state lock");
+                    st.running = false;
+                    st.exit_code = code;
+                }
+                waiter_notify.notify_waiters();
             })?;
 
         let command_display = if spec.args.is_empty() {
@@ -249,6 +257,7 @@ impl PtySessionHost {
             child_pid,
             started_at: chrono::Utc::now(),
             state,
+            output_notify,
             writer,
             master: Arc::new(Mutex::new(pair.master)),
             last_size: Mutex::new((spec.cols.max(10), spec.rows.max(4))),
@@ -374,7 +383,9 @@ impl PtySessionHost {
                 )
             }
             RunnerRequest::GetInfo => (RunnerResponse::Info(self.info()), false),
-            RunnerRequest::ReadOutput { since_offset } => (self.read_output(since_offset), false),
+            RunnerRequest::ReadOutput { since_offset, .. } => {
+                (self.read_output(since_offset), false)
+            }
             RunnerRequest::WriteInput { data } => match self.write_input(&data) {
                 Ok(()) => (RunnerResponse::Ok, false),
                 Err(e) => (
@@ -690,6 +701,33 @@ fn expand_tilde(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
+impl PtySessionHost {
+    /// Event-driven long-poll read: registers notification before checking the ring buffer
+    /// so zero wakeups are lost and idle terminals consume ~0% CPU.
+    pub async fn read_output_async(
+        &self,
+        since_offset: u64,
+        wait_ms: Option<u64>,
+    ) -> RunnerResponse {
+        let notified = self.output_notify.notified();
+        let resp = self.read_output(since_offset);
+        let budget = wait_ms.unwrap_or(0).min(1000);
+        if budget == 0 {
+            return resp;
+        }
+        if let RunnerResponse::Output {
+            ref data, exited, ..
+        } = resp
+            && data.is_empty()
+            && !exited
+        {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(budget), notified).await;
+            return self.read_output(since_offset);
+        }
+        resp
+    }
+}
+
 /// Serve a single connected `tmated` control stream against a live `PtySessionHost`.
 pub async fn serve_runner_stream<S>(
     host: Arc<PtySessionHost>,
@@ -699,7 +737,13 @@ pub async fn serve_runner_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     while let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await {
-        let (resp, should_exit) = host.handle_request(req);
+        let (resp, should_exit) = match req {
+            RunnerRequest::ReadOutput {
+                since_offset,
+                wait_ms,
+            } => (host.read_output_async(since_offset, wait_ms).await, false),
+            other => host.handle_request(other),
+        };
         if write_frame(&mut stream, &resp).await.is_err() {
             break;
         }

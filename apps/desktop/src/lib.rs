@@ -1595,7 +1595,7 @@ impl TmateApp {
             }
         });
 
-        let mut app = Self {
+        let app = Self {
             client,
             runtime,
             locale: Locale::En,
@@ -1729,8 +1729,30 @@ impl TmateApp {
             _keystroke_sub: keystroke_sub,
         };
 
-        app.refresh_sync();
-        app.refresh_workspace_inspector();
+        // Load initial snapshot asynchronously so the first window frame renders immediately
+        // without blocking the UI thread on daemon IPC round-trips.
+        let init_client = Arc::clone(&app.client);
+        let init_rt = Arc::clone(&app.runtime);
+        cx.spawn(async move |weak, cx| {
+            let snap_res = cx
+                .background_executor()
+                .spawn(async move { init_rt.block_on(fetch_snapshot(init_client)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match snap_res {
+                    Ok(snap) => {
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                        this.refresh_workspace_inspector();
+                    }
+                    Err(err) => {
+                        this.snapshot.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         app
     }
 

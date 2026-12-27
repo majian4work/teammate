@@ -2136,21 +2136,36 @@ impl TmatedEngine {
                 ClientRequest::ListSessions => match self.store.list_sessions() {
                     Ok(mut sessions) => {
                         sessions.retain(|sess| !self.is_session_isolated(sess));
-                        for sess in &mut sessions {
-                            if sess.status != SessionStatus::Running
-                                || !self.is_local_server_id(&sess.server_id)
+                        // Probe all running local runners concurrently so N sessions finish in ~1 RTT.
+                        let mut probe_set = tokio::task::JoinSet::new();
+                        for (idx, sess) in sessions.iter().enumerate() {
+                            if sess.status == SessionStatus::Running
+                                && self.is_local_server_id(&sess.server_id)
+                                && let Some(sock) = sess.runner_socket.clone()
                             {
-                                continue;
+                                probe_set.spawn(async move {
+                                    let info =
+                                        match send_runner_request(&sock, &RunnerRequest::GetInfo)
+                                            .await
+                                        {
+                                            Ok(RunnerResponse::Info(info)) => Some(info),
+                                            _ => None,
+                                        };
+                                    (idx, info)
+                                });
                             }
-                            let live_info = if let Some(sock) = sess.runner_socket.clone() {
-                                match send_runner_request(&sock, &RunnerRequest::GetInfo).await {
-                                    Ok(RunnerResponse::Info(info)) => Some(info),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(info) = live_info {
+                        }
+                        let mut live_infos: std::collections::HashMap<
+                            usize,
+                            tmate_protocol::RunnerInfo,
+                        > = std::collections::HashMap::new();
+                        while let Some(res) = probe_set.join_next().await {
+                            if let Ok((idx, Some(info))) = res {
+                                live_infos.insert(idx, info);
+                            }
+                        }
+                        for (idx, sess) in sessions.iter_mut().enumerate() {
+                            if let Some(info) = live_infos.remove(&idx) {
                                 let mut dirty = false;
                                 if !info.working_dir.is_empty()
                                     && info.working_dir != sess.working_dir
@@ -5194,9 +5209,22 @@ impl TmatedEngine {
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.min(1000)));
 
         if let Some(endpoint) = sess.runner_socket.as_deref() {
+            let mut legacy_backoff_ms: u64 = 25;
             loop {
-                match send_runner_request(endpoint, &RunnerRequest::ReadOutput { since_offset })
-                    .await
+                let remaining_ms = wait_deadline.map(|deadline| {
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64
+                });
+                let req_wait = remaining_ms.filter(|&ms| ms > 0);
+                match send_runner_request(
+                    endpoint,
+                    &RunnerRequest::ReadOutput {
+                        since_offset,
+                        wait_ms: req_wait,
+                    },
+                )
+                .await
                 {
                     Ok(RunnerResponse::Output {
                         next_offset,
@@ -5207,10 +5235,23 @@ impl TmatedEngine {
                         if data.is_empty()
                             && !exited
                             && let Some(deadline) = wait_deadline
-                            && std::time::Instant::now() < deadline
                         {
-                            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-                            continue;
+                            let now = std::time::Instant::now();
+                            if now < deadline {
+                                // Only reached when talking to an older `tmate-runner` that
+                                // ignores `wait_ms` and returns immediately; use adaptive
+                                // backoff instead of a tight busy-poll loop.
+                                let sleep_ms =
+                                    legacy_backoff_ms
+                                        .min(deadline.saturating_duration_since(now).as_millis()
+                                            as u64);
+                                if sleep_ms > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms))
+                                        .await;
+                                }
+                                legacy_backoff_ms = (legacy_backoff_ms * 2).min(120);
+                                continue;
+                            }
                         }
                         self.auto_link_prs_from_terminal_output(&sess, &data);
                         return ClientResponse::Terminal(TerminalChunk {

@@ -1029,6 +1029,10 @@ pub enum RunnerRequest {
     GetInfo,
     ReadOutput {
         since_offset: u64,
+        /// Optional long-poll wait budget in ms (event-driven via `Notify` in `tmate-runner`).
+        /// Defaults to `None` for full `N`/`N-1` compatibility with older runners/daemons.
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     WriteInput {
         data: Vec<u8>,

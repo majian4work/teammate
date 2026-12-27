@@ -58,6 +58,11 @@ Persist sanitized behavioral signals across daemon restarts so RSI analysis can 
   - `hook`: lifecycle events, parse failures, silent-hook alerts, injection triggers.
   - `mcp`: tool invocations, latency buckets, error codes.
   - `mesh`: peer disconnects, reconnect bursts, RPC timeouts.
+  - `perf`: **zero-overhead threshold-only performance regression signals** — only recorded when a threshold is breached:
+    - `perf_slow_startup` (`initial_snapshot_ms > 500ms`),
+    - `perf_slow_rpc` (any IPC/runner call `duration_ms > 150ms`),
+    - `perf_idle_cpu_high` (coarse 60s daemon CPU sample > 5% during idle, tagged with top RPC frequency to immediately catch busy-poll loops like `ReadTerminal`),
+    - `perf_ui_stall` (main UI thread stall > 200ms).
   - `ui_friction`: high-signal UX friction markers (modal opened and dismissed via `Esc` within 1.5s, repeated back-and-forth tab switches, failed client actions).
 - **Privacy Controls**:
   - `local_telemetry_enabled` setting + `ClearLocalTelemetry` RPC and button in `Debug`.
