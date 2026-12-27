@@ -5394,10 +5394,10 @@ impl TmateApp {
         fallback
     }
 
-    /// Enter the Self-Improve tab without blocking the UI thread:
+    /// Enter the Self-Improve tab without side effects:
     /// - If a live `tmate-runner` Self-Improve session already exists, resume & focus it.
-    /// - Otherwise, if exactly one coding agent is detected locally, auto-launch it in the background.
-    /// - If multiple agents are detected (or none), show the centered chooser card.
+    /// - Otherwise, show the empty-state chooser card and wait for explicit user click
+    ///   before creating any git worktree or spawning an agent process.
     pub(crate) fn maybe_auto_launch_self_evolve(
         &mut self,
         window: &mut Window,
@@ -5408,16 +5408,8 @@ impl TmateApp {
         }
         if self.active_self_evolve_session().is_some() {
             window.focus(&self.term_focus_handle, cx);
-            self.refresh_async(cx);
-            return;
         }
-        let detected = self.detected_local_self_improve_agents();
-        if detected.len() == 1 {
-            let agent_id = detected[0].0.to_string();
-            self.launch_interactive_self_evolve_with_agent(agent_id, window, cx);
-        } else {
-            self.refresh_async(cx);
-        }
+        self.refresh_async(cx);
     }
 
     pub(crate) fn launch_interactive_self_evolve_with_agent(
