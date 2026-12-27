@@ -933,6 +933,74 @@ fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["target", "prompt"]
             }
+        },
+        {
+            "name": "tmate_open_pane",
+            "description": "Open a new terminal or coding-agent pane on the local server or a remote Mesh peer, optionally running an initial command in its PTY.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server_id": {
+                        "type": "string",
+                        "description": "Target server_id ('local' or a remote Mesh peer id; defaults to 'local')."
+                    },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Working directory on the target server (defaults to '~')."
+                    },
+                    "runtime": {
+                        "type": "string",
+                        "enum": ["shell", "copilot", "opencode", "claude", "codex", "gemini", "devcontainer"],
+                        "description": "Runtime to launch inside the new pane (default 'shell')."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional tab/pane display title."
+                    },
+                    "workspace_name": {
+                        "type": "string",
+                        "description": "Optional workspace display name when creating a new workspace."
+                    },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Optional existing workspace_id to open the new tab/pane inside."
+                    },
+                    "tab_num": {
+                        "type": "integer",
+                        "description": "Optional 1-based tab number to split inside workspace_id."
+                    },
+                    "initial_command": {
+                        "type": "string",
+                        "description": "Optional command to write + submit (CR) to the newly opened pane PTY."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_handoff_patch",
+            "description": "Package on-demand uncommitted workspace changes (WorkspaceDelta + secret-scrubbed HANDOFF.md) and push them to a target Mesh server, optionally running a remote verification command there. Requires no persistent workspace link.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_server_id": {
+                        "type": "string",
+                        "description": "Destination Mesh server_id (e.g. 'bmg-dev' or 'local')."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Optional source workspace_id, hierarchical address ('local/w1' or 'local/w1/t1/p1'), or session_id. Omit to use the caller session's workspace."
+                    },
+                    "target_root_path": {
+                        "type": "string",
+                        "description": "Optional destination root directory path on target_server_id."
+                    },
+                    "verify_command": {
+                        "type": "string",
+                        "description": "Optional shell command to execute on target_server_id after syncing (uses RemoteVerify)."
+                    }
+                },
+                "required": ["target_server_id"]
+            }
         }
     ])
 }
@@ -1149,8 +1217,252 @@ async fn execute_mcp_tool(
                 ),
             }
         }
+        "tmate_open_pane" => {
+            let server_id = args
+                .get("server_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_string();
+            let working_dir = args
+                .get("working_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("~")
+                .to_string();
+            let runtime = match args.get("runtime").and_then(Value::as_str) {
+                Some(raw) => match parse_mcp_runtime(raw) {
+                    Some(rt) => rt,
+                    None => {
+                        return (
+                            format!(
+                                "unsupported runtime '{raw}' (expected shell|copilot|opencode|claude|codex|gemini|devcontainer)"
+                            ),
+                            true,
+                        );
+                    }
+                },
+                None => RuntimeKind::LoginShell,
+            };
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let workspace_name = args
+                .get("workspace_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let workspace_id = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let tab_num = args
+                .get("tab_num")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0);
+            let initial_command = args
+                .get("initial_command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            match engine
+                .handle_request(wrap_envelope(ClientRequest::CreateSession {
+                    server_id,
+                    working_dir,
+                    workspace_name,
+                    title,
+                    runtime,
+                    use_devcontainer: runtime == RuntimeKind::DevContainer,
+                    aliases: Vec::new(),
+                    venv: None,
+                    extra_args: Vec::new(),
+                    workspace_id,
+                    tab_num,
+                    cols: None,
+                    rows: None,
+                }))
+                .await
+            {
+                ClientResponse::Session(sess) => {
+                    let mut cmd_sent = false;
+                    let mut cmd_error: Option<String> = None;
+                    if let Some(cmd) = initial_command {
+                        match engine
+                            .handle_request(wrap_envelope(ClientRequest::WriteTerminal {
+                                session_id: sess.id.clone(),
+                                data: format!("{cmd}\r").into_bytes(),
+                            }))
+                            .await
+                        {
+                            ClientResponse::Ok { .. } => cmd_sent = true,
+                            ClientResponse::Error { message, .. } => cmd_error = Some(message),
+                            _ => {
+                                cmd_error =
+                                    Some("unexpected response writing initial_command".into())
+                            }
+                        }
+                    }
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "session_id": sess.id,
+                            "addr": sess.addr().to_string(),
+                            "server_id": sess.server_id,
+                            "workspace_id": sess.workspace_id,
+                            "working_dir": sess.working_dir,
+                            "runtime": sess.runtime,
+                            "status": sess.status,
+                            "initial_command_sent": cmd_sent,
+                            "initial_command_error": cmd_error,
+                        }))
+                        .unwrap_or_else(|_| "ok".to_string()),
+                        false,
+                    )
+                }
+                ClientResponse::Error { message, .. } => (message, true),
+                _ => ("unexpected response creating session".to_string(), true),
+            }
+        }
+        "tmate_handoff_patch" => {
+            let Some(target_server_id) = args
+                .get("target_server_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    "missing required argument 'target_server_id'".to_string(),
+                    true,
+                );
+            };
+            let explicit_ws = args
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(workspace_id) = resolve_workspace_target(engine, explicit_ws, caller_session)
+            else {
+                return (
+                    "source workspace not found (pass 'workspace' as workspace_id, server/wX addr, or session_id)"
+                        .to_string(),
+                    true,
+                );
+            };
+            let verify_command = args
+                .get("verify_command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let target_root_path = args
+                .get("target_root_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(command) = verify_command {
+                match engine
+                    .handle_request(wrap_envelope(ClientRequest::RemoteVerify {
+                        workspace_id,
+                        target_server_id: target_server_id.to_string(),
+                        command,
+                    }))
+                    .await
+                {
+                    ClientResponse::Handoff(report) => (
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "ok".to_string()),
+                        false,
+                    ),
+                    ClientResponse::Error { message, .. } => (message, true),
+                    _ => (
+                        "unexpected response running remote verify".to_string(),
+                        true,
+                    ),
+                }
+            } else {
+                match engine
+                    .handle_request(wrap_envelope(ClientRequest::HandoffWorkspace {
+                        workspace_id,
+                        target_server_id: target_server_id.to_string(),
+                        target_root_path,
+                    }))
+                    .await
+                {
+                    ClientResponse::Handoff(report) => (
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "ok".to_string()),
+                        false,
+                    ),
+                    ClientResponse::Error { message, .. } => (message, true),
+                    _ => (
+                        "unexpected response handing off workspace".to_string(),
+                        true,
+                    ),
+                }
+            }
+        }
         _ => (format!("unknown tool '{tool_name}'"), true),
     }
+}
+
+fn parse_mcp_runtime(raw: &str) -> Option<RuntimeKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "shell" | "login_shell" | "loginshell" => Some(RuntimeKind::LoginShell),
+        "copilot" | "copilot_cli" | "copilotcli" => Some(RuntimeKind::CopilotCli),
+        "opencode" | "open_code" => Some(RuntimeKind::OpenCode),
+        "claude" | "claude_code" | "claudecode" => Some(RuntimeKind::ClaudeCode),
+        "codex" | "codex_cli" | "codexcli" => Some(RuntimeKind::CodexCli),
+        "gemini" | "gemini_cli" | "geminicli" => Some(RuntimeKind::GeminiCli),
+        "devcontainer" | "dev_container" => Some(RuntimeKind::DevContainer),
+        _ => None,
+    }
+}
+
+fn resolve_workspace_target(
+    engine: &TmatedEngine,
+    explicit: Option<&str>,
+    caller_session: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = explicit {
+        if let Ok(Some(ws)) = engine.store.get_workspace(raw) {
+            return Some(ws.id);
+        }
+        if let Some(sess) = resolve_session_target(engine, raw) {
+            return Some(sess.workspace_id);
+        }
+        if let Ok(parsed) = raw.parse::<TargetAddr>()
+            && let Some(w_num) = parsed.workspace_num
+            && let Ok(workspaces) = engine.store.list_workspaces()
+            && let Some(ws) = workspaces.into_iter().find(|w| {
+                w.primary_server_id.eq_ignore_ascii_case(&parsed.server_id)
+                    && w.workspace_num == w_num
+            })
+        {
+            return Some(ws.id);
+        }
+        return None;
+    }
+
+    let caller = caller_session?.trim();
+    if caller.is_empty() {
+        return None;
+    }
+    engine
+        .store
+        .get_session(caller)
+        .ok()
+        .flatten()
+        .map(|s| s.workspace_id)
 }
 
 fn wrap_envelope(request: ClientRequest) -> ClientEnvelope {
@@ -1370,4 +1682,43 @@ async fn write_http_empty(
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(header.as_bytes()).await?;
     stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tool_definitions_expose_open_pane_and_handoff_patch() {
+        let defs = mcp_tool_definitions();
+        let arr = defs
+            .as_array()
+            .expect("tool definitions should be an array");
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"tmate_open_pane"));
+        assert!(names.contains(&"tmate_handoff_patch"));
+        assert!(names.contains(&"tmate_list_servers"));
+        assert!(names.contains(&"tmate_dispatch_pane"));
+    }
+
+    #[test]
+    fn parse_mcp_runtime_handles_aliases_and_rejects_unknown() {
+        assert_eq!(parse_mcp_runtime("shell"), Some(RuntimeKind::LoginShell));
+        assert_eq!(parse_mcp_runtime("Copilot"), Some(RuntimeKind::CopilotCli));
+        assert_eq!(
+            parse_mcp_runtime("claude_code"),
+            Some(RuntimeKind::ClaudeCode)
+        );
+        assert_eq!(parse_mcp_runtime("codex"), Some(RuntimeKind::CodexCli));
+        assert_eq!(parse_mcp_runtime("gemini"), Some(RuntimeKind::GeminiCli));
+        assert_eq!(parse_mcp_runtime("opencode"), Some(RuntimeKind::OpenCode));
+        assert_eq!(
+            parse_mcp_runtime("devcontainer"),
+            Some(RuntimeKind::DevContainer)
+        );
+        assert_eq!(parse_mcp_runtime("invalid_runtime"), None);
+    }
 }
