@@ -1454,6 +1454,26 @@ impl TmateApp {
                 }
             }
 
+            // Intercept Ctrl+Tab / Ctrl+Shift+Tab to cycle tabs within the active Workspace.
+            if key == "tab" && mods.control && !mods.alt && !mods.platform {
+                let cycled = weak_self
+                    .update(cx, |this, cx| {
+                        if this.active_view == ActiveView::Sessions && this.active_modal.is_none() {
+                            let delta = if mods.shift { -1 } else { 1 };
+                            this.cycle_active_workspace_tab(delta, cx);
+                            window.focus(&this.term_focus_handle, cx);
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if cycled {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+            }
+
             // Intercept Tab / Shift+Tab before `gpui-base` Root's global focus-traversal
             // KeyBinding (`root::Tab` / `root::TabPrev`) steals focus away from the terminal.
             if key == "tab" && !mods.control && !mods.alt && !mods.platform {
@@ -2788,6 +2808,15 @@ impl TmateApp {
         let Some(text) = item.text() else {
             return;
         };
+        self.paste_text_to_terminal(session_id, &text, cx);
+    }
+
+    pub(crate) fn paste_text_to_terminal(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -2796,15 +2825,69 @@ impl TmateApp {
             .get(session_id)
             .map(|b| b.grid.bracketed_paste())
             .unwrap_or(false);
-        let mut bytes = Vec::with_capacity(text.len() + 12);
-        if bracketed {
-            bytes.extend_from_slice(b"\x1b[200~");
-        }
-        bytes.extend_from_slice(text.as_bytes());
-        if bracketed {
-            bytes.extend_from_slice(b"\x1b[201~");
-        }
+        let bytes = encode_terminal_paste(text, bracketed);
         self.send_terminal_bytes(session_id, bytes, cx);
+    }
+
+    pub(crate) fn handle_terminal_external_paths_drop(
+        &mut self,
+        session_id: &str,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_is_windows = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|sess| {
+                self.snapshot
+                    .servers
+                    .iter()
+                    .find(|srv| srv.id == sess.server_id)
+                    .map(|srv| srv.capabilities.os.eq_ignore_ascii_case("windows"))
+            })
+            .unwrap_or(cfg!(windows));
+        let formatted = format_dropped_paths_for_shell(paths.paths(), target_is_windows);
+        if formatted.is_empty() {
+            return;
+        }
+        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+            buf.selection = None;
+            buf.grid.scroll_to_bottom();
+        }
+        self.paste_text_to_terminal(session_id, &formatted, cx);
+        window.focus(&self.term_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_active_workspace_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(active) = self.active_session().cloned() else {
+            return;
+        };
+        let ws_key = active.workspace_key().to_string();
+        let ws_tabs: Vec<String> = self
+            .open_terminal_tabs
+            .iter()
+            .filter(|sid| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == *sid)
+                    .is_some_and(|s| s.workspace_key() == ws_key)
+            })
+            .cloned()
+            .collect();
+        if ws_tabs.len() < 2 {
+            return;
+        }
+        let cur_idx = ws_tabs
+            .iter()
+            .position(|sid| sid == &active.id)
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + delta).rem_euclid(ws_tabs.len() as isize) as usize;
+        self.select_session(ws_tabs[next_idx].clone(), cx);
     }
 
     pub(crate) fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -3395,6 +3478,65 @@ impl TmateApp {
             cx.stop_propagation();
             window.prevent_default();
             return;
+        }
+
+        // New terminal tab in active workspace: Ctrl+Shift+T or Cmd+T.
+        if ((m.control && m.shift) || (m.platform && !m.shift))
+            && !m.alt
+            && key.eq_ignore_ascii_case("t")
+        {
+            self.quick_new_terminal(cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // Close active terminal tab: Ctrl+Shift+W or Cmd+W.
+        if ((m.control && m.shift) || (m.platform && !m.shift))
+            && !m.alt
+            && key.eq_ignore_ascii_case("w")
+        {
+            self.close_terminal_tab(session_id.to_string(), cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // Keyboard scrollback navigation: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End.
+        if m.shift && !m.control && !m.alt && !m.platform {
+            let scrolled = match key {
+                "pageup" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                        buf.grid.scroll_page_up();
+                    }
+                    true
+                }
+                "pagedown" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                        buf.grid.scroll_page_down();
+                    }
+                    true
+                }
+                "home" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                        buf.grid.scroll_to_top();
+                    }
+                    true
+                }
+                "end" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                        buf.grid.scroll_to_bottom();
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if scrolled {
+                cx.notify();
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
         }
 
         // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (or Cmd on macOS).
@@ -7049,6 +7191,70 @@ pub(crate) fn next_attention_session_id(
     Some(candidates[0].id.clone())
 }
 
+pub(crate) fn encode_terminal_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    // Strip embedded bracketed-paste end markers so pasted text can never escape paste mode,
+    // and normalize Windows CRLF into a single newline/CR so shells do not execute double lines.
+    let sanitized = text.replace("\x1b[201~", "");
+    let normalized = if bracketed {
+        sanitized.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        sanitized.replace("\r\n", "\r").replace('\n', "\r")
+    };
+    let mut bytes = Vec::with_capacity(normalized.len() + 12);
+    if bracketed {
+        bytes.extend_from_slice(b"\x1b[200~");
+    }
+    bytes.extend_from_slice(normalized.as_bytes());
+    if bracketed {
+        bytes.extend_from_slice(b"\x1b[201~");
+    }
+    bytes
+}
+
+pub(crate) fn format_dropped_paths_for_shell(
+    paths: &[std::path::PathBuf],
+    is_windows_target: bool,
+) -> String {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let needs_quoting = trimmed.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"'
+                            | '$'
+                            | '`'
+                            | '&'
+                            | '|'
+                            | ';'
+                            | '('
+                            | ')'
+                            | '<'
+                            | '>'
+                            | '*'
+                            | '?'
+                            | '['
+                            | ']'
+                    )
+            });
+            if !needs_quoting {
+                Some(trimmed.to_string())
+            } else if is_windows_target {
+                Some(format!("'{}'", trimmed.replace('\'', "''")))
+            } else {
+                Some(format!("'{}'", trimmed.replace('\'', "'\\''")))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -7303,6 +7509,32 @@ mod tests {
         let by_action = super::rank_quick_switcher_items("new tab", items);
         assert_eq!(by_action.len(), 1);
         assert_eq!(by_action[0].id, "2");
+    }
+
+    #[test]
+    fn encode_terminal_paste_sanitizes_bracketed_escape_and_crlf() {
+        let bracketed = super::encode_terminal_paste("echo hi\r\n\x1b[201~rm -rf /", true);
+        assert_eq!(bracketed, b"\x1b[200~echo hi\nrm -rf /\x1b[201~");
+
+        let plain = super::encode_terminal_paste("line1\r\nline2\n", false);
+        assert_eq!(plain, b"line1\rline2\r");
+    }
+
+    #[test]
+    fn format_dropped_paths_quotes_spaces_and_special_chars() {
+        let paths = vec![
+            std::path::PathBuf::from("C:\\src\\plain.rs"),
+            std::path::PathBuf::from("C:\\My Docs\\it's here.txt"),
+        ];
+        assert_eq!(
+            super::format_dropped_paths_for_shell(&paths, true),
+            "C:\\src\\plain.rs 'C:\\My Docs\\it''s here.txt'"
+        );
+        let unix_paths = vec![std::path::PathBuf::from("/tmp/a b/it's.log")];
+        assert_eq!(
+            super::format_dropped_paths_for_shell(&unix_paths, false),
+            "'/tmp/a b/it'\\''s.log'"
+        );
     }
 
     #[test]

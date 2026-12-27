@@ -78,5 +78,5 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 - **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any local/remote Pane, Workspace, or common action (`↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
 - **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
-- **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard, `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-` font scaling.
+- **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard (sanitized Bracketed Paste), drag-and-drop file paths into the active shell, `Ctrl+Shift+T` (new tab), `Ctrl+Shift+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle workspace tabs), `Shift+PageUp/PageDown/Home/End` (scrollback), `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-`/`Ctrl+0` font scaling.
 - **Language**: Switch between English (default) and Simplified Chinese (`zh-CN`) in **Settings**.

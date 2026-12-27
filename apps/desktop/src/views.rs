@@ -673,6 +673,7 @@ impl TmateApp {
         let move_sid = sid.to_string();
         let scroll_sid = sid.to_string();
         let resize_sid = sid.to_string();
+        let drop_sid = sid.to_string();
 
         let search_matches = if self.term_search_open {
             self.term_search_matches.clone()
@@ -726,6 +727,11 @@ impl TmateApp {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |this, paths: &ExternalPaths, window, cx| {
+                    this.handle_terminal_external_paths_drop(&drop_sid, paths, window, cx);
+                },
+            ))
             .child(crate::term::render_terminal(
                 &buf.grid,
                 opts,

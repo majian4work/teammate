@@ -935,6 +935,21 @@ impl TermGrid {
             .scroll_display(alacritty_terminal::grid::Scroll::Bottom);
     }
 
+    pub fn scroll_to_top(&mut self) {
+        self.term
+            .scroll_display(alacritty_terminal::grid::Scroll::Top);
+    }
+
+    pub fn scroll_page_up(&mut self) {
+        self.term
+            .scroll_display(alacritty_terminal::grid::Scroll::PageUp);
+    }
+
+    pub fn scroll_page_down(&mut self) {
+        self.term
+            .scroll_display(alacritty_terminal::grid::Scroll::PageDown);
+    }
+
     fn resolve(&self, color: Color, bold: bool) -> Rgb {
         let colors = &self.term.colors();
         let idx = match color {
