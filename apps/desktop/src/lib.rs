@@ -101,6 +101,55 @@ pub enum ActiveModal {
         display_name: String,
     },
     IncompatibleEntities,
+    QuickSwitcher,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuickSwitcherAction {
+    SelectSession(String),
+    SelectWorkspace(String),
+    NewTerminalTab,
+    OpenNewSessionModal,
+    OpenServersNodes,
+    OpenServersEnvironment,
+    OpenSettings,
+    ToggleRightInspector,
+    CheckUpdates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuickSwitcherItem {
+    pub(crate) id: String,
+    pub(crate) kind_label: String,
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) badge: Option<String>,
+    pub(crate) search_text: String,
+    pub(crate) action: QuickSwitcherAction,
+}
+
+pub(crate) fn rank_quick_switcher_items(
+    query: &str,
+    items: Vec<QuickSwitcherItem>,
+) -> Vec<QuickSwitcherItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return items;
+    }
+    let mut scored: Vec<(i32, usize, QuickSwitcherItem)> = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let best = fuzzy_match_score(trimmed, &item.title)
+                .map(|s| s + 20)
+                .into_iter()
+                .chain(fuzzy_match_score(trimmed, &item.search_text))
+                .max()?;
+            Some((best, idx, item))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +611,9 @@ pub struct TmateApp {
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) files_filter_input: Entity<InputState>,
+    pub(crate) quick_switcher_input: Entity<InputState>,
+    pub(crate) quick_switcher_selected: usize,
+    pub(crate) quick_switcher_scroll_handle: ScrollHandle,
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
     pub(crate) preview: Option<PreviewContent>,
@@ -1321,6 +1373,27 @@ impl TmateApp {
             },
         );
 
+        let quick_switcher_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::QuickSwitcherPlaceholder))
+        });
+        let quick_switcher_sub = cx.subscribe_in(
+            &quick_switcher_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_quick_switcher(window, cx);
+                }
+                InputEvent::Change => {
+                    this.quick_switcher_selected = 0;
+                    this.quick_switcher_scroll_handle
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
         let rename_sub = cx.subscribe_in(
             &rename_session_input,
             window,
@@ -1347,6 +1420,39 @@ impl TmateApp {
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
             let mods = &event.keystroke.modifiers;
+
+            // Global Ctrl+K / Cmd+K Quick Switcher toggle.
+            if key.eq_ignore_ascii_case("k")
+                && (mods.control || mods.platform)
+                && !mods.alt
+                && !mods.shift
+            {
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.toggle_quick_switcher(window, cx);
+                });
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+
+            // Up/Down navigation inside the Quick Switcher modal.
+            if !mods.control && !mods.alt && !mods.platform && matches!(key, "up" | "down") {
+                let handled_qs = weak_self
+                    .update(cx, |this, cx| {
+                        if matches!(this.active_modal, Some(ActiveModal::QuickSwitcher)) {
+                            let delta = if key == "up" { -1 } else { 1 };
+                            this.step_quick_switcher(delta, cx);
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false);
+                if handled_qs {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+            }
 
             // Intercept Tab / Shift+Tab before `gpui-base` Root's global focus-traversal
             // KeyBinding (`root::Tab` / `root::TabPrev`) steals focus away from the terminal.
@@ -1528,6 +1634,9 @@ impl TmateApp {
             poll_boost,
             current_files_dir: String::new(),
             files_filter_input,
+            quick_switcher_input,
+            quick_switcher_selected: 0,
+            quick_switcher_scroll_handle: ScrollHandle::new(),
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
             preview: None,
@@ -1610,6 +1719,7 @@ impl TmateApp {
                 team_new_member_filter_sub,
                 terminal_font_size_sub,
                 files_filter_sub,
+                quick_switcher_sub,
                 window_bounds_sub,
             ],
             _poll_task: poll_task,
@@ -3751,6 +3861,222 @@ impl TmateApp {
         let formatted = format!("# Review comment on {repo}/{path}: {}", note.trim());
         self.send_text_to_active_session(formatted, cx);
         self.banner_message = Some(format!("Sent diff review note on {path}."));
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_modal, Some(ActiveModal::QuickSwitcher)) {
+            self.active_modal = None;
+            window.focus(&self.term_focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.open_quick_switcher(window, cx);
+    }
+
+    pub(crate) fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let loc = self.locale;
+        self.active_modal = Some(ActiveModal::QuickSwitcher);
+        self.session_context_menu = None;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.quick_switcher_input.update(cx, |inp, cx| {
+            inp.set_placeholder(t(loc, TextKey::QuickSwitcherPlaceholder), window, cx);
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn quick_switcher_items(&self, cx: &Context<Self>) -> Vec<QuickSwitcherItem> {
+        let loc = self.locale;
+        let query = self.quick_switcher_input.read(cx).value().to_string();
+        let pane_kind = t(loc, TextKey::QuickSwitcherKindPane).to_string();
+        let ws_kind = t(loc, TextKey::QuickSwitcherKindWorkspace).to_string();
+        let act_kind = t(loc, TextKey::QuickSwitcherKindAction).to_string();
+
+        let mut items = Vec::new();
+        let mut seen_workspaces = std::collections::BTreeSet::new();
+
+        for sess in &self.snapshot.sessions {
+            let addr = sess.addr().to_string();
+            let title = clean_terminal_tab_title(&sess.title);
+            let ws_key = sess.workspace_key().to_string();
+            let ws_name = self.session_group_display_name(sess);
+            let badge = sess
+                .detected_agent
+                .clone()
+                .or_else(|| Some(sess.server_id.clone()));
+            items.push(QuickSwitcherItem {
+                id: format!("qs-pane-{}", sess.id),
+                kind_label: pane_kind.clone(),
+                title: title.clone(),
+                subtitle: format!("{addr} · {ws_name} · {}", sess.working_dir),
+                badge,
+                search_text: format!(
+                    "{title} {addr} {ws_name} {} {} {}",
+                    sess.server_id,
+                    sess.working_dir,
+                    sess.detected_agent.as_deref().unwrap_or("")
+                ),
+                action: QuickSwitcherAction::SelectSession(sess.id.clone()),
+            });
+
+            if seen_workspaces.insert(ws_key.clone()) {
+                let root = self.workspace_root_dir(&ws_key, sess);
+                let ws_addr = format!("{}/w{}", sess.server_id, sess.workspace_num);
+                items.push(QuickSwitcherItem {
+                    id: format!("qs-ws-{ws_key}"),
+                    kind_label: ws_kind.clone(),
+                    title: ws_name.clone(),
+                    subtitle: format!("{ws_addr} · {root}"),
+                    badge: Some(sess.server_id.clone()),
+                    search_text: format!("{ws_name} {ws_addr} {root} {}", sess.server_id),
+                    action: QuickSwitcherAction::SelectWorkspace(sess.id.clone()),
+                });
+            }
+        }
+
+        let actions = [
+            (
+                "qs-act-new-tab",
+                t(loc, TextKey::QuickSwitcherActionNewTab),
+                "new tab terminal shell",
+                QuickSwitcherAction::NewTerminalTab,
+            ),
+            (
+                "qs-act-new-session",
+                t(loc, TextKey::NewSession),
+                "new workspace session create",
+                QuickSwitcherAction::OpenNewSessionModal,
+            ),
+            (
+                "qs-act-servers",
+                t(loc, TextKey::NavServers),
+                "servers nodes mesh machines",
+                QuickSwitcherAction::OpenServersNodes,
+            ),
+            (
+                "qs-act-env",
+                t(loc, TextKey::NavCredentials),
+                "environment env variables credentials aliases",
+                QuickSwitcherAction::OpenServersEnvironment,
+            ),
+            (
+                "qs-act-inspector",
+                t(loc, TextKey::QuickSwitcherActionToggleInspector),
+                "inspector files changes sidebar toggle",
+                QuickSwitcherAction::ToggleRightInspector,
+            ),
+            (
+                "qs-act-updates",
+                t(loc, TextKey::UpdatesCheckNowAction),
+                "check updates release upgrade version",
+                QuickSwitcherAction::CheckUpdates,
+            ),
+            (
+                "qs-act-settings",
+                t(loc, TextKey::NavSettings),
+                "settings preferences language font labs",
+                QuickSwitcherAction::OpenSettings,
+            ),
+        ];
+        for (id, label, keywords, action) in actions {
+            items.push(QuickSwitcherItem {
+                id: id.to_string(),
+                kind_label: act_kind.clone(),
+                title: label.to_string(),
+                subtitle: String::new(),
+                badge: None,
+                search_text: format!("{label} {keywords}"),
+                action,
+            });
+        }
+
+        rank_quick_switcher_items(&query, items)
+    }
+
+    pub(crate) fn step_quick_switcher(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.quick_switcher_items(cx).len();
+        if len == 0 {
+            self.quick_switcher_selected = 0;
+            return;
+        }
+        let next =
+            (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.quick_switcher_selected = next;
+        let row_h = 44.0_f32;
+        let target_y = (next as f32) * row_h;
+        let cur_top = -f32::from(self.quick_switcher_scroll_handle.offset().y);
+        let view_h = 352.0_f32;
+        if target_y < cur_top {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(-target_y)));
+        } else if target_y + row_h > cur_top + view_h {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(-(target_y + row_h - view_h))));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.quick_switcher_items(cx);
+        if items.is_empty() {
+            return;
+        }
+        let idx = self.quick_switcher_selected.min(items.len() - 1);
+        let action = items[idx].action.clone();
+        self.execute_quick_switcher_action(action, window, cx);
+    }
+
+    pub(crate) fn execute_quick_switcher_action(
+        &mut self,
+        action: QuickSwitcherAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        match action {
+            QuickSwitcherAction::SelectSession(sid) | QuickSwitcherAction::SelectWorkspace(sid) => {
+                self.active_view = ActiveView::Sessions;
+                self.select_session(sid, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::NewTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.quick_new_terminal(cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::OpenNewSessionModal => {
+                self.open_new_session_modal(None, window, cx);
+            }
+            QuickSwitcherAction::OpenServersNodes => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Nodes;
+                self.trigger_check_updates(false, cx);
+            }
+            QuickSwitcherAction::OpenServersEnvironment => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Environment;
+            }
+            QuickSwitcherAction::OpenSettings => {
+                self.active_view = ActiveView::Settings;
+            }
+            QuickSwitcherAction::ToggleRightInspector => {
+                self.right_panel_open = !self.right_panel_open;
+                if !self.right_panel_open {
+                    self.preview = None;
+                } else {
+                    self.refresh_workspace_inspector(cx);
+                }
+            }
+            QuickSwitcherAction::CheckUpdates => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Nodes;
+                self.trigger_check_updates(true, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -6946,6 +7272,37 @@ mod tests {
         assert!(substr > subseq);
         assert!(super::fuzzy_match_score("bmg 107", "bmg-dev 10.23.218.107").is_some());
         assert!(super::fuzzy_match_score("zzz", "dvt02 10.23.218.107").is_none());
+    }
+
+    #[test]
+    fn quick_switcher_ranks_panes_workspaces_and_actions() {
+        let items = vec![
+            super::QuickSwitcherItem {
+                id: "1".into(),
+                kind_label: "Pane".into(),
+                title: "bash".into(),
+                subtitle: "bmg-dev/w1/t1/p1 · teammate".into(),
+                badge: Some("bmg-dev".into()),
+                search_text: "bash bmg-dev/w1/t1/p1 teammate".into(),
+                action: super::QuickSwitcherAction::SelectSession("s1".into()),
+            },
+            super::QuickSwitcherItem {
+                id: "2".into(),
+                kind_label: "Action".into(),
+                title: "New Terminal Tab".into(),
+                subtitle: String::new(),
+                badge: None,
+                search_text: "New Terminal Tab new tab terminal shell".into(),
+                action: super::QuickSwitcherAction::NewTerminalTab,
+            },
+        ];
+        assert_eq!(super::rank_quick_switcher_items("", items.clone()).len(), 2);
+        let by_addr = super::rank_quick_switcher_items("bmg", items.clone());
+        assert_eq!(by_addr.len(), 1);
+        assert_eq!(by_addr[0].id, "1");
+        let by_action = super::rank_quick_switcher_items("new tab", items);
+        assert_eq!(by_action.len(), 1);
+        assert_eq!(by_action[0].id, "2");
     }
 
     #[test]

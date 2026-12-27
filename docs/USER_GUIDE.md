@@ -76,6 +76,7 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 ## 6. Keyboard & Ergonomics
 
+- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any local/remote Pane, Workspace, or common action (`↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
 - **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
 - **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard, `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-` font scaling.
 - **Language**: Switch between English (default) and Simplified Chinese (`zh-CN`) in **Settings**.

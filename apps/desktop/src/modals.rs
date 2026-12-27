@@ -34,6 +34,7 @@ impl TmateApp {
             ActiveModal::CreateTeam | ActiveModal::AddTeamMember => px(440.0),
             ActiveModal::RenameSession { .. } => px(400.0),
             ActiveModal::IncompatibleEntities => px(520.0),
+            ActiveModal::QuickSwitcher => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
@@ -58,6 +59,7 @@ impl TmateApp {
             ActiveModal::IncompatibleEntities => self
                 .render_incompatible_entities_modal(cx)
                 .into_any_element(),
+            ActiveModal::QuickSwitcher => self.render_quick_switcher_modal(cx).into_any_element(),
         };
 
         Some(
@@ -1563,6 +1565,113 @@ impl TmateApp {
                                         this.ignore_incompatible_and_continue(cx);
                                     })),
                             ),
+                    ),
+            )
+    }
+
+    fn render_quick_switcher_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let items = self.quick_switcher_items(cx);
+        let selected = if items.is_empty() {
+            0
+        } else {
+            self.quick_switcher_selected.min(items.len() - 1)
+        };
+
+        let mut list = v_flex().w_full().pr_3();
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_6()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::QuickSwitcherEmpty)),
+            );
+        } else {
+            for (idx, item) in items.into_iter().enumerate() {
+                let is_selected = idx == selected;
+                let action = item.action.clone();
+                let mut row = h_flex()
+                    .id(SharedString::from(item.id))
+                    .h(px(44.0))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(cx.theme().radius)
+                    .when(is_selected, |el| el.bg(cx.theme().secondary))
+                    .hover(|s| s.bg(cx.theme().secondary))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_quick_switcher_action(action.clone(), window, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(item.title),
+                            )
+                            .when(!item.subtitle.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(item.subtitle),
+                                )
+                            }),
+                    );
+
+                let mut right = h_flex().gap_1p5().items_center().flex_shrink_0();
+                if let Some(badge) = item.badge {
+                    right = right.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(cx.theme().muted)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(badge),
+                    );
+                }
+                right = right.child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(item.kind_label),
+                );
+                row = row.child(right);
+                list = list.child(row);
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .child(self.render_modal_header(t(loc, TextKey::QuickSwitcherTitle), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .child(Input::new(&self.quick_switcher_input).small())
+                    .child(
+                        div()
+                            .id("quick-switcher-list")
+                            .h(px(352.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.quick_switcher_scroll_handle)
+                            .child(list),
                     ),
             )
     }

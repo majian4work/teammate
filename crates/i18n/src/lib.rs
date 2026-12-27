@@ -226,6 +226,15 @@ pub enum TextKey {
     EmptyNoWorkspaces,
     EmptyNoFiles,
     FilesFilterPlaceholder,
+    QuickSwitcherTitle,
+    QuickSwitcherPlaceholder,
+    QuickSwitcherEmpty,
+    QuickSwitcherKindPane,
+    QuickSwitcherKindWorkspace,
+    QuickSwitcherKindAction,
+    QuickSwitcherActionNewTab,
+    QuickSwitcherActionSplitPane,
+    QuickSwitcherActionToggleInspector,
     EmptyNoMatchingFiles,
     EmptyNoChanges,
     EmptyNoApprovals,
@@ -917,6 +926,28 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::FilesFilterPlaceholder) => "Filter files… (Enter to open)",
         (Locale::ZhCn, TextKey::FilesFilterPlaceholder) => "模糊筛选文件…（回车打开）",
+        (Locale::En, TextKey::QuickSwitcherTitle) => "Quick Switcher",
+        (Locale::ZhCn, TextKey::QuickSwitcherTitle) => "快速切换",
+        (Locale::En, TextKey::QuickSwitcherPlaceholder) => {
+            "Jump to pane, workspace, or run an action… (↑/↓ Enter)"
+        }
+        (Locale::ZhCn, TextKey::QuickSwitcherPlaceholder) => {
+            "搜索终端、工作区或快捷命令…（↑/↓ 选择，回车执行）"
+        }
+        (Locale::En, TextKey::QuickSwitcherEmpty) => "No matching panes, workspaces, or actions.",
+        (Locale::ZhCn, TextKey::QuickSwitcherEmpty) => "未找到匹配的终端、工作区或命令。",
+        (Locale::En, TextKey::QuickSwitcherKindPane) => "Pane",
+        (Locale::ZhCn, TextKey::QuickSwitcherKindPane) => "终端",
+        (Locale::En, TextKey::QuickSwitcherKindWorkspace) => "Workspace",
+        (Locale::ZhCn, TextKey::QuickSwitcherKindWorkspace) => "工作区",
+        (Locale::En, TextKey::QuickSwitcherKindAction) => "Action",
+        (Locale::ZhCn, TextKey::QuickSwitcherKindAction) => "命令",
+        (Locale::En, TextKey::QuickSwitcherActionNewTab) => "New Terminal Tab",
+        (Locale::ZhCn, TextKey::QuickSwitcherActionNewTab) => "新建终端标签页",
+        (Locale::En, TextKey::QuickSwitcherActionSplitPane) => "Split Active Pane",
+        (Locale::ZhCn, TextKey::QuickSwitcherActionSplitPane) => "水平拆分当前终端",
+        (Locale::En, TextKey::QuickSwitcherActionToggleInspector) => "Toggle Right Inspector",
+        (Locale::ZhCn, TextKey::QuickSwitcherActionToggleInspector) => "展开/收起右侧面板",
 
         (Locale::En, TextKey::EmptyNoMatchingFiles) => "No matching files.",
         (Locale::ZhCn, TextKey::EmptyNoMatchingFiles) => "没有匹配的文件。",
