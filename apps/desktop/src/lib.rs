@@ -686,7 +686,6 @@ pub struct TmateApp {
     pub(crate) status_notice_shown_at: Option<std::time::Instant>,
     pub(crate) last_recorded_banner: Option<String>,
     pub(crate) update_source: UpdateSource,
-    pub(crate) update_in_progress: bool,
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
 
     // Interactive inputs
@@ -1662,7 +1661,6 @@ impl TmateApp {
             status_notice_shown_at: None,
             last_recorded_banner: None,
             update_source: UpdateSource::Auto,
-            update_in_progress: false,
             node_update_status: BTreeMap::new(),
             diff_comment_input,
             ns_server_id: "local".to_string(),
@@ -2802,12 +2800,18 @@ impl TmateApp {
         cx.notify();
     }
 
+    pub(crate) fn is_node_updating(&self, server_id: &str) -> bool {
+        matches!(
+            self.node_update_status.get(server_id),
+            Some(NodeUpdateUiStatus::Updating)
+        )
+    }
+
     pub(crate) fn trigger_upgrade_node(&mut self, server_id: String, cx: &mut Context<Self>) {
-        if self.update_in_progress {
+        if self.is_node_updating(&server_id) {
             return;
         }
         let source = self.update_source;
-        self.update_in_progress = true;
         self.node_update_status
             .insert(server_id.clone(), NodeUpdateUiStatus::Updating);
         self.banner_message = Some(format!("Updating {server_id}…"));
@@ -2836,7 +2840,6 @@ impl TmateApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
-                this.update_in_progress = false;
                 let mut restart_desktop: Option<String> = None;
                 match res {
                     Ok(Ok(out)) if out.succeeded => {
@@ -2902,18 +2905,19 @@ impl TmateApp {
     }
 
     pub(crate) fn trigger_upgrade_all(&mut self, cx: &mut Context<Self>) {
-        if self.update_in_progress {
-            return;
-        }
         let source = self.update_source;
         let (local_needs_update, remote_ids) = self.outdated_update_targets();
+        let local_needs_update = local_needs_update && !self.is_node_updating("local");
+        let remote_ids: Vec<String> = remote_ids
+            .into_iter()
+            .filter(|id| !self.is_node_updating(id))
+            .collect();
         if !local_needs_update && remote_ids.is_empty() {
             self.banner_message = Some("All nodes are already up to date.".to_string());
             cx.notify();
             return;
         }
 
-        self.update_in_progress = true;
         if local_needs_update {
             self.node_update_status
                 .insert("local".to_string(), NodeUpdateUiStatus::Updating);
@@ -3009,7 +3013,6 @@ impl TmateApp {
             };
 
             let _ = weak.update(cx, |this, cx| {
-                this.update_in_progress = false;
                 let mut restart_desktop: Option<String> = None;
                 if let Some(local_res) = local_res {
                     match local_res {

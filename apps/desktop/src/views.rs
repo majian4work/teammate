@@ -3303,7 +3303,6 @@ impl TmateApp {
 
     pub(crate) fn render_server_updates_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let busy = self.update_in_progress;
 
         let desktop_ver = tmate_domain::BUILD_VERSION.to_string();
         let local_daemon_ver = self
@@ -3442,12 +3441,13 @@ impl TmateApp {
                 right_row = right_row.child(st_el);
             }
             if is_online && up_to_date != Some(true) {
+                let node_updating = self.is_node_updating(&sid);
                 right_row = right_row.child(
                     Button::new(("srv-update-node", row_idx))
                         .primary()
                         .small()
                         .w(px(96.))
-                        .disabled(busy)
+                        .disabled(node_updating)
                         .label(t(loc, TextKey::UpdateNodeAction))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.trigger_upgrade_node(target_id.clone(), cx);
@@ -3481,7 +3481,8 @@ impl TmateApp {
         }
 
         let (local_needs_update, outdated_remotes) = self.outdated_update_targets();
-        let has_any_outdated = local_needs_update || !outdated_remotes.is_empty();
+        let has_idle_outdated = (local_needs_update && !self.is_node_updating("local"))
+            || outdated_remotes.iter().any(|id| !self.is_node_updating(id));
 
         v_flex()
             .flex_1()
@@ -3511,7 +3512,7 @@ impl TmateApp {
                                 .primary()
                                 .small()
                                 .w(px(96.))
-                                .disabled(busy || !has_any_outdated)
+                                .disabled(!has_idle_outdated)
                                 .label(t(loc, TextKey::UpdateAllAction))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_upgrade_all(cx);
