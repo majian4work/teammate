@@ -44,12 +44,8 @@ fn main() {
             cx.set_app_identity("dev.tmate.desktop", "Teammate");
             cx.activate(true);
 
-            let mut window_size = size(px(1360.0), px(860.0));
-            if let Some(display) = cx.primary_display() {
-                let display_size = display.bounds().size;
-                window_size.width = window_size.width.min(display_size.width * 0.85);
-                window_size.height = window_size.height.min(display_size.height * 0.85);
-            }
+            let (display_id, window_bounds) =
+                tmate_desktop::window_state::resolve_initial_window_placement(cx);
 
             let mut titlebar = TitleBar::title_bar_options();
             titlebar.title = Some("Teammate".into());
@@ -61,12 +57,12 @@ fn main() {
             };
 
             let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    window_size,
-                    cx,
-                ))),
-                window_min_size: Some(size(px(760.0), px(480.0))),
+                display_id,
+                window_bounds: Some(window_bounds),
+                window_min_size: Some(size(
+                    px(tmate_desktop::window_state::MIN_WINDOW_WIDTH),
+                    px(tmate_desktop::window_state::MIN_WINDOW_HEIGHT),
+                )),
                 titlebar: Some(titlebar),
                 is_resizable: true,
                 is_minimizable: true,
@@ -80,6 +76,13 @@ fn main() {
 
             gpui_kit::open_window(opts, cx, |window, cx| {
                 window.set_window_title("Teammate");
+                window.on_window_should_close(cx, |window, cx| {
+                    if let Some(st) = tmate_desktop::window_state::capture_window_state(window, cx)
+                    {
+                        tmate_desktop::window_state::save_window_state(&st);
+                    }
+                    true
+                });
                 cx.new(|cx| TmateApp::new(TmateClient::connect_default(), window, cx))
             })
             .detach_and_log_err(cx);

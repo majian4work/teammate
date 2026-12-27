@@ -14,6 +14,7 @@ mod team_chat;
 pub mod term;
 pub mod theme;
 mod views;
+pub mod window_state;
 
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -782,6 +783,7 @@ pub struct TmateApp {
     pub(crate) tab_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
+    last_saved_window_state: Option<window_state::PersistedWindowState>,
 
     _subscriptions: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -1594,6 +1596,21 @@ impl TmateApp {
             }
         });
 
+        let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            let Some(st) = window_state::capture_window_state(window, cx) else {
+                return;
+            };
+            if this.last_saved_window_state.as_ref() == Some(&st) {
+                return;
+            }
+            this.last_saved_window_state = Some(st.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    window_state::save_window_state(&st);
+                })
+                .detach();
+        });
+
         let mut app = Self {
             client,
             runtime,
@@ -1713,6 +1730,7 @@ impl TmateApp {
             tab_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
+            last_saved_window_state: window_state::capture_window_state(window, cx),
             _subscriptions: vec![
                 search_sub,
                 rename_sub,
@@ -1722,6 +1740,7 @@ impl TmateApp {
                 team_new_member_filter_sub,
                 terminal_font_size_sub,
                 files_filter_sub,
+                window_bounds_sub,
             ],
             _poll_task: poll_task,
             _event_task: event_task,
