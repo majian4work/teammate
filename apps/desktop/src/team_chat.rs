@@ -80,6 +80,64 @@ fn active_at_mention_prefix(input: &str) -> Option<&str> {
     None
 }
 
+fn is_mention_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')
+}
+
+/// If the collapsed caret at `cursor` sits immediately after a completed `@mention`
+/// (with or without a single trailing space), return the UTF-8 byte range to delete atomically.
+pub(crate) fn atomic_mention_backspace_range(
+    text: &str,
+    cursor: usize,
+    known_mentions: &[String],
+) -> Option<std::ops::Range<usize>> {
+    if cursor == 0 || cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &text[..cursor];
+    let has_trailing_space = before.ends_with(' ');
+    let token_end = if has_trailing_space {
+        before.len() - 1
+    } else {
+        before.len()
+    };
+    let head = &before[..token_end];
+    if head.is_empty() {
+        return None;
+    }
+    let mut name_start = token_end;
+    for (idx, ch) in head.char_indices().rev() {
+        if is_mention_char(ch) {
+            name_start = idx;
+        } else {
+            break;
+        }
+    }
+    if name_start == token_end {
+        return None;
+    }
+    let at_start = name_start.checked_sub(1)?;
+    if head.as_bytes().get(at_start) != Some(&b'@') {
+        return None;
+    }
+    if at_start > 0
+        && !head[..at_start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace())
+    {
+        return None;
+    }
+    let token = &head[at_start..token_end];
+    let is_known = token.eq_ignore_ascii_case("@all")
+        || known_mentions.iter().any(|m| m.eq_ignore_ascii_case(token));
+    if is_known || has_trailing_space {
+        Some(at_start..cursor)
+    } else {
+        None
+    }
+}
+
 impl TmateApp {
     pub(crate) fn session_is_agent_pane(&self, sess: &SessionRecord) -> bool {
         self.session_detected_agent(sess).is_some() || sess.is_agent_pane()
@@ -473,13 +531,72 @@ impl TmateApp {
         } else {
             format!("{cur} {token} ")
         };
+        let end = next.len();
         self.team_ac_dismissed = false;
         self.team_ac_selected = 0;
         self.team_chat_input.update(cx, |inp, cx| {
             inp.set_value(next, window, cx);
+            inp.set_selections(vec![(end..end, false)], cx);
             inp.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn active_team_known_mentions(&self) -> Vec<String> {
+        let Some(team) = self
+            .effective_team_id()
+            .and_then(|id| self.snapshot.teams.iter().find(|tm| tm.id == id))
+        else {
+            return vec!["@all".to_string()];
+        };
+        let mut tokens = vec!["@all".to_string()];
+        for m in &team.members {
+            let alias = if !m.alias.is_empty() {
+                m.alias.as_str()
+            } else {
+                m.workspace_id.as_str()
+            };
+            tokens.push(format!("@{alias}"));
+            if let Some(ws) = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == m.workspace_id)
+            {
+                tokens.push(format!("@w{}", ws.workspace_num));
+            }
+        }
+        tokens
+    }
+
+    pub(crate) fn try_atomic_mention_backspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (focused, sel, text) = {
+            let inp = self.team_chat_input.read(cx);
+            (
+                inp.focus_handle(cx).is_focused(window),
+                inp.selected_range(),
+                inp.value().to_string(),
+            )
+        };
+        if !focused || sel.start != sel.end {
+            return false;
+        }
+        let known = self.active_team_known_mentions();
+        let Some(del_range) = atomic_mention_backspace_range(&text, sel.start, &known) else {
+            return false;
+        };
+        self.team_ac_dismissed = false;
+        self.team_ac_selected = 0;
+        self.team_chat_input.update(cx, |inp, cx| {
+            inp.set_selections(vec![(del_range, false)], cx);
+            inp.replace("", window, cx);
+        });
+        cx.notify();
+        true
     }
 
     pub(crate) fn active_team_mention_suggestions(
@@ -2547,43 +2664,8 @@ impl TmateApp {
             .overflow_y_scroll()
             .track_scroll(&self.team_chat_scroll_handle);
 
-        if self.team_messages.is_empty() {
-            if team.members.is_empty() {
-                stream = stream.child(
-                    v_flex()
-                        .py_8()
-                        .gap_3()
-                        .items_start()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t(loc, TextKey::TeamNoMembersHint)),
-                        )
-                        .child(
-                            Button::new("empty-team-add-ws-btn")
-                                .outline()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label(t(loc, TextKey::TeamAddMember))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_add_team_member_modal(window, cx);
-                                })),
-                        ),
-                );
-            } else {
-                stream = stream.child(
-                    div()
-                        .py_8()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t(loc, TextKey::TeamChatEmpty)),
-                );
-            }
-        } else {
-            for msg in &self.team_messages {
-                stream = stream.child(self.render_team_message_card(msg, cx));
-            }
+        for msg in &self.team_messages {
+            stream = stream.child(self.render_team_message_card(msg, cx));
         }
 
         // Build live inline `@` autocomplete popover when typing `@...`
@@ -2627,7 +2709,7 @@ impl TmateApp {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ · Tab · Esc"),
+                            .child("↑↓/Tab · Enter · Esc"),
                     ),
             )
         };
@@ -3020,5 +3102,38 @@ impl TmateApp {
                         .child(dispatch.output_excerpt.clone()),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_mention_backspace_range;
+
+    #[test]
+    fn atomic_backspace_deletes_completed_mentions() {
+        let known = vec!["@all".to_string(), "@local/teammate".to_string()];
+
+        assert_eq!(
+            atomic_mention_backspace_range("@all ", 5, &known),
+            Some(0..5)
+        );
+        assert_eq!(
+            atomic_mention_backspace_range("@all", 4, &known),
+            Some(0..4)
+        );
+        assert_eq!(
+            atomic_mention_backspace_range("hi @local/teammate ", 19, &known),
+            Some(3..19)
+        );
+        assert_eq!(
+            atomic_mention_backspace_range("hi @local/teammate check", 19, &known),
+            Some(3..19)
+        );
+        // Partial unknown mention mid-typing should backspace char-by-char.
+        assert_eq!(atomic_mention_backspace_range("@loca", 5, &known), None);
+        // Bare `@` should backspace normally.
+        assert_eq!(atomic_mention_backspace_range("@", 1, &known), None);
+        // Email address should not be treated as a mention.
+        assert_eq!(atomic_mention_backspace_range("foo@bar ", 8, &known), None);
     }
 }

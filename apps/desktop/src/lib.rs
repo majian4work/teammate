@@ -1510,32 +1510,36 @@ impl TmateApp {
             if !mods.control
                 && !mods.alt
                 && !mods.platform
-                && matches!(key, "up" | "down" | "tab" | "escape")
+                && matches!(key, "up" | "down" | "tab" | "escape" | "backspace")
             {
                 let handled = weak_self
                     .update(cx, |this, cx| {
-                        if this.active_view == ActiveView::TeamChat
-                            && this.active_modal.is_none()
-                            && !this.active_team_mention_suggestions(cx).is_empty()
-                        {
-                            match key {
-                                "up" => {
-                                    this.step_team_mention_selection(-1, cx);
-                                    return true;
+                        if this.active_view == ActiveView::TeamChat && this.active_modal.is_none() {
+                            if key == "backspace" && !mods.shift {
+                                return this.try_atomic_mention_backspace(window, cx);
+                            }
+                            if !this.active_team_mention_suggestions(cx).is_empty() {
+                                match key {
+                                    "up" => {
+                                        this.step_team_mention_selection(-1, cx);
+                                        return true;
+                                    }
+                                    "down" => {
+                                        this.step_team_mention_selection(1, cx);
+                                        return true;
+                                    }
+                                    "tab" => {
+                                        let delta = if mods.shift { -1 } else { 1 };
+                                        this.step_team_mention_selection(delta, cx);
+                                        return true;
+                                    }
+                                    "escape" => {
+                                        this.team_ac_dismissed = true;
+                                        cx.notify();
+                                        return true;
+                                    }
+                                    _ => {}
                                 }
-                                "down" => {
-                                    this.step_team_mention_selection(1, cx);
-                                    return true;
-                                }
-                                "tab" => {
-                                    return this.accept_selected_team_mention(window, cx);
-                                }
-                                "escape" => {
-                                    this.team_ac_dismissed = true;
-                                    cx.notify();
-                                    return true;
-                                }
-                                _ => {}
                             }
                         }
                         false

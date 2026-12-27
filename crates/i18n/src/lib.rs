@@ -240,9 +240,7 @@ pub enum TextKey {
     NewTeam,
     TeamChatTitle,
     TeamListEmpty,
-    TeamNoMembersHint,
     TeamNamePlaceholder,
-    TeamChatEmpty,
     TeamChatPlaceholder,
     TeamMembers,
     TeamAddMember,
@@ -980,28 +978,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::TeamListEmpty) => "暂无团队。创建一个团队来跨机器协同多个工作区。",
 
-        (Locale::En, TextKey::TeamNoMembersHint) => {
-            "Add one or more active workspaces to this team to dispatch @mentions."
-        }
-        (Locale::ZhCn, TextKey::TeamNoMembersHint) => {
-            "向该团队添加一个或多个活跃工作区，即可通过 @ 派发指令。"
-        }
-
         (Locale::En, TextKey::TeamNamePlaceholder) => "Team name (e.g. payments-v2)",
         (Locale::ZhCn, TextKey::TeamNamePlaceholder) => "团队名称（例如 payments-v2）",
 
-        (Locale::En, TextKey::TeamChatEmpty) => {
-            "No messages yet. Type @all or @member to dispatch prompts to workspaces across your Mesh."
-        }
-        (Locale::ZhCn, TextKey::TeamChatEmpty) => {
-            "暂无消息。输入 @all 或 @成员名，即可跨机器向对应工作区派发指令。"
-        }
-
         (Locale::En, TextKey::TeamChatPlaceholder) => {
-            "Message team… use @all or @alias to dispatch"
+            "Type @all or @member to dispatch prompts to workspaces across your Mesh."
         }
         (Locale::ZhCn, TextKey::TeamChatPlaceholder) => {
-            "发送团队消息… 使用 @all 或 @别名 派发给工作区"
+            "输入 @all 或 @成员名，即可跨机器向对应工作区派发指令。"
         }
 
         (Locale::En, TextKey::TeamMembers) => "Members",
