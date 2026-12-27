@@ -4106,14 +4106,16 @@ impl TmateApp {
                     )
                     .child(
                         h_flex()
-                            .items_center()
+                            .p_3()
                             .justify_between()
+                            .items_center()
                             .gap_3()
-                            .pt_2()
                             .border_t_1()
                             .border_color(cx.theme().border)
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -4141,13 +4143,16 @@ impl TmateApp {
                     )
                     .child(
                         h_flex()
-                            .items_center()
+                            .p_3()
                             .justify_between()
-                            .p_2p5()
-                            .bg(cx.theme().secondary)
-                            .rounded(cx.theme().radius)
+                            .items_center()
+                            .gap_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()

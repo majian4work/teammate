@@ -1595,7 +1595,7 @@ impl TmateApp {
             }
         });
 
-        let app = Self {
+        let mut app = Self {
             client,
             runtime,
             locale: Locale::En,
@@ -1729,8 +1729,22 @@ impl TmateApp {
             _keystroke_sub: keystroke_sub,
         };
 
-        // Load initial snapshot asynchronously so the first window frame renders immediately
-        // without blocking the UI thread on daemon IPC round-trips.
+        // Stage 1 (sync, 4 fast core RPCs): populate Servers, Workspaces, and Sessions before
+        // first paint so the UI opens immediately populated with zero empty-panel flash.
+        let core_client = Arc::clone(&app.client);
+        match app.runtime.block_on(fetch_core_snapshot(core_client)) {
+            Ok(snap) => {
+                app.sync_tabs_with_snapshot(&snap);
+                app.snapshot = snap;
+            }
+            Err(err) => {
+                app.snapshot.last_error = Some(err.to_string());
+            }
+        }
+        app.refresh_workspace_inspector();
+
+        // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
+        // audit log, teams) right after first paint without slowing down window open.
         let init_client = Arc::clone(&app.client);
         let init_rt = Arc::clone(&app.runtime);
         cx.spawn(async move |weak, cx| {
@@ -1739,15 +1753,9 @@ impl TmateApp {
                 .spawn(async move { init_rt.block_on(fetch_snapshot(init_client)) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                match snap_res {
-                    Ok(snap) => {
-                        this.sync_tabs_with_snapshot(&snap);
-                        this.snapshot = snap;
-                        this.refresh_workspace_inspector();
-                    }
-                    Err(err) => {
-                        this.snapshot.last_error = Some(err.to_string());
-                    }
+                if let Ok(snap) = snap_res {
+                    this.sync_tabs_with_snapshot(&snap);
+                    this.snapshot = snap;
                 }
                 cx.notify();
             });
@@ -6831,6 +6839,24 @@ impl Render for TmateApp {
             .children(server_ctx_menu)
             .children(modal)
     }
+}
+
+/// Fast Stage-1 startup snapshot: fetches only the 4 core RPCs needed to render a fully
+/// populated Sidebar, Servers list, Workspaces, and Sessions on the very first frame.
+async fn fetch_core_snapshot(
+    client: Arc<TmateClient>,
+) -> Result<WorkbenchSnapshot, tmate_client::ClientError> {
+    let status = client.status().await?;
+    let servers = client.list_servers().await.unwrap_or_default();
+    let workspaces = client.list_workspaces().await.unwrap_or_default();
+    let sessions = client.list_sessions().await.unwrap_or_default();
+    Ok(WorkbenchSnapshot {
+        status: Some(status),
+        servers,
+        workspaces,
+        sessions,
+        ..Default::default()
+    })
 }
 
 async fn fetch_snapshot(
