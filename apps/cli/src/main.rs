@@ -41,6 +41,9 @@ enum RuntimeArg {
     Shell,
     Copilot,
     Opencode,
+    Claude,
+    Codex,
+    Gemini,
     Devcontainer,
 }
 
@@ -50,6 +53,9 @@ impl From<RuntimeArg> for RuntimeKind {
             RuntimeArg::Shell => RuntimeKind::LoginShell,
             RuntimeArg::Copilot => RuntimeKind::CopilotCli,
             RuntimeArg::Opencode => RuntimeKind::OpenCode,
+            RuntimeArg::Claude => RuntimeKind::ClaudeCode,
+            RuntimeArg::Codex => RuntimeKind::CodexCli,
+            RuntimeArg::Gemini => RuntimeKind::GeminiCli,
             RuntimeArg::Devcontainer => RuntimeKind::DevContainer,
         }
     }
@@ -195,6 +201,25 @@ enum Commands {
     Team {
         #[command(subcommand)]
         action: TeamCmd,
+    },
+    /// Forward a coding agent's stdin hook JSON to `tmated`'s loopback `/agent-hook` server
+    /// (zero proxy, zero `curl` dependency) and print the vendor-formatted JSON response.
+    HookEmit {
+        /// Agent slug (`copilot`, `claude`, `codex`, `gemini`, `opencode`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Optional Teammate session ID override (defaults to `$TMATE_SESSION_ID`).
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional loopback hook URL override (defaults to `$TMATE_HOOK_URL`).
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional bearer token override (defaults to `$TMATE_HOOK_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
+        /// Optional canonical event name override if stdin is empty (e.g. `TurnCompleted`).
+        #[arg(long)]
+        event: Option<String>,
     },
 }
 
@@ -400,6 +425,13 @@ enum SessionCmd {
     Stop {
         session_id: String,
     },
+    /// Queue invisible `additionalContext` to be injected into an agent session on its next hook turn.
+    InjectContext {
+        session_id: String,
+        text: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -524,9 +556,25 @@ fn build_client(cli: &Cli) -> TmateClient {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Fast path: `tmate hook-emit` posts directly to loopback `$TMATE_HOOK_URL` without
+    // spawning or opening an IPC connection to `tmated`.
+    if let Commands::HookEmit {
+        agent,
+        session,
+        url,
+        token,
+        event,
+    } = cli.cmd
+    {
+        run_hook_emit(agent, session, url, token, event).await?;
+        return Ok(());
+    }
+
     let client = build_client(&cli);
 
     match cli.cmd {
+        Commands::HookEmit { .. } => unreachable!(),
         Commands::Status => {
             let st = client.status().await?;
             if cli.json {
@@ -929,6 +977,17 @@ async fn main() -> anyhow::Result<()> {
                 let resolved = resolve_target_session(&client, &session_id).await?;
                 let s = client.stop_session(resolved).await?;
                 println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+            SessionCmd::InjectContext {
+                session_id,
+                text,
+                source,
+            } => {
+                let resolved = resolve_target_session(&client, &session_id).await?;
+                client
+                    .enqueue_session_context(resolved.clone(), text, source)
+                    .await?;
+                println!("queued context for {resolved}");
             }
         },
         Commands::Handoff {
@@ -1541,5 +1600,224 @@ async fn resolve_target_session(
         n => anyhow::bail!(
             "target address '{target}' is ambiguous ({n} panes matched); specify /tY/pZ"
         ),
+    }
+}
+
+/// Forward an agent's stdin hook JSON directly to `tmated`'s loopback `/agent-hook` server
+/// over raw TCP (completely bypassing HTTP_PROXY/HTTPS_PROXY with zero external dependencies).
+async fn run_hook_emit(
+    agent: Option<String>,
+    session: Option<String>,
+    url: Option<String>,
+    token: Option<String>,
+    event: Option<String>,
+) -> anyhow::Result<()> {
+    let raw_url = url
+        .or_else(|| std::env::var("TMATE_HOOK_URL").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let raw_token = token
+        .or_else(|| std::env::var("TMATE_HOOK_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Never fail an agent hook if invoked outside a Teammate-managed session.
+    let (Some(hook_url), Some(hook_token)) = (raw_url, raw_token) else {
+        println!("{{}}");
+        return Ok(());
+    };
+
+    let mut stdin_buf = String::new();
+    {
+        use std::io::{IsTerminal, Read};
+        if !std::io::stdin().is_terminal() {
+            let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+        }
+    }
+
+    let body = if !stdin_buf.trim().is_empty() {
+        if let Some(ev) = event {
+            if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&stdin_buf) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    let has_event = obj.contains_key("hook_event_name")
+                        || obj.contains_key("hookEventName")
+                        || obj.contains_key("event");
+                    if !has_event {
+                        obj.insert("hook_event_name".to_string(), serde_json::Value::String(ev));
+                    }
+                }
+                serde_json::to_vec(&parsed)?
+            } else {
+                stdin_buf.into_bytes()
+            }
+        } else {
+            stdin_buf.into_bytes()
+        }
+    } else if let Some(ev) = event {
+        serde_json::to_vec(&serde_json::json!({ "hook_event_name": ev }))?
+    } else {
+        b"{}".to_vec()
+    };
+
+    let session_id = session
+        .or_else(|| std::env::var("TMATE_SESSION_ID").ok())
+        .filter(|s| !s.trim().is_empty());
+
+    match post_loopback_hook(
+        &hook_url,
+        &hook_token,
+        agent.as_deref(),
+        session_id.as_deref(),
+        &body,
+    )
+    .await
+    {
+        Ok(resp_body) => {
+            let trimmed = resp_body.trim();
+            if trimmed.is_empty() {
+                println!("{{}}");
+            } else {
+                println!("{trimmed}");
+            }
+        }
+        Err(_) => {
+            // Best-effort: return empty JSON so a temporarily restarting daemon never blocks an agent.
+            println!("{{}}");
+        }
+    }
+    Ok(())
+}
+
+fn parse_loopback_http_url(url: &str) -> anyhow::Result<(String, String)> {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("expected http:// loopback URL, got '{url}'"))?;
+    let (host_port, path_and_query) = match rest.split_once('/') {
+        Some((hp, pq)) => (hp.to_string(), format!("/{pq}")),
+        None => (rest.to_string(), "/agent-hook".to_string()),
+    };
+    if !(host_port.starts_with("127.0.0.1:")
+        || host_port.starts_with("localhost:")
+        || host_port.starts_with("[::1]:"))
+    {
+        anyhow::bail!("refusing non-loopback hook URL '{url}'");
+    }
+    Ok((host_port, path_and_query))
+}
+
+async fn post_loopback_hook(
+    hook_url: &str,
+    token: &str,
+    agent: Option<&str>,
+    session_id: Option<&str>,
+    body: &[u8],
+) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (host_port, mut path_and_query) = parse_loopback_http_url(hook_url)?;
+    if let Some(a) = agent
+        && !a.trim().is_empty()
+        && !path_and_query.contains("agent=")
+    {
+        let sep = if path_and_query.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        path_and_query.push_str(&format!("{sep}agent={}", a.trim()));
+    }
+    if let Some(s) = session_id
+        && !s.trim().is_empty()
+        && !path_and_query.contains("session=")
+    {
+        let sep = if path_and_query.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        path_and_query.push_str(&format!("{sep}session={}", s.trim()));
+    }
+
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(&host_port),
+    )
+    .await??;
+
+    let mut req = format!(
+        "POST {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(sid) = session_id {
+        req.push_str(&format!("X-Tmate-Session-Id: {sid}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read_to_end(&mut resp_bytes),
+    )
+    .await??;
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    let (_, resp_body) = resp_str.split_once("\r\n\r\n").unwrap_or(("", &resp_str));
+    Ok(resp_body.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn parses_loopback_urls_and_rejects_remote_hosts() {
+        let (hp, pq) = parse_loopback_http_url("http://127.0.0.1:41234/agent-hook?session=s1")
+            .expect("valid loopback");
+        assert_eq!(hp, "127.0.0.1:41234");
+        assert_eq!(pq, "/agent-hook?session=s1");
+
+        assert!(parse_loopback_http_url("http://example.com:80/agent-hook").is_err());
+        assert!(parse_loopback_http_url("https://127.0.0.1:41234/agent-hook").is_err());
+    }
+
+    #[tokio::test]
+    async fn post_loopback_hook_forwards_auth_query_and_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req_text.contains("POST /agent-hook?agent=codex&session=sess-9 HTTP/1.1"));
+            assert!(req_text.contains("Authorization: Bearer tok-xyz"));
+            assert!(req_text.contains("\"Stop\""));
+
+            let reply = r#"{"hookSpecificOutput":{"hookEventName":"Stop"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let body = br#"{"hook_event_name":"Stop"}"#;
+        let out = post_loopback_hook(
+            &format!("http://{addr}/agent-hook"),
+            "tok-xyz",
+            Some("codex"),
+            Some("sess-9"),
+            body,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(out.contains("hookSpecificOutput"));
     }
 }

@@ -296,20 +296,23 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
     let gh = probe_tool("gh", &["--version"], &[]);
     let copilot_cli = probe_tool("copilot", &["--version"], &extras);
     let opencode = probe_tool("opencode", &["--version"], &extras);
+    let claude_cli = probe_tool("claude", &["--version"], &extras);
+    let codex_cli = probe_tool("codex", &["--version"], &extras);
+    let gemini_cli = probe_tool("gemini", &["--version"], &extras);
     let mut detected_agents = Vec::new();
     if copilot_cli.installed {
         detected_agents.push("copilot".to_string());
     }
-    if find_in_path_or_extras("claude", &extras).is_some() {
+    if claude_cli.installed {
         detected_agents.push("claude".to_string());
     }
-    if find_in_path_or_extras("codex", &extras).is_some() {
+    if codex_cli.installed {
         detected_agents.push("codex".to_string());
     }
     if opencode.installed {
         detected_agents.push("opencode".to_string());
     }
-    if find_in_path_or_extras("gemini", &extras).is_some() {
+    if gemini_cli.installed {
         detected_agents.push("gemini".to_string());
     }
     if find_in_path_or_extras("aider", &extras).is_some() {
@@ -333,6 +336,9 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
         gh,
         copilot_cli,
         opencode,
+        claude_cli,
+        codex_cli,
+        gemini_cli,
         detected_agents,
         docker,
         docker_daemon_running,

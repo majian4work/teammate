@@ -147,6 +147,9 @@ pub struct ServerCapabilities {
     pub gh: ToolProbe,
     pub copilot_cli: ToolProbe,
     pub opencode: ToolProbe,
+    pub claude_cli: ToolProbe,
+    pub codex_cli: ToolProbe,
+    pub gemini_cli: ToolProbe,
     /// Installed well-known coding agent profile IDs detected on this host
     /// (e.g. `["copilot", "claude", "codex", "opencode", "gemini", "aider"]`).
     pub detected_agents: Vec<String>,
@@ -493,6 +496,9 @@ pub enum RuntimeKind {
     LoginShell,
     CopilotCli,
     OpenCode,
+    ClaudeCode,
+    CodexCli,
+    GeminiCli,
     DevContainer,
 }
 
@@ -562,6 +568,12 @@ pub struct SessionRecord {
     pub runner_started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub runner_build_mtime: Option<DateTime<Utc>>,
+    /// Active tool currently invoked by an agent (reported via Layer 1 hook `ToolStarted`).
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    /// True when an agent finished a turn while the pane was unfocused (powers Attention Flow).
+    #[serde(default)]
+    pub unread_completed: bool,
 }
 
 /// Match an executable name (e.g. `copilot.exe`, `claude`, `opencode`) against known coding agents.
@@ -619,7 +631,11 @@ impl SessionRecord {
             .is_some_and(|a| !a.trim().is_empty())
             || matches!(
                 self.runtime,
-                RuntimeKind::CopilotCli | RuntimeKind::OpenCode
+                RuntimeKind::CopilotCli
+                    | RuntimeKind::OpenCode
+                    | RuntimeKind::ClaudeCode
+                    | RuntimeKind::CodexCli
+                    | RuntimeKind::GeminiCli
             )
             || detect_agent_from_title(&self.title).is_some()
     }
@@ -715,6 +731,8 @@ impl Default for SessionRecord {
             runner_vt_snapshot: None,
             runner_started_at: None,
             runner_build_mtime: None,
+            active_tool: None,
+            unread_completed: false,
         }
     }
 }

@@ -690,6 +690,37 @@ impl TmateClient {
         }
     }
 
+    pub async fn enqueue_session_context(
+        &self,
+        session_id: SessionId,
+        context: String,
+        source: Option<String>,
+    ) -> Result<(), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::EnqueueSessionContext {
+                session_id,
+                context,
+                source,
+            })
+            .await?
+        {
+            ClientResponse::Ok { .. } => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn mark_session_read(&self, session_id: SessionId) -> Result<(), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::MarkSessionRead { session_id })
+            .await?
+        {
+            ClientResponse::Ok { .. } => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn list_prs(&self) -> Result<Vec<PrRecord>, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::ListPrs).await? {

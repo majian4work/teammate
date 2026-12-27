@@ -8,4 +8,10 @@ license.workspace = true
 [dependencies]
 tmate-devcontainer.workspace = true
 tmate-domain.workspace = true
+tmate-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

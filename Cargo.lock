@@ -7133,9 +7133,13 @@ dependencies = [
 name = "tmate-agent-adapters"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tmate-devcontainer",
  "tmate-domain",
+ "tmate-protocol",
 ]
 
 [[package]]

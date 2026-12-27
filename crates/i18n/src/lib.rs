@@ -137,6 +137,12 @@ pub enum TextKey {
     LabsPrsDesc,
     LabsSyncDesc,
     LabsBotsDesc,
+    LabsAcpView,
+    LabsAcpViewDesc,
+    NeedsYouJump,
+    AgentWaitingApproval,
+    AgentCompletedUnread,
+    AgentRunningTool,
     UpdatesTitle,
     UpdatesNote,
     UpdateAllAction,
@@ -622,6 +628,28 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Scheduled bots and automated rule triggers across workspaces."
         }
         (Locale::ZhCn, TextKey::LabsBotsDesc) => "跨工作区的定时机器人与自动化规则触发。",
+
+        (Locale::En, TextKey::LabsAcpView) => "Structured Agent View (ACP)",
+        (Locale::ZhCn, TextKey::LabsAcpView) => "结构化 Agent 视图 (ACP)",
+
+        (Locale::En, TextKey::LabsAcpViewDesc) => {
+            "Experimental Layer 3 native GPUI transcript view for ACP-capable agents (Copilot, Gemini, OpenCode)."
+        }
+        (Locale::ZhCn, TextKey::LabsAcpViewDesc) => {
+            "实验性 Layer 3：为支持 ACP 协议的 Agent（Copilot、Gemini、OpenCode）提供原生 GPUI 结构化对话视图。"
+        }
+
+        (Locale::En, TextKey::NeedsYouJump) => "Needs You",
+        (Locale::ZhCn, TextKey::NeedsYouJump) => "待你处理",
+
+        (Locale::En, TextKey::AgentWaitingApproval) => "Waiting for approval",
+        (Locale::ZhCn, TextKey::AgentWaitingApproval) => "等待审批",
+
+        (Locale::En, TextKey::AgentCompletedUnread) => "Completed (unread)",
+        (Locale::ZhCn, TextKey::AgentCompletedUnread) => "已完成（未读）",
+
+        (Locale::En, TextKey::AgentRunningTool) => "Running",
+        (Locale::ZhCn, TextKey::AgentRunningTool) => "运行中",
 
         (Locale::En, TextKey::UpdatesTitle) => "Component Updates",
         (Locale::ZhCn, TextKey::UpdatesTitle) => "组件更新",

@@ -1,0 +1,1088 @@
+//! Layer 1 (Loopback Hook Ingress: `POST /agent-hook`) & Layer 2 (Embedded Loopback MCP
+//! JSON-RPC 2.0 Server: `POST /mcp`) hosted directly inside `tmated`.
+//!
+//! Security model:
+//! - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
+//! - Every request must present `Authorization: Bearer <ephemeral_per_daemon_token>`.
+//! - Zero external proxy involvement (`tmate hook-emit` connects directly to `127.0.0.1`).
+
+use crate::{DAEMON_VERSION, TmatedEngine};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tmate_agent_adapters::{
+    format_agent_hook_response, parse_raw_agent_hook_payload, supports_hidden_context_injection,
+};
+use tmate_domain::{SessionRecord, SessionStatus, TargetAddr, TeamMessageAuthor, new_id};
+use tmate_protocol::{
+    AgentHookEvent, AgentHookEventKind, AgentHookResponse, ClientEnvelope, ClientRequest,
+    ClientResponse, PROTOCOL_VERSION,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, watch};
+
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_QUEUED_CONTEXT_PER_SESSION: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct QueuedContextItem {
+    pub source: Option<String>,
+    pub text: String,
+}
+
+/// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
+pub struct AgentControlRuntime {
+    pub token: String,
+    pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
+    bootstrapped_sessions: Mutex<HashSet<String>>,
+    turn_completed_tx: broadcast::Sender<String>,
+}
+
+impl Default for AgentControlRuntime {
+    fn default() -> Self {
+        let (turn_completed_tx, _) = broadcast::channel(256);
+        Self {
+            token: new_id("hook"),
+            pending_context: Mutex::new(HashMap::new()),
+            bootstrapped_sessions: Mutex::new(HashSet::new()),
+            turn_completed_tx,
+        }
+    }
+}
+
+impl AgentControlRuntime {
+    /// Returns `true` the first time a session triggers scenario bootstrap injection.
+    pub fn claim_first_turn_bootstrap(&self, session_id: &str) -> bool {
+        let mut set = self
+            .bootstrapped_sessions
+            .lock()
+            .expect("agent_control bootstrapped_sessions lock");
+        set.insert(session_id.to_string())
+    }
+    pub fn enqueue_context(&self, session_id: &str, text: String, source: Option<String>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut map = self
+            .pending_context
+            .lock()
+            .expect("agent_control pending_context lock");
+        let queue = map.entry(session_id.to_string()).or_default();
+        if queue.len() >= MAX_QUEUED_CONTEXT_PER_SESSION {
+            queue.remove(0);
+        }
+        queue.push(QueuedContextItem {
+            source: source.filter(|s| !s.trim().is_empty()),
+            text: trimmed.to_string(),
+        });
+    }
+
+    pub fn drain_context(&self, session_id: &str) -> Option<String> {
+        let items = {
+            let mut map = self
+                .pending_context
+                .lock()
+                .expect("agent_control pending_context lock");
+            map.remove(session_id)?
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let mut lines = vec!["[Teammate Context]".to_string()];
+        for item in items {
+            if let Some(src) = item.source {
+                lines.push(format!("- ({src}) {}", item.text));
+            } else {
+                lines.push(format!("- {}", item.text));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    pub fn notify_turn_completed(&self, session_id: &str) {
+        let _ = self.turn_completed_tx.send(session_id.to_string());
+    }
+
+    pub fn subscribe_turn_completed(&self) -> broadcast::Receiver<String> {
+        self.turn_completed_tx.subscribe()
+    }
+}
+
+/// Live handle to the loopback Agent Control HTTP server (`POST /agent-hook`, `POST /mcp`).
+#[derive(Debug, Clone)]
+pub struct AgentControlHandle {
+    pub addr: SocketAddr,
+    pub token: String,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl AgentControlHandle {
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn hook_url(&self) -> String {
+        format!("http://{}/agent-hook", self.addr)
+    }
+
+    pub fn mcp_url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+pub async fn start_agent_control_server(
+    engine: Arc<TmatedEngine>,
+) -> std::io::Result<AgentControlHandle> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let token = engine.agent_control.token.clone();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let handle = AgentControlHandle {
+        addr,
+        token,
+        shutdown_tx,
+    };
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _peer)) => {
+                            let eng = Arc::clone(&engine);
+                            tokio::spawn(async move {
+                                let _ = handle_http_connection(stream, eng).await;
+                            });
+                        }
+                        Err(e) => {
+                            tracing::debug!("agent-control accept error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(handle)
+}
+
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    engine: Arc<TmatedEngine>,
+) -> std::io::Result<()> {
+    let Some((method, target, headers, body)) = read_http_request(&mut stream).await? else {
+        return Ok(());
+    };
+
+    // Strict bearer token check on every endpoint.
+    let expected_auth = format!("Bearer {}", engine.agent_control.token);
+    let auth_ok = headers
+        .get("authorization")
+        .is_some_and(|v| v.trim() == expected_auth);
+    if !auth_ok {
+        return write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "invalid or missing bearer token" }),
+        )
+        .await;
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target.as_str(), None),
+    };
+
+    if !method.eq_ignore_ascii_case("POST") {
+        return write_http_json(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "only POST is supported" }),
+        )
+        .await;
+    }
+
+    match path {
+        "/agent-hook" => {
+            let params = parse_query_params(query);
+            let session_hint = params
+                .get("session")
+                .map(String::as_str)
+                .or_else(|| headers.get("x-tmate-session-id").map(String::as_str));
+            let agent_hint = params.get("agent").map(String::as_str);
+
+            let raw: Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_http_json(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": format!("invalid json: {e}") }),
+                        )
+                        .await;
+                    }
+                }
+            };
+
+            let event = parse_raw_agent_hook_payload(agent_hint, session_hint, &raw);
+            let resp = engine.process_agent_hook_event(&event);
+            let formatted = format_agent_hook_response(
+                &event.agent_kind,
+                event.kind,
+                event.raw_event_name.as_deref(),
+                &resp,
+            );
+            write_http_json(&mut stream, 200, "OK", &formatted).await
+        }
+        "/mcp" => {
+            let req: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        }),
+                    )
+                    .await;
+                }
+            };
+            let caller_session = headers.get("x-tmate-session-id").cloned();
+            let resp = handle_mcp_jsonrpc(&engine, req, caller_session.as_deref()).await;
+            match resp {
+                Some(payload) => write_http_json(&mut stream, 200, "OK", &payload).await,
+                None => write_http_empty(&mut stream, 202, "Accepted").await,
+            }
+        }
+        _ => {
+            write_http_json(
+                &mut stream,
+                404,
+                "Not Found",
+                &json!({ "error": format!("unknown path: {path}") }),
+            )
+            .await
+        }
+    }
+}
+
+impl TmatedEngine {
+    /// Apply a normalized Layer 1 [`AgentHookEvent`] to session state, event bus,
+    /// deterministic Team Chat turn completion, and invisible `additionalContext` draining.
+    pub fn process_agent_hook_event(&self, event: &AgentHookEvent) -> AgentHookResponse {
+        let mut response = AgentHookResponse {
+            ok: true,
+            ..Default::default()
+        };
+
+        if !event.session_id.is_empty()
+            && let Ok(Some(mut sess)) = self.store.get_session(&event.session_id)
+        {
+            let mut changed = false;
+
+            if sess.detected_agent.is_none()
+                && !event.agent_kind.is_empty()
+                && event.agent_kind != "unknown"
+            {
+                sess.detected_agent = Some(display_agent_name(&event.agent_kind).to_string());
+                changed = true;
+            }
+
+            match event.kind {
+                Some(AgentHookEventKind::SessionStarted) => {
+                    if sess.status == SessionStatus::Starting {
+                        sess.status = SessionStatus::Idle;
+                    }
+                    sess.active_tool = None;
+                    changed = true;
+                }
+                Some(AgentHookEventKind::TurnStarted) => {
+                    sess.status = SessionStatus::Running;
+                    sess.unread_completed = false;
+                    changed = true;
+                }
+                Some(AgentHookEventKind::ToolStarted) => {
+                    sess.status = SessionStatus::Running;
+                    sess.active_tool = event.tool_name.clone();
+                    changed = true;
+                }
+                Some(AgentHookEventKind::ToolFinished) => {
+                    sess.status = SessionStatus::Running;
+                    sess.active_tool = None;
+                    changed = true;
+                }
+                Some(AgentHookEventKind::ApprovalRequested) => {
+                    sess.status = SessionStatus::NeedsApproval;
+                    if event.tool_name.is_some() {
+                        sess.active_tool = event.tool_name.clone();
+                    }
+                    changed = true;
+                }
+                Some(AgentHookEventKind::TurnCompleted) => {
+                    sess.status = SessionStatus::Idle;
+                    sess.active_tool = None;
+                    sess.unread_completed = true;
+                    changed = true;
+                    self.agent_control.notify_turn_completed(&event.session_id);
+                }
+                Some(AgentHookEventKind::SessionEnded) => {
+                    sess.status = SessionStatus::Completed;
+                    sess.active_tool = None;
+                    changed = true;
+                    self.agent_control.notify_turn_completed(&event.session_id);
+                }
+                Some(AgentHookEventKind::Notification) | None => {}
+            }
+
+            if changed {
+                sess.updated_at = Utc::now();
+                sess.version = sess.version.saturating_add(1);
+                let _ = self.store.upsert_session(&sess);
+            }
+        } else if matches!(
+            event.kind,
+            Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded)
+        ) && !event.session_id.is_empty()
+        {
+            self.agent_control.notify_turn_completed(&event.session_id);
+        }
+
+        if !event.session_id.is_empty()
+            && supports_hidden_context_injection(&event.agent_kind, event.kind)
+        {
+            self.enqueue_dynamic_scenario_context(event);
+            response.additional_context = self.agent_control.drain_context(&event.session_id);
+        }
+
+        self.emit_event(
+            "session.hook_event",
+            &event.session_id,
+            format!(
+                "Agent hook {:?} ({}) on {}",
+                event.kind, event.agent_kind, event.session_id
+            ),
+            json!({
+                "session_id": event.session_id,
+                "agent_kind": event.agent_kind,
+                "kind": event.kind,
+                "tool_name": event.tool_name,
+                "summary": event.summary,
+                "injected_context": response.additional_context.is_some(),
+            }),
+        );
+
+        response
+    }
+
+    /// Scenario-aware dynamic context injection (zero-noise pull-first):
+    /// 1. First turn only: concise Teammate interop hint + Self-Evolve rules (when in a
+    ///    Self-Evolve worktree/session) + `HANDOFF.md` excerpt (when present in workspace).
+    /// 2. Lazy Mesh freshness on `TurnStarted`: ONLY when the user prompt explicitly mentions
+    ///    a remote Mesh server, attach a 1-line live status snapshot of that server.
+    fn enqueue_dynamic_scenario_context(&self, event: &AgentHookEvent) {
+        let Ok(Some(sess)) = self.store.get_session(&event.session_id) else {
+            return;
+        };
+
+        if self
+            .agent_control
+            .claim_first_turn_bootstrap(&event.session_id)
+        {
+            let interop = format!(
+                "Teammate pane {} (workspace '{}'). When you need cross-machine state or peer panes, call MCP tmate_list_servers or tmate_list_panes on demand.",
+                sess.addr(),
+                sess.workspace_name
+            );
+            self.agent_control.enqueue_context(
+                &event.session_id,
+                interop,
+                Some("teammate-interop".to_string()),
+            );
+
+            let lower_dir = sess.working_dir.to_ascii_lowercase();
+            let lower_title = sess.title.to_ascii_lowercase();
+            if lower_dir.contains("self-evolve") || lower_title.contains("self-evolve") {
+                self.agent_control.enqueue_context(
+                    &event.session_id,
+                    "Self-Evolve guardrails: keep crate boundaries (apps/desktop & apps/ctl communicate via tmate-client only; apps/runner has no SQLite/Mesh/GUI), mark new protocol fields #[serde(default)], add en+zh-CN i18n keys, and trial daemon/protocol changes in --sandbox.".to_string(),
+                    Some("self-evolve".to_string()),
+                );
+            }
+
+            let handoff_path = std::path::Path::new(&sess.working_dir).join("HANDOFF.md");
+            if let Ok(raw) = std::fs::read_to_string(&handoff_path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let excerpt: String = trimmed.chars().take(1000).collect();
+                    self.agent_control.enqueue_context(
+                        &event.session_id,
+                        excerpt,
+                        Some("HANDOFF.md".to_string()),
+                    );
+                }
+            }
+        }
+
+        // Lazy Mesh topology freshness: only inject when the user's prompt mentions a remote peer.
+        if event.kind == Some(AgentHookEventKind::TurnStarted)
+            && let Some(prompt) = event.summary.as_deref()
+            && !prompt.trim().is_empty()
+            && let Ok(servers) = self.store.list_servers()
+        {
+            let lower_prompt = prompt.to_ascii_lowercase();
+            let mut mentioned = Vec::new();
+            for srv in servers {
+                if srv.id == "local" || srv.id == sess.server_id {
+                    continue;
+                }
+                let id_lc = srv.id.to_ascii_lowercase();
+                let name_lc = srv.display_name.to_ascii_lowercase();
+                let matched_id = !id_lc.is_empty() && lower_prompt.contains(&id_lc);
+                let matched_name =
+                    !name_lc.is_empty() && name_lc.len() >= 3 && lower_prompt.contains(&name_lc);
+                if matched_id || matched_name {
+                    let agents = if srv.capabilities.detected_agents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        srv.capabilities.detected_agents.join(",")
+                    };
+                    mentioned.push(format!(
+                        "{}={:?} ({}/{}, agents: {})",
+                        srv.id, srv.status, srv.capabilities.os, srv.capabilities.arch, agents
+                    ));
+                }
+            }
+            if !mentioned.is_empty() {
+                self.agent_control.enqueue_context(
+                    &event.session_id,
+                    format!("Live Mesh peer status: {}", mentioned.join("; ")),
+                    Some("mesh-topology".to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn display_agent_name(slug: &str) -> &str {
+    match slug.to_ascii_lowercase().as_str() {
+        "copilot" => "Copilot",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        _ => slug,
+    }
+}
+
+// ============================================================================
+// Layer 2: Embedded Loopback MCP JSON-RPC 2.0 Server (`POST /mcp`)
+// ============================================================================
+
+async fn handle_mcp_jsonrpc(
+    engine: &Arc<TmatedEngine>,
+    req: Value,
+    caller_session: Option<&str>,
+) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Notifications (no `id`) do not expect a JSON-RPC response body.
+    if id.is_none() && method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "teammate-mcp",
+                    "version": DAEMON_VERSION
+                }
+            }
+        })),
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": mcp_tool_definitions()
+            }
+        })),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (text, is_error) = execute_mcp_tool(engine, tool_name, &args, caller_session).await;
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": is_error
+                }
+            }))
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}")
+            }
+        })),
+    }
+}
+
+fn mcp_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "tmate_list_servers",
+            "description": "List live Teammate Mesh servers (local + remote peers) with their online status, OS/arch, and detected coding agents. Call on demand before cross-machine operations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "tmate_list_panes",
+            "description": "List live Teammate panes (sessions) across local and Mesh peer servers with their hierarchical server/w/t/p addresses and status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server_id": {
+                        "type": "string",
+                        "description": "Optional server_id filter (e.g. 'local' or a Mesh peer id)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_read_pane",
+            "description": "Read the clean recent terminal output tail of a local or remote Mesh pane.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1/p1' or 'bmg-dev/w1/t2') or session_id."
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "description": "Maximum trailing lines to return (default 80, max 400)."
+                    }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "tmate_team_post",
+            "description": "Post a message into a Teammate Team Chat, triggering @mention routing with built-in hop guard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team_id": { "type": "string", "description": "Target Team ID." },
+                    "body": { "type": "string", "description": "Message body (supports @alias mentions)." },
+                    "author": { "type": "string", "description": "Optional display name for the sending agent." }
+                },
+                "required": ["team_id", "body"]
+            }
+        },
+        {
+            "name": "tmate_dispatch_pane",
+            "description": "Deliver context or a prompt to another Teammate pane across the Mesh. Defaults to 'context' mode (invisible additionalContext injection on next hook turn); use mode='pty' to submit directly to the pane PTY.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1') or session_id."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Prompt or context text to deliver."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["context", "pty"],
+                        "description": "Delivery mode: 'context' (invisible additionalContext queue, default) or 'pty' (write to pane PTY)."
+                    }
+                },
+                "required": ["target", "prompt"]
+            }
+        }
+    ])
+}
+
+async fn execute_mcp_tool(
+    engine: &Arc<TmatedEngine>,
+    tool_name: &str,
+    args: &Value,
+    caller_session: Option<&str>,
+) -> (String, bool) {
+    match tool_name {
+        "tmate_list_servers" => {
+            let servers = engine.store.list_servers().unwrap_or_default();
+            let rows: Vec<Value> = servers
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "display_name": s.display_name,
+                        "source": s.source,
+                        "status": s.status,
+                        "os": s.capabilities.os,
+                        "arch": s.capabilities.arch,
+                        "detected_agents": s.capabilities.detected_agents,
+                        "daemon_version": s.daemon_version,
+                    })
+                })
+                .collect();
+            (
+                serde_json::to_string_pretty(&json!({ "servers": rows }))
+                    .unwrap_or_else(|_| "{}".to_string()),
+                false,
+            )
+        }
+        "tmate_list_panes" => {
+            let server_filter = args
+                .get("server_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let sessions = engine.store.list_sessions().unwrap_or_default();
+            let rows: Vec<Value> = sessions
+                .into_iter()
+                .filter(|s| {
+                    server_filter
+                        .as_deref()
+                        .is_none_or(|f| s.server_id.eq_ignore_ascii_case(f))
+                })
+                .map(|s| {
+                    json!({
+                        "session_id": s.id,
+                        "addr": s.addr().to_string(),
+                        "server_id": s.server_id,
+                        "workspace_name": s.workspace_name,
+                        "title": s.title,
+                        "runtime": s.runtime,
+                        "detected_agent": s.detected_agent,
+                        "status": s.status,
+                        "active_tool": s.active_tool,
+                        "unread_completed": s.unread_completed,
+                        "working_dir": s.working_dir,
+                    })
+                })
+                .collect();
+            (
+                serde_json::to_string_pretty(&json!({ "panes": rows }))
+                    .unwrap_or_else(|_| "{}".to_string()),
+                false,
+            )
+        }
+        "tmate_read_pane" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ("missing required argument 'target'".to_string(), true);
+            };
+            let max_lines = args
+                .get("lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(1, 400) as usize;
+            let Some(sess) = resolve_session_target(engine, target) else {
+                return (format!("pane '{target}' not found"), true);
+            };
+            match engine
+                .handle_request(wrap_envelope(ClientRequest::ReadTerminal {
+                    session_id: sess.id.clone(),
+                    since_offset: 0,
+                    wait_ms: Some(0),
+                }))
+                .await
+            {
+                ClientResponse::Terminal(chunk) => {
+                    let raw = String::from_utf8_lossy(&chunk.data);
+                    let cleaned = strip_ansi_sequences(&raw);
+                    let all_lines: Vec<&str> = cleaned.lines().collect();
+                    let start = all_lines.len().saturating_sub(max_lines);
+                    let tail = all_lines[start..].join("\n");
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "session_id": sess.id,
+                            "addr": sess.addr().to_string(),
+                            "status": sess.status,
+                            "exited": chunk.exited,
+                            "output": tail,
+                        }))
+                        .unwrap_or(tail),
+                        false,
+                    )
+                }
+                ClientResponse::Error { message, .. } => (message, true),
+                _ => ("unexpected response reading terminal".to_string(), true),
+            }
+        }
+        "tmate_team_post" => {
+            let Some(team_id) = args.get("team_id").and_then(Value::as_str) else {
+                return ("missing required argument 'team_id'".to_string(), true);
+            };
+            let Some(body) = args.get("body").and_then(Value::as_str) else {
+                return ("missing required argument 'body'".to_string(), true);
+            };
+            let author_label = args
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Agent")
+                .to_string();
+            let author = TeamMessageAuthor::Member {
+                server_id: "local".to_string(),
+                session_id: caller_session.unwrap_or("mcp").to_string(),
+                label: author_label,
+            };
+            match engine
+                .handle_request(wrap_envelope(ClientRequest::SendTeamMessage {
+                    team_id: team_id.to_string(),
+                    body: body.to_string(),
+                    mentions: Vec::new(),
+                    author: Some(author),
+                    reply_to_message_id: None,
+                    hop_depth: 1,
+                }))
+                .await
+            {
+                ClientResponse::TeamMessage(msg) => (
+                    serde_json::to_string_pretty(&json!({
+                        "message_id": msg.id,
+                        "team_id": msg.team_id,
+                        "dispatches": msg.dispatches.len(),
+                    }))
+                    .unwrap_or_else(|_| "ok".to_string()),
+                    false,
+                ),
+                ClientResponse::Error { message, .. } => (message, true),
+                _ => ("unexpected response posting team message".to_string(), true),
+            }
+        }
+        "tmate_dispatch_pane" => {
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return ("missing required argument 'target'".to_string(), true);
+            };
+            let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+                return ("missing required argument 'prompt'".to_string(), true);
+            };
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("context");
+            let Some(sess) = resolve_session_target(engine, target) else {
+                return (format!("pane '{target}' not found"), true);
+            };
+
+            match mode {
+                "context" => {
+                    let src = caller_session.map(|s| format!("mcp:{s}"));
+                    engine
+                        .agent_control
+                        .enqueue_context(&sess.id, prompt.to_string(), src);
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "mode": "context",
+                            "session_id": sess.id,
+                            "addr": sess.addr().to_string(),
+                        }))
+                        .unwrap_or_else(|_| "ok".to_string()),
+                        false,
+                    )
+                }
+                "pty" => {
+                    let data = format!("{prompt}\r").into_bytes();
+                    match engine
+                        .handle_request(wrap_envelope(ClientRequest::WriteTerminal {
+                            session_id: sess.id.clone(),
+                            data,
+                        }))
+                        .await
+                    {
+                        ClientResponse::Ok { .. } => (
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "mode": "pty",
+                                "session_id": sess.id,
+                                "addr": sess.addr().to_string(),
+                            }))
+                            .unwrap_or_else(|_| "ok".to_string()),
+                            false,
+                        ),
+                        ClientResponse::Error { message, .. } => (message, true),
+                        _ => ("unexpected response writing to terminal".to_string(), true),
+                    }
+                }
+                other => (
+                    format!("unsupported mode '{other}' (expected 'context' or 'pty')"),
+                    true,
+                ),
+            }
+        }
+        _ => (format!("unknown tool '{tool_name}'"), true),
+    }
+}
+
+fn wrap_envelope(request: ClientRequest) -> ClientEnvelope {
+    ClientEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: new_id("mcp"),
+        idempotency_key: None,
+        request,
+    }
+}
+
+fn resolve_session_target(engine: &TmatedEngine, target: &str) -> Option<SessionRecord> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Some(sess)) = engine.store.get_session(trimmed) {
+        return Some(sess);
+    }
+    let parsed = trimmed.parse::<TargetAddr>().ok()?;
+    let sessions = engine.store.list_sessions().ok()?;
+    sessions.into_iter().find(|s| {
+        if !s.server_id.eq_ignore_ascii_case(&parsed.server_id) {
+            return false;
+        }
+        if let Some(w) = parsed.workspace_num
+            && s.workspace_num != w
+        {
+            return false;
+        }
+        if let Some(t) = parsed.tab_num
+            && s.tab_num != t
+        {
+            return false;
+        }
+        if let Some(p) = parsed.pane_num
+            && s.pane_num != p
+        {
+            return false;
+        }
+        true
+    })
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Minimal Loopback HTTP/1.1 Parser & Writer (zero extra crate deps)
+// ============================================================================
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_double_crlf(&buf) {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(None);
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_HTTP_BODY_BYTES);
+
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_len);
+    if buf.len() > body_start {
+        let take = (buf.len() - body_start).min(content_len);
+        body.extend_from_slice(&buf[body_start..body_start + take]);
+    }
+    while body.len() < content_len {
+        let to_read = (content_len - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    Ok(Some((method, target, headers, body)))
+}
+
+fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(q) = query else {
+        return out;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(k), percent_decode(v));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn write_http_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    value: &Value,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+async fn write_http_empty(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+) -> std::io::Result<()> {
+    let header =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(header.as_bytes()).await?;
+    stream.flush().await
+}

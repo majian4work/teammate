@@ -6,6 +6,7 @@
 //! - Multi-Repo Workspaces, Server-Local Path Aliases/Venvs, on-demand Handoff & Remote Verify
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
+pub mod agent_control;
 pub mod team;
 
 use chrono::{DateTime, Utc};
@@ -664,6 +665,10 @@ pub struct TmatedEngine {
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
     pub(crate) team_dispatch_runtime: Arc<Mutex<team::TeamDispatchRuntime>>,
+    /// Layer 1/2 Agent Control runtime (pending `additionalContext` queue & turn completion bus).
+    pub(crate) agent_control: agent_control::AgentControlRuntime,
+    /// Loopback HTTP server serving `POST /agent-hook` and `POST /mcp`.
+    pub agent_control_server: std::sync::OnceLock<agent_control::AgentControlHandle>,
     /// Locally detected incompatible `tmate-runner` processes isolated from normal views.
     incompatible_runners: Arc<Mutex<Vec<IncompatibleRunnerInfo>>>,
     /// Whether the user chose "Ignore Incompatible & Continue" for this daemon lifetime.
@@ -750,6 +755,8 @@ impl TmatedEngine {
             event_seq: AtomicU64::new(0),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
+            agent_control: agent_control::AgentControlRuntime::default(),
+            agent_control_server: std::sync::OnceLock::new(),
             incompatible_runners: Arc::new(Mutex::new(Vec::new())),
             ignore_incompatible_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -757,6 +764,19 @@ impl TmatedEngine {
             shutdown_tx,
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
+
+        match agent_control::start_agent_control_server(Arc::clone(&engine)).await {
+            Ok(handle) => {
+                tracing::info!(
+                    "agent control server listening at {} (hooks + MCP)",
+                    handle.base_url()
+                );
+                let _ = engine.agent_control_server.set(handle);
+            }
+            Err(e) => {
+                tracing::warn!("agent control server unavailable: {e}");
+            }
+        }
 
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
@@ -2559,6 +2579,55 @@ impl TmatedEngine {
                 ClientRequest::ForgetIncompatiblePeer { node_id } => {
                     self.handle_forget_incompatible_peer(node_id)
                 }
+                ClientRequest::EnqueueSessionContext {
+                    session_id,
+                    context,
+                    source,
+                } => {
+                    if !is_forwarded
+                        && let Ok(Some(sess)) = self.store.get_session(&session_id)
+                        && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+                    {
+                        return self
+                            .forward_request_to_peer(
+                                &peer_addr,
+                                ClientRequest::EnqueueSessionContext {
+                                    session_id,
+                                    context,
+                                    source,
+                                },
+                            )
+                            .await;
+                    }
+                    self.agent_control
+                        .enqueue_context(&session_id, context, source);
+                    ClientResponse::Ok {
+                        message: format!("queued additionalContext for {session_id}"),
+                    }
+                }
+                ClientRequest::MarkSessionRead { session_id } => {
+                    if let Ok(Some(mut sess)) = self.store.get_session(&session_id) {
+                        if !is_forwarded
+                            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+                        {
+                            return self
+                                .forward_request_to_peer(
+                                    &peer_addr,
+                                    ClientRequest::MarkSessionRead { session_id },
+                                )
+                                .await;
+                        }
+                        if sess.unread_completed {
+                            sess.unread_completed = false;
+                            sess.updated_at = Utc::now();
+                            sess.version = sess.version.saturating_add(1);
+                            let _ = self.store.upsert_session(&sess);
+                        }
+                    }
+                    ClientResponse::Ok {
+                        message: format!("marked {session_id} read"),
+                    }
+                }
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),
@@ -2566,6 +2635,9 @@ impl TmatedEngine {
                 ClientRequest::ShutdownDaemon => {
                     if let Some(proxy) = &self.cred_proxy {
                         proxy.shutdown();
+                    }
+                    if let Some(ctrl) = self.agent_control_server.get() {
+                        ctrl.shutdown();
                     }
                     let _ = self.shutdown_tx.send(true);
                     ClientResponse::Ok {
@@ -4836,6 +4908,39 @@ impl TmatedEngine {
         env_vars.insert("TMATE_SERVER_ID".to_string(), server_id.clone());
         env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace.id.clone());
         env_vars.insert("TMATE_SESSION_ID".to_string(), session_id.clone());
+
+        // Layer 1 & Layer 2 non-invasive agent hook & MCP loopback wiring.
+        if let Some(ctrl) = self.agent_control_server.get() {
+            let tmate_bin = std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.parent()
+                        .map(|d| d.join(if cfg!(windows) { "tmate.exe" } else { "tmate" }))
+                })
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string());
+            let endpoints = tmate_agent_adapters::AgentControlEndpoints {
+                hook_url: ctrl.hook_url(),
+                mcp_url: ctrl.mcp_url(),
+                token: ctrl.token.clone(),
+                session_id: session_id.clone(),
+                tmate_bin,
+                state_dir: self.config.data_dir.join("agent-hooks").join(&session_id),
+            };
+            if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
+            {
+                if runtime == tmate_domain::RuntimeKind::CopilotCli {
+                    let tmate_cmd = endpoints.tmate_bin.as_deref().unwrap_or("tmate");
+                    let _ = tmate_agent_adapters::ensure_copilot_user_hook_installed(tmate_cmd);
+                }
+                if !wiring.prepend_args.is_empty() {
+                    let mut combined = wiring.prepend_args;
+                    combined.extend(launch_args);
+                    launch_args = combined;
+                }
+                env_vars.extend(wiring.env);
+            }
+        }
         if let Ok(Some(team)) = self.store.find_team_by_workspace(&workspace.id) {
             env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
             let alias = team
@@ -4984,6 +5089,8 @@ impl TmatedEngine {
             runner_vt_snapshot: None,
             runner_started_at: None,
             runner_build_mtime: None,
+            active_tool: None,
+            unread_completed: false,
         };
 
         if let Err(e) = self.store.upsert_session(&session) {
@@ -6055,6 +6162,9 @@ impl TmatedEngine {
         let default_profile_id = match agent {
             tmate_domain::RuntimeKind::CopilotCli => "copilot",
             tmate_domain::RuntimeKind::OpenCode => "opencode",
+            tmate_domain::RuntimeKind::ClaudeCode => "claude",
+            tmate_domain::RuntimeKind::CodexCli => "codex",
+            tmate_domain::RuntimeKind::GeminiCli => "gemini",
             _ => "shell",
         };
         let profile = agent_profile

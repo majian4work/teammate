@@ -1,7 +1,16 @@
-//! Runtime & Agent adapters: Login Shell, `copilot-cli`, `opencode`, and optional Dev Container wrapping.
+//! Runtime & Agent adapters: Login Shell, `copilot-cli`, `opencode`, `claude-code`,
+//! `codex-cli`, `gemini-cli`, and optional Dev Container wrapping.
 //!
 //! Strictly enforces live capability probing: uninstalled CLIs return a clear error directing
 //! the user to open a Login Shell rather than silently auto-installing third-party binaries.
+
+pub mod hooks;
+
+pub use hooks::{
+    AgentControlEndpoints, AgentControlWiring, agent_kind_slug, ensure_copilot_user_hook_installed,
+    format_agent_hook_response, map_vendor_event_name, materialize_agent_wiring,
+    parse_raw_agent_hook_payload, supports_hidden_context_injection,
+};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -193,6 +202,125 @@ impl AgentAdapter for OpenCodeAdapter {
     }
 }
 
+pub struct ClaudeCodeAdapter;
+
+impl AgentAdapter for ClaudeCodeAdapter {
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::ClaudeCode
+    }
+
+    fn label(&self) -> &'static str {
+        "claude-code"
+    }
+
+    fn check_available(&self, caps: &ServerCapabilities) -> Result<(), AdapterError> {
+        if caps.claude_cli.installed {
+            Ok(())
+        } else {
+            Err(AdapterError::ToolNotInstalled {
+                tool: "claude-code",
+            })
+        }
+    }
+
+    fn build_command(
+        &self,
+        caps: &ServerCapabilities,
+        extra_args: &[String],
+    ) -> Result<LaunchCommand, AdapterError> {
+        self.check_available(caps)?;
+        let program = caps
+            .claude_cli
+            .path
+            .clone()
+            .unwrap_or_else(|| "claude".to_string());
+        Ok(LaunchCommand {
+            program,
+            args: extra_args.to_vec(),
+            env: BTreeMap::new(),
+            agent_label: self.label().to_string(),
+        })
+    }
+}
+
+pub struct CodexCliAdapter;
+
+impl AgentAdapter for CodexCliAdapter {
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::CodexCli
+    }
+
+    fn label(&self) -> &'static str {
+        "codex-cli"
+    }
+
+    fn check_available(&self, caps: &ServerCapabilities) -> Result<(), AdapterError> {
+        if caps.codex_cli.installed {
+            Ok(())
+        } else {
+            Err(AdapterError::ToolNotInstalled { tool: "codex-cli" })
+        }
+    }
+
+    fn build_command(
+        &self,
+        caps: &ServerCapabilities,
+        extra_args: &[String],
+    ) -> Result<LaunchCommand, AdapterError> {
+        self.check_available(caps)?;
+        let program = caps
+            .codex_cli
+            .path
+            .clone()
+            .unwrap_or_else(|| "codex".to_string());
+        Ok(LaunchCommand {
+            program,
+            args: extra_args.to_vec(),
+            env: BTreeMap::new(),
+            agent_label: self.label().to_string(),
+        })
+    }
+}
+
+pub struct GeminiCliAdapter;
+
+impl AgentAdapter for GeminiCliAdapter {
+    fn runtime_kind(&self) -> RuntimeKind {
+        RuntimeKind::GeminiCli
+    }
+
+    fn label(&self) -> &'static str {
+        "gemini-cli"
+    }
+
+    fn check_available(&self, caps: &ServerCapabilities) -> Result<(), AdapterError> {
+        if caps.gemini_cli.installed {
+            Ok(())
+        } else {
+            Err(AdapterError::ToolNotInstalled { tool: "gemini-cli" })
+        }
+    }
+
+    fn build_command(
+        &self,
+        caps: &ServerCapabilities,
+        extra_args: &[String],
+    ) -> Result<LaunchCommand, AdapterError> {
+        self.check_available(caps)?;
+        let program = caps
+            .gemini_cli
+            .path
+            .clone()
+            .unwrap_or_else(|| "gemini".to_string());
+        Ok(LaunchCommand {
+            program,
+            args: extra_args.to_vec(),
+            env: BTreeMap::new(),
+            agent_label: self.label().to_string(),
+        })
+    }
+}
+
 /// Resolve a requested runtime + optional Dev Container security isolation into a runnable command.
 pub fn resolve_launch_command(
     session_id: &str,
@@ -207,6 +335,9 @@ pub fn resolve_launch_command(
         RuntimeKind::LoginShell | RuntimeKind::DevContainer => Box::new(LoginShellAdapter),
         RuntimeKind::CopilotCli => Box::new(CopilotCliAdapter),
         RuntimeKind::OpenCode => Box::new(OpenCodeAdapter),
+        RuntimeKind::ClaudeCode => Box::new(ClaudeCodeAdapter),
+        RuntimeKind::CodexCli => Box::new(CodexCliAdapter),
+        RuntimeKind::GeminiCli => Box::new(GeminiCliAdapter),
     };
 
     let want_container = use_devcontainer || runtime == RuntimeKind::DevContainer;
@@ -224,6 +355,21 @@ pub fn resolve_launch_command(
             }
             RuntimeKind::OpenCode => {
                 let mut v = vec!["opencode".to_string()];
+                v.extend(extra_args.iter().cloned());
+                v
+            }
+            RuntimeKind::ClaudeCode => {
+                let mut v = vec!["claude".to_string()];
+                v.extend(extra_args.iter().cloned());
+                v
+            }
+            RuntimeKind::CodexCli => {
+                let mut v = vec!["codex".to_string()];
+                v.extend(extra_args.iter().cloned());
+                v
+            }
+            RuntimeKind::GeminiCli => {
+                let mut v = vec!["gemini".to_string()];
                 v.extend(extra_args.iter().cloned());
                 v
             }
@@ -309,14 +455,14 @@ pub const SELF_IMPROVE_AGENT_PROFILES: &[SelfImproveAgentProfile] = &[
         id: "claude",
         label: "Claude",
         binary: "claude",
-        runtime_kind: RuntimeKind::LoginShell,
+        runtime_kind: RuntimeKind::ClaudeCode,
         prompt_injection: PromptInjectionMode::Positional,
     },
     SelfImproveAgentProfile {
         id: "codex",
         label: "Codex",
         binary: "codex",
-        runtime_kind: RuntimeKind::LoginShell,
+        runtime_kind: RuntimeKind::CodexCli,
         prompt_injection: PromptInjectionMode::Positional,
     },
     SelfImproveAgentProfile {
@@ -330,7 +476,7 @@ pub const SELF_IMPROVE_AGENT_PROFILES: &[SelfImproveAgentProfile] = &[
         id: "gemini",
         label: "Gemini",
         binary: "gemini",
-        runtime_kind: RuntimeKind::LoginShell,
+        runtime_kind: RuntimeKind::GeminiCli,
         prompt_injection: PromptInjectionMode::Flag("-i"),
     },
     SelfImproveAgentProfile {
@@ -387,6 +533,9 @@ pub fn build_self_improve_launch_args(
             (RuntimeKind::CopilotCli, cli_args)
         }
         RuntimeKind::OpenCode if caps.opencode.installed => (RuntimeKind::OpenCode, cli_args),
+        RuntimeKind::ClaudeCode if caps.claude_cli.installed => (RuntimeKind::ClaudeCode, cli_args),
+        RuntimeKind::CodexCli if caps.codex_cli.installed => (RuntimeKind::CodexCli, cli_args),
+        RuntimeKind::GeminiCli if caps.gemini_cli.installed => (RuntimeKind::GeminiCli, cli_args),
         _ => {
             // Run via interactive login shell so user PATH (nvm/cargo/local bin) is active,
             // and fall back gracefully to a shell if the requested CLI is not installed.

@@ -506,7 +506,66 @@ pub enum ClientRequest {
     ForgetIncompatiblePeer {
         node_id: NodeId,
     },
+    /// Queue invisible `additionalContext` to be injected into an agent session on its next hook turn.
+    EnqueueSessionContext {
+        session_id: SessionId,
+        context: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Mark a session's completed-turn indicator (`unread_completed`) as read when focused.
+    MarkSessionRead {
+        session_id: SessionId,
+    },
     ShutdownDaemon,
+}
+
+/// Canonical Layer 1 lifecycle event emitted by any coding agent hook (Copilot, Claude, Codex, Gemini, OpenCode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHookEventKind {
+    SessionStarted,
+    TurnStarted,
+    ToolStarted,
+    ToolFinished,
+    ApprovalRequested,
+    TurnCompleted,
+    SessionEnded,
+    Notification,
+}
+
+/// Optional permission/approval decision returned synchronously from a hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDecision {
+    Allow,
+    Deny,
+    Ask,
+}
+
+/// Normalized Layer 1 agent hook event processed by `tmated`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentHookEvent {
+    pub session_id: SessionId,
+    pub agent_kind: String,
+    pub kind: Option<AgentHookEventKind>,
+    pub raw_event_name: Option<String>,
+    pub agent_session_id: Option<String>,
+    pub model: Option<String>,
+    pub tool_name: Option<String>,
+    pub summary: Option<String>,
+    pub stop_reason: Option<String>,
+}
+
+/// Canonical response produced by `tmated`'s `/agent-hook` endpoint before vendor formatting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentHookResponse {
+    pub ok: bool,
+    pub additional_context: Option<String>,
+    pub decision: Option<HookDecision>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

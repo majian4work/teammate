@@ -374,6 +374,7 @@ struct UiPrefs {
     labs_prs_enabled: bool,
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
+    labs_acp_view_enabled: bool,
 }
 
 fn load_ui_prefs() -> UiPrefs {
@@ -385,6 +386,7 @@ fn load_ui_prefs() -> UiPrefs {
         labs_prs_enabled: false,
         labs_sync_enabled: false,
         labs_bots_enabled: false,
+        labs_acp_view_enabled: false,
     };
     let Some(path) = ui_prefs_path() else {
         return prefs;
@@ -404,6 +406,8 @@ fn load_ui_prefs() -> UiPrefs {
             prefs.labs_sync_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
+        } else if let Some(v) = line.strip_prefix("labs_acp_view_enabled=") {
+            prefs.labs_acp_view_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(rest) = line.strip_prefix("session_name.")
             && let Some((gid, name)) = rest.split_once('=')
         {
@@ -434,6 +438,7 @@ fn load_ui_prefs() -> UiPrefs {
     prefs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_ui_prefs(
     font_size: f32,
     aliases: &BTreeMap<String, String>,
@@ -442,6 +447,7 @@ fn save_ui_prefs(
     labs_prs_enabled: bool,
     labs_sync_enabled: bool,
     labs_bots_enabled: bool,
+    labs_acp_view_enabled: bool,
 ) {
     let Some(path) = ui_prefs_path() else {
         return;
@@ -450,7 +456,7 @@ fn save_ui_prefs(
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = format!(
-        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\n"
+        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_sync_enabled={labs_sync_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_acp_view_enabled={labs_acp_view_enabled}\n"
     );
     for (gid, name) in aliases {
         let clean = name.replace(['\r', '\n'], " ");
@@ -657,6 +663,7 @@ pub struct TmateApp {
     pub(crate) labs_prs_enabled: bool,
     pub(crate) labs_sync_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
+    pub(crate) labs_acp_view_enabled: bool,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
@@ -1614,6 +1621,7 @@ impl TmateApp {
             labs_prs_enabled: ui_prefs.labs_prs_enabled,
             labs_sync_enabled: ui_prefs.labs_sync_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
+            labs_acp_view_enabled: ui_prefs.labs_acp_view_enabled,
             dynamic_creds_probing: false,
             rename_session_input,
             poll_boost,
@@ -2576,7 +2584,18 @@ impl TmateApp {
 
     pub(crate) fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
         let prev_group = self.active_session_group_id();
-        self.open_session_tab(sid);
+        self.open_session_tab(sid.clone());
+        // Clear unread completed-turn attention dot on focus.
+        if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
+            && sess.unread_completed
+        {
+            sess.unread_completed = false;
+            let client = Arc::clone(&self.client);
+            let read_sid = sid.clone();
+            self.runtime.spawn(async move {
+                let _ = client.mark_session_read(read_sid).await;
+            });
+        }
         let next_group = self.active_session_group_id();
         self.poll_boost
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2944,6 +2963,7 @@ impl TmateApp {
             self.labs_prs_enabled,
             self.labs_sync_enabled,
             self.labs_bots_enabled,
+            self.labs_acp_view_enabled,
         );
     }
 
@@ -5206,6 +5226,9 @@ impl TmateApp {
         let fallback_runtime = match profile_id.as_str() {
             "copilot" => RuntimeKind::CopilotCli,
             "opencode" => RuntimeKind::OpenCode,
+            "claude" => RuntimeKind::ClaudeCode,
+            "codex" => RuntimeKind::CodexCli,
+            "gemini" => RuntimeKind::GeminiCli,
             _ => RuntimeKind::LoginShell,
         };
         let client = Arc::clone(&self.client);
@@ -7061,11 +7084,84 @@ pub(crate) fn compute_outdated_update_targets(
     (local_needs_update, remote_ids)
 }
 
+/// Restrained Attention Flow indicator priority for a session tab / workspace row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttentionDotKind {
+    NeedsApproval,
+    UnreadCompleted,
+    ActiveTool,
+}
+
+pub(crate) fn session_attention_dot_kind(sess: &SessionRecord) -> Option<AttentionDotKind> {
+    if sess.status == SessionStatus::NeedsApproval {
+        Some(AttentionDotKind::NeedsApproval)
+    } else if sess.unread_completed {
+        Some(AttentionDotKind::UnreadCompleted)
+    } else if sess
+        .active_tool
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        Some(AttentionDotKind::ActiveTool)
+    } else {
+        None
+    }
+}
+
+/// Shorten a raw tool name (e.g. `teammate-tmate_list_panes` -> `list_panes`) for compact Sidebar rows.
+pub(crate) fn format_short_tool_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("teammate-tmate_")
+        .or_else(|| trimmed.strip_prefix("teammate-"))
+        .or_else(|| trimmed.strip_prefix("github-mcp-server-"))
+        .unwrap_or(trimmed);
+    let mut out: String = stripped.chars().take(14).collect();
+    if stripped.chars().count() > 14 {
+        out.push('…');
+    }
+    out
+}
+
+/// Return the next session needing user attention, prioritizing `NeedsApproval` over `unread_completed`.
+pub(crate) fn next_attention_session_id(
+    sessions: &[SessionRecord],
+    current_sid: Option<&str>,
+) -> Option<String> {
+    let mut candidates: Vec<&SessionRecord> = sessions
+        .iter()
+        .filter(|s| s.status == SessionStatus::NeedsApproval || s.unread_completed)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by_key(|s| {
+        (
+            if s.status == SessionStatus::NeedsApproval {
+                0u8
+            } else {
+                1u8
+            },
+            s.server_id.as_str(),
+            s.workspace_num,
+            s.tab_num,
+            s.pane_num,
+        )
+    });
+    if let Some(cur) = current_sid
+        && let Some(pos) = candidates.iter().position(|s| s.id == cur)
+    {
+        return Some(candidates[(pos + 1) % candidates.len()].id.clone());
+    }
+    Some(candidates[0].id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
-        compute_outdated_update_targets, parse_ssh_command,
+        AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
+        compute_outdated_update_targets, format_short_tool_label, next_attention_session_id,
+        parse_ssh_command, session_attention_dot_kind,
     };
     use tmate_domain::{
         CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
@@ -7150,6 +7246,56 @@ mod tests {
             compute_outdated_update_targets("0.2.5+new", "0.2.5+aaa", &servers);
         assert!(local_outdated);
         assert_eq!(remotes, vec!["bmg-dev".to_string()]);
+    }
+
+    #[test]
+    fn session_attention_dot_prioritizes_approval_then_unread_then_active_tool() {
+        let mut sess = SessionRecord::default();
+        assert_eq!(session_attention_dot_kind(&sess), None);
+
+        sess.active_tool = Some("Bash".to_string());
+        assert_eq!(
+            session_attention_dot_kind(&sess),
+            Some(AttentionDotKind::ActiveTool)
+        );
+
+        sess.unread_completed = true;
+        assert_eq!(
+            session_attention_dot_kind(&sess),
+            Some(AttentionDotKind::UnreadCompleted)
+        );
+
+        sess.status = SessionStatus::NeedsApproval;
+        assert_eq!(
+            session_attention_dot_kind(&sess),
+            Some(AttentionDotKind::NeedsApproval)
+        );
+
+        assert_eq!(
+            format_short_tool_label("teammate-tmate_list_panes"),
+            "list_panes"
+        );
+        assert_eq!(format_short_tool_label("Bash"), "Bash");
+
+        let s_unread = SessionRecord {
+            id: "s-unread".into(),
+            unread_completed: true,
+            ..Default::default()
+        };
+        let s_approval = SessionRecord {
+            id: "s-approval".into(),
+            status: SessionStatus::NeedsApproval,
+            ..Default::default()
+        };
+        let list = vec![s_unread, s_approval];
+        assert_eq!(
+            next_attention_session_id(&list, None).as_deref(),
+            Some("s-approval")
+        );
+        assert_eq!(
+            next_attention_session_id(&list, Some("s-approval")).as_deref(),
+            Some("s-unread")
+        );
     }
 
     #[test]

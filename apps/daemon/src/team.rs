@@ -949,7 +949,9 @@ impl TmatedEngine {
             return;
         }
 
-        // Collect output delta until quiet timeout, exit, cancellation, or max cap.
+        // Collect output delta until deterministic hook TurnCompleted, quiet timeout fallback,
+        // exit, cancellation, or max cap.
+        let mut turn_done_rx = self.agent_control.subscribe_turn_completed();
         let started = Instant::now();
         let mut last_output = Instant::now();
         let mut received_any = false;
@@ -982,6 +984,20 @@ impl TmatedEngine {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         final_status = DispatchStatus::Cancelled;
+                        break;
+                    }
+                }
+                Ok(done_sid) = turn_done_rx.recv() => {
+                    if done_sid == session_id {
+                        // Drain any trailing PTY bytes buffered right before the Stop hook fired.
+                        if let ClientResponse::Terminal(chunk) = self
+                            .handle_read_terminal(session_id.clone(), cursor, Some(50), false)
+                            .await
+                            && !chunk.data.is_empty()
+                            && raw_buf.len() < 64 * 1024
+                        {
+                            raw_buf.extend_from_slice(&chunk.data);
+                        }
                         break;
                     }
                 }

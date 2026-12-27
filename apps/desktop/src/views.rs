@@ -521,6 +521,24 @@ impl TmateApp {
 
                 let cwd_warning_tip = self.tab_cwd_warning_tooltip(sess);
                 let tab_link_color = self.session_cross_server_link_color(sess, cx.theme());
+                let attention_indicator =
+                    crate::session_attention_dot_kind(sess).map(|kind| match kind {
+                        crate::AttentionDotKind::NeedsApproval => (
+                            cx.theme().warning,
+                            t(self.locale, TextKey::AgentWaitingApproval).to_string(),
+                        ),
+                        crate::AttentionDotKind::UnreadCompleted => (
+                            cx.theme().primary,
+                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
+                        ),
+                        crate::AttentionDotKind::ActiveTool => {
+                            let tool = sess.active_tool.as_deref().unwrap_or("");
+                            (
+                                cx.theme().info,
+                                format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool),
+                            )
+                        }
+                    });
                 let tab_num_label = sess.tab_label();
                 let tab_chip_tint = if is_active {
                     cx.theme().cyan
@@ -535,6 +553,20 @@ impl TmateApp {
                         cx.theme().mono_font_family.clone(),
                     ))
                     .child(title_el)
+                    .when_some(attention_indicator, |el, (dot_color, tip)| {
+                        el.child(
+                            div()
+                                .id(("term-tab-attn-dot", idx))
+                                .flex_shrink_0()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
                     .when_some(tab_link_color, |el, link_color| {
                         el.child(
                             Icon::new(gpui_kit::assets::IconName::Link2)
@@ -1159,6 +1191,23 @@ impl TmateApp {
                     };
                     let session_name = self.session_group_display_name(first_tab);
                     let ws_num_label = first_tab.workspace_label();
+                    let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
+                        .iter()
+                        .any(|(_, s)| s.status == SessionStatus::NeedsApproval)
+                    {
+                        Some((
+                            cx.theme().warning,
+                            Some(t(loc, TextKey::NeedsYouJump).to_string()),
+                        ))
+                    } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
+                        s.active_tool.as_deref().filter(|t| !t.trim().is_empty())
+                    }) {
+                        Some((cx.theme().info, Some(crate::format_short_tool_label(tool))))
+                    } else if tabs.iter().any(|(_, s)| s.unread_completed) {
+                        Some((cx.theme().primary, None))
+                    } else {
+                        None
+                    };
                     let ctx_group_id = first_tab.workspace_key().to_string();
                     let ctx_target_sid = target_sid.clone();
                     let is_switching_source = self
@@ -1231,6 +1280,38 @@ impl TmateApp {
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
+                                                    .when_some(
+                                                        ws_attention_badge,
+                                                        |el, (dot_color, micro_label)| {
+                                                            el.child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(dot_color),
+                                                                    )
+                                                                    .when_some(
+                                                                        micro_label,
+                                                                        |inner, lbl| {
+                                                                            inner.child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        10.0,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        dot_color,
+                                                                                    )
+                                                                                    .child(lbl),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                        },
+                                                    )
                                                     .when(has_cwd_warn, |el| {
                                                         el.child(
                                                             Icon::new(IconName::TriangleAlert)
@@ -1267,6 +1348,19 @@ impl TmateApp {
             }
         }
 
+        let needs_approval_count = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::NeedsApproval)
+            .count();
+        let attention_count = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::NeedsApproval || s.unread_completed)
+            .count();
+
         let sidebar = v_flex()
             .w_64()
             .min_w_64()
@@ -1301,6 +1395,55 @@ impl TmateApp {
                             })),
                     ),
             )
+            .when(attention_count > 0, |el| {
+                let pill_tint = if needs_approval_count > 0 {
+                    cx.theme().warning
+                } else {
+                    cx.theme().primary
+                };
+                el.child(
+                    Button::new("sidebar-needs-you-jump")
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .px_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(div().size(px(6.0)).rounded_full().bg(pill_tint))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(pill_tint)
+                                                .child(t(loc, TextKey::NeedsYouJump)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(pill_tint)
+                                        .child(format!("{attention_count}")),
+                                ),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(sid) = crate::next_attention_session_id(
+                                &this.snapshot.sessions,
+                                this.selected_session_id.as_deref(),
+                            ) {
+                                this.select_session(sid, cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            }
+                        })),
+                )
+            })
             .child(session_list);
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
@@ -3956,6 +4099,41 @@ impl TmateApp {
                                     .checked(self.labs_sync_enabled)
                                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                         this.labs_sync_enabled = *checked;
+                                        this.persist_ui_prefs();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(t(loc, TextKey::LabsAcpView)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::LabsAcpViewDesc)),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("labs-acp-view-sw")
+                                    .small()
+                                    .checked(self.labs_acp_view_enabled)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.labs_acp_view_enabled = *checked;
                                         this.persist_ui_prefs();
                                         cx.notify();
                                     })),
