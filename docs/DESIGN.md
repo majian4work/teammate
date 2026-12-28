@@ -42,6 +42,7 @@ Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; 
 - **Minimal metadata**: Avoid chaining decorative middle-dot strings (`A · B · C`) when a single clear label or badge suffices.
 - **Concise modal headers**: Title + close (`×`) button only — no explanatory subtitle paragraphs.
 - **Active, user-facing verbs**: Name controls by what the user does (`Add workspace`, `Connect`, `Send`), not internal architecture. Use sentence case for labels and buttons (`Add server`, `New terminal tab`).
+- **Dots mean status only; roles use icons**: Small circular dots are reserved strictly for live status (online, offline, running, or needs-attention). Structural or role indicators (such as a Workspace's Lead Tab or a locked custom name) MUST use recognizable `12px` `muted_foreground` icons (e.g. `House`, `Lock`) with a tooltip — never muted/grey dots that can be misread as an offline status.
 - **Bilingual parity**: Every user-facing string MUST live in `crates/i18n` with both `en` (default) and `zh-CN` entries.
 - **Canonical glossary** (enforced by static regression test in `crates/i18n`):
 

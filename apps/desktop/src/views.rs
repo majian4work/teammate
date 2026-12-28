@@ -509,11 +509,15 @@ impl TmateApp {
                     .when(is_lead_tab, |el| {
                         el.child(
                             div()
-                                .id(("term-tab-lead-dot", idx))
+                                .id(("term-tab-lead-icon", idx))
                                 .flex_shrink_0()
-                                .size(px(5.0))
-                                .rounded_full()
-                                .bg(cx.theme().muted_foreground)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::House)
+                                        .size(px(12.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(lead_tip.clone())
                                         .build(window, cx)

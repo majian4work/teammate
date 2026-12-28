@@ -8,7 +8,10 @@ use gpui_kit::*;
 use tmate_client::TmateClient;
 use tmate_desktop::TmateApp;
 
-icon_assets!(ExtraIcons, [Laptop, Lock, RotateCcw, Server, Terminal]);
+icon_assets!(
+    ExtraIcons,
+    [House, Laptop, Lock, RotateCcw, Server, Terminal]
+);
 
 const TEAMMATE_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate-128.png");
 
