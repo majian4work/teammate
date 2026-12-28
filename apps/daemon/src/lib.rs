@@ -7708,8 +7708,14 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
         let gh_engine = Arc::clone(&engine);
         let mut gh_shutdown = engine.subscribe_shutdown();
         tokio::spawn(async move {
-            // Initial startup sync (wait briefly for Mesh peers to connect, then refresh every 30s
-            // so expiring `gh` tokens or `gh auth refresh -s ...` scope updates propagate promptly).
+            // Initial startup sync (wait briefly for Mesh peers to connect). Afterwards, stat
+            // `gh` CLI's `hosts.yml` mtime every 30s (zero subprocess overhead) and only invoke
+            // `gh` when `hosts.yml` changes or on a 10-minute full-check fallback (covers
+            // background keyring/expiring-token rotations that do not touch `hosts.yml`).
+            const GH_STAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+            const GH_FULL_FALLBACK_INTERVAL: std::time::Duration =
+                std::time::Duration::from_secs(600);
+
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
                     gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
@@ -7720,14 +7726,26 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                     }
                 }
             }
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut last_hosts_mtime = tmate_credentials::stat_gh_hosts_mtime();
+            let mut last_full_check = std::time::Instant::now();
+            let mut ticker = tokio::time::interval(GH_STAT_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let _ = gh_engine.seed_dynamic_credentials();
-                        gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
+                        let cur_mtime = tmate_credentials::stat_gh_hosts_mtime();
+                        if tmate_credentials::should_refresh_gh_token(
+                            last_hosts_mtime,
+                            cur_mtime,
+                            last_full_check.elapsed(),
+                            GH_FULL_FALLBACK_INTERVAL,
+                        ) {
+                            last_hosts_mtime = cur_mtime;
+                            last_full_check = std::time::Instant::now();
+                            let _ = gh_engine.seed_dynamic_credentials();
+                            gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
+                        }
                     }
                     _ = gh_shutdown.changed() => {
                         if *gh_shutdown.borrow() {

@@ -70,6 +70,95 @@ pub fn detect_ssh_agent_available() -> bool {
     }
 }
 
+/// Return candidate paths for GitHub CLI's `hosts.yml` in priority order,
+/// respecting `GH_CONFIG_DIR` first, then standard XDG/Unix and Windows paths.
+pub fn gh_hosts_yml_candidates() -> Vec<PathBuf> {
+    gh_hosts_yml_candidates_from_env(
+        std::env::var_os("GH_CONFIG_DIR"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("APPDATA"),
+    )
+}
+
+fn gh_hosts_yml_candidates_from_env(
+    gh_config_dir: Option<std::ffi::OsString>,
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = gh_config_dir
+        && !dir.is_empty()
+    {
+        candidates.push(PathBuf::from(dir).join("hosts.yml"));
+    }
+    if let Some(xdg) = xdg_config_home
+        && !xdg.is_empty()
+    {
+        candidates.push(PathBuf::from(xdg).join("gh").join("hosts.yml"));
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("gh")
+                .join("hosts.yml"),
+        );
+    }
+    if let Some(profile) = userprofile
+        && !profile.is_empty()
+    {
+        candidates.push(
+            PathBuf::from(profile)
+                .join(".config")
+                .join("gh")
+                .join("hosts.yml"),
+        );
+    }
+    if let Some(appdata) = appdata
+        && !appdata.is_empty()
+    {
+        candidates.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
+    }
+    candidates
+}
+
+/// Lightweight `stat`-only probe of `gh` CLI `hosts.yml` modification time
+/// (spawns zero subprocesses and reads zero file contents).
+pub fn stat_gh_hosts_mtime() -> Option<std::time::SystemTime> {
+    stat_gh_hosts_mtime_from_paths(&gh_hosts_yml_candidates())
+}
+
+fn stat_gh_hosts_mtime_from_paths(paths: &[PathBuf]) -> Option<std::time::SystemTime> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            if meta.len() == 0 {
+                return None;
+            }
+            meta.modified().ok()
+        })
+        .max()
+}
+
+/// Decide whether the background `gh` token sync loop should invoke `gh auth token`.
+/// Returns `true` when `hosts.yml` mtime changed (created/modified/deleted) or when
+/// the periodic full-check fallback interval (e.g. 10 minutes) has elapsed.
+pub fn should_refresh_gh_token(
+    prev_mtime: Option<std::time::SystemTime>,
+    cur_mtime: Option<std::time::SystemTime>,
+    elapsed_since_full_check: std::time::Duration,
+    full_check_interval: std::time::Duration,
+) -> bool {
+    cur_mtime != prev_mtime || elapsed_since_full_check >= full_check_interval
+}
+
 pub fn detect_gh_cli_authenticated() -> bool {
     // Purely local metadata check (zero network calls, never reads token material)
     // so `tmated` startup never blocks on firewalled/intranet servers.
@@ -81,33 +170,7 @@ pub fn detect_gh_cli_authenticated() -> bool {
     if resolve_gh_cli_binary().is_none() {
         return false;
     }
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::var_os("GH_CONFIG_DIR") {
-        candidates.push(PathBuf::from(dir).join("hosts.yml"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        candidates.push(PathBuf::from(xdg).join("gh").join("hosts.yml"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("gh")
-                .join("hosts.yml"),
-        );
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        candidates.push(
-            PathBuf::from(profile)
-                .join(".config")
-                .join("gh")
-                .join("hosts.yml"),
-        );
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
-    }
-    candidates
+    gh_hosts_yml_candidates()
         .into_iter()
         .any(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
 }
@@ -620,5 +683,95 @@ mod tests {
             s.render_dotenv_pwsh_script()
                 .contains("$env:A = 'it''s ok'")
         );
+    }
+
+    #[test]
+    fn gh_hosts_yml_candidates_respects_gh_config_dir_and_platform_defaults() {
+        let paths = gh_hosts_yml_candidates_from_env(
+            Some(std::ffi::OsString::from("/custom/gh")),
+            Some(std::ffi::OsString::from("/xdg")),
+            Some(std::ffi::OsString::from("/home/alice")),
+            Some(std::ffi::OsString::from(r"C:\Users\alice")),
+            Some(std::ffi::OsString::from(r"C:\Users\alice\AppData\Roaming")),
+        );
+        assert_eq!(paths[0], PathBuf::from("/custom/gh").join("hosts.yml"));
+        assert_eq!(paths[1], PathBuf::from("/xdg").join("gh").join("hosts.yml"));
+        assert_eq!(
+            paths[2],
+            PathBuf::from("/home/alice")
+                .join(".config")
+                .join("gh")
+                .join("hosts.yml")
+        );
+        assert_eq!(
+            paths[4],
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming")
+                .join("GitHub CLI")
+                .join("hosts.yml")
+        );
+
+        // Empty env vars are ignored.
+        let empty = gh_hosts_yml_candidates_from_env(
+            Some(std::ffi::OsString::new()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn stat_gh_hosts_mtime_and_should_refresh_gate_subprocess() {
+        let tmp = std::env::temp_dir().join(format!("tmate-gh-stat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let hosts = tmp.join("hosts.yml");
+        let fallback = std::time::Duration::from_secs(600);
+
+        // Missing file -> None
+        assert!(stat_gh_hosts_mtime_from_paths(std::slice::from_ref(&hosts)).is_none());
+
+        // Empty file -> None
+        std::fs::write(&hosts, b"").unwrap();
+        assert!(stat_gh_hosts_mtime_from_paths(std::slice::from_ref(&hosts)).is_none());
+
+        // Non-empty file -> Some(t1)
+        std::fs::write(&hosts, b"github.com:\n  user: alice\n").unwrap();
+        let t1 = stat_gh_hosts_mtime_from_paths(std::slice::from_ref(&hosts));
+        assert!(t1.is_some());
+
+        // Unchanged mtime + <10m elapsed -> do NOT spawn gh
+        assert!(!should_refresh_gh_token(
+            t1,
+            t1,
+            std::time::Duration::from_secs(30),
+            fallback,
+        ));
+        // Unchanged mtime + >=10m elapsed -> full-check fallback triggers
+        assert!(should_refresh_gh_token(t1, t1, fallback, fallback));
+        // File appeared or disappeared -> triggers immediately
+        assert!(should_refresh_gh_token(
+            None,
+            t1,
+            std::time::Duration::from_secs(1),
+            fallback,
+        ));
+        assert!(should_refresh_gh_token(
+            t1,
+            None,
+            std::time::Duration::from_secs(1),
+            fallback,
+        ));
+        // mtime changed -> triggers immediately
+        let t2 = t1.map(|t| t + std::time::Duration::from_secs(5));
+        assert!(should_refresh_gh_token(
+            t1,
+            t2,
+            std::time::Duration::from_secs(1),
+            fallback,
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
