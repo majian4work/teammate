@@ -20,7 +20,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Shared Client Control Crate (`crates/client`)**:
   - `apps/desktop` (`tmate-desktop`) and `apps/cli` (`tmate`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/client`.
   - Neither `apps/desktop` nor `apps/cli` may depend on `tmated`, `tmate-storage`, or `tmate-mesh-sync`.
-- **Minimal Session Host (`apps/runner`)**:
+- **Minimal Pane Host (`apps/runner`)**:
   - `tmate-runner` directly holds PTY/ConPTY, Login Shells, agent subprocesses, and Dev Container `exec` sessions so `tmated` can upgrade online with zero disruption.
   - `apps/runner` MUST NOT depend on SQLite, Mesh networking, or GUI crates.
 - **No Electron / Chromium / WebView**:
@@ -65,7 +65,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Mandatory UI Craft Skill & Design System**: Before designing, implementing, or polishing any UI in `apps/desktop` (GPUI) or any future Web UI, invoke the **`ui-craft`** skill (`.agents/skills/ui-craft/SKILL.md`) and follow **`docs/DESIGN.md`** as the single source of truth (semantic token contract, zero title duplication, Tier 1/2/3 action placement with infrequent/destructive actions in context menus, subtraction pass, and real-screenshot redline review).
 - **Dark-first semantic tokens**: Always read colors, borders, and radii from `cx.theme()` (`ActiveTheme`) on GPUI (or `--tm-*` CSS variables on Web UI). Do not hardcode raw hex/RGB literals in feature views.
 - **English-first with i18n**: Default language is English (`Locale::En`). Every user-facing string MUST be added to `crates/i18n` with both `en` and `zh-CN` entries.
-- **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single session list ownership in the left sidebar (no duplicate top session tab strip). **Never use `.ghost()` (transparent borderless text-only style) for text-labeled action buttons** — every text action button MUST have a visible surface/border (`.outline()`, `.primary()`, or `.danger()`); reserve `.ghost()` strictly for compact icon-only toolbar buttons (`+`, `×`, sidebar nav icons), inline breadcrumbs, tab strip headers, and disclosure chevrons.
+- **Desktop ergonomics**: Arrow cursor on native controls; hand + underline only on external HTTP(S) links; no hover-only essential actions; single pane list ownership in the left sidebar (no duplicate top pane tab strip). **Never use `.ghost()` (transparent borderless text-only style) for text-labeled action buttons** — every text action button MUST have a visible surface/border (`.outline()`, `.primary()`, or `.danger()`); reserve `.ghost()` strictly for compact icon-only toolbar buttons (`+`, `×`, sidebar nav icons), inline breadcrumbs, tab strip headers, and disclosure chevrons.
 - **UI coherence & self-consistency (协调自洽)**:
   - Eliminate redundant controls and duplicate entry points (e.g., no extra footer `Close` button when header `×` and `Esc` already dismiss a modal; do not duplicate a feature inside a sub-tab if it already owns a dedicated primary panel).
   - Keep state transitions tightly coupled and predictable: switching tabs (`Files` ↔ `Changes`), collapsing an inspector, or switching workspaces MUST clear or close stale previews, filters, and breadcrumbs from the previous context.
@@ -141,7 +141,7 @@ Every contributor and agent MUST check these concrete anti-patterns before marki
    - Always use event-driven wakeups (`tokio::sync::Notify` + long-poll `wait_ms`) and adaptive exponential backoff for legacy peers.
 4. **Two-Stage Startup — Fast AND Populated First Paint**:
    - Do not block startup on 10+ sequential RPCs, and do not swing to the opposite extreme of opening an empty window that flashes blank for seconds.
-   - Synchronously load only the minimal core snapshot (`status`, `servers`, `workspaces`, `sessions`) for frame 1, then hydrate secondary panels asynchronously in the background.
+   - Synchronously load only the minimal core snapshot (`status`, `servers`, `workspaces`, `panes`) for frame 1, then hydrate secondary panels asynchronously in the background.
 5. **No Unwired Placeholder Toggles & Strict Visual Alignment**:
    - Never ship a Labs/Settings toggle that only saves a boolean without an actual wired view.
    - Peer rows in the same list/card (e.g. `Settings → Labs`) MUST share the exact same padding, border, and `flex_1 min_w_0` layout helper so rows never misalign.

@@ -88,7 +88,7 @@ enum Commands {
         #[arg(long)]
         devcontainer: bool,
     },
-    /// Start an Agent or Shell session with live capability verification.
+    /// Start an Agent or Shell pane with live capability verification.
     Run {
         server: String,
         #[arg(long)]
@@ -154,14 +154,14 @@ enum Commands {
         #[arg(long)]
         count: Option<usize>,
     },
-    /// Plan or launch an isolated Self-Evolve improvement worktree & session.
+    /// Plan or launch an isolated Self-Evolve improvement worktree & pane.
     Evolve {
         idea: String,
         #[arg(long, default_value = "local")]
         server: String,
         #[arg(long, value_enum, default_value_t = RuntimeArg::Copilot)]
         agent: RuntimeArg,
-        /// Materialize the isolated `git worktree` and immediately start a live session in it.
+        /// Materialize the isolated `git worktree` and immediately start a live pane in it.
         #[arg(long, default_value_t = false)]
         launch: bool,
     },
@@ -208,9 +208,9 @@ enum Commands {
         /// Agent slug (`copilot`, `claude`, `codex`, `gemini`, `opencode`).
         #[arg(long)]
         agent: Option<String>,
-        /// Optional Teammate session ID override (defaults to `$TMATE_PANE_ID`).
+        /// Optional Teammate pane ID override (defaults to `$TMATE_PANE_ID`).
         #[arg(long)]
-        session: Option<String>,
+        pane: Option<String>,
         /// Optional loopback hook URL override (defaults to `$TMATE_HOOK_URL`).
         #[arg(long)]
         url: Option<String>,
@@ -567,13 +567,13 @@ async fn main() -> anyhow::Result<()> {
     // spawning or opening an IPC connection to `tmated`.
     if let Commands::HookEmit {
         agent,
-        session,
+        pane,
         url,
         token,
         event,
     } = cli.cmd
     {
-        run_hook_emit(agent, session, url, token, event).await?;
+        run_hook_emit(agent, pane, url, token, event).await?;
         return Ok(());
     }
 
@@ -1361,7 +1361,7 @@ async fn main() -> anyhow::Result<()> {
                             println!("Incompatible local runners ({}):", report.runners.len());
                             for r in &report.runners {
                                 println!(
-                                    "  runner={} session={} pid={} proto=v{} app={} ({})",
+                                    "  runner={} pane={} pid={} proto=v{} app={} ({})",
                                     r.runner_id,
                                     r.pane_id,
                                     r.pid,
@@ -1870,7 +1870,7 @@ async fn resolve_target_pane(
 /// over raw TCP (completely bypassing HTTP_PROXY/HTTPS_PROXY with zero external dependencies).
 async fn run_hook_emit(
     agent: Option<String>,
-    session: Option<String>,
+    pane: Option<String>,
     url: Option<String>,
     token: Option<String>,
     event: Option<String>,
@@ -1884,7 +1884,7 @@ async fn run_hook_emit(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Never fail an agent hook if invoked outside a Teammate-managed session.
+    // Never fail an agent hook if invoked outside a Teammate-managed pane.
     let (Some(hook_url), Some(hook_token)) = (raw_url, raw_token) else {
         println!("{{}}");
         return Ok(());
@@ -1922,7 +1922,7 @@ async fn run_hook_emit(
         b"{}".to_vec()
     };
 
-    let pane_id = session
+    let pane_id = pane
         .or_else(|| std::env::var("TMATE_PANE_ID").ok())
         .filter(|s| !s.trim().is_empty());
 
@@ -1990,16 +1990,16 @@ async fn post_loopback_hook(
         };
         path_and_query.push_str(&format!("{sep}agent={}", a.trim()));
     }
-    if let Some(s) = pane_id
-        && !s.trim().is_empty()
-        && !path_and_query.contains("session=")
+    if let Some(p) = pane_id
+        && !p.trim().is_empty()
+        && !path_and_query.contains("pane=")
     {
         let sep = if path_and_query.contains('?') {
             '&'
         } else {
             '?'
         };
-        path_and_query.push_str(&format!("{sep}session={}", s.trim()));
+        path_and_query.push_str(&format!("{sep}pane={}", p.trim()));
     }
 
     let mut stream = tokio::time::timeout(
@@ -2012,8 +2012,8 @@ async fn post_loopback_hook(
         "POST {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(sid) = pane_id {
-        req.push_str(&format!("X-Tmate-Session-Id: {sid}\r\n"));
+    if let Some(pid) = pane_id {
+        req.push_str(&format!("X-Tmate-Pane-Id: {pid}\r\n"));
     }
     req.push_str("\r\n");
 
@@ -2039,10 +2039,10 @@ mod tests {
 
     #[test]
     fn parses_loopback_urls_and_rejects_remote_hosts() {
-        let (hp, pq) = parse_loopback_http_url("http://127.0.0.1:41234/agent-hook?session=s1")
+        let (hp, pq) = parse_loopback_http_url("http://127.0.0.1:41234/agent-hook?pane=pane-1")
             .expect("valid loopback");
         assert_eq!(hp, "127.0.0.1:41234");
-        assert_eq!(pq, "/agent-hook?session=s1");
+        assert_eq!(pq, "/agent-hook?pane=pane-1");
 
         assert!(parse_loopback_http_url("http://example.com:80/agent-hook").is_err());
         assert!(parse_loopback_http_url("https://127.0.0.1:41234/agent-hook").is_err());
@@ -2058,7 +2058,8 @@ mod tests {
             let mut buf = vec![0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(req_text.contains("POST /agent-hook?agent=codex&session=pane-9 HTTP/1.1"));
+            assert!(req_text.contains("POST /agent-hook?agent=codex&pane=pane-9 HTTP/1.1"));
+            assert!(req_text.contains("X-Tmate-Pane-Id: pane-9\r\n"));
             assert!(req_text.contains("Authorization: Bearer tok-xyz"));
             assert!(req_text.contains("\"Stop\""));
 
@@ -2208,6 +2209,49 @@ mod tests {
         )
         .expect("single completed pane should still resolve");
         assert_eq!(resolved_hist, "pane-old-completed");
+    }
+
+    #[test]
+    fn cli_help_and_hook_interface_enforce_canonical_pane_terminology() {
+        use clap::CommandFactory;
+
+        fn check_cmd(cmd: &mut clap::Command, path: &str, violations: &mut Vec<String>) {
+            let help = cmd.render_long_help().to_string();
+            for word in help
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+            {
+                let lower = word.to_ascii_lowercase();
+                if matches!(lower.as_str(), "session" | "sessions") {
+                    violations.push(format!("{path}: banned word '{word}' in --help"));
+                }
+            }
+            for sub in cmd.get_subcommands_mut() {
+                let name = sub.get_name().to_string();
+                check_cmd(sub, &format!("{path} {name}"), violations);
+            }
+        }
+
+        let mut root = Cli::command();
+        let mut violations = Vec::new();
+        check_cmd(&mut root, "tmate", &mut violations);
+        assert!(
+            violations.is_empty(),
+            "CLI --help must use canonical Pane terminology:\n{}",
+            violations.join("\n")
+        );
+
+        assert!(Cli::try_parse_from(["tmate", "hook-emit", "--pane", "pane-1"]).is_ok());
+        assert!(Cli::try_parse_from(["tmate", "hook-emit", "--session", "pane-1"]).is_err());
+
+        let src = include_str!("main.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in ["X-Tmate-Session-Id", "session=", "runner={} session="] {
+            assert!(
+                !prod.contains(forbidden),
+                "apps/cli/src/main.rs must not contain legacy '{forbidden}'"
+            );
+        }
     }
 
     #[test]

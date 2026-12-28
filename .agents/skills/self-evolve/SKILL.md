@@ -13,7 +13,7 @@ When invoked from **Improve Teammate…** (or `tmate evolve "<idea>"`), follow t
 
 2. **Classify the Change Scope**
    - **UI / CLI-only (`apps/desktop`, `crates/i18n`, `apps/cli`)**: Safe to trial as a **Preview Build** connected to the live local `tmated`.
-   - **Protocol / Daemon / Storage (`crates/protocol`, `crates/storage`, `crates/mesh-*`, `apps/daemon`, `apps/runner`)**: MUST trial against an **Isolated Sandbox `tmated`** (`tmated --sandbox --data-dir <tmp>`) so live sessions and SQLite state can never be corrupted.
+   - **Protocol / Daemon / Storage (`crates/protocol`, `crates/storage`, `crates/mesh-*`, `apps/daemon`, `apps/runner`)**: MUST trial against an **Isolated Sandbox `tmated`** (`tmated --sandbox --data-dir <tmp>`) so live panes and SQLite state can never be corrupted.
 
 3. **Implement Cleanly**
    - Keep `crates/domain` pure and free of IO/UI dependencies.

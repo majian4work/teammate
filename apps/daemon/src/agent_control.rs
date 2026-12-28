@@ -1802,6 +1802,41 @@ mod tests {
     }
 
     #[test]
+    fn daemon_events_and_user_strings_use_canonical_pane_terminology() {
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        const BANNED_LITERALS: &[&str] = &[
+            "\"session.created\"",
+            "\"session.created_remote\"",
+            "\"session.stopped\"",
+            "\"session.restored\"",
+            "\"session_inactive\"",
+            "\"sessions_deleted\"",
+            "Stopped session ",
+            "session {pane_id} not found",
+            "session {pane_id} has no live runner",
+            "orphaned local session",
+            "orphaned session",
+            "remote session(s)",
+            "incompatible runner {} (session",
+            "Auto-linked PR {} from session",
+            "Launched Self-Evolve session",
+            "workspaces, {sess_deleted} sessions",
+            "workspaces & {} sessions",
+        ];
+        let violations: Vec<&str> = BANNED_LITERALS
+            .iter()
+            .copied()
+            .filter(|needle| prod.contains(needle))
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "apps/daemon/src/lib.rs must not emit legacy Session terminology:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
     fn parse_mcp_runtime_handles_aliases_and_rejects_unknown() {
         assert_eq!(parse_mcp_runtime("shell"), Some(RuntimeKind::LoginShell));
         assert_eq!(parse_mcp_runtime("Copilot"), Some(RuntimeKind::CopilotCli));

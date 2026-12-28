@@ -36,17 +36,17 @@ release baseline. Flag any regression of more than ~10%, any new periodic subpro
 
 ## 2. Fault injection (sandbox)
 
-For each scenario record: what the user sees, whether data or sessions are lost, time to recover, and whether recovery is
+For each scenario record: what the user sees, whether data or panes are lost, time to recover, and whether recovery is
 automatic or needs user action (and whether the UI tells the user what to do).
 
 1. Kill `tmated` while terminals are running; restart it. Runners and PTYs must survive (zero-disruption upgrade).
-2. Upgrade or replace `tmated` mid-session (supervisor path), including crash-rollback.
+2. Upgrade or replace `tmated` while panes are running (supervisor path), including crash-rollback.
 3. Kill a `tmate-runner` / its shell; check Pane state and Lead Tab re-election.
 4. Drop the network to a remote Server; restore after 10 s and after 10 min (Mesh reconnect, Team routing).
 5. Mixed versions: `N` and `N-1` peers (forward/backward compatibility per AGENTS.md §2).
-6. Sleep/resume and screen lock with active remote sessions.
+6. Sleep/resume and screen lock with active remote panes.
 7. Corrupted or locked SQLite, read-only data dir, full disk (graceful errors, no panic loops).
-8. Expired/rotated credentials (gh token, SSH agent removed) while sessions are running.
+8. Expired/rotated credentials (gh token, SSH agent removed) while panes are running.
 9. Soak: 8+ hours with agents running; watch for memory growth, handle leaks, and log growth.
 
 ## 3. Log and crash review
@@ -63,7 +63,7 @@ IPC paths. Cite `path:line`.
 ## 5. Report
 
 Per finding: scenario → measured result vs. baseline/expectation → user impact → root cause (`path:line`) → concrete fix.
-Priorities: **P0** data loss, crash, hang, or session loss; **P1** regression > 10%, leak, or failed auto-recovery;
+Priorities: **P0** data loss, crash, hang, or pane loss; **P1** regression > 10%, leak, or failed auto-recovery;
 **P2** noisy logs, slow but correct recovery. Persist the backlog in session SQL todos plus a markdown copy.
 
 ## 6. Handoff, verification, and guards

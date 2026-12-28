@@ -1301,7 +1301,7 @@ impl TmatedEngine {
             }
         }
 
-        // Automatically restore all orphaned local sessions that were still Running/Starting
+        // Automatically restore all orphaned local panes that were still Running/Starting
         // (i.e. NOT explicitly closed by the user or exited normally with `exit`) after an OS
         // reboot, power loss, or runner crash. Restores run concurrently so startup stays fast.
         if let Ok(sessions) = self.store.list_panes() {
@@ -1405,7 +1405,7 @@ impl TmatedEngine {
             tracing::info!(
                 pane_id = %sess.id,
                 reason,
-                "no runner binary configured; marking orphaned local session completed"
+                "no runner binary configured; marking orphaned local pane completed"
             );
             sess.status = PaneStatus::Completed;
             sess.runner_socket = None;
@@ -1434,7 +1434,7 @@ impl TmatedEngine {
                 tracing::info!(
                     pane_id = %sess.id,
                     working_dir = %sess.working_dir,
-                    "orphaned session directory no longer exists; marking completed"
+                    "orphaned pane directory no longer exists; marking completed"
                 );
                 sess.status = PaneStatus::Completed;
                 sess.runner_socket = None;
@@ -1503,7 +1503,7 @@ impl TmatedEngine {
                     reason,
                     code,
                     error = %msg,
-                    "failed to auto-restore orphaned session"
+                    "failed to auto-restore orphaned pane"
                 );
                 sess.status = PaneStatus::Failed;
                 sess.runner_socket = None;
@@ -1515,7 +1515,7 @@ impl TmatedEngine {
             }
         };
 
-        // Guard against race: if the user explicitly closed this session while we were respawning,
+        // Guard against race: if the user explicitly closed this pane while we were respawning,
         // terminate the freshly spawned runner and honor the user's close.
         if let Ok(Some(current)) = self.store.get_pane(&sess.id)
             && !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
@@ -1538,10 +1538,10 @@ impl TmatedEngine {
             addr = %tmate_addr,
             runner_id = %spawned.runner_id,
             reason,
-            "auto-restored orphaned local session"
+            "auto-restored orphaned local pane"
         );
         self.emit_event(
-            "session.restored",
+            "pane.restored",
             &sess.id,
             format!(
                 "Restored {} ({}) on {} after {}",
@@ -2008,7 +2008,7 @@ impl TmatedEngine {
 
         ClientResponse::Ok {
             message: format!(
-                "Terminated and cleaned up incompatible runner {} (session {})",
+                "Terminated and cleaned up incompatible runner {} (pane {})",
                 info.runner_id, info.pane_id
             ),
         }
@@ -3288,7 +3288,7 @@ impl TmatedEngine {
                     }
                 }
             }
-            remote_note = format!("mesh N-1 fallback: stopped {stopped} remote session(s)");
+            remote_note = format!("mesh N-1 fallback: stopped {stopped} remote pane(s)");
         }
 
         if remote_note.is_empty() {
@@ -3302,7 +3302,7 @@ impl TmatedEngine {
                 let _ = save_custom_servers(&servers_toml, &file);
             }
         }
-        let (mut ws_deleted, mut sess_deleted) = match self.store.purge_server_state(&server_id) {
+        let (mut ws_deleted, mut panes_deleted) = match self.store.purge_server_state(&server_id) {
             Ok(counts) => counts,
             Err(e) => return err_resp("storage", e),
         };
@@ -3322,15 +3322,15 @@ impl TmatedEngine {
                         dup.node_id.as_deref(),
                         dup.mesh_addr.as_deref(),
                     );
-                    if let Ok((w, s)) = self.store.purge_server_state(&dup.id) {
+                    if let Ok((w, p)) = self.store.purge_server_state(&dup.id) {
                         ws_deleted += w;
-                        sess_deleted += s;
+                        panes_deleted += p;
                     }
                 }
             }
         }
         let summary = format!(
-            "Removed server {server_id} (cleaned {ws_deleted} workspaces, {sess_deleted} sessions; {remote_note})"
+            "Removed server {server_id} (cleaned {ws_deleted} workspaces, {panes_deleted} panes; {remote_note})"
         );
         self.record_audit("client", "server.removed", &server_id, &summary);
         self.emit_event(
@@ -3339,7 +3339,7 @@ impl TmatedEngine {
             summary.clone(),
             serde_json::json!({
                 "workspaces_deleted": ws_deleted,
-                "sessions_deleted": sess_deleted,
+                "panes_deleted": panes_deleted,
                 "remote_note": remote_note,
             }),
         );
@@ -3349,13 +3349,13 @@ impl TmatedEngine {
     /// Gracefully tear down this daemon when requested by a peer removing this server:
     /// 1) Terminate all local `tmate-runner` processes and inline PTY hosts.
     /// 2) Remove runner descriptor files under `<data_dir>/runners`.
-    /// 3) Purge all workspaces, sessions, and hierarchy counters from SQLite.
+    /// 3) Purge all workspaces, panes, and hierarchy counters from SQLite.
     /// 4) Schedule `tmated` process exit shortly after replying `ClientResponse::Ok`.
     async fn handle_teardown_node(&self) -> ClientResponse {
         let mut stopped_runners = 0usize;
-        if let Ok(sessions) = self.store.list_panes() {
-            for sess in sessions {
-                if let Some(endpoint) = sess.runner_socket.as_deref()
+        if let Ok(panes) = self.store.list_panes() {
+            for pane in panes {
+                if let Some(endpoint) = pane.runner_socket.as_deref()
                     && tokio::time::timeout(
                         std::time::Duration::from_secs(2),
                         send_runner_request(endpoint, &RunnerRequest::Terminate),
@@ -3374,14 +3374,14 @@ impl TmatedEngine {
             let _ = std::fs::remove_dir_all(&runners_dir);
         }
 
-        let (ws_deleted, sess_deleted) = self
+        let (ws_deleted, panes_deleted) = self
             .store
             .purge_all_workspaces_and_panes()
             .unwrap_or((0, 0));
 
         let msg = format!(
-            "stopped {} runner(s), purged {} workspaces & {} sessions; exiting",
-            stopped_runners, ws_deleted, sess_deleted
+            "stopped {} runner(s), purged {} workspaces & {} panes; exiting",
+            stopped_runners, ws_deleted, panes_deleted
         );
         tracing::info!(%msg, "received TeardownNode; scheduling daemon exit");
 
@@ -5219,7 +5219,7 @@ impl TmatedEngine {
 
                 let _ = self.store.upsert_pane(&sess);
                 self.emit_event(
-                    "session.created_remote",
+                    "pane.created_remote",
                     &sess.id,
                     format!(
                         "Started remote pane {} ({}) on {}",
@@ -5396,7 +5396,7 @@ impl TmatedEngine {
             return err_resp("storage", e);
         }
         self.emit_event(
-            "session.created",
+            "pane.created",
             &session.id,
             format!(
                 "Started {} ({}) on {}",
@@ -5633,7 +5633,7 @@ impl TmatedEngine {
         let Ok(Some(mut sess)) = self.store.get_pane(&pane_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("session {pane_id} not found"),
+                message: format!("pane {pane_id} not found"),
             };
         };
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
@@ -5663,9 +5663,9 @@ impl TmatedEngine {
         let _ = self.store.upsert_pane(&sess);
         self.prune_closed_pane_from_teams(&sess.id);
         self.emit_event(
-            "session.stopped",
+            "pane.stopped",
             &pane_id,
-            format!("Stopped session {pane_id}"),
+            format!("Stopped pane {pane_id}"),
             serde_json::json!({}),
         );
         ClientResponse::Pane(sess)
@@ -5681,7 +5681,7 @@ impl TmatedEngine {
         let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("session {pane_id} not found"),
+                message: format!("pane {pane_id} not found"),
             };
         };
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
@@ -5773,8 +5773,8 @@ impl TmatedEngine {
         }
 
         ClientResponse::Error {
-            code: "session_inactive".into(),
-            message: format!("session {pane_id} has no live runner"),
+            code: "pane_inactive".into(),
+            message: format!("pane {pane_id} has no live runner"),
         }
     }
 
@@ -5787,7 +5787,7 @@ impl TmatedEngine {
         let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("session {pane_id} not found"),
+                message: format!("pane {pane_id} not found"),
             };
         };
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
@@ -5797,8 +5797,8 @@ impl TmatedEngine {
         }
         let Some(endpoint) = sess.runner_socket.as_deref() else {
             return ClientResponse::Error {
-                code: "session_inactive".into(),
-                message: format!("session {pane_id} has no live runner"),
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
             };
         };
         match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
@@ -5826,7 +5826,7 @@ impl TmatedEngine {
         let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("session {pane_id} not found"),
+                message: format!("pane {pane_id} not found"),
             };
         };
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
@@ -5843,8 +5843,8 @@ impl TmatedEngine {
         }
         let Some(endpoint) = sess.runner_socket.as_deref() else {
             return ClientResponse::Error {
-                code: "session_inactive".into(),
-                message: format!("session {pane_id} has no live runner"),
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
             };
         };
         match send_runner_request(endpoint, &RunnerRequest::Resize { cols, rows }).await {
@@ -5941,7 +5941,7 @@ impl TmatedEngine {
                 self.emit_event(
                     "pr.auto_linked",
                     &pr.id,
-                    format!("Auto-linked PR {} from session '{}'", pr.id, sess.title),
+                    format!("Auto-linked PR {} from pane '{}'", pr.id, sess.title),
                     serde_json::json!({ "repo": pr.repo, "number": pr.number, "pane_id": sess.id }),
                 );
             }
@@ -6755,7 +6755,7 @@ impl TmatedEngine {
             "self_evolve.launched",
             &plan.slug,
             format!(
-                "Launched Self-Evolve session '{}' in isolated worktree {}",
+                "Launched Self-Evolve pane '{}' in isolated worktree {}",
                 plan.branch, worktree_str
             ),
             serde_json::json!({
