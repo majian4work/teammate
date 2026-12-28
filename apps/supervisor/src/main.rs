@@ -63,6 +63,9 @@ enum Cmd {
         /// Maximum seconds to wait for candidate IPC health check before rolling back.
         #[arg(long, default_value_t = 15)]
         health_timeout_secs: u64,
+        /// Launch daemon in isolated `--sandbox` mode (ephemeral mesh port).
+        #[arg(long, default_value_t = false)]
+        sandbox: bool,
     },
     /// Download a GitHub release archive matching THIS host's OS/arch, verify `SHA256SUMS.txt`
     /// (or `--expected-sha256`), extract `tmated`, and perform an atomic `OnlineUpgrade` with
@@ -88,6 +91,9 @@ enum Cmd {
         /// Maximum seconds to wait for candidate IPC health check before rolling back.
         #[arg(long, default_value_t = 15)]
         health_timeout_secs: u64,
+        /// Launch daemon in isolated `--sandbox` mode (ephemeral mesh port).
+        #[arg(long, default_value_t = false)]
+        sandbox: bool,
     },
     /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
     /// probe IPC health (`status`, `servers`, `panes`), and capture crash stderr on failure.
@@ -200,17 +206,80 @@ fn bin_name(base: &str) -> String {
     }
 }
 
+fn spawn_daemon_process(
+    bin: &Path,
+    data_dir: &Path,
+    ipc: &str,
+    sandbox: bool,
+) -> anyhow::Result<std::process::Child> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .arg("--ipc")
+        .arg(ipc)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if sandbox {
+        cmd.arg("--sandbox").arg("--mesh-listen").arg("127.0.0.1:0");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+        .with_context(|| format!("spawning daemon {}", bin.display()))
+}
+
+async fn wait_for_old_daemon_exit(client: &TmateClient, old_pid: Option<u32>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match client.control_hello().await {
+            Ok(info) => {
+                if old_pid.is_some_and(|p| info.pid != p) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(_) => {
+                // IPC endpoint is closed / no longer answering; give OS a moment to release pipe/socket.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return;
+            }
+        }
+    }
+}
+
 async fn wait_for_daemon_healthy(
     client: &TmateClient,
     timeout: Duration,
+    expected_pid: Option<u32>,
+    mut child: Option<&mut std::process::Child>,
 ) -> Result<(String, u32), String> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("timed out waiting for daemon health");
     while Instant::now() < deadline {
+        if let Some(c) = child.as_deref_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            return Err(format!("daemon exited prematurely with {status}"));
+        }
         // Use L0 ControlHello first so supervisor health checks remain resilient
         // even across L1 business protocol bumps.
         match client.control_hello().await {
-            Ok(info) => return Ok((info.app_version, info.pid)),
+            Ok(info) => {
+                if expected_pid.is_none_or(|p| info.pid == p) {
+                    return Ok((info.app_version, info.pid));
+                }
+                last_err = format!(
+                    "IPC answered by pid {} instead of expected candidate pid {:?}",
+                    info.pid, expected_pid
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             Err(e) => {
                 last_err = e.to_string();
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -336,6 +405,7 @@ async fn run_release_upgrade(
     expected_sha256: Option<String>,
     checksums_url: Option<String>,
     health_timeout_secs: u64,
+    sandbox: bool,
 ) -> anyhow::Result<String> {
     let (default_url, default_sums_url, default_name) = build_release_urls(
         &target_version,
@@ -402,6 +472,7 @@ async fn run_release_upgrade(
         None,
         None,
         health_timeout_secs,
+        sandbox,
     )
     .await
 }
@@ -416,6 +487,7 @@ async fn run_online_upgrade(
     expected_sha256: Option<String>,
     manifest: Option<PathBuf>,
     health_timeout_secs: u64,
+    sandbox: bool,
 ) -> anyhow::Result<String> {
     if let Some(manifest_path) = manifest.as_deref() {
         verify_file_against_manifest(manifest_path, &candidate_bin)?;
@@ -452,28 +524,42 @@ async fn run_online_upgrade(
         .and_then(|s| serde_json::from_str::<CurrentPointer>(&s).ok())
         .map(|p| p.active_version);
 
-    // 3. Gracefully stop running `tmated` (detached `tmate-runner` PTYs remain alive!).
+    // 3. Gracefully stop running `tmated` and wait for its PID/IPC to exit so
+    //    health checks can never accidentally succeed against the old daemon.
     let old_client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
-        sandbox_mode: false,
+        sandbox_mode: sandbox,
         auto_spawn: false,
         daemon_binary: None,
     });
-    let _ = old_client.shutdown_daemon().await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let old_pid = old_client.control_hello().await.ok().map(|h| h.pid);
+    if old_pid.is_some() {
+        let _ = old_client.shutdown_daemon().await;
+        wait_for_old_daemon_exit(&old_client, old_pid, Duration::from_secs(5)).await;
+    }
 
-    // 4. Launch candidate `tmated` and verify IPC health within timeout.
-    let new_client = TmateClient::new(ClientOptions {
+    // 4. Explicitly spawn candidate `tmated` and verify its PID via L0 ControlHello.
+    let mut candidate_child = spawn_daemon_process(&staged_bin, &data_dir, &ipc, sandbox)?;
+    let candidate_pid = candidate_child.id();
+
+    let probe_client = TmateClient::new(ClientOptions {
         ipc_endpoint: ipc.clone(),
         data_dir: Some(data_dir.clone()),
-        sandbox_mode: false,
-        auto_spawn: true,
-        daemon_binary: Some(staged_bin.clone()),
+        sandbox_mode: sandbox,
+        auto_spawn: false,
+        daemon_binary: None,
     });
 
     let timeout = Duration::from_secs(health_timeout_secs.max(1));
-    match wait_for_daemon_healthy(&new_client, timeout).await {
+    match wait_for_daemon_healthy(
+        &probe_client,
+        timeout,
+        Some(candidate_pid),
+        Some(&mut candidate_child),
+    )
+    .await
+    {
         Ok((app_version, pid)) => {
             let ptr = CurrentPointer {
                 active_version: version.clone(),
@@ -492,6 +578,8 @@ async fn run_online_upgrade(
         }
         Err(e) => {
             eprintln!("Candidate health check failed ({e}); rolling back...");
+            let _ = candidate_child.kill();
+            let _ = candidate_child.wait();
             // Restore SQLite DB from pre-upgrade WAL backup if available.
             if let Some(bkp) = &backup_path
                 && bkp.is_file()
@@ -504,15 +592,33 @@ async fn run_online_upgrade(
             if let Some(prev_ver) = prev {
                 let prev_bin = versions_dir.join(&prev_ver).join(bin_name("tmated"));
                 if prev_bin.is_file() {
-                    let rollback_client = TmateClient::new(ClientOptions {
-                        ipc_endpoint: ipc,
-                        data_dir: Some(data_dir),
-                        sandbox_mode: false,
-                        auto_spawn: true,
-                        daemon_binary: Some(prev_bin),
-                    });
-                    let _ = wait_for_daemon_healthy(&rollback_client, Duration::from_secs(5)).await;
-                    eprintln!("Rolled back cleanly to version {prev_ver}");
+                    match spawn_daemon_process(&prev_bin, &data_dir, &ipc, sandbox) {
+                        Ok(mut prev_child) => {
+                            let prev_pid = prev_child.id();
+                            match wait_for_daemon_healthy(
+                                &probe_client,
+                                Duration::from_secs(10),
+                                Some(prev_pid),
+                                Some(&mut prev_child),
+                            )
+                            .await
+                            {
+                                Ok((ver, pid)) => {
+                                    eprintln!(
+                                        "Rolled back cleanly to version {prev_ver} (app={ver}, pid={pid})"
+                                    );
+                                }
+                                Err(rb_err) => {
+                                    eprintln!(
+                                        "Rollback relaunch of {prev_ver} failed health check: {rb_err}"
+                                    );
+                                }
+                            }
+                        }
+                        Err(spawn_err) => {
+                            eprintln!("Rollback spawn of {prev_ver} failed: {spawn_err}");
+                        }
+                    }
                 }
             }
             bail!("online upgrade rolled back due to candidate failure: {e}");
@@ -564,8 +670,13 @@ async fn run_sandbox_trial(
         daemon_binary: None,
     });
 
-    let probe_res =
-        wait_for_daemon_healthy(&client, Duration::from_secs(health_timeout_secs.max(1))).await;
+    let probe_res = wait_for_daemon_healthy(
+        &client,
+        Duration::from_secs(health_timeout_secs.max(1)),
+        Some(child.id()),
+        Some(&mut child),
+    )
+    .await;
     match probe_res {
         Ok((app_version, _pid)) => {
             let st = client.status().await.ok();
@@ -629,6 +740,7 @@ async fn main() -> anyhow::Result<()> {
             expected_sha256,
             manifest,
             health_timeout_secs,
+            sandbox,
         } => {
             let msg = run_online_upgrade(
                 install_root,
@@ -639,6 +751,7 @@ async fn main() -> anyhow::Result<()> {
                 expected_sha256,
                 manifest,
                 health_timeout_secs,
+                sandbox,
             )
             .await?;
             println!("{msg}");
@@ -653,6 +766,7 @@ async fn main() -> anyhow::Result<()> {
             expected_sha256,
             checksums_url,
             health_timeout_secs,
+            sandbox,
         } => {
             let msg = run_release_upgrade(
                 install_root,
@@ -663,6 +777,7 @@ async fn main() -> anyhow::Result<()> {
                 expected_sha256,
                 checksums_url,
                 health_timeout_secs,
+                sandbox,
             )
             .await?;
             println!("{msg}");

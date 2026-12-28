@@ -4860,6 +4860,9 @@ impl TmatedEngine {
             .arg(&self.config.data_dir)
             .arg("--ipc")
             .arg(&self.config.ipc_endpoint);
+        if self.config.sandbox_mode {
+            cmd.arg("--sandbox");
+        }
         if let Some(url) = artifact_url.filter(|s| !s.trim().is_empty()) {
             cmd.arg("--artifact-url").arg(url);
         }
