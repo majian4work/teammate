@@ -9218,6 +9218,33 @@ mod tests {
                     }
                 }
             }
+            // Also catch `.child(format!("<English word> ..."))` (single-line or multi-line).
+            let mut rest = prod;
+            let mut offset = 0usize;
+            while let Some(pos) = rest.find(".child(") {
+                let abs = offset + pos;
+                let after = prod[abs + ".child(".len()..].trim_start();
+                if let Some(after_fmt) = after.strip_prefix("format!(") {
+                    let after_fmt = after_fmt.trim_start();
+                    if let Some(after_quote) = after_fmt.strip_prefix('"')
+                        && let Some(end) = after_quote.find('"')
+                    {
+                        let fmt_lit = &after_quote[..end];
+                        let leading_word: String = fmt_lit
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphabetic())
+                            .collect();
+                        if leading_word.len() >= 2 && !ALLOWLIST.contains(&fmt_lit) {
+                            let line_no = prod[..abs].lines().count() + 1;
+                            violations
+                                .push(format!("{rel}:{line_no}: .child(format!(\"{fmt_lit}\"))"));
+                        }
+                    }
+                }
+                let step = pos + ".child(".len();
+                rest = &rest[step..];
+                offset += step;
+            }
         }
         assert!(
             violations.is_empty(),

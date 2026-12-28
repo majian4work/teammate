@@ -1648,8 +1648,12 @@ impl TmateApp {
                             .font_medium()
                             .text_color(cx.theme().foreground)
                             .child(format!(
-                                "Runner {} (PID {}, protocol v{})",
-                                runner.runner_id, runner.pid, runner.protocol_version
+                                "{} {} (PID {}, {} v{})",
+                                t(loc, TextKey::CompatRunnerLabel),
+                                runner.runner_id,
+                                runner.pid,
+                                t(loc, TextKey::ProtocolLabel),
+                                runner.protocol_version
                             )),
                     )
                     .child(
@@ -1996,7 +2000,11 @@ impl TmateApp {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(format!("Peer addr: {addr} · Token: {tok}")),
+                                        .child(format!(
+                                            "{}: {addr} · {}: {tok}",
+                                            t(loc, TextKey::PairMeshServerAddrLabel),
+                                            t(loc, TextKey::PairMeshTokenLabel)
+                                        )),
                                 )
                                 .child(
                                     h_flex()
@@ -2048,8 +2056,10 @@ impl TmateApp {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "This server: {} · mTLS listener: {}",
+                            "{}: {} · {}: {}",
+                            t(loc, TextKey::PairMeshThisServerLabel),
                             self.local_server_slug(),
+                            t(loc, TextKey::PairMeshMtlsListenerLabel),
                             st.mesh_listen_addr.as_deref().unwrap_or("disabled")
                         )),
                 );

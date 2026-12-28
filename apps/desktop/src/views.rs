@@ -3873,7 +3873,9 @@ impl TmateApp {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "protocol v{proto_ver} (supported v{min_proto}..=v{proto_ver})"
+                                "{} v{proto_ver} ({} v{min_proto}..=v{proto_ver})",
+                                t(loc, TextKey::ProtocolLabel),
+                                t(loc, TextKey::DebugSupportedLabel),
                             )),
                     ),
             );
@@ -4929,7 +4931,10 @@ impl TmateApp {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("Isolated: {branch_label}")),
+                                .child(format!(
+                                    "{}: {branch_label}",
+                                    t(loc, TextKey::SelfImproveIsolatedLabel)
+                                )),
                         )
                         .child(
                             div()
@@ -5139,10 +5144,14 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "Build: {} · Viewport: {} · Buffers: {} · Open Tabs: {}",
+                                "{}: {} · {}: {} · {}: {} · {}: {}",
+                                t(loc, TextKey::DebugBuildLabel),
                                 desktop_mtime.as_deref().unwrap_or("unknown"),
+                                t(loc, TextKey::DebugViewportLabel),
                                 viewport_str,
+                                t(loc, TextKey::DebugBuffersLabel),
                                 self.terminal_buffers.len(),
+                                t(loc, TextKey::DebugOpenTabsLabel),
                                 self.open_terminal_tabs.len()
                             )),
                     )
@@ -5152,7 +5161,10 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .truncate()
-                            .child(format!("Binary: {desktop_exe}")),
+                            .child(format!(
+                                "{}: {desktop_exe}",
+                                t(loc, TextKey::DebugBinaryLabel)
+                            )),
                     ),
             );
 
@@ -5231,7 +5243,10 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "Started: {started_local} · Build: {build_local} · Server: {}",
+                                "{}: {started_local} · {}: {build_local} · {}: {}",
+                                t(loc, TextKey::DebugStartedLabel),
+                                t(loc, TextKey::DebugBuildLabel),
+                                t(loc, TextKey::DebugServerLabel),
                                 self.local_server_slug(),
                             )),
                     )
@@ -5241,11 +5256,16 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "IPC: {} · Mesh: {} · Servers: {}/{} online · Active Panes: {}",
+                                "{}: {} · {}: {} · {}: {}/{} {} · {}: {}",
+                                "IPC",
                                 st.ipc_endpoint,
+                                "Mesh",
                                 mesh_str,
+                                t(loc, TextKey::DebugServersLabel),
                                 st.online_servers,
                                 st.total_servers,
+                                t(loc, TextKey::DebugOnlineSuffix),
+                                t(loc, TextKey::DebugActivePanesLabel),
                                 st.active_panes
                             )),
                     )
@@ -5256,7 +5276,7 @@ impl TmateApp {
                                 .font_family(mono.clone())
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()
-                                .child(format!("Binary: {path}")),
+                                .child(format!("{}: {path}", t(loc, TextKey::DebugBinaryLabel))),
                         )
                     }),
             );
@@ -5398,10 +5418,13 @@ impl TmateApp {
                                 .font_family(mono.clone())
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
-                                    "Hooks: {} · Injected: {} · MCP: {} · Errors: {}",
+                                    "{}: {} · {}: {} · MCP: {} · {}: {}",
+                                    t(loc, TextKey::DebugHooksLabel),
                                     diag.total_hooks,
+                                    t(loc, TextKey::DebugInjectedLabel),
                                     diag.total_injections,
                                     diag.total_mcp_calls,
+                                    t(loc, TextKey::DebugErrorsLabel),
                                     diag.total_errors
                                 )),
                         )
@@ -5467,8 +5490,12 @@ impl TmateApp {
                                             .font_family(mono.clone())
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
-                                                "hooks {} · inj {} · mcp {}",
-                                                s.hook_count, s.injected_count, s.mcp_call_count
+                                                "{} {} · {} {} · MCP {}",
+                                                t(loc, TextKey::DebugHooksLabel),
+                                                s.hook_count,
+                                                t(loc, TextKey::DebugInjectedLabel),
+                                                s.injected_count,
+                                                s.mcp_call_count
                                             )),
                                     ),
                             );

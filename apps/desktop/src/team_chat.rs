@@ -2808,7 +2808,11 @@ impl TmateApp {
                                         .bg(cx.theme().secondary)
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(format!("hop {}/3", msg.hop_depth)),
+                                        .child(format!(
+                                            "{} {}/3",
+                                            t(loc, TextKey::TeamHopLabel),
+                                            msg.hop_depth
+                                        )),
                                 )
                             })
                             .when(is_hop_blocked, |el| {

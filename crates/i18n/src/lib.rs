@@ -384,6 +384,27 @@ pub enum TextKey {
     CompatForgetPeer,
     CompatTerminateRunner,
     CompatPolicyIgnored,
+    CompatRunnerLabel,
+    ProtocolLabel,
+    DebugSupportedLabel,
+    SelfImproveIsolatedLabel,
+    DebugBinaryLabel,
+    DebugBuildLabel,
+    DebugViewportLabel,
+    DebugBuffersLabel,
+    DebugOpenTabsLabel,
+    DebugStartedLabel,
+    DebugServerLabel,
+    DebugServersLabel,
+    DebugOnlineSuffix,
+    DebugActivePanesLabel,
+    DebugHooksLabel,
+    DebugInjectedLabel,
+    DebugErrorsLabel,
+    PairMeshServerAddrLabel,
+    PairMeshThisServerLabel,
+    PairMeshMtlsListenerLabel,
+    TeamHopLabel,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1495,6 +1516,69 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::CompatPolicyIgnored) => "Ignoring incompatible entities",
         (Locale::ZhCn, TextKey::CompatPolicyIgnored) => "已忽略不兼容实体",
+
+        (Locale::En, TextKey::CompatRunnerLabel) => "Runner",
+        (Locale::ZhCn, TextKey::CompatRunnerLabel) => "运行器",
+
+        (Locale::En, TextKey::ProtocolLabel) => "protocol",
+        (Locale::ZhCn, TextKey::ProtocolLabel) => "协议",
+
+        (Locale::En, TextKey::DebugSupportedLabel) => "supported",
+        (Locale::ZhCn, TextKey::DebugSupportedLabel) => "支持范围",
+
+        (Locale::En, TextKey::SelfImproveIsolatedLabel) => "Isolated",
+        (Locale::ZhCn, TextKey::SelfImproveIsolatedLabel) => "隔离分支",
+
+        (Locale::En, TextKey::DebugBinaryLabel) => "Binary",
+        (Locale::ZhCn, TextKey::DebugBinaryLabel) => "二进制路径",
+
+        (Locale::En, TextKey::DebugBuildLabel) => "Build",
+        (Locale::ZhCn, TextKey::DebugBuildLabel) => "构建时间",
+
+        (Locale::En, TextKey::DebugViewportLabel) => "Viewport",
+        (Locale::ZhCn, TextKey::DebugViewportLabel) => "视口",
+
+        (Locale::En, TextKey::DebugBuffersLabel) => "Buffers",
+        (Locale::ZhCn, TextKey::DebugBuffersLabel) => "缓冲区",
+
+        (Locale::En, TextKey::DebugOpenTabsLabel) => "Open Tabs",
+        (Locale::ZhCn, TextKey::DebugOpenTabsLabel) => "打开标签页",
+
+        (Locale::En, TextKey::DebugStartedLabel) => "Started",
+        (Locale::ZhCn, TextKey::DebugStartedLabel) => "启动时间",
+
+        (Locale::En, TextKey::DebugServerLabel) => "Server",
+        (Locale::ZhCn, TextKey::DebugServerLabel) => "服务器",
+
+        (Locale::En, TextKey::DebugServersLabel) => "Servers",
+        (Locale::ZhCn, TextKey::DebugServersLabel) => "服务器数",
+
+        (Locale::En, TextKey::DebugOnlineSuffix) => "online",
+        (Locale::ZhCn, TextKey::DebugOnlineSuffix) => "在线",
+
+        (Locale::En, TextKey::DebugActivePanesLabel) => "Active Panes",
+        (Locale::ZhCn, TextKey::DebugActivePanesLabel) => "活跃窗格",
+
+        (Locale::En, TextKey::DebugHooksLabel) => "Hooks",
+        (Locale::ZhCn, TextKey::DebugHooksLabel) => "Hook",
+
+        (Locale::En, TextKey::DebugInjectedLabel) => "Injected",
+        (Locale::ZhCn, TextKey::DebugInjectedLabel) => "已注入",
+
+        (Locale::En, TextKey::DebugErrorsLabel) => "Errors",
+        (Locale::ZhCn, TextKey::DebugErrorsLabel) => "错误数",
+
+        (Locale::En, TextKey::PairMeshServerAddrLabel) => "Server address",
+        (Locale::ZhCn, TextKey::PairMeshServerAddrLabel) => "服务器地址",
+
+        (Locale::En, TextKey::PairMeshThisServerLabel) => "This server",
+        (Locale::ZhCn, TextKey::PairMeshThisServerLabel) => "本机服务器",
+
+        (Locale::En, TextKey::PairMeshMtlsListenerLabel) => "mTLS listener",
+        (Locale::ZhCn, TextKey::PairMeshMtlsListenerLabel) => "mTLS 监听地址",
+
+        (Locale::En, TextKey::TeamHopLabel) => "hop",
+        (Locale::ZhCn, TextKey::TeamHopLabel) => "跳转",
     }
 }
 
