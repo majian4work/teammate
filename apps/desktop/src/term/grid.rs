@@ -7,9 +7,9 @@ use std::rc::Rc;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::term::cell::{Cell, Flags as CellFlags};
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 
 use super::palette::apply_default_palette;
 
@@ -952,9 +952,139 @@ impl TermGrid {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        let old_cols = self.cols;
+        let is_primary = !self.term.mode().contains(TermMode::ALT_SCREEN);
+
+        // Before narrowing the primary screen, reposition (or hide if too narrow) right-aligned
+        // prompt segments on non-wrapped lines so alacritty's reflow never splits a right prompt
+        // (e.g. oh-my-posh / starship `  0s `) into the middle of the next line or leaves an
+        // orphaned Powerline glyph behind.
+        if is_primary && cols < old_cols {
+            self.realign_right_prompts(old_cols, cols);
+        }
+
         self.cols = cols;
         self.rows = rows;
         self.term.resize(GridSize { cols, rows });
+
+        // When widening back (e.g. closing the right Inspector panel), glide right-aligned
+        // prompt segments back to the new right edge so history rows stay flush-right.
+        if is_primary && cols > old_cols {
+            self.realign_right_prompts(old_cols, cols);
+        }
+    }
+
+    /// Re-anchor right-aligned prompt segments (such as oh-my-posh / starship / p10k RPROMPT)
+    /// on non-wrapped lines when the primary screen width changes from `old_cols` to `new_cols`.
+    fn realign_right_prompts(&mut self, old_cols: usize, new_cols: usize) {
+        let grid = self.term.grid_mut();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let cursor_line = grid.cursor.point.line.0;
+        let cursor_col = grid.cursor.point.column.0;
+        let row_len = grid.columns();
+        let scan_cols = old_cols.min(row_len);
+        if scan_cols < 8 {
+            return;
+        }
+
+        for line_idx in top..=bottom {
+            // Skip any line that is part of a soft-wrapped paragraph (either continued from the
+            // line above or wrapping into the line below) so normal text reflow is untouched.
+            if line_idx > top {
+                let prev_row = &grid[Line(line_idx - 1)];
+                if prev_row.len() > 0
+                    && prev_row[Column(prev_row.len() - 1)]
+                        .flags
+                        .contains(CellFlags::WRAPLINE)
+                {
+                    continue;
+                }
+            }
+            let row = &mut grid[Line(line_idx)];
+            if row.len() < scan_cols
+                || row[Column(row.len() - 1)]
+                    .flags
+                    .contains(CellFlags::WRAPLINE)
+            {
+                continue;
+            }
+
+            // Locate the rightmost non-blank cell within the previous column width.
+            let Some(last_non_empty) = (0..scan_cols)
+                .rev()
+                .find(|&c| !is_blank_default_cell(&row[Column(c)]))
+            else {
+                continue;
+            };
+
+            // Only treat as a right-aligned segment if it sat near the right edge of `old_cols`
+            // (allowing for zsh's ZLE_RPROMPT_INDENT and wide-glyph padding).
+            let trailing_pad = scan_cols - 1 - last_non_empty;
+            if trailing_pad > 8 {
+                continue;
+            }
+
+            // Scan left from `last_non_empty` to find a blank default-background gap of >= 4 cols
+            // separating the right-aligned segment from any left-side prompt/command.
+            let mut blank_run = 0usize;
+            let mut right_start = None;
+            for c in (0..=last_non_empty).rev() {
+                if is_blank_default_cell(&row[Column(c)]) {
+                    blank_run += 1;
+                    if blank_run >= 4 {
+                        right_start = Some(c + blank_run);
+                        break;
+                    }
+                } else {
+                    blank_run = 0;
+                }
+            }
+            let Some(right_start) = right_start else {
+                continue;
+            };
+            if right_start > last_non_empty {
+                continue;
+            }
+
+            let right_len = last_non_empty - right_start + 1;
+            // Guard against misclassifying a long regular line as a right prompt.
+            if right_len > scan_cols / 2 {
+                continue;
+            }
+
+            // Find the end of left-side content before the gap.
+            let left_end = (0..right_start)
+                .rev()
+                .find(|&c| !is_blank_default_cell(&row[Column(c)]));
+            let mut left_width = left_end.map(|c| c + 1).unwrap_or(0);
+            if line_idx == cursor_line {
+                left_width = left_width.max(cursor_col);
+            }
+
+            let target_end = new_cols.saturating_sub(1 + trailing_pad);
+            let fits = target_end + 1 >= right_len && {
+                let target_start = target_end + 1 - right_len;
+                target_start >= left_width + usize::from(left_width > 0)
+            };
+
+            // Snapshot the segment cells and clear their old positions first.
+            let segment: Vec<Cell> = (right_start..=last_non_empty)
+                .map(|c| row[Column(c)].clone())
+                .collect();
+            for c in right_start..=last_non_empty {
+                row[Column(c)] = Cell::default();
+            }
+
+            if fits && target_end < row.len() {
+                let target_start = target_end + 1 - right_len;
+                for (offset, cell) in segment.into_iter().enumerate() {
+                    row[Column(target_start + offset)] = cell;
+                }
+            }
+            // If it no longer fits after shrinking, leaving the cleared cells gracefully hides
+            // the right prompt (matching zsh/starship/oh-my-posh) instead of wrapping fragments.
+        }
     }
 
     pub fn scroll_display(&mut self, delta_lines: i32) {
@@ -1274,6 +1404,18 @@ fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
     last
 }
 
+fn is_blank_default_cell(cell: &Cell) -> bool {
+    (cell.c == ' ' || cell.c == '\0')
+        && cell.bg == Color::Named(NamedColor::Background)
+        && !cell.flags.intersects(
+            CellFlags::INVERSE
+                | CellFlags::ALL_UNDERLINES
+                | CellFlags::STRIKEOUT
+                | CellFlags::WIDE_CHAR
+                | CellFlags::WIDE_CHAR_SPACER,
+        )
+}
+
 /// Infer a live Windows working directory from a PowerShell (`PS C:\foo\bar>`) or
 /// CMD (`C:\foo\bar>`) prompt line when the shell does not emit OSC 7 / OSC 9;9.
 fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
@@ -1387,6 +1529,82 @@ mod tests {
         grid.resize(82, 24);
         let (rows, _) = grid.snapshot_rows();
         assert!(rows[0].runs.iter().any(|r| r.text.contains("user@host")));
+    }
+
+    #[test]
+    fn resize_keeps_right_prompt_flush_right_without_wrapping_or_orphaned_powerline() {
+        // Simulate a 120-col zsh + oh-my-posh / starship prompt with a right-aligned ` 0s `
+        // segment on a history line, then shrink (Inspector opened) and widen back (closed).
+        let mut grid = TermGrid::new(120, 12);
+        grid.feed(
+            "➜ git st\x1b[110G\x1b[34m\u{e0b2}\x1b[44;37m \u{23f3}0s \x1b[0;34m\u{e0b4}\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        grid.feed(b"On branch main\r\n");
+
+        // Shrink 120 -> 80 (simulating opening the right Inspector panel).
+        grid.resize(80, 12);
+        let (rows, _) = grid.snapshot_rows();
+        let row0: String = rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        let row1: String = rows[1].runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            row0.contains("➜ git st") && row0.contains("\u{e0b2} \u{23f3}0s \u{e0b4}"),
+            "right prompt must stay intact on row 0 after shrinking, got row0={row0:?}"
+        );
+        assert!(
+            row1.starts_with("On branch main"),
+            "right prompt must not wrap into row 1, got row1={row1:?}"
+        );
+        let trimmed_chars = row0.trim_end().chars().count();
+        assert!(
+            (76..=80).contains(&trimmed_chars),
+            "right prompt should stay flush-right near col 80, got width {trimmed_chars} ({row0:?})"
+        );
+
+        // Widen back 80 -> 120 (simulating closing the Inspector panel).
+        grid.resize(120, 12);
+        let (rows, _) = grid.snapshot_rows();
+        let row0_wide: String = rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        let wide_chars = row0_wide.trim_end().chars().count();
+        assert!(
+            (115..=120).contains(&wide_chars),
+            "right prompt should re-anchor near col 120 when widened, got width {wide_chars} ({row0_wide:?})"
+        );
+
+        // Shrink extremely narrow so `left + right` cannot fit: hide right prompt cleanly
+        // instead of splitting Powerline glyphs onto the next line.
+        grid.resize(14, 12);
+        let (rows, _) = grid.snapshot_rows();
+        let narrow0: String = rows[0].runs.iter().map(|r| r.text.as_str()).collect();
+        let narrow1: String = rows[1].runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            narrow0.contains("➜ git st"),
+            "left prompt lost: {narrow0:?}"
+        );
+        assert!(
+            !narrow0.contains('\u{e0b2}')
+                && !narrow1.contains('\u{e0b2}')
+                && !narrow1.contains('\u{e0b4}'),
+            "orphaned Powerline glyph leaked after extreme shrink: row0={narrow0:?}, row1={narrow1:?}"
+        );
+    }
+
+    #[test]
+    fn resize_still_reflows_normal_long_lines() {
+        let mut grid = TermGrid::new(40, 10);
+        let long_line = "abcdefghijklmnopqrstuvwxyz0123456789";
+        grid.feed(format!("{long_line}\r\n").as_bytes());
+        grid.resize(20, 10);
+        // alacritty_terminal pushes the upper wrapped half into scrollback when shrinking;
+        // verify both wrapped halves exist intact across scrollback + viewport.
+        assert!(
+            !grid.search_text("abcdefghijklmnopqrst").is_empty(),
+            "first wrapped half should be preserved in scrollback/viewport"
+        );
+        assert!(
+            !grid.search_text("uvwxyz0123456789").is_empty(),
+            "second wrapped half should be preserved in viewport"
+        );
     }
 
     #[test]
