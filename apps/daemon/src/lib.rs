@@ -5212,18 +5212,66 @@ fi
 kill "$NEW_PID" 2>/dev/null || true
 sleep 0.2
 kill -9 "$NEW_PID" 2>/dev/null || true
-for f in {bins_list}; do
-  if [ -f "$f.prev" ]; then
-    mv -f "$f.prev" "$f" 2>/dev/null || cp -f "$f.prev" "$f" 2>/dev/null || true
-  fi
-done
-if [ -n "$DB_BAK" ] && [ -f "$DB_BAK" ]; then
+ROLLBACK_ERR=""
+if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+  ROLLBACK_ERR="recorded DB backup missing"
+fi
+SWAPPED=""
+if [ -z "$ROLLBACK_ERR" ]; then
+  for f in {bins_list}; do
+    if [ -f "$f.prev" ]; then
+      d="$(dirname "$f")"
+      n="$(basename "$f")"
+      aside="$d/.$n.rollback-old.$OLD_PID"
+      rm -f "$aside" 2>/dev/null || true
+      HAD_LIVE=0
+      if [ -f "$f" ]; then
+        if ! mv -f "$f" "$aside" 2>/dev/null; then
+          ROLLBACK_ERR="failed to rename live binary $f aside"
+          break
+        fi
+        HAD_LIVE=1
+      fi
+      if ! mv -f "$f.prev" "$f" 2>/dev/null; then
+        if [ "$HAD_LIVE" = "1" ] && [ -f "$aside" ]; then
+          mv -f "$aside" "$f" 2>/dev/null || true
+        fi
+        ROLLBACK_ERR="failed to restore $f.prev"
+        break
+      fi
+      SWAPPED="$f|$aside|$HAD_LIVE
+$SWAPPED"
+    fi
+  done
+fi
+if [ -z "$ROLLBACK_ERR" ] && [ -n "$DB_BAK" ]; then
   rm -f "$DB-wal" "$DB-shm"
-  cp -f "$DB_BAK" "$DB" 2>/dev/null || true
+  if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
+    ROLLBACK_ERR="failed to restore DB backup"
+  fi
+fi
+if [ -n "$ROLLBACK_ERR" ]; then
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    [ -n "$sf" ] || continue
+    mv -f "$sf" "$sf.prev" 2>/dev/null || true
+    if [ "$shad" = "1" ] && [ -f "$saside" ]; then
+      mv -f "$saside" "$sf" 2>/dev/null || true
+    fi
+  done
+else
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    if [ "$shad" = "1" ] && [ -n "$saside" ]; then
+      rm -f "$saside" 2>/dev/null || true
+    fi
+  done
 fi
 rm -f "$READY"
 "$BIN" "$@" >/dev/null 2>&1 </dev/null &
-printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+if [ -z "$ROLLBACK_ERR" ]; then
+  printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+else
+  printf '{{"target":"local","phase":"rollback_failed","result":"error","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rollback error: %s","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$ROLLBACK_ERR" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
@@ -5311,21 +5359,54 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                        exit 0\n\
                      }}\n\
                      if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
-                     foreach ($f in $bins) {{\n\
-                       $p = $f + '.prev'\n\
-                       if (Test-Path -LiteralPath $p) {{\n\
-                         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\n\
-                         Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction SilentlyContinue\n\
+                     $rbErr = $null\n\
+                     $swapped = New-Object System.Collections.ArrayList\n\
+                     try {{\n\
+                       if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
+                       foreach ($f in $bins) {{\n\
+                         $p = $f + '.prev'\n\
+                         if (Test-Path -LiteralPath $p) {{\n\
+                           $dir = [System.IO.Path]::GetDirectoryName($f)\n\
+                           $name = [System.IO.Path]::GetFileName($f)\n\
+                           $aside = Join-Path $dir ('.' + $name + '.rollback-old.' + $oldPid)\n\
+                           if (Test-Path -LiteralPath $aside) {{ Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }}\n\
+                           $movedLive = $false\n\
+                           if (Test-Path -LiteralPath $f) {{\n\
+                             Move-Item -LiteralPath $f -Destination $aside -Force -ErrorAction Stop\n\
+                             $movedLive = $true\n\
+                           }}\n\
+                           try {{\n\
+                             Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
+                           }} catch {{\n\
+                             if ($movedLive -and (Test-Path -LiteralPath $aside)) {{ Move-Item -LiteralPath $aside -Destination $f -Force -ErrorAction SilentlyContinue }}\n\
+                             throw\n\
+                           }}\n\
+                           [void]$swapped.Add(@{{ Live=$f; Prev=$p; Aside=$aside; HadLive=$movedLive }})\n\
+                         }}\n\
                        }}\n\
-                     }}\n\
-                     if ($dbBak -and (Test-Path -LiteralPath $dbBak)) {{\n\
-                       Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
-                       Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
-                       Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction SilentlyContinue\n\
+                       if ($dbBak) {{\n\
+                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                         Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
+                       }}\n\
+                       foreach ($s in $swapped) {{\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Remove-Item -LiteralPath $s.Aside -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
+                     }} catch {{\n\
+                       $rbErr = $_.Exception.Message\n\
+                       for ($idx = $swapped.Count - 1; $idx -ge 0; $idx--) {{\n\
+                         $s = $swapped[$idx]\n\
+                         if (Test-Path -LiteralPath $s.Live) {{ Move-Item -LiteralPath $s.Live -Destination $s.Prev -Force -ErrorAction SilentlyContinue }}\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
                      [void](Start-TmatedDetached $bin $argLine)\n\
-                     Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n",
+                     if (-not $rbErr) {{\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }} else {{\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Candidate failed health check; rollback error: ' + $rbErr); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }}\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
                     arg_line = ps_arg_line,
@@ -5417,23 +5498,55 @@ STARTED={started}
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 ERR=""
-if [ -n "$DB_BAK" ]; then
-  if [ -f "$DB_BAK" ]; then
-    rm -f "$DB-wal" "$DB-shm"
-    if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
-      ERR="failed to restore DB backup"
-    fi
-  else
-    ERR="recorded DB backup missing"
-  fi
+if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+  ERR="recorded DB backup missing"
 fi
+SWAPPED=""
 if [ -z "$ERR" ]; then
   for f in {bins_list}; do
     if [ -f "$f.prev" ]; then
-      if ! (mv -f "$f.prev" "$f" 2>/dev/null || cp -f "$f.prev" "$f" 2>/dev/null); then
+      d="$(dirname "$f")"
+      n="$(basename "$f")"
+      aside="$d/.$n.rollback-old.$OLD_PID"
+      rm -f "$aside" 2>/dev/null || true
+      HAD_LIVE=0
+      if [ -f "$f" ]; then
+        if ! mv -f "$f" "$aside" 2>/dev/null; then
+          ERR="failed to rename live binary $f aside"
+          break
+        fi
+        HAD_LIVE=1
+      fi
+      if ! mv -f "$f.prev" "$f" 2>/dev/null; then
+        if [ "$HAD_LIVE" = "1" ] && [ -f "$aside" ]; then
+          mv -f "$aside" "$f" 2>/dev/null || true
+        fi
         ERR="failed to restore $f.prev"
         break
       fi
+      SWAPPED="$f|$aside|$HAD_LIVE
+$SWAPPED"
+    fi
+  done
+fi
+if [ -z "$ERR" ] && [ -n "$DB_BAK" ]; then
+  rm -f "$DB-wal" "$DB-shm"
+  if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
+    ERR="failed to restore DB backup"
+  fi
+fi
+if [ -n "$ERR" ]; then
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    [ -n "$sf" ] || continue
+    mv -f "$sf" "$sf.prev" 2>/dev/null || true
+    if [ "$shad" = "1" ] && [ -f "$saside" ]; then
+      mv -f "$saside" "$sf" 2>/dev/null || true
+    fi
+  done
+else
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    if [ "$shad" = "1" ] && [ -n "$saside" ]; then
+      rm -f "$saside" 2>/dev/null || true
     fi
   done
 fi
@@ -5495,22 +5608,45 @@ fi
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
                      $err = $null\n\
+                     $swapped = New-Object System.Collections.ArrayList\n\
                      try {{\n\
+                       if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
+                       foreach ($f in $bins) {{\n\
+                         $p = $f + '.prev'\n\
+                         if (Test-Path -LiteralPath $p) {{\n\
+                           $dir = [System.IO.Path]::GetDirectoryName($f)\n\
+                           $name = [System.IO.Path]::GetFileName($f)\n\
+                           $aside = Join-Path $dir ('.' + $name + '.rollback-old.' + $oldPid)\n\
+                           if (Test-Path -LiteralPath $aside) {{ Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }}\n\
+                           $movedLive = $false\n\
+                           if (Test-Path -LiteralPath $f) {{\n\
+                             Move-Item -LiteralPath $f -Destination $aside -Force -ErrorAction Stop\n\
+                             $movedLive = $true\n\
+                           }}\n\
+                           try {{\n\
+                             Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
+                           }} catch {{\n\
+                             if ($movedLive -and (Test-Path -LiteralPath $aside)) {{ Move-Item -LiteralPath $aside -Destination $f -Force -ErrorAction SilentlyContinue }}\n\
+                             throw\n\
+                           }}\n\
+                           [void]$swapped.Add(@{{ Live=$f; Prev=$p; Aside=$aside; HadLive=$movedLive }})\n\
+                         }}\n\
+                       }}\n\
                        if ($dbBak) {{\n\
-                         if (-not (Test-Path -LiteralPath $dbBak)) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
                          Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
                          Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
                          Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
                        }}\n\
-                       foreach ($f in $bins) {{\n\
-                         $p = $f + '.prev'\n\
-                         if (Test-Path -LiteralPath $p) {{\n\
-                           if (Test-Path -LiteralPath $f) {{ Remove-Item -LiteralPath $f -Force -ErrorAction Stop }}\n\
-                           Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
-                         }}\n\
+                       foreach ($s in $swapped) {{\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Remove-Item -LiteralPath $s.Aside -Force -ErrorAction SilentlyContinue }}\n\
                        }}\n\
                      }} catch {{\n\
                        $err = $_.Exception.Message\n\
+                       for ($idx = $swapped.Count - 1; $idx -ge 0; $idx--) {{\n\
+                         $s = $swapped[$idx]\n\
+                         if (Test-Path -LiteralPath $s.Live) {{ Move-Item -LiteralPath $s.Live -Destination $s.Prev -Force -ErrorAction SilentlyContinue }}\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
                      $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
