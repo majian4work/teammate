@@ -1819,8 +1819,8 @@ impl TmateApp {
             _keystroke_sub: keystroke_sub,
         };
 
-        // Stage 1 (sync, 4 fast core RPCs): populate Servers, Workspaces, and Sessions before
-        // first paint so the UI opens immediately populated with zero empty-panel flash.
+        // Stage 1 (sync, 5 fast core RPCs): populate Servers, Workspaces, Sessions, and Teams
+        // before first paint so switching to Workspaces or Teams never flashes an empty panel.
         let core_client = Arc::clone(&app.client);
         match app.runtime.block_on(fetch_core_snapshot(core_client)) {
             Ok(snap) => {
@@ -1835,7 +1835,7 @@ impl TmateApp {
         app.refresh_workspace_inspector(cx);
 
         // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
-        // audit log, teams) right after first paint without slowing down window open.
+        // audit log) right after first paint without slowing down window open.
         let init_client = Arc::clone(&app.client);
         let init_rt = Arc::clone(&app.runtime);
         cx.spawn(async move |weak, cx| {
@@ -7086,20 +7086,24 @@ impl Render for TmateApp {
     }
 }
 
-/// Fast Stage-1 startup snapshot: fetches only the 4 core RPCs needed to render a fully
-/// populated Sidebar, Servers list, Workspaces, and Sessions on the very first frame.
+/// Fast Stage-1 startup snapshot: fetches the core RPCs needed to render a fully
+/// populated Sidebar, Servers list, Workspaces, Sessions, and Teams on the very first frame.
 async fn fetch_core_snapshot(
     client: Arc<TmateClient>,
 ) -> Result<WorkbenchSnapshot, tmate_client::ClientError> {
     let status = client.status().await?;
-    let servers = client.list_servers().await.unwrap_or_default();
-    let workspaces = client.list_workspaces().await.unwrap_or_default();
-    let sessions = client.list_sessions().await.unwrap_or_default();
+    let (servers, workspaces, sessions, teams) = tokio::join!(
+        client.list_servers(),
+        client.list_workspaces(),
+        client.list_sessions(),
+        client.list_teams(),
+    );
     Ok(WorkbenchSnapshot {
         status: Some(status),
-        servers,
-        workspaces,
-        sessions,
+        servers: servers.unwrap_or_default(),
+        workspaces: workspaces.unwrap_or_default(),
+        sessions: sessions.unwrap_or_default(),
+        teams: teams.unwrap_or_default(),
         ..Default::default()
     })
 }
