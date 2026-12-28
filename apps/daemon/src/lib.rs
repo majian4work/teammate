@@ -5174,7 +5174,7 @@ impl TmatedEngine {
 
                 // N-1 rolling compatibility: if the remote peer is an older tmated that did not
                 // populate workspace_id / wX / tY / pZ, allocate them locally so multi-tab
-                // handoffs stay grouped in one Workspace with unique monotonic addresses.
+                // handoffs stay grouped in one Workspace with unique smallest-free addresses.
                 if sess.workspace_id.trim().is_empty()
                     || sess.workspace_num == 0
                     || sess.tab_num == 0

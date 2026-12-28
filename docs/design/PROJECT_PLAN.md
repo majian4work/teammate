@@ -26,7 +26,7 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 - **Tab (`t1`, `t2`, …)**: An interactive view inside a Workspace.
 - **Pane (`p1`, `p2`, …)**: A single detached `tmate-runner` PTY / Login Shell / Agent process inside a Tab.
 - **Team**: A first-class, daemon-managed, Mesh-synced group linking 1+ Workspaces across local/remote Servers (1:N membership). Drives both **Team Chat** (`@mention` fan-out dispatch) and cross-machine **Handoff / Remote Verify** replica tracking (see [TEAMS_CHAT_DESIGN.md](TEAMS_CHAT_DESIGN.md)).
-- **Hierarchical Address (`server_id/wx/ty/pz`)**: Prefix-addressable coordinates with 1-based monotonic numbering surfaced in UI, `tmate` CLI, and cross-machine agent workflows.
+- **Hierarchical Address (`server_id/wx/ty/pz`)**: Prefix-addressable coordinates with 1-based smallest-free numbering surfaced in UI, `tmate` CLI, and cross-machine agent workflows.
 
 ---
 

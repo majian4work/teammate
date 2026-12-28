@@ -665,7 +665,7 @@ impl Store {
         Ok((ws_migrated, sess_migrated))
     }
 
-    // --- Workspaces & Monotonic Hierarchy Addressing (wX / tY / pZ) ---
+    // --- Workspaces & Smallest-Free Hierarchy Addressing (wX / tY / pZ) ---
     fn normalize_workspace_path(path: &str) -> String {
         let trimmed = path.trim();
         let stripped = trimmed.trim_end_matches(['/', '\\']);
@@ -833,7 +833,7 @@ impl Store {
         Ok(self.reserve_smallest_free(&format!("p:{workspace_id}:{tab_num}"), &mut used))
     }
 
-    /// Always create a brand-new `WorkspaceRecord` with a fresh monotonic `wX` number, even if
+    /// Always create a brand-new `WorkspaceRecord` with a fresh smallest-free `wX` number, even if
     /// another workspace already uses the same `(server_id, root_path)` (e.g. multiple workspaces
     /// starting in `$HOME`).
     pub fn create_workspace(
@@ -876,7 +876,7 @@ impl Store {
         Ok(ws)
     }
 
-    /// Ensure a `WorkspaceRecord` exists for `(server_id, root_path)`, allocating a monotonic
+    /// Ensure a `WorkspaceRecord` exists for `(server_id, root_path)`, allocating the smallest free
     /// `wX` number on creation or returning the existing workspace unchanged.
     pub fn ensure_workspace(
         &self,

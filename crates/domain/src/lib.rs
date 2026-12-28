@@ -312,7 +312,7 @@ pub enum WorkspaceOwnership {
 #[serde(default)]
 pub struct WorkspaceRecord {
     pub id: WorkspaceId,
-    /// 1-based monotonic workspace number on `primary_server_id` (`w1`, `w2`, ...).
+    /// 1-based smallest-free workspace number on `primary_server_id` (`w1`, `w2`, ...).
     pub workspace_num: u32,
     pub name: String,
     pub primary_server_id: ServerId,
@@ -655,11 +655,11 @@ pub struct PaneRecord {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub workspace_id: WorkspaceId,
     pub workspace_name: String,
-    /// 1-based monotonic Workspace number on `server_id` (`wX`).
+    /// 1-based smallest-free Workspace number on `server_id` (`wX`).
     pub workspace_num: u32,
-    /// 1-based monotonic Tab number inside `workspace_id` (`tY`).
+    /// 1-based smallest-free Tab number inside `workspace_id` (`tY`).
     pub tab_num: u32,
-    /// 1-based monotonic Pane number inside `(workspace_id, tab_num)` (`pZ`).
+    /// 1-based smallest-free Pane number inside `(workspace_id, tab_num)` (`pZ`).
     pub pane_num: u32,
     pub server_id: ServerId,
     pub working_dir: String,

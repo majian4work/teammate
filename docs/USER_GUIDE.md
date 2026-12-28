@@ -17,8 +17,8 @@ Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ..
 - **Server (`server_id`)**: A machine running `tmated` — either this computer (shown in addresses using a readable lowercase hostname slug such as `my-pc`, while also accepting `local` and its internal `node-…` Mesh ID) or a remote server (e.g., `bmg-dev`, `dvt02`).
 - **Workspace (`w1`, `w2`, …)**: A project working directory on a Server. Owns its terminal Tabs, Git status, and right-hand `Files` / `Changes` view.
 - **Tab (`t1`, `t2`, …)**: An interactive terminal or coding-agent view inside a Workspace.
-- **Pane (`p1`, `p2`, …)**: An individual PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab. Inspect or drive panes from the CLI with `tmate panes ls|read|send|stop` (`tmate sessions` remains available as a legacy alias).
-- **Hierarchical Address (`server_id/wx/ty/pz`)**: Indices `x`, `y`, `z` are 1-based and monotonically increasing per parent (never recycled after deletion), so CLI automation and cross-machine agents always target the exact intended pane.
+- **Pane (`p1`, `p2`, …)**: An individual PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab. Inspect or drive panes from the CLI with `tmate panes ls|read|send|stop`.
+- **Hierarchical Address (`server_id/wx/ty/pz`)**: Indices `x`, `y`, `z` are 1-based and stay short by allocating the smallest free number; when you close a Tab or Pane (or remove a Workspace), its number can be reused by the next one you open.
 
 ---
 

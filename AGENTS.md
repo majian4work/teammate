@@ -15,7 +15,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
     - `server_id/w1` → Workspace #1 on that Server
     - `server_id/w1/t2` → entire Tab #2 in Workspace #1
     - `server_id/w1/t2/p1` → Pane #1 in Tab #2
-    - Indices `x`, `y`, `z` are **1-based** and **monotonically increasing per parent** (never reused after deletion within the parent's lifetime) so cross-machine agents and CLI automation never hit a recycled target. UI displays these numbers directly.
+    - Indices `x`, `y`, `z` are **1-based** and allocate the **smallest free number** among live items (`wX` is held while the Workspace exists; `tY`/`pZ` among live `Running`/`Starting` panes), so addresses stay short; a closed number is reused immediately (a 5 s in-memory reservation only prevents concurrent allocations from colliding before persistence). Long-lived references (audit, cross-machine handoff) must anchor on stable IDs (`pane-*`, `ws-*`), and agents/CLI should resolve an address right before acting rather than caching it. UI displays these numbers directly.
 - **Single Cargo Workspace**: all daemons, binaries, shared libraries, and UI live under `apps/*` and `crates/*`.
 - **Shared Client Control Crate (`crates/client`)**:
   - `apps/desktop` (`tmate-desktop`) and `apps/cli` (`tmate`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/client`.
