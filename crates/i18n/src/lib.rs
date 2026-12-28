@@ -179,6 +179,9 @@ pub enum TextKey {
     ActionAdd,
     ActionRemove,
     LanguageSetting,
+    LanguageSettingDesc,
+    SettingsAboutTitle,
+    SettingsAboutReleases,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
     LabsSection,
@@ -852,6 +855,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::LanguageSetting) => "Interface Language",
         (Locale::ZhCn, TextKey::LanguageSetting) => "界面语言",
+        (Locale::En, TextKey::LanguageSettingDesc) => {
+            "Switch between English and Simplified Chinese."
+        }
+        (Locale::ZhCn, TextKey::LanguageSettingDesc) => "在英文与简体中文之间即时切换。",
+        (Locale::En, TextKey::SettingsAboutTitle) => "About Teammate",
+        (Locale::ZhCn, TextKey::SettingsAboutTitle) => "关于 Teammate",
+        (Locale::En, TextKey::SettingsAboutReleases) => "Releases",
+        (Locale::ZhCn, TextKey::SettingsAboutReleases) => "发行版本",
 
         (Locale::En, TextKey::TerminalFontSizeSetting) => "Terminal Font Size",
         (Locale::ZhCn, TextKey::TerminalFontSizeSetting) => "终端字体大小",
@@ -882,10 +893,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::LabsAgentDiagnostics) => "Agent Hook & MCP Diagnostics",
         (Locale::ZhCn, TextKey::LabsAgentDiagnostics) => "Agent Hook 与 MCP 本地诊断",
         (Locale::En, TextKey::LabsAgentDiagnosticsDesc) => {
-            "Local-only, metadata-only Hook & MCP health view inside Self-Improve → Debug (off by default)."
+            "Local-only, metadata-only Hook & MCP health view inside Self-Improve → Debug."
         }
         (Locale::ZhCn, TextKey::LabsAgentDiagnosticsDesc) => {
-            "在自我进化 → 调试中按需查看本地脱敏的 Hook 与 MCP 运行状态（默认关闭）。"
+            "在自我进化 → 调试中按需查看本地脱敏的 Hook 与 MCP 运行状态。"
         }
 
         (Locale::En, TextKey::NeedsYouJump) => "Needs You",

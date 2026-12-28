@@ -20,7 +20,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
 use tmate_domain::{ApprovalStatus, CiStatus, PaneStatus, PrRecord, PrState, ServerStatus};
-use tmate_i18n::{TextKey, t};
+use tmate_i18n::{Locale, TextKey, t};
 
 /// Convert any embedded UTC build timestamp (`YYYY-MM-DD HH:MMZ`) in a version
 /// string into the viewer's local timezone (`YYYY-MM-DD HH:MM`) for display,
@@ -4291,232 +4291,31 @@ impl TmateApp {
             cx,
         );
 
-        let body_card = if is_general {
-            Self::section_group(
-                vec![
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            v_flex()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::LanguageSetting)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(
-                                            "English-first default with instant EN / 简体中文 toggle.",
-                                        ),
-                                ),
-                        )
-                        .child(
-                            Button::new("settings-locale-btn")
-                                .outline()
-                                .small()
-                                .label(loc.display_name())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.locale = this.locale.toggle();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::TerminalFontSizeSetting)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{} ({})",
-                                            t(loc, TextKey::TerminalFontSizeNote),
-                                            self.terminal_font.family
-                                        )),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .w(px(64.0))
-                                        .child(Input::new(&self.terminal_font_size_input).small()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("px"),
-                                ),
-                        )
-                        .into_any_element(),
-                ],
-                cx,
-            )
-        } else {
-            Self::section_group(
-                vec![
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::NavPullRequests)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::LabsPrsDesc)),
-                                ),
-                        )
-                        .child(
-                            Switch::new("labs-prs-sw")
-                                .small()
-                                .checked(self.labs_prs_enabled)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.labs_prs_enabled = *checked;
-                                    this.persist_ui_prefs();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::NavBots)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::LabsBotsDesc)),
-                                ),
-                        )
-                        .child(
-                            Switch::new("labs-bots-sw")
-                                .small()
-                                .checked(self.labs_bots_enabled)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.labs_bots_enabled = *checked;
-                                    this.persist_ui_prefs();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::NavSync)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::LabsSyncDesc)),
-                                ),
-                        )
-                        .child(
-                            Switch::new("labs-sync-sw")
-                                .small()
-                                .checked(self.labs_memory_enabled)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.labs_memory_enabled = *checked;
-                                    if !*checked && this.active_view == ActiveView::Memory {
-                                        this.active_view = ActiveView::Settings;
-                                    }
-                                    this.persist_ui_prefs();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                    h_flex()
-                        .p_3()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child(t(loc, TextKey::LabsAgentDiagnostics)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::LabsAgentDiagnosticsDesc)),
-                                ),
-                        )
-                        .child(
-                            Switch::new("labs-agent-diagnostics-sw")
-                                .small()
-                                .checked(self.labs_agent_diagnostics_enabled)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.labs_agent_diagnostics_enabled = *checked;
-                                    if !*checked {
-                                        this.agent_diagnostics = None;
-                                    }
-                                    this.persist_ui_prefs();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                ],
-                cx,
-            )
-        };
+        let settings_row =
+            |title: String, desc: String, control: AnyElement, cx: &Context<Self>| {
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_semibold().child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(desc),
+                            ),
+                    )
+                    .child(div().flex_shrink_0().child(control))
+                    .into_any_element()
+            };
 
-        let col = v_flex()
+        let mut col = v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
@@ -4524,8 +4323,190 @@ impl TmateApp {
             .p_4()
             .pr_3()
             .gap_3()
-            .overflow_y_scrollbar()
-            .child(body_card);
+            .overflow_y_scrollbar();
+
+        if is_general {
+            let lang_switcher = h_flex()
+                .gap_1()
+                .p_0p5()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    if loc == Locale::En {
+                        Button::new("settings-locale-en").primary()
+                    } else {
+                        Button::new("settings-locale-en").outline()
+                    }
+                    .xsmall()
+                    .label(Locale::En.display_name())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.locale != Locale::En {
+                            this.locale = Locale::En;
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    if loc == Locale::ZhCn {
+                        Button::new("settings-locale-zh").primary()
+                    } else {
+                        Button::new("settings-locale-zh").outline()
+                    }
+                    .xsmall()
+                    .label(Locale::ZhCn.display_name())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.locale != Locale::ZhCn {
+                            this.locale = Locale::ZhCn;
+                            cx.notify();
+                        }
+                    })),
+                )
+                .into_any_element();
+
+            let font_ctrl = h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .child(Input::new(&self.terminal_font_size_input).small()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("px"),
+                )
+                .into_any_element();
+
+            col = col.child(Self::section_group(
+                vec![
+                    settings_row(
+                        t(loc, TextKey::LanguageSetting).to_string(),
+                        t(loc, TextKey::LanguageSettingDesc).to_string(),
+                        lang_switcher,
+                        cx,
+                    ),
+                    settings_row(
+                        t(loc, TextKey::TerminalFontSizeSetting).to_string(),
+                        format!(
+                            "{} ({})",
+                            t(loc, TextKey::TerminalFontSizeNote),
+                            self.terminal_font.family
+                        ),
+                        font_ctrl,
+                        cx,
+                    ),
+                ],
+                cx,
+            ));
+
+            // About card (reads cached status only — never blocks the UI thread).
+            let app_ver = env!("CARGO_PKG_VERSION");
+            let version_line = if let Some(st) = self.snapshot.status.as_ref() {
+                format!(
+                    "v{app_ver} · tmated v{} · protocol v{}",
+                    st.daemon_version, st.protocol_version
+                )
+            } else {
+                format!("v{app_ver} · {}", t(loc, TextKey::DaemonNotConnected))
+            };
+            let releases_url = format!(
+                "https://github.com/{}/releases",
+                tmate_domain::DEFAULT_GITHUB_REPO
+            );
+            let releases_link = div()
+                .id("settings-about-releases-link")
+                .text_xs()
+                .text_color(cx.theme().primary)
+                .underline()
+                .cursor_pointer()
+                .on_click(move |_, _, _| {
+                    crate::open_external_url(&releases_url);
+                })
+                .child(t(loc, TextKey::SettingsAboutReleases))
+                .into_any_element();
+
+            col = col.child(Self::section_group(
+                vec![settings_row(
+                    t(loc, TextKey::SettingsAboutTitle).to_string(),
+                    version_line,
+                    releases_link,
+                    cx,
+                )],
+                cx,
+            ));
+        } else {
+            col = col.child(Self::section_group(
+                vec![
+                    settings_row(
+                        t(loc, TextKey::NavPullRequests).to_string(),
+                        t(loc, TextKey::LabsPrsDesc).to_string(),
+                        Switch::new("labs-prs-sw")
+                            .small()
+                            .checked(self.labs_prs_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.labs_prs_enabled = *checked;
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                    settings_row(
+                        t(loc, TextKey::NavBots).to_string(),
+                        t(loc, TextKey::LabsBotsDesc).to_string(),
+                        Switch::new("labs-bots-sw")
+                            .small()
+                            .checked(self.labs_bots_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.labs_bots_enabled = *checked;
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                    settings_row(
+                        t(loc, TextKey::NavSync).to_string(),
+                        t(loc, TextKey::LabsSyncDesc).to_string(),
+                        Switch::new("labs-sync-sw")
+                            .small()
+                            .checked(self.labs_memory_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.labs_memory_enabled = *checked;
+                                if !*checked && this.active_view == ActiveView::Memory {
+                                    this.active_view = ActiveView::Settings;
+                                }
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                    settings_row(
+                        t(loc, TextKey::LabsAgentDiagnostics).to_string(),
+                        t(loc, TextKey::LabsAgentDiagnosticsDesc).to_string(),
+                        Switch::new("labs-agent-diagnostics-sw")
+                            .small()
+                            .checked(self.labs_agent_diagnostics_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.labs_agent_diagnostics_enabled = *checked;
+                                if !*checked {
+                                    this.agent_diagnostics = None;
+                                }
+                                this.persist_ui_prefs();
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        cx,
+                    ),
+                ],
+                cx,
+            ));
+        }
 
         v_flex()
             .flex_1()
