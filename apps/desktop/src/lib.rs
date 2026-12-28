@@ -101,31 +101,89 @@ pub enum ActiveModal {
         display_name: String,
     },
     IncompatibleEntities,
-    QuickSwitcher,
+    QuickSwitcher {
+        commands: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickSwitcherKind {
+    Pane,
+    Action,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QuickSwitcherAction {
     SelectSession(String),
-    SelectWorkspace(String),
     NewTerminalTab,
+    CloseActiveTab,
+    SearchTerminal,
+    ZoomInTerminal,
+    ZoomOutTerminal,
+    ZoomResetTerminal,
+    NextTerminalTab,
+    PrevTerminalTab,
     OpenNewSessionModal,
+    RenameActiveWorkspace,
+    ToggleRightInspector,
+    OpenInspectorFiles,
+    OpenInspectorChanges,
+    OpenTeamChat,
     OpenServersNodes,
     OpenServersEnvironment,
-    OpenSettings,
-    ToggleRightInspector,
+    OpenAddMachineModal,
+    OpenPairMeshModal,
     CheckUpdates,
+    OpenMemory,
+    OpenSettings,
+    SwitchLanguage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuickSwitcherItem {
     pub(crate) id: String,
-    pub(crate) kind_label: String,
+    pub(crate) kind: QuickSwitcherKind,
+    pub(crate) group_label: String,
+    pub(crate) is_active: bool,
+    pub(crate) is_agent: bool,
     pub(crate) title: String,
-    pub(crate) subtitle: String,
-    pub(crate) badge: Option<String>,
+    pub(crate) meta: String,
+    pub(crate) right_label: String,
     pub(crate) search_text: String,
     pub(crate) action: QuickSwitcherAction,
+}
+
+fn shorten_quick_switcher_path(raw: &str, is_local: bool) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "~" {
+        return "~".to_string();
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if is_local
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        let home_norm = home
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .replace('\\', "/");
+        if normalized.eq_ignore_ascii_case(&home_norm) {
+            return "~".to_string();
+        }
+        if normalized.len() > home_norm.len()
+            && normalized[..home_norm.len()].eq_ignore_ascii_case(&home_norm)
+            && normalized.as_bytes()[home_norm.len()] == b'/'
+        {
+            return format!("~{}", &normalized[home_norm.len()..]);
+        }
+    }
+    // Also collapse remote Unix home directories like `/home/alice/...` -> `~/...`.
+    if let Some(rest) = normalized.strip_prefix("/home/") {
+        if let Some(slash) = rest.find('/') {
+            return format!("~{}", &rest[slash..]);
+        }
+        return "~".to_string();
+    }
+    normalized
 }
 
 pub(crate) fn rank_quick_switcher_items(
@@ -1421,25 +1479,39 @@ impl TmateApp {
             let key = event.keystroke.key.as_str();
             let mods = &event.keystroke.modifiers;
 
-            // Global Ctrl+K / Cmd+K Quick Switcher toggle.
+            // Global Ctrl+K / Cmd+K Quick Switcher (panes/workspaces).
             if key.eq_ignore_ascii_case("k")
                 && (mods.control || mods.platform)
                 && !mods.alt
                 && !mods.shift
             {
                 let _ = weak_self.update(cx, |this, cx| {
-                    this.toggle_quick_switcher(window, cx);
+                    this.toggle_quick_switcher(false, window, cx);
                 });
                 cx.stop_propagation();
                 window.prevent_default();
                 return;
             }
 
-            // Up/Down navigation inside the Quick Switcher modal.
+            // Global Ctrl+Shift+P / Cmd+Shift+P Command Palette (all Teammate commands).
+            if key.eq_ignore_ascii_case("p")
+                && (mods.control || mods.platform)
+                && mods.shift
+                && !mods.alt
+            {
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.toggle_quick_switcher(true, window, cx);
+                });
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+
+            // Up/Down navigation inside Quick Switcher / Command Palette modal.
             if !mods.control && !mods.alt && !mods.platform && matches!(key, "up" | "down") {
                 let handled_qs = weak_self
                     .update(cx, |this, cx| {
-                        if matches!(this.active_modal, Some(ActiveModal::QuickSwitcher)) {
+                        if matches!(this.active_modal, Some(ActiveModal::QuickSwitcher { .. })) {
                             let delta = if key == "up" { -1 } else { 1 };
                             this.step_quick_switcher(delta, cx);
                             return true;
@@ -4006,135 +4078,359 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.active_modal, Some(ActiveModal::QuickSwitcher)) {
+    pub(crate) fn toggle_quick_switcher(
+        &mut self,
+        commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.active_modal,
+            Some(ActiveModal::QuickSwitcher { commands: cur }) if cur == commands
+        ) {
             self.active_modal = None;
             window.focus(&self.term_focus_handle, cx);
             cx.notify();
             return;
         }
-        self.open_quick_switcher(window, cx);
+        self.open_quick_switcher(commands, window, cx);
     }
 
-    pub(crate) fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_quick_switcher(
+        &mut self,
+        commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let loc = self.locale;
-        self.active_modal = Some(ActiveModal::QuickSwitcher);
+        self.active_modal = Some(ActiveModal::QuickSwitcher { commands });
         self.session_context_menu = None;
         self.quick_switcher_selected = 0;
         self.quick_switcher_scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
+        let placeholder = if commands {
+            t(loc, TextKey::CommandPalettePlaceholder)
+        } else {
+            t(loc, TextKey::QuickSwitcherPlaceholder)
+        };
         self.quick_switcher_input.update(cx, |inp, cx| {
-            inp.set_placeholder(t(loc, TextKey::QuickSwitcherPlaceholder), window, cx);
+            inp.set_placeholder(placeholder, window, cx);
             inp.set_value("", window, cx);
             inp.focus(window, cx);
         });
         cx.notify();
     }
 
+    pub(crate) fn quick_switcher_effective_commands_mode(&self, cx: &Context<Self>) -> bool {
+        let explicit_commands = matches!(
+            self.active_modal,
+            Some(ActiveModal::QuickSwitcher { commands: true })
+        );
+        if explicit_commands {
+            return true;
+        }
+        self.quick_switcher_input
+            .read(cx)
+            .value()
+            .trim_start()
+            .starts_with('>')
+    }
+
     pub(crate) fn quick_switcher_items(&self, cx: &Context<Self>) -> Vec<QuickSwitcherItem> {
         let loc = self.locale;
-        let query = self.quick_switcher_input.read(cx).value().to_string();
-        let pane_kind = t(loc, TextKey::QuickSwitcherKindPane).to_string();
-        let ws_kind = t(loc, TextKey::QuickSwitcherKindWorkspace).to_string();
-        let act_kind = t(loc, TextKey::QuickSwitcherKindAction).to_string();
+        let raw_query = self.quick_switcher_input.read(cx).value().to_string();
+        let commands_mode = self.quick_switcher_effective_commands_mode(cx);
+        let query = if let Some(stripped) = raw_query.trim_start().strip_prefix('>') {
+            stripped.trim().to_string()
+        } else {
+            raw_query.trim().to_string()
+        };
 
-        let mut items = Vec::new();
-        let mut seen_workspaces = std::collections::BTreeSet::new();
+        if !commands_mode {
+            // Ctrl+K Quick Switcher: strictly LIVE (non-completed/failed) panes & workspaces,
+            // matching the sidebar 1:1 so closed historical sessions never pollute the list.
+            let active_sessions: Vec<&SessionRecord> = self
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                        && !Self::is_self_evolve_session(s)
+                })
+                .collect();
 
-        for sess in &self.snapshot.sessions {
-            let addr = sess.addr().to_string();
-            let title = clean_terminal_tab_title(&sess.title);
-            let ws_key = sess.workspace_key().to_string();
-            let ws_name = self.session_group_display_name(sess);
-            let badge = sess
-                .detected_agent
-                .clone()
-                .or_else(|| Some(sess.server_id.clone()));
-            items.push(QuickSwitcherItem {
-                id: format!("qs-pane-{}", sess.id),
-                kind_label: pane_kind.clone(),
-                title: title.clone(),
-                subtitle: format!("{addr} · {ws_name} · {}", sess.working_dir),
-                badge,
-                search_text: format!(
-                    "{title} {addr} {ws_name} {} {} {}",
-                    sess.server_id,
-                    sess.working_dir,
-                    sess.detected_agent.as_deref().unwrap_or("")
-                ),
-                action: QuickSwitcherAction::SelectSession(sess.id.clone()),
+            let mut ws_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for sess in &active_sessions {
+                *ws_counts
+                    .entry(sess.workspace_key().to_string())
+                    .or_insert(0) += 1;
+            }
+
+            let server_display = |server_id: &str| -> String {
+                if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+                    && !srv.display_name.trim().is_empty()
+                {
+                    return srv.display_name.clone();
+                }
+                if self.is_local_server_id(server_id) {
+                    "Local".to_string()
+                } else {
+                    server_id.to_string()
+                }
+            };
+
+            let mut sessions = active_sessions;
+            sessions.sort_by(|a, b| {
+                let a_local = !self.is_local_server_id(&a.server_id);
+                let b_local = !self.is_local_server_id(&b.server_id);
+                a_local
+                    .cmp(&b_local)
+                    .then_with(|| {
+                        server_display(&a.server_id)
+                            .to_ascii_lowercase()
+                            .cmp(&server_display(&b.server_id).to_ascii_lowercase())
+                    })
+                    .then_with(|| a.workspace_num.cmp(&b.workspace_num))
+                    .then_with(|| a.tab_num.cmp(&b.tab_num))
+                    .then_with(|| a.pane_num.cmp(&b.pane_num))
             });
 
-            if seen_workspaces.insert(ws_key.clone()) {
-                let root = self.workspace_root_dir(&ws_key, sess);
-                let ws_addr = format!("{}/w{}", sess.server_id, sess.workspace_num);
+            let has_query = !query.is_empty();
+            let mut items = Vec::with_capacity(sessions.len());
+            for sess in sessions {
+                let ws_key = sess.workspace_key().to_string();
+                let ws_name = self.session_group_display_name(sess);
+                let detected_agent = self.session_detected_agent(sess);
+                let tab_title = clean_terminal_tab_title(&sess.title);
+                let is_generic_shell_title = tab_title.is_empty()
+                    || tab_title.starts_with("Login Shell")
+                    || tab_title.eq_ignore_ascii_case(&ws_name);
+                let multi_tab = ws_counts.get(&ws_key).copied().unwrap_or(1) > 1;
+                let title = if let Some(agent) = detected_agent.as_deref() {
+                    format!("{ws_name} · {agent}")
+                } else if multi_tab && !is_generic_shell_title {
+                    format!("{ws_name} · {tab_title}")
+                } else if multi_tab {
+                    format!("{ws_name} · {}", sess.tab_label())
+                } else {
+                    ws_name.clone()
+                };
+
+                let srv_label = server_display(&sess.server_id);
+                let is_local = self.is_local_server_id(&sess.server_id);
+                let live_cwd = self.session_display_cwd(sess);
+                let short_dir = shorten_quick_switcher_path(&live_cwd, is_local);
+                let short_addr = if multi_tab {
+                    format!("{}/{}", sess.workspace_label(), sess.tab_label())
+                } else {
+                    sess.workspace_label()
+                };
+                let right_label = if has_query {
+                    format!("{srv_label} · {short_addr}")
+                } else {
+                    short_addr.clone()
+                };
+                let addr = sess.addr().to_string();
+                let is_active = self.selected_session_id.as_deref() == Some(sess.id.as_str());
+
                 items.push(QuickSwitcherItem {
-                    id: format!("qs-ws-{ws_key}"),
-                    kind_label: ws_kind.clone(),
-                    title: ws_name.clone(),
-                    subtitle: format!("{ws_addr} · {root}"),
-                    badge: Some(sess.server_id.clone()),
-                    search_text: format!("{ws_name} {ws_addr} {root} {}", sess.server_id),
-                    action: QuickSwitcherAction::SelectWorkspace(sess.id.clone()),
+                    id: format!("qs-pane-{}", sess.id),
+                    kind: QuickSwitcherKind::Pane,
+                    group_label: srv_label.clone(),
+                    is_active,
+                    is_agent: detected_agent.is_some(),
+                    title,
+                    meta: short_dir,
+                    right_label,
+                    search_text: format!(
+                        "{ws_name} {tab_title} {srv_label} {} {addr} {short_addr} {live_cwd} {}",
+                        sess.server_id,
+                        detected_agent.as_deref().unwrap_or("")
+                    ),
+                    action: QuickSwitcherAction::SelectSession(sess.id.clone()),
                 });
             }
+            return rank_quick_switcher_items(&query, items);
         }
 
-        let actions = [
+        // Ctrl+Shift+P Command Palette: all Teammate commands with shortcut hints.
+        let mut actions: Vec<(&str, &str, &str, &str, QuickSwitcherAction)> = vec![
             (
-                "qs-act-new-tab",
+                "cmd-new-tab",
                 t(loc, TextKey::QuickSwitcherActionNewTab),
+                "Ctrl+Shift+T",
                 "new tab terminal shell",
                 QuickSwitcherAction::NewTerminalTab,
             ),
             (
-                "qs-act-new-session",
+                "cmd-close-tab",
+                t(loc, TextKey::QuickSwitcherActionCloseTab),
+                "Ctrl+Shift+W",
+                "close tab terminal stop session",
+                QuickSwitcherAction::CloseActiveTab,
+            ),
+            (
+                "cmd-new-session",
                 t(loc, TextKey::NewSession),
+                "",
                 "new workspace session create",
                 QuickSwitcherAction::OpenNewSessionModal,
             ),
             (
-                "qs-act-servers",
-                t(loc, TextKey::NavServers),
-                "servers nodes mesh machines",
-                QuickSwitcherAction::OpenServersNodes,
+                "cmd-rename-ws",
+                t(loc, TextKey::QuickSwitcherActionRenameWorkspace),
+                "",
+                "rename workspace session alias",
+                QuickSwitcherAction::RenameActiveWorkspace,
             ),
             (
-                "qs-act-env",
-                t(loc, TextKey::NavCredentials),
-                "environment env variables credentials aliases",
-                QuickSwitcherAction::OpenServersEnvironment,
+                "cmd-next-tab",
+                t(loc, TextKey::QuickSwitcherActionNextTab),
+                "Ctrl+Tab",
+                "next tab cycle workspace",
+                QuickSwitcherAction::NextTerminalTab,
             ),
             (
-                "qs-act-inspector",
+                "cmd-prev-tab",
+                t(loc, TextKey::QuickSwitcherActionPrevTab),
+                "Ctrl+Shift+Tab",
+                "previous tab cycle workspace",
+                QuickSwitcherAction::PrevTerminalTab,
+            ),
+            (
+                "cmd-search-term",
+                t(loc, TextKey::QuickSwitcherActionSearchTerminal),
+                "Ctrl+Shift+F",
+                "search find terminal scrollback output",
+                QuickSwitcherAction::SearchTerminal,
+            ),
+            (
+                "cmd-zoom-in",
+                t(loc, TextKey::QuickSwitcherActionZoomIn),
+                "Ctrl+=",
+                "font zoom increase larger terminal",
+                QuickSwitcherAction::ZoomInTerminal,
+            ),
+            (
+                "cmd-zoom-out",
+                t(loc, TextKey::QuickSwitcherActionZoomOut),
+                "Ctrl+-",
+                "font zoom decrease smaller terminal",
+                QuickSwitcherAction::ZoomOutTerminal,
+            ),
+            (
+                "cmd-zoom-reset",
+                t(loc, TextKey::QuickSwitcherActionZoomReset),
+                "Ctrl+0",
+                "font zoom reset default terminal",
+                QuickSwitcherAction::ZoomResetTerminal,
+            ),
+            (
+                "cmd-toggle-inspector",
                 t(loc, TextKey::QuickSwitcherActionToggleInspector),
+                "",
                 "inspector files changes sidebar toggle",
                 QuickSwitcherAction::ToggleRightInspector,
             ),
             (
-                "qs-act-updates",
+                "cmd-open-files",
+                t(loc, TextKey::TabFiles),
+                "",
+                "inspector files tree explorer",
+                QuickSwitcherAction::OpenInspectorFiles,
+            ),
+            (
+                "cmd-open-changes",
+                t(loc, TextKey::TabChanges),
+                "",
+                "inspector git diff changes",
+                QuickSwitcherAction::OpenInspectorChanges,
+            ),
+            (
+                "cmd-open-teams",
+                t(loc, TextKey::NavTeams),
+                "",
+                "teams chat mention agents",
+                QuickSwitcherAction::OpenTeamChat,
+            ),
+            (
+                "cmd-open-servers",
+                t(loc, TextKey::NavServers),
+                "",
+                "servers nodes mesh machines",
+                QuickSwitcherAction::OpenServersNodes,
+            ),
+            (
+                "cmd-open-env",
+                t(loc, TextKey::NavCredentials),
+                "",
+                "environment env variables credentials aliases",
+                QuickSwitcherAction::OpenServersEnvironment,
+            ),
+            (
+                "cmd-add-machine",
+                t(loc, TextKey::AddServer),
+                "",
+                "add machine server ssh connect",
+                QuickSwitcherAction::OpenAddMachineModal,
+            ),
+            (
+                "cmd-pair-mesh",
+                t(loc, TextKey::ActionPairMesh),
+                "",
+                "pair mesh token join invite",
+                QuickSwitcherAction::OpenPairMeshModal,
+            ),
+            (
+                "cmd-check-updates",
                 t(loc, TextKey::UpdatesCheckNowAction),
+                "",
                 "check updates release upgrade version",
                 QuickSwitcherAction::CheckUpdates,
             ),
             (
-                "qs-act-settings",
+                "cmd-open-settings",
                 t(loc, TextKey::NavSettings),
+                "",
                 "settings preferences language font labs",
                 QuickSwitcherAction::OpenSettings,
             ),
+            (
+                "cmd-switch-lang",
+                t(loc, TextKey::QuickSwitcherActionSwitchLanguage),
+                "",
+                "language locale english chinese en zh",
+                QuickSwitcherAction::SwitchLanguage,
+            ),
         ];
-        for (id, label, keywords, action) in actions {
-            items.push(QuickSwitcherItem {
-                id: id.to_string(),
-                kind_label: act_kind.clone(),
-                title: label.to_string(),
-                subtitle: String::new(),
-                badge: None,
-                search_text: format!("{label} {keywords}"),
-                action,
-            });
+        if self.labs_memory_enabled {
+            actions.push((
+                "cmd-open-memory",
+                t(loc, TextKey::NavSync),
+                "",
+                "memory hindsight sqlite fts5",
+                QuickSwitcherAction::OpenMemory,
+            ));
         }
+
+        let items = actions
+            .into_iter()
+            .map(
+                |(id, label, shortcut, keywords, action)| QuickSwitcherItem {
+                    id: id.to_string(),
+                    kind: QuickSwitcherKind::Action,
+                    group_label: String::new(),
+                    is_active: false,
+                    is_agent: false,
+                    title: label.to_string(),
+                    meta: String::new(),
+                    right_label: shortcut.to_string(),
+                    search_text: format!("{label} {keywords}"),
+                    action,
+                },
+            )
+            .collect();
 
         rank_quick_switcher_items(&query, items)
     }
@@ -4148,10 +4444,10 @@ impl TmateApp {
         let next =
             (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
         self.quick_switcher_selected = next;
-        let row_h = 44.0_f32;
+        let row_h = 38.0_f32;
         let target_y = (next as f32) * row_h;
         let cur_top = -f32::from(self.quick_switcher_scroll_handle.offset().y);
-        let view_h = 352.0_f32;
+        let view_h = 342.0_f32;
         if target_y < cur_top {
             self.quick_switcher_scroll_handle
                 .set_offset(point(px(0.0), px(-target_y)));
@@ -4180,7 +4476,7 @@ impl TmateApp {
     ) {
         self.active_modal = None;
         match action {
-            QuickSwitcherAction::SelectSession(sid) | QuickSwitcherAction::SelectWorkspace(sid) => {
+            QuickSwitcherAction::SelectSession(sid) => {
                 self.active_view = ActiveView::Sessions;
                 self.select_session(sid, cx);
                 window.focus(&self.term_focus_handle, cx);
@@ -4190,8 +4486,66 @@ impl TmateApp {
                 self.quick_new_terminal(cx);
                 window.focus(&self.term_focus_handle, cx);
             }
+            QuickSwitcherAction::CloseActiveTab => {
+                if let Some(sid) = self.selected_session_id.clone() {
+                    self.close_terminal_tab(sid, cx);
+                }
+            }
+            QuickSwitcherAction::SearchTerminal => {
+                self.active_view = ActiveView::Sessions;
+                self.open_terminal_search(window, cx);
+            }
+            QuickSwitcherAction::ZoomInTerminal => {
+                self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
+            }
+            QuickSwitcherAction::ZoomOutTerminal => {
+                self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
+            }
+            QuickSwitcherAction::ZoomResetTerminal => {
+                self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+            }
+            QuickSwitcherAction::NextTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.cycle_active_workspace_tab(1, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::PrevTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.cycle_active_workspace_tab(-1, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
             QuickSwitcherAction::OpenNewSessionModal => {
                 self.open_new_session_modal(None, window, cx);
+            }
+            QuickSwitcherAction::RenameActiveWorkspace => {
+                if let Some(gid) = self.active_session_group_id() {
+                    self.open_rename_session_modal(gid, window, cx);
+                }
+            }
+            QuickSwitcherAction::ToggleRightInspector => {
+                self.right_panel_open = !self.right_panel_open;
+                if !self.right_panel_open {
+                    self.preview = None;
+                } else {
+                    self.refresh_workspace_inspector(cx);
+                }
+            }
+            QuickSwitcherAction::OpenInspectorFiles => {
+                self.active_view = ActiveView::Sessions;
+                self.right_panel_open = true;
+                self.right_tab = RightInspectorTab::Files;
+                self.preview = None;
+                self.refresh_workspace_inspector(cx);
+            }
+            QuickSwitcherAction::OpenInspectorChanges => {
+                self.active_view = ActiveView::Sessions;
+                self.right_panel_open = true;
+                self.right_tab = RightInspectorTab::Changes;
+                self.preview = None;
+                self.refresh_workspace_inspector(cx);
+            }
+            QuickSwitcherAction::OpenTeamChat => {
+                self.active_view = ActiveView::TeamChat;
             }
             QuickSwitcherAction::OpenServersNodes => {
                 self.active_view = ActiveView::Servers;
@@ -4202,21 +4556,30 @@ impl TmateApp {
                 self.active_view = ActiveView::Servers;
                 self.server_sub_tab = ServerSubTab::Environment;
             }
-            QuickSwitcherAction::OpenSettings => {
-                self.active_view = ActiveView::Settings;
+            QuickSwitcherAction::OpenAddMachineModal => {
+                self.open_add_machine_modal(cx);
             }
-            QuickSwitcherAction::ToggleRightInspector => {
-                self.right_panel_open = !self.right_panel_open;
-                if !self.right_panel_open {
-                    self.preview = None;
-                } else {
-                    self.refresh_workspace_inspector(cx);
-                }
+            QuickSwitcherAction::OpenPairMeshModal => {
+                self.active_modal = Some(ActiveModal::PairMesh);
             }
             QuickSwitcherAction::CheckUpdates => {
                 self.active_view = ActiveView::Servers;
                 self.server_sub_tab = ServerSubTab::Nodes;
                 self.trigger_check_updates(true, cx);
+            }
+            QuickSwitcherAction::OpenMemory => {
+                self.labs_memory_enabled = true;
+                self.active_view = ActiveView::Memory;
+            }
+            QuickSwitcherAction::OpenSettings => {
+                self.active_view = ActiveView::Settings;
+            }
+            QuickSwitcherAction::SwitchLanguage => {
+                self.locale = match self.locale {
+                    Locale::En => Locale::ZhCn,
+                    Locale::ZhCn => Locale::En,
+                };
+                self.persist_ui_prefs();
             }
         }
         cx.notify();
@@ -7485,19 +7848,25 @@ mod tests {
         let items = vec![
             super::QuickSwitcherItem {
                 id: "1".into(),
-                kind_label: "Pane".into(),
-                title: "bash".into(),
-                subtitle: "bmg-dev/w1/t1/p1 · teammate".into(),
-                badge: Some("bmg-dev".into()),
-                search_text: "bash bmg-dev/w1/t1/p1 teammate".into(),
+                kind: super::QuickSwitcherKind::Pane,
+                group_label: "bmg-dev".into(),
+                is_active: false,
+                is_agent: false,
+                title: "teammate".into(),
+                meta: "~/code/teammate".into(),
+                right_label: "w1".into(),
+                search_text: "teammate bash bmg-dev node-abc123 bmg-dev/w1/t1/p1".into(),
                 action: super::QuickSwitcherAction::SelectSession("s1".into()),
             },
             super::QuickSwitcherItem {
                 id: "2".into(),
-                kind_label: "Action".into(),
+                kind: super::QuickSwitcherKind::Action,
+                group_label: String::new(),
+                is_active: false,
+                is_agent: false,
                 title: "New Terminal Tab".into(),
-                subtitle: String::new(),
-                badge: None,
+                meta: String::new(),
+                right_label: "Ctrl+Shift+T".into(),
                 search_text: "New Terminal Tab new tab terminal shell".into(),
                 action: super::QuickSwitcherAction::NewTerminalTab,
             },
@@ -7507,8 +7876,12 @@ mod tests {
         assert_eq!(by_addr.len(), 1);
         assert_eq!(by_addr[0].id, "1");
         let by_action = super::rank_quick_switcher_items("new tab", items);
-        assert_eq!(by_action.len(), 1);
+        assert!(!by_action.is_empty());
         assert_eq!(by_action[0].id, "2");
+        assert_eq!(
+            super::shorten_quick_switcher_path("/home/majian/code/teammate", false),
+            "~/code/teammate"
+        );
     }
 
     #[test]

@@ -76,7 +76,8 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 ## 6. Keyboard & Ergonomics
 
-- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any local/remote Pane, Workspace, or common action (`↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
+- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any local/remote Pane or Workspace (type `>` to switch into Command Palette mode; `↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
+- **`Ctrl+Shift+P` / `Cmd+Shift+P`**: Opens the global **Command Palette** with all Teammate commands and shortcut hints.
 - **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
 - **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard (sanitized Bracketed Paste), drag-and-drop file paths into the active shell, `Ctrl+Shift+T` (new tab), `Ctrl+Shift+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle workspace tabs), `Shift+PageUp/PageDown/Home/End` (scrollback), `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-`/`Ctrl+0` font scaling.
 - **Language**: Switch between English (default) and Simplified Chinese (`zh-CN`) in **Settings**.

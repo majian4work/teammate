@@ -284,6 +284,10 @@ pub struct TermGrid {
     rows: usize,
     exited: bool,
     live_cwd: Option<String>,
+    /// True once the shell has emitted an explicit OSC 7 or OSC 9;9 directory sequence.
+    /// When false (e.g. Windows PowerShell 5.1 / cmd.exe), we fall back to reading the
+    /// live prompt line (`PS C:\path>` / `C:\path>`).
+    has_osc_cwd: bool,
     /// DEC Mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized-output buffering state so
     /// full-screen TUIs (Copilot, Claude, vim) paint atomically without mid-redraw tearing.
     sync_updating: bool,
@@ -330,6 +334,7 @@ impl TermGrid {
             rows,
             exited: false,
             live_cwd: None,
+            has_osc_cwd: false,
             sync_updating: false,
             sync_started_at: None,
             sync_buf: Vec::new(),
@@ -844,6 +849,7 @@ impl TermGrid {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         if let Some(cwd) = extract_last_osc7_path(bytes) {
             self.live_cwd = Some(cwd);
+            self.has_osc_cwd = true;
         }
 
         let mut rest = bytes;
@@ -884,6 +890,12 @@ impl TermGrid {
 
         if advanced_grid {
             self.reconcile_predictions();
+            if !self.has_osc_cwd
+                && !self.term.mode().contains(TermMode::ALT_SCREEN)
+                && let Some(cwd) = self.infer_prompt_cwd()
+            {
+                self.live_cwd = Some(cwd);
+            }
         }
 
         let mut state = self.sink.0.borrow_mut();
@@ -898,9 +910,32 @@ impl TermGrid {
         self.sink.0.borrow().title.clone()
     }
 
-    /// Current working directory reported by the shell via OSC 7 (`file://host/path`).
+    /// Current working directory reported by the shell via OSC 7 / OSC 9;9, or inferred
+    /// from the visible Windows PowerShell / CMD prompt when the shell does not emit OSC.
     pub fn cwd(&self) -> Option<&str> {
         self.live_cwd.as_deref()
+    }
+
+    fn infer_prompt_cwd(&self) -> Option<String> {
+        let grid = self.term.grid();
+        let cursor_line = grid.cursor.point.line.0;
+        let num_cols = grid.columns();
+        // Scan the cursor line first, then up to 2 preceding lines for a Windows prompt.
+        for offset in 0..=2 {
+            let line_idx = cursor_line - offset;
+            if line_idx < 0 {
+                break;
+            }
+            let row = &grid[Line(line_idx)];
+            let mut text = String::with_capacity(num_cols);
+            for col in 0..num_cols {
+                text.push(row[Column(col)].c);
+            }
+            if let Some(cwd) = extract_windows_prompt_cwd(&text) {
+                return Some(cwd);
+            }
+        }
+        None
     }
 
     pub fn take_title(&self) -> Option<String> {
@@ -1239,6 +1274,62 @@ fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
     last
 }
 
+/// Infer a live Windows working directory from a PowerShell (`PS C:\foo\bar>`) or
+/// CMD (`C:\foo\bar>`) prompt line when the shell does not emit OSC 7 / OSC 9;9.
+fn extract_windows_prompt_cwd(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. PowerShell prompt: take the LAST `PS <Drive>:\...>` occurrence on the line
+    //    (handles lines where ConPTY emitted `PS C:\a> cd bPS C:\a\b>`).
+    let mut search_from = 0usize;
+    let mut last_ps: Option<String> = None;
+    while let Some(rel) = trimmed[search_from..].find("PS ") {
+        let start = search_from + rel + 3;
+        if let Some(path) = parse_windows_drive_prompt(&trimmed[start..]) {
+            last_ps = Some(path);
+        }
+        search_from = start;
+    }
+    if last_ps.is_some() {
+        return last_ps;
+    }
+
+    // 2. Plain CMD prompt anchored at line start: `C:\foo\bar>`.
+    parse_windows_drive_prompt(trimmed)
+}
+
+fn parse_windows_drive_prompt(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    let gt = s.find('>')?;
+    let candidate = s[..gt].trim();
+    if candidate.len() < 3 || candidate.contains('\n') || candidate.contains('\r') {
+        return None;
+    }
+    // Reject obvious non-path text containing shell redirection/pipes/quotes before `>`.
+    if candidate
+        .chars()
+        .any(|c| matches!(c, '<' | '|' | '"' | '*' | '?' | ';'))
+    {
+        return None;
+    }
+    let cleaned = if candidate.len() > 3 {
+        candidate.trim_end_matches(['\\', '/'])
+    } else {
+        candidate
+    };
+    Some(cleaned.to_string())
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1319,6 +1410,24 @@ mod tests {
         assert_eq!(grid.cwd(), Some("C:/Users/majian/code/teammate"));
         grid.feed(b"\x1b]9;9;\"C:\\Users\\majian\\code\\other\\\"\x07");
         assert_eq!(grid.cwd(), Some("C:\\Users\\majian\\code\\other"));
+    }
+
+    #[test]
+    fn windows_prompt_fallback_tracks_powershell_and_cmd_cwd() {
+        let mut grid = TermGrid::new(120, 24);
+        grid.feed(
+            b"PS C:\\Users\\majian> cd code\\teammate\r\nPS C:\\Users\\majian\\code\\teammate> ",
+        );
+        assert_eq!(grid.cwd(), Some("C:\\Users\\majian\\code\\teammate"));
+
+        let mut same_line = TermGrid::new(120, 24);
+        same_line
+            .feed(b"PS C:\\Users\\majian> cd code\\teammatePS C:\\Users\\majian\\code\\teammate> ");
+        assert_eq!(same_line.cwd(), Some("C:\\Users\\majian\\code\\teammate"));
+
+        let mut cmd_grid = TermGrid::new(80, 24);
+        cmd_grid.feed(b"C:\\Users\\majian\\code\\app>");
+        assert_eq!(cmd_grid.cwd(), Some("C:\\Users\\majian\\code\\app"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! - `Switch server…` (Handoff) & `Remote verify…` (Read-Only Borrowed GPU Slot)
 //! - `Improve Teammate…` (Built-in Self-Evolve planner)
 
-use crate::{ActiveModal, PairMeshTab, TmateApp};
+use crate::{ActiveModal, PairMeshTab, QuickSwitcherKind, TmateApp};
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -34,7 +34,7 @@ impl TmateApp {
             ActiveModal::CreateTeam | ActiveModal::AddTeamMember => px(440.0),
             ActiveModal::RenameSession { .. } => px(400.0),
             ActiveModal::IncompatibleEntities => px(520.0),
-            ActiveModal::QuickSwitcher => px(560.0),
+            ActiveModal::QuickSwitcher { .. } => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
@@ -59,7 +59,9 @@ impl TmateApp {
             ActiveModal::IncompatibleEntities => self
                 .render_incompatible_entities_modal(cx)
                 .into_any_element(),
-            ActiveModal::QuickSwitcher => self.render_quick_switcher_modal(cx).into_any_element(),
+            ActiveModal::QuickSwitcher { .. } => {
+                self.render_quick_switcher_modal(cx).into_any_element()
+            }
         };
 
         Some(
@@ -1571,11 +1573,23 @@ impl TmateApp {
 
     fn render_quick_switcher_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let commands_mode = self.quick_switcher_effective_commands_mode(cx);
+        let has_query = !self.quick_switcher_input.read(cx).value().trim().is_empty();
         let items = self.quick_switcher_items(cx);
         let selected = if items.is_empty() {
             0
         } else {
             self.quick_switcher_selected.min(items.len() - 1)
+        };
+        let modal_title = if commands_mode {
+            t(loc, TextKey::CommandPaletteTitle)
+        } else {
+            t(loc, TextKey::QuickSwitcherTitle)
+        };
+        let empty_text = if commands_mode {
+            t(loc, TextKey::CommandPaletteEmpty)
+        } else {
+            t(loc, TextKey::QuickSwitcherEmpty)
         };
 
         let mut list = v_flex().w_full().pr_3();
@@ -1586,19 +1600,47 @@ impl TmateApp {
                     .py_6()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::QuickSwitcherEmpty)),
+                    .child(empty_text),
             );
         } else {
+            let mut last_group: Option<String> = None;
             for (idx, item) in items.into_iter().enumerate() {
+                if !commands_mode
+                    && !has_query
+                    && !item.group_label.is_empty()
+                    && last_group.as_deref() != Some(item.group_label.as_str())
+                {
+                    list = list.child(
+                        div()
+                            .px_2p5()
+                            .pt(if last_group.is_some() {
+                                px(10.0)
+                            } else {
+                                px(2.0)
+                            })
+                            .pb(px(4.0))
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(item.group_label.clone()),
+                    );
+                    last_group = Some(item.group_label.clone());
+                }
+
                 let is_selected = idx == selected;
                 let action = item.action.clone();
-                let mut row = h_flex()
+                let icon_name = match item.kind {
+                    QuickSwitcherKind::Pane if item.is_agent => IconName::Bot,
+                    QuickSwitcherKind::Pane => IconName::SquareTerminal,
+                    QuickSwitcherKind::Action => IconName::ArrowRight,
+                };
+
+                let row = h_flex()
                     .id(SharedString::from(item.id))
-                    .h(px(44.0))
-                    .px_3()
-                    .gap_2()
+                    .h(px(36.0))
+                    .px_2p5()
+                    .gap_2p5()
                     .items_center()
-                    .justify_between()
                     .rounded(cx.theme().radius)
                     .when(is_selected, |el| el.bg(cx.theme().secondary))
                     .hover(|s| s.bg(cx.theme().secondary))
@@ -1606,60 +1648,66 @@ impl TmateApp {
                         this.execute_quick_switcher_action(action.clone(), window, cx);
                     }))
                     .child(
-                        v_flex()
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if item.is_active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(Icon::new(icon_name).size(px(14.0))),
+                    )
+                    .child(
+                        h_flex()
                             .flex_1()
                             .min_w_0()
+                            .gap_2()
+                            .items_baseline()
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .max_w(px(260.0))
                                     .text_xs()
-                                    .font_semibold()
+                                    .font_medium()
                                     .text_color(cx.theme().foreground)
                                     .truncate()
                                     .child(item.title),
                             )
-                            .when(!item.subtitle.is_empty(), |el| {
+                            .when(!item.meta.is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
-                                        .child(item.subtitle),
+                                        .child(item.meta),
                                 )
                             }),
-                    );
+                    )
+                    .when(!item.right_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(140.0))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(item.right_label),
+                        )
+                    });
 
-                let mut right = h_flex().gap_1p5().items_center().flex_shrink_0();
-                if let Some(badge) = item.badge {
-                    right = right.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(cx.theme().muted)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(badge),
-                    );
-                }
-                right = right.child(
-                    div()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(item.kind_label),
-                );
-                row = row.child(right);
                 list = list.child(row);
             }
         }
 
         v_flex()
             .w_full()
-            .child(self.render_modal_header(t(loc, TextKey::QuickSwitcherTitle), cx))
+            .child(self.render_modal_header(modal_title, cx))
             .child(
                 v_flex()
                     .p_4()
@@ -1668,7 +1716,7 @@ impl TmateApp {
                     .child(
                         div()
                             .id("quick-switcher-list")
-                            .h(px(352.0))
+                            .h(px(342.0))
                             .overflow_y_scroll()
                             .track_scroll(&self.quick_switcher_scroll_handle)
                             .child(list),
