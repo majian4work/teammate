@@ -1,0 +1,6 @@
+# L0 Bootstrap / Upgrade Plane and Golden Snapshots require owner approval.
+/crates/protocol/src/l0.rs @majian4work
+/crates/protocol/snapshots/l0/ @majian4work
+/crates/protocol/tests/l0_golden_snapshots.rs @majian4work
+/apps/daemon/tests/l0_cross_version.rs @majian4work
+/.github/instructions/protocol.instructions.md @majian4work

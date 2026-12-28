@@ -31,5 +31,10 @@ When invoked from **Improve Teammate…** (or `tmate evolve "<idea>"`), follow t
    - Launch via `teammate-supervisor` trial mode. If the candidate panics or fails its health probe, capture stderr/panic backtrace, restore the stable build immediately, diagnose, fix, and re-verify.
 
 6. **Prepare Reviewable PR (Never Auto-Merge)**
-   - Summarize the Motivation, Changed Crates, Verification Output, and Trial Mode (`Preview Build` vs `Sandbox`).
+   - Before proposing a PR that touches `crates/protocol`, `crates/mesh-sync`, `crates/client`, `apps/daemon`, `apps/runner`, or `apps/supervisor`, run the **协议分层检查（L0 / L1 / L2）**:
+     - L0 (`crates/protocol/src/l0.rs` & Mesh/Runner L0 frames) does NOT reference L1/L2 types (`l0_module_never_references_l1_or_l2_business_types` passes).
+     - L0 changes only add optional `#[serde(default)]` fields (never rename/remove/retype); new capabilities use `control_capabilities`.
+     - `L0_VERSION` / `l0_supported: [min, max]` range negotiation is intact and shims carry `COMPAT(sunset: ..., scope: l0, ...)` (`>= 12 months / >= 2 minor releases`).
+     - Golden snapshots (`crates/protocol/snapshots/l0/`) and cross-version tests (`l0_golden_snapshots`, `l0_cross_version`, `runner_hello_reattaches_across_future_business_protocol_within_l0_window`) are updated and green.
+   - Summarize the Motivation, Changed Crates, Verification Output, and Trial Mode (`Preview Build` vs `Sandbox`), and complete the PR template's L0 checklist.
    - Wait for explicit user confirmation before pushing `self-evolve/<slug>` and running `gh pr create`.

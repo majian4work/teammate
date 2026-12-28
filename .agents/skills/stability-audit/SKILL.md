@@ -60,6 +60,17 @@ Cross-check code for known anti-patterns (AGENTS.md §6): blocking calls on the 
 data for hidden panels, unbounded channels/caches, missing timeouts on network/subprocess calls, and `unwrap()` on I/O or
 IPC paths. Cite `path:line`.
 
+### 4.1 协议分层检查（Three-Layer Protocol Audit: L0 / L1 / L2）
+
+Whenever a release or change touches `crates/protocol`, `crates/mesh-sync`, `crates/client`, `apps/daemon`, `apps/runner`, or `apps/supervisor`, verify every item below (any violation is at least **P1**, breaking L0 compat is **P0**):
+
+- [ ] **L0 零越层引用**：`crates/protocol/src/l0.rs` 及 Mesh/Runner L0 握手帧不得引用任何 L1/L2 业务类型（`ServerCapabilities`、`ServerRecord`、`DaemonStatus`、`VersionVector`、`ClientRequest` 等）；静态测试 `l0_module_never_references_l1_or_l2_business_types` 通过。
+- [ ] **只增可选字段**：L0 消息仅允许新增带 `#[serde(default)]` 的可选字段，不得重命名、删除或更改已有字段类型；未知字段忽略、未知变体反序列化为 `Unknown` 并返回 `Unsupported`。
+- [ ] **L0_VERSION 与范围协商**：双方广播 `l0_supported: [min, max]` 并通过 `negotiate_l0_version` 取最高共同版本；新能力优先走 `control_capabilities`；无交集时 UI/CLI 明确提示手动或 SSH 重装（永不静默失败）。
+- [ ] **兼容窗口与 sunset 标记**：L0 兼容窗口 ≥ 12 个月或 ≥ 2 个 minor 版本（取更长者）；所有兼容 shim 均带 `COMPAT(sunset: ..., scope: l0, ...)` 标记。
+- [ ] **Golden 快照与跨版本测试**：`crates/protocol/snapshots/l0/` 快照已同步更新，`l0_golden_snapshots` 与 `apps/daemon/tests/l0_cross_version.rs`（以及 CI `l0-cross-version`）全部通过。
+- [ ] **Runner 重连兼容**：`tmate-runner` 的 `RunnerRequest::Hello` / 重连握手走 L0 长兼容协商（`runner_hello_reattaches_across_future_business_protocol_within_l0_window` 通过），`tmated` 跨 L1/L2 升级不丢终端。
+
 ## 5. Report
 
 Per finding: scenario → measured result vs. baseline/expectation → user impact → root cause (`path:line`) → concrete fix.
