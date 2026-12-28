@@ -261,6 +261,12 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command
     cmd
 }
 
+fn binary_prev_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".prev");
+    PathBuf::from(os)
+}
+
 fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -271,6 +277,11 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        if dst.exists() {
+            let prev = binary_prev_path(dst);
+            let _ = std::fs::remove_file(&prev);
+            std::fs::rename(dst, &prev)?;
+        }
     }
     #[cfg(windows)]
     {
@@ -286,9 +297,15 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
             }
         }
         if dst.exists() {
-            let old = parent.join(format!(".{file_name}.old.{}", std::process::id()));
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(dst, &old)?;
+            let prev = binary_prev_path(dst);
+            if prev.exists() && std::fs::remove_file(&prev).is_err() {
+                // Previous `.prev` may still be mapped by a recently exiting process;
+                // park it out of the way so `dst -> dst.prev` succeeds deterministically.
+                let old = parent.join(format!(".{file_name}.old.{}", std::process::id()));
+                let _ = std::fs::remove_file(&old);
+                let _ = std::fs::rename(&prev, &old);
+            }
+            std::fs::rename(dst, &prev)?;
         }
     }
     if let Err(e) = std::fs::rename(&tmp, dst) {
@@ -296,6 +313,33 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UpgradeResultRecord {
+    pub target: String,
+    pub phase: String,
+    pub result: String,
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    pub message: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
 }
 
 fn probe_binary_version(bin: &Path) -> Option<String> {
@@ -449,7 +493,8 @@ fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
 
 fn download_and_extract_github_release(
     archive_url: &str,
-    checksums_url: &str,
+    checksums_url: Option<&str>,
+    expected_sha256: Option<&str>,
     tmp_dir: &Path,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     std::fs::create_dir_all(tmp_dir).map_err(|e| format!("create tmp dir: {e}"))?;
@@ -459,23 +504,36 @@ fn download_and_extract_github_release(
         .filter(|s| !s.is_empty())
         .unwrap_or("release.tar.gz");
     let archive_path = tmp_dir.join(archive_name);
-    let checksums_path = tmp_dir.join("SHA256SUMS.txt");
 
     download_url_to_file(archive_url, &archive_path)?;
-    download_url_to_file(checksums_url, &checksums_path)?;
 
-    let sums_text =
-        std::fs::read_to_string(&checksums_path).map_err(|e| format!("read checksums: {e}"))?;
-    let expected = sums_text
-        .lines()
-        .find_map(|line| {
-            let mut parts = line.trim().splitn(2, char::is_whitespace);
-            let digest = parts.next()?.trim();
-            let rest = parts.next()?.trim().trim_start_matches('*');
-            let base = Path::new(rest).file_name()?.to_str()?;
-            (base == archive_name).then(|| digest.to_string())
-        })
-        .ok_or_else(|| format!("'{archive_name}' not found in SHA256SUMS.txt"))?;
+    let expected = if let Some(explicit) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+    {
+        explicit.to_string()
+    } else {
+        let sums_url = checksums_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| match archive_url.rsplit_once('/') {
+                Some((base, _)) => format!("{base}/SHA256SUMS.txt"),
+                None => "SHA256SUMS.txt".to_string(),
+            });
+        let checksums_path = tmp_dir.join("SHA256SUMS.txt");
+        download_url_to_file(&sums_url, &checksums_path)?;
+        let sums_text =
+            std::fs::read_to_string(&checksums_path).map_err(|e| format!("read checksums: {e}"))?;
+        sums_text
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.trim().splitn(2, char::is_whitespace);
+                let digest = parts.next()?.trim();
+                let rest = parts.next()?.trim().trim_start_matches('*');
+                let base = Path::new(rest).file_name()?.to_str()?;
+                (base == archive_name).then(|| digest.to_string())
+            })
+            .ok_or_else(|| format!("'{archive_name}' not found in SHA256SUMS.txt"))?
+    };
     let actual = sha256_file(&archive_path).map_err(|e| format!("hash archive: {e}"))?;
     if !actual.eq_ignore_ascii_case(&expected) {
         return Err(format!(
@@ -1876,29 +1934,22 @@ impl TmatedEngine {
                         ),
                     };
                 }
-                match self.spawn_supervisor_release_upgrade(
-                    &ver,
-                    artifact_url.as_deref(),
-                    sha256.as_deref(),
-                ) {
-                    Ok(msg) => {
-                        self.record_audit(
-                            auth_id,
-                            "daemon.control_upgrade_supervisor",
-                            "local",
-                            &msg,
-                        );
-                        MeshFrame::ControlUpgradeAck {
-                            accepted: true,
-                            strategy: "supervisor_release_upgrade".to_string(),
-                            message: msg,
-                        }
+                let outcome = self
+                    .handle_local_release_upgrade(Some(ver), artifact_url, sha256)
+                    .await;
+                if outcome.succeeded {
+                    self.record_audit(auth_id, "daemon.control_upgrade", "local", &outcome.message);
+                    MeshFrame::ControlUpgradeAck {
+                        accepted: true,
+                        strategy: "in_place_self_upgrade".to_string(),
+                        message: outcome.message,
                     }
-                    Err(sup_err) => MeshFrame::ControlUpgradeAck {
+                } else {
+                    MeshFrame::ControlUpgradeAck {
                         accepted: false,
-                        strategy: "supervisor_unavailable".to_string(),
-                        message: sup_err,
-                    },
+                        strategy: "upgrade_failed".to_string(),
+                        message: outcome.message,
+                    }
                 }
             }
             MeshFrame::ControlRestart { request_id } => {
@@ -2502,30 +2553,26 @@ impl TmatedEngine {
                         }
                     }
                 }
-                // C5: For local GitHub release upgrades, prefer `tmate-supervisor release-upgrade`
-                // so `tmated` never replaces itself when the supervisor binary is co-installed.
+                // R1: Local L0 release upgrades are owned directly by `tmated` (in-place swap
+                // in install dir with `*.prev` + DB WAL backup + detached restart/rollback helper).
                 if (target == "local" || target == self.node_id)
-                    && parsed_source == UpdateSource::GithubRelease
+                    && (parsed_source == UpdateSource::GithubRelease
+                        || artifact_url
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()))
                 {
-                    let ver = target_version
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("latest");
-                    if let Ok(msg) = self.spawn_supervisor_release_upgrade(
-                        ver,
-                        artifact_url.as_deref(),
-                        sha256.as_deref(),
-                    ) {
-                        return L0Response::UpgradeResult {
-                            target: "local".to_string(),
-                            upgraded: true,
-                            strategy: "supervisor_release_upgrade".to_string(),
-                            previous_version: Some(DAEMON_VERSION.to_string()),
-                            new_version: target_version,
-                            dry_run: false,
-                            message: msg,
-                        };
-                    }
+                    let outcome = self
+                        .handle_local_release_upgrade(target_version, artifact_url, sha256)
+                        .await;
+                    return L0Response::UpgradeResult {
+                        target: outcome.server_id,
+                        upgraded: outcome.succeeded,
+                        strategy: outcome.method,
+                        previous_version: outcome.previous_version,
+                        new_version: outcome.new_version,
+                        dry_run: false,
+                        message: outcome.message,
+                    };
                 }
                 match self
                     .handle_upgrade_node(target, parsed_source, local_bin_dir, target_version)
@@ -4055,10 +4102,16 @@ impl TmatedEngine {
     }
 
     fn resolve_install_bin_dir(&self) -> PathBuf {
-        if self.config.sandbox_mode {
-            return self.config.data_dir.join("bin");
-        }
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
         if let Ok(exe) = std::env::current_exe()
+            && exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
             && let Some(parent) = exe.parent()
         {
             let parent_str = parent.to_string_lossy();
@@ -4069,6 +4122,9 @@ impl TmatedEngine {
             if !is_cargo_target && parent.is_dir() {
                 return parent.to_path_buf();
             }
+        }
+        if self.config.sandbox_mode {
+            return self.config.data_dir.join("bin");
         }
         dirs::home_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -4163,16 +4219,60 @@ impl TmatedEngine {
         Ok((chosen_dir, found))
     }
 
-    fn backup_db_before_upgrade(&self) {
+    fn backup_db_before_upgrade(&self) -> Option<PathBuf> {
         let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
         let backup_path = self
             .config
             .data_dir
             .join("backups")
             .join(format!("tmated-pre-upgrade-{ts}.db"));
-        if let Err(e) = self.store.checkpoint_and_backup(&backup_path) {
-            tracing::warn!("pre-upgrade SQLite backup skipped: {e}");
+        match self.store.checkpoint_and_backup(&backup_path) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!("pre-upgrade SQLite backup skipped: {e}");
+                None
+            }
         }
+    }
+
+    pub fn write_daemon_ready_marker(&self) {
+        let ready_path = self.config.data_dir.join("daemon-ready.json");
+        let tmp_path = self
+            .config
+            .data_dir
+            .join(format!(".daemon-ready.{}.tmp", std::process::id()));
+        let payload = serde_json::json!({
+            "pid": std::process::id(),
+            "app_version": DAEMON_VERSION,
+            "started_at": Utc::now().to_rfc3339(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload)
+            && std::fs::write(&tmp_path, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp_path, &ready_path);
+        }
+    }
+
+    fn upgrade_result_path(&self) -> PathBuf {
+        self.config.data_dir.join("upgrade-result.json")
+    }
+
+    fn write_upgrade_result(&self, rec: &UpgradeResultRecord) {
+        let path = self.upgrade_result_path();
+        let tmp = self
+            .config
+            .data_dir
+            .join(format!(".upgrade-result.{}.tmp", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(rec)
+            && std::fs::write(&tmp, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    fn read_upgrade_result(&self) -> Option<UpgradeResultRecord> {
+        let bytes = std::fs::read(self.upgrade_result_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     fn resolve_self_daemon_binary(&self) -> Result<PathBuf, String> {
@@ -4329,6 +4429,255 @@ impl TmatedEngine {
                     .stderr(Stdio::null());
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached tmated restart: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    /// R2: Detached upgrade restart helper with 15s health check (`daemon-ready.json` matching
+    /// candidate PID + process liveness). On early exit or timeout, restores every swapped
+    /// `*.prev` binary and the pre-upgrade SQLite backup, relaunches the previous `tmated`,
+    /// and records the outcome in `data_dir/upgrade-result.json`.
+    fn schedule_detached_upgrade_restart(
+        &self,
+        new_tmated_bin: PathBuf,
+        install_dir: PathBuf,
+        swapped_bins: Vec<String>,
+        db_backup_path: Option<PathBuf>,
+        prev_ver: Option<String>,
+        target_ver: Option<String>,
+    ) {
+        let started_at = Utc::now().to_rfc3339();
+        self.write_upgrade_result(&UpgradeResultRecord {
+            target: "local".to_string(),
+            phase: "scheduled".to_string(),
+            result: "pending".to_string(),
+            rolled_back: false,
+            previous_version: prev_ver.clone(),
+            target_version: target_ver.clone(),
+            message: "Upgrade binaries swapped; detached restart and health check scheduled"
+                .to_string(),
+            started_at: started_at.clone(),
+            completed_at: None,
+        });
+
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let is_real_daemon = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+        if !is_real_daemon {
+            return;
+        }
+
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args = self.build_self_restart_args();
+        let data_dir = self.config.data_dir.clone();
+        let ready_path = data_dir.join("daemon-ready.json");
+        let result_path = self.upgrade_result_path();
+        let db_path = data_dir.join("tmated.db");
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let old_pid = std::process::id();
+            let bin_str = new_tmated_bin.to_string_lossy().to_string();
+            let prev_ver_s = prev_ver.unwrap_or_default();
+            let target_ver_s = target_ver.unwrap_or_default();
+
+            #[cfg(unix)]
+            {
+                let sh_escape = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let bins_list = swapped_bins
+                    .iter()
+                    .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let db_backup_s = db_backup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let script = format!(
+                    r#"
+OLD_PID={old_pid}
+BIN={bin}
+READY={ready}
+RESULT={result}
+DB={db}
+DB_BAK={db_bak}
+PREV_VER={prev_ver}
+TGT_VER={tgt_ver}
+STARTED={started}
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+NEW_PID=$!
+HEALTHY=0
+j=0
+while [ $j -lt 75 ]; do
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    break
+  fi
+  if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
+    HEALTHY=1
+    break
+  fi
+  sleep 0.2
+  j=$((j+1))
+done
+NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+if [ "$HEALTHY" = "1" ]; then
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s)","started_at":"%s","completed_at":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" > "$RESULT"
+  exit 0
+fi
+kill "$NEW_PID" 2>/dev/null || true
+sleep 0.2
+kill -9 "$NEW_PID" 2>/dev/null || true
+for f in {bins_list}; do
+  if [ -f "$f.prev" ]; then
+    mv -f "$f.prev" "$f" 2>/dev/null || cp -f "$f.prev" "$f" 2>/dev/null || true
+  fi
+done
+if [ -n "$DB_BAK" ] && [ -f "$DB_BAK" ]; then
+  rm -f "$DB-wal" "$DB-shm"
+  cp -f "$DB_BAK" "$DB" 2>/dev/null || true
+fi
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" > "$RESULT"
+"#,
+                    old_pid = old_pid,
+                    bin = sh_escape(&bin_str),
+                    ready = sh_escape(&ready_path.to_string_lossy()),
+                    result = sh_escape(&result_path.to_string_lossy()),
+                    db = sh_escape(&db_path.to_string_lossy()),
+                    db_bak = sh_escape(&db_backup_s),
+                    prev_ver = sh_escape(&prev_ver_s),
+                    tgt_ver = sh_escape(&target_ver_s),
+                    started = sh_escape(&started_at),
+                    bins_list = bins_list,
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(&script).arg("tmated-upgrade-helper");
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached upgrade helper: {e}");
+                    return;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let ps_esc = |s: &str| s.replace('\'', "''");
+                let ps_args_array = orig_args
+                    .iter()
+                    .map(|a| format!("'{}'", ps_esc(&a.to_string_lossy())))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let ps_start_args = if ps_args_array.is_empty() {
+                    String::new()
+                } else {
+                    format!(" -ArgumentList @({ps_args_array})")
+                };
+                let ps_bins_array = swapped_bins
+                    .iter()
+                    .map(|b| format!("'{}'", ps_esc(&install_dir.join(b).to_string_lossy())))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let db_backup_s = db_backup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let script = format!(
+                    "$oldPid = {old_pid}\n\
+                     $bin = '{bin}'\n\
+                     $ready = '{ready}'\n\
+                     $result = '{result}'\n\
+                     $db = '{db}'\n\
+                     $dbBak = '{db_bak}'\n\
+                     $prevVer = '{prev_ver}'\n\
+                     $tgtVer = '{tgt_ver}'\n\
+                     $started = '{started}'\n\
+                     $bins = @({bins})\n\
+                     Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
+                     Start-Sleep -Milliseconds 150\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     $proc = Start-Process -WindowStyle Hidden -PassThru -FilePath $bin{start_args}\n\
+                     $healthy = $false\n\
+                     for ($i = 0; $i -lt 75; $i++) {{\n\
+                       if ($proc.HasExited) {{ break }}\n\
+                       if (Test-Path -LiteralPath $ready) {{\n\
+                         try {{\n\
+                           $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
+                           if ($j.pid -eq $proc.Id) {{ $healthy = $true; break }}\n\
+                         }} catch {{}}\n\
+                       }}\n\
+                       Start-Sleep -Milliseconds 200\n\
+                     }}\n\
+                     $now = (Get-Date).ToUniversalTime().ToString('o')\n\
+                     if ($healthy) {{\n\
+                       @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                       exit 0\n\
+                     }}\n\
+                     if (-not $proc.HasExited) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
+                     foreach ($f in $bins) {{\n\
+                       $p = $f + '.prev'\n\
+                       if (Test-Path -LiteralPath $p) {{\n\
+                         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\n\
+                         Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction SilentlyContinue\n\
+                       }}\n\
+                     }}\n\
+                     if ($dbBak -and (Test-Path -LiteralPath $dbBak)) {{\n\
+                       Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                       Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                       Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction SilentlyContinue\n\
+                     }}\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     Start-Process -WindowStyle Hidden -FilePath $bin{start_args}\n\
+                     @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n",
+                    old_pid = old_pid,
+                    bin = ps_esc(&bin_str),
+                    ready = ps_esc(&ready_path.to_string_lossy()),
+                    result = ps_esc(&result_path.to_string_lossy()),
+                    db = ps_esc(&db_path.to_string_lossy()),
+                    db_bak = ps_esc(&db_backup_s),
+                    prev_ver = ps_esc(&prev_ver_s),
+                    tgt_ver = ps_esc(&target_ver_s),
+                    started = ps_esc(&started_at),
+                    bins = ps_bins_array,
+                    start_args = ps_start_args,
+                );
+                let helper_ps1 = data_dir.join(format!(".upgrade-helper-{old_pid}.ps1"));
+                if let Err(e) = std::fs::write(&helper_ps1, &script) {
+                    tracing::error!("failed to write upgrade helper script: {e}");
+                    return;
+                }
+                let mut cmd = hidden_command("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&helper_ps1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached upgrade helper: {e}");
                     return;
                 }
             }
@@ -4500,7 +4849,7 @@ impl TmatedEngine {
             }
         }
 
-        self.backup_db_before_upgrade();
+        let db_backup = self.backup_db_before_upgrade();
 
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -4513,6 +4862,7 @@ impl TmatedEngine {
             };
         }
         let mut installed_tmated: Option<PathBuf> = None;
+        let mut swapped_bins: Vec<String> = Vec::new();
         for (name, part_path) in &verified {
             let dst = install_dir.join(name);
             if let Err(e) = atomic_install_binary(part_path, &dst) {
@@ -4525,6 +4875,7 @@ impl TmatedEngine {
                     error: Some(format!("install '{name}' failed: {e}")),
                 };
             }
+            swapped_bins.push(name.clone());
             if name == "tmated" || name == "tmated.exe" {
                 installed_tmated = Some(dst);
             }
@@ -4532,9 +4883,16 @@ impl TmatedEngine {
         let _ = std::fs::remove_dir_all(&stage_dir);
 
         let new_version = installed_tmated.as_deref().and_then(probe_binary_version);
-        let restarting = restart_daemon && installed_tmated.is_some() && !self.config.sandbox_mode;
+        let restarting = restart_daemon && installed_tmated.is_some();
         if restarting && let Some(bin) = installed_tmated {
-            self.schedule_detached_self_restart(bin);
+            self.schedule_detached_upgrade_restart(
+                bin,
+                install_dir.clone(),
+                swapped_bins,
+                db_backup,
+                Some(DAEMON_VERSION.to_string()),
+                new_version.clone(),
+            );
         }
 
         self.record_audit(
@@ -5027,73 +5385,6 @@ impl TmatedEngine {
         })
     }
 
-    fn spawn_supervisor_release_upgrade(
-        &self,
-        target_version: &str,
-        artifact_url: Option<&str>,
-        sha256: Option<&str>,
-    ) -> Result<String, String> {
-        let sup_name = if cfg!(windows) {
-            "tmate-supervisor.exe"
-        } else {
-            "tmate-supervisor"
-        };
-        let install_dir = self.resolve_install_bin_dir();
-        let sup_bin = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(sup_name)))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = install_dir.join(sup_name);
-                p.is_file().then_some(p)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "{sup_name} not found next to tmated or in {}",
-                    install_dir.display()
-                )
-            })?;
-        let install_root = self.config.data_dir.join("supervisor");
-        let mut cmd = std::process::Command::new(&sup_bin);
-        cmd.arg("release-upgrade")
-            .arg("--install-root")
-            .arg(&install_root)
-            .arg("--target-version")
-            .arg(target_version)
-            .arg("--data-dir")
-            .arg(&self.config.data_dir)
-            .arg("--ipc")
-            .arg(&self.config.ipc_endpoint);
-        if self.config.sandbox_mode {
-            cmd.arg("--sandbox");
-        }
-        if let Some(url) = artifact_url.filter(|s| !s.trim().is_empty()) {
-            cmd.arg("--artifact-url").arg(url);
-        }
-        if let Some(digest) = sha256.filter(|s| !s.trim().is_empty()) {
-            cmd.arg("--expected-sha256").arg(digest);
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", sup_bin.display()))?;
-        Ok(format!(
-            "Scheduled supervisor release-upgrade to {target_version} for {}/{} via {}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            sup_bin.display()
-        ))
-    }
-
     async fn handle_remote_control_restart(&self, target: &str) -> L0Response {
         // Resolve target against both incompatible Mesh peers (control_only) and stored servers
         // (matching id, formal server_slug, ssh_alias, or node_id).
@@ -5274,6 +5565,167 @@ impl TmatedEngine {
         }
     }
 
+    async fn handle_local_release_upgrade(
+        &self,
+        release_tag: Option<String>,
+        artifact_url: Option<String>,
+        expected_sha256: Option<String>,
+    ) -> NodeUpgradeOutcome {
+        let prev_ver = Some(DAEMON_VERSION.to_string());
+        let install_dir = self.resolve_install_bin_dir();
+        let explicit_url = artifact_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let raw_tag = release_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("latest")
+            .to_string();
+
+        // R1: Resolve "latest" to a concrete release tag before downloading (when not using an
+        // explicit artifact_url).
+        let resolved_tag = if raw_tag.eq_ignore_ascii_case("latest") && explicit_url.is_none() {
+            match tokio::task::spawn_blocking(fetch_latest_github_release).await {
+                Ok(Ok((tag, _))) => tag,
+                Ok(Err(e)) => {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("Failed to resolve 'latest' release tag: {e}"),
+                    };
+                }
+                Err(e) => {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("Failed to resolve 'latest' release tag: {e}"),
+                    };
+                }
+            }
+        } else {
+            raw_tag
+        };
+
+        // R1: Refuse downgrades below the running daemon version (use ControlRollback for `*.prev`).
+        if let (Some(cur), Some(tgt)) = (
+            parse_semver_tuple(DAEMON_VERSION),
+            parse_semver_tuple(&resolved_tag),
+        ) && tgt < cur
+        {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: "github_release".to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: format!(
+                    "Refusing downgrade from v{DAEMON_VERSION} to {resolved_tag}; use ControlRollback to restore *.prev"
+                ),
+            };
+        }
+
+        let (archive_url, checksums_url) = if let Some(url) = explicit_url {
+            (url, None)
+        } else {
+            let plan = build_github_release_plan(
+                "local",
+                None,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &resolved_tag,
+                &self.advertise_mesh_addr(),
+                "",
+            );
+            let desktop_bin = if cfg!(windows) {
+                "tmate-desktop.exe"
+            } else {
+                "tmate-desktop"
+            };
+            let url = if install_dir.join(desktop_bin).is_file() {
+                plan.archive_url.replace("tmate-server-", "tmate-desktop-")
+            } else {
+                plan.archive_url
+            };
+            (url, Some(plan.checksums_url))
+        };
+
+        let tmp_dir = self
+            .config
+            .data_dir
+            .join("ota-stage")
+            .join(new_id("gh-local"));
+        let tmp_clone = tmp_dir.clone();
+        let dl = tokio::task::spawn_blocking(move || {
+            download_and_extract_github_release(
+                &archive_url,
+                checksums_url.as_deref(),
+                expected_sha256.as_deref(),
+                &tmp_clone,
+            )
+        })
+        .await;
+        let extracted_bins = match dl {
+            Ok(Ok(bins)) => bins,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return NodeUpgradeOutcome {
+                    server_id: "local".to_string(),
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: e,
+                };
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return NodeUpgradeOutcome {
+                    server_id: "local".to_string(),
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: format!("upgrade task failed: {e}"),
+                };
+            }
+        };
+        let res = self.install_local_binaries_atomic(
+            &install_dir,
+            &extracted_bins,
+            prev_ver,
+            "github_release",
+            &format!("GitHub Release ({resolved_tag})"),
+            Some(resolved_tag),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    }
+
     async fn handle_upgrade_local_node(
         &self,
         source: UpdateSource,
@@ -5284,70 +5736,9 @@ impl TmatedEngine {
         let install_dir = self.resolve_install_bin_dir();
 
         if source == UpdateSource::GithubRelease {
-            let tag = release_tag.unwrap_or_else(|| "latest".to_string());
-            let plan = build_github_release_plan(
-                "local",
-                None,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                &tag,
-                &self.advertise_mesh_addr(),
-                "",
-            );
-            // If `tmate-desktop` is co-installed in `install_dir`, download the `tmate-desktop-*`
-            // bundle (which includes both `tmate-desktop` and `tmated`/`tmate-runner`) so a single
-            // click upgrades both UI and daemon.
-            let desktop_bin = if cfg!(windows) {
-                "tmate-desktop.exe"
-            } else {
-                "tmate-desktop"
-            };
-            let archive_url = if install_dir.join(desktop_bin).is_file() {
-                plan.archive_url.replace("tmate-server-", "tmate-desktop-")
-            } else {
-                plan.archive_url.clone()
-            };
-            let checksums_url = plan.checksums_url.clone();
-            let tmp_dir = self
-                .config
-                .data_dir
-                .join("ota-stage")
-                .join(new_id("gh-local"));
-            let tmp_clone = tmp_dir.clone();
-            let dl = tokio::task::spawn_blocking(move || {
-                download_and_extract_github_release(&archive_url, &checksums_url, &tmp_clone)
-            })
-            .await;
-            let extracted_bins = match dl {
-                Ok(Ok(bins)) => bins,
-                Ok(Err(e)) => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Ok(NodeUpgradeOutcome {
-                        server_id: "local".to_string(),
-                        succeeded: false,
-                        method: "github_release".to_string(),
-                        previous_version: prev_ver,
-                        new_version: None,
-                        restarted_daemon: false,
-                        desktop_updated: false,
-                        desktop_bin_path: None,
-                        message: e,
-                    });
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err(("upgrade_join".into(), e.to_string()));
-                }
-            };
-            let res = self.install_local_binaries_atomic(
-                &install_dir,
-                &extracted_bins,
-                prev_ver,
-                "github_release",
-                &format!("GitHub Release ({tag})"),
-            );
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Ok(res);
+            return Ok(self
+                .handle_local_release_upgrade(release_tag, None, None)
+                .await);
         }
 
         let (src_dir, bins) =
@@ -5374,6 +5765,7 @@ impl TmatedEngine {
             prev_ver,
             "local_atomic",
             &src_dir.to_string_lossy(),
+            None,
         );
         Ok(outcome)
     }
@@ -5385,6 +5777,7 @@ impl TmatedEngine {
         prev_ver: Option<String>,
         method: &str,
         source_label: &str,
+        explicit_target_ver: Option<String>,
     ) -> NodeUpgradeOutcome {
         if let Err(e) = std::fs::create_dir_all(install_dir) {
             return NodeUpgradeOutcome {
@@ -5400,13 +5793,14 @@ impl TmatedEngine {
             };
         }
 
-        self.backup_db_before_upgrade();
+        let db_backup = self.backup_db_before_upgrade();
 
         let mut installed_count = 0usize;
         let mut daemon_changed = false;
         let mut desktop_updated = false;
         let mut desktop_bin_path: Option<String> = None;
         let mut installed_tmated: Option<PathBuf> = None;
+        let mut swapped_bins: Vec<String> = Vec::new();
 
         for (name, src) in bins {
             let dst = install_dir.join(name);
@@ -5436,6 +5830,7 @@ impl TmatedEngine {
                         message: format!("install '{name}' failed: {e}"),
                     };
                 }
+                swapped_bins.push(name.clone());
                 installed_count += 1;
             }
             if name == "tmated" || name == "tmated.exe" {
@@ -5455,11 +5850,19 @@ impl TmatedEngine {
         let new_version = installed_tmated
             .as_deref()
             .and_then(probe_binary_version)
+            .or(explicit_target_ver)
             .or_else(|| Some(DAEMON_VERSION.to_string()));
         let version_differs = new_version.as_deref().is_some_and(|v| v != DAEMON_VERSION);
-        let restarting = (daemon_changed || version_differs) && !self.config.sandbox_mode;
+        let restarting = daemon_changed || version_differs;
         if restarting && let Some(bin) = installed_tmated {
-            self.schedule_detached_self_restart(bin);
+            self.schedule_detached_upgrade_restart(
+                bin,
+                install_dir.to_path_buf(),
+                swapped_bins,
+                db_backup,
+                prev_ver.clone(),
+                new_version.clone(),
+            );
         }
 
         self.record_audit(
@@ -5695,7 +6098,12 @@ impl TmatedEngine {
                 let checksums_url = plan.checksums_url.clone();
                 let tmp_dl = tmp_dir.clone();
                 let dl_res = tokio::task::spawn_blocking(move || {
-                    download_and_extract_github_release(&archive_url, &checksums_url, &tmp_dl)
+                    download_and_extract_github_release(
+                        &archive_url,
+                        Some(&checksums_url),
+                        None,
+                        &tmp_dl,
+                    )
                 })
                 .await;
 
@@ -8690,6 +9098,7 @@ async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerErr
         let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     }
 
+    engine.write_daemon_ready_marker();
     tracing::info!(
         node_id = %engine.node_id,
         ipc = %engine.config.ipc_endpoint,
@@ -8732,6 +9141,7 @@ async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerErr
         .first_pipe_instance(true)
         .create(&endpoint)?;
 
+    engine.write_daemon_ready_marker();
     tracing::info!(
         node_id = %engine.node_id,
         ipc = %endpoint,
