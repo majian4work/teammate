@@ -1,8 +1,8 @@
 ---
-applyTo: "crates/protocol/**,crates/mesh-sync/**,crates/client/**,apps/runner/**,apps/supervisor/**"
+applyTo: "crates/protocol/**,crates/mesh-*/**,crates/client/**,apps/daemon/**,apps/runner/**,apps/cli/**"
 ---
 
-# Three-Layer Protocol Code Review Rules (`L0` / `L1` / `L2`)
+# Three-Layer Protocol & Design Change Gate Review Rules (`L0` / `L1` / `L2`)
 
 Teammate enforces a strict three-layer protocol architecture (see `AGENTS.md §2`):
 
@@ -29,3 +29,5 @@ Flag any of the following as a **blocking issue** — do not approve until resol
    - Recording an unauthenticated or unpaired Mesh peer in `IncompatibleRegistry` before verifying mTLS identity (`auth_id == node_id`) and pairing.
    - Retrying/auto-spawning `tmated` in `crates/client` on `ClientError::ProtocolMismatch` instead of failing fast.
    - Dropping live `tmate-runner` PTYs on `tmated` L1/L2 `PROTOCOL_VERSION` mismatch when `l0_supported` overlaps.
+6. **Unapproved design / ownership change (Design Change Gate — `AGENTS.md §0`)**:
+   - Changing component ownership/responsibility (who owns upgrade/restart/rollback, which process holds PTYs, which crate talks to storage, Mesh trust model, protocol layer boundaries) or introducing a new long-lived wire concept without explicit user approval and a corresponding entry in `docs/design/DECISIONS.md`.

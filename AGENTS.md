@@ -2,6 +2,16 @@
 
 This repository contains **Teammate**, a lightweight, low-memory, native Rust multi-machine coding-agent workbench for Windows and Linux.
 
+## 0. Design Change Gate (Hard Red Line)
+
+**Never change the design silently.**
+
+- Any change to **component ownership or responsibility** — including who owns upgrade/restart/rollback, which process holds PTYs, which crate talks to storage, the Mesh trust/pairing model, or protocol layer boundaries — or any **new long-lived wire concept** MUST first:
+  1. Explicitly state whether the work **"continues existing design"** or **"changes design"**.
+  2. Cite the existing design (`AGENTS.md` section, `docs/design/*`, or prior commit).
+  3. Obtain **explicit user approval BEFORE implementation** — never sneak a redesign into a bugfix or feature PR.
+- Every user-approved design change MUST be recorded as a short entry in [`docs/design/DECISIONS.md`](docs/design/DECISIONS.md) (date, decision, previous design, reason, approver).
+
 ## 1. Architecture & Strict Dependency Boundaries
 
 - **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `Team`)**:
@@ -23,6 +33,8 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Minimal Pane Host (`apps/runner`)**:
   - `tmate-runner` directly holds PTY/ConPTY, Login Shells, agent subprocesses, and Dev Container `exec` sessions so `tmated` can upgrade online with zero disruption.
   - `apps/runner` MUST NOT depend on SQLite, Mesh networking, or GUI crates.
+- **`tmated` Self-Managed Lifecycle (`apps/daemon`)**:
+  - `tmated` owns its own upgrade, restart, and rollback lifecycle (in-place replacement preserving `*.prev` + SQLite WAL backup + detached self-restart/health-check helper). There is no separate resident lifecycle binary; self-evolve trials live in `tmate evolve trial` / `sandbox-trial` (`apps/cli`).
 - **No Electron / Chromium / WebView**:
   - All previews (Diff, Code, Markdown, static HTML reports) render natively via `gpui-kit`. Never add Electron, CEF, or WebView dependencies.
 - **No FUSE / VFS (`tm://`)**:
@@ -125,8 +137,16 @@ prioritized backlog, hand user-approved items to a coding session (one commit pe
 - **`product-audit`** (`.agents/skills/product-audit/SKILL.md`): Consistency after each batch of user-facing changes,
   Usability before each release, Subtraction before adding a major feature or when a surface grows.
 - **`stability-audit`** (`.agents/skills/stability-audit/SKILL.md`): before each release and after changes to the daemon,
-  runner, supervisor, protocol, storage, Mesh, or terminal rendering. Measured baselines, sandbox fault injection only.
+  runner, protocol, storage, Mesh, or terminal rendering. Measured baselines, sandbox fault injection only.
 - Every finding that breaks an existing rule or regresses a baseline gets an automated regression guard.
+
+### Pre-Tag Release Gate (L0 & Design Decisions)
+
+Before cutting the first release of, or any release changing, the L0 protocol:
+
+- **L0 ownership review**: Inspect every field and name in `crates/protocol/snapshots/l0/*.json` to confirm it reflects real long-lived architectural ownership (no temporary concepts or retired binary names).
+- **Upgrade & rollback acceptance**: Verify both (1) **kill + auto-spawn after upgrade runs the NEW version** (single unified install path), and (2) **first-ever upgrade failure automatically rolls back** (`*.prev` + SQLite WAL backup).
+- **Design log audit**: Diff `docs/design/DECISIONS.md` since the previous Git tag and confirm every entry has explicit user approval.
 
 ## 5. Self-Evolve Safety Rules
 
