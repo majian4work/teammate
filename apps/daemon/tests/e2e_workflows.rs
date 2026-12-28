@@ -522,6 +522,150 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 }
 
 #[tokio::test]
+async fn user_visible_daemon_and_cli_outputs_never_expose_node_ids() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+    let ws_root = tmp.path().join("demo-ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("audit-pc".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    };
+
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // Create a workspace + pane + team + stop pane to populate all user-visible views.
+    let shell_args: Vec<String> = if cfg!(windows) {
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Write-Output OK".into(),
+        ]
+    } else {
+        vec!["-c".into(), "echo OK".into()]
+    };
+    let pane = client
+        .create_pane(
+            "local".into(),
+            ws_root.to_string_lossy().to_string(),
+            Some("demo-ws".into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            shell_args,
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .create_team("Audit Team".into(), String::new(), vec![])
+        .await;
+    let _ = client.stop_pane(pane.id.clone()).await;
+
+    // 1. Daemon events must use server_slug, never `node-`.
+    let mut events = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.stream_events(0, |ev| {
+            events.push(ev);
+            events.len() < 2
+        }),
+    )
+    .await;
+    assert!(!events.is_empty());
+    for ev in &events {
+        assert!(
+            !ev.summary.contains("node-"),
+            "event summary leaked node-id: {}",
+            ev.summary
+        );
+        if let Some(addr) = ev.payload.get("addr").and_then(|v| v.as_str()) {
+            assert!(
+                !addr.contains("node-"),
+                "event payload.addr leaked node-id: {addr}"
+            );
+        }
+    }
+
+    // 2. Daemon error messages must not echo raw `node-` IDs back to users.
+    let forget_err = client
+        .forget_incompatible_peer("node-deadbeef1234".into())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !forget_err.contains("node-"),
+        "forget_incompatible_peer error leaked node-id: {forget_err}"
+    );
+
+    // 3. Locate the sibling `tmate` CLI binary in `target/<profile>` and verify its human text outputs contain no `node-`.
+    let exe_name = if cfg!(windows) { "tmate.exe" } else { "tmate" };
+    let cli_bin = std::env::current_exe().ok().and_then(|p| {
+        p.ancestors()
+            .skip(1)
+            .take(5)
+            .map(|dir| dir.join(exe_name))
+            .find(|cand| cand.is_file())
+    });
+    if let Some(bin) = cli_bin {
+        for args in [
+            vec!["status"],
+            vec!["servers", "ls"],
+            vec!["workspaces", "ls"],
+            vec!["panes", "ls"],
+            vec!["team", "ls"],
+            vec!["events", "--count", "2"],
+        ] {
+            let out = tokio::process::Command::new(&bin)
+                .arg("--ipc")
+                .arg(&ipc)
+                .args(&args)
+                .output()
+                .await
+                .expect("failed to run tmate CLI");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "tmate {args:?} failed: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                !stdout.contains("node-"),
+                "tmate {args:?} stdout leaked node-id:\n{stdout}"
+            );
+            assert!(
+                !stderr.contains("node-"),
+                "tmate {args:?} stderr leaked node-id:\n{stderr}"
+            );
+        }
+    }
+
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id() {
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");

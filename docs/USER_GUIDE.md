@@ -14,7 +14,7 @@ Teammate organizes all local and remote work into a strict four-level hierarchy:
 Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ...)
 ```
 
-- **Server (`server_id`)**: A machine running `tmated` — either this computer (shown in addresses using a readable lowercase hostname slug such as `my-pc`, while also accepting `local` and its internal `node-…` Mesh ID) or a remote server (e.g., `bmg-dev`, `dvt02`).
+- **Server (`server_id`)**: A machine running `tmated` — either this computer (shown in addresses using a readable lowercase hostname slug such as `my-pc`, while also accepting `local`) or a remote server (e.g., `bmg-dev`, `dvt02`).
 - **Workspace (`w1`, `w2`, …)**: A project working directory on a Server. Owns its terminal Tabs, Git status, and right-hand `Files` / `Changes` view.
 - **Tab (`t1`, `t2`, …)**: An interactive terminal or coding-agent view inside a Workspace.
 - **Pane (`p1`, `p2`, …)**: An individual PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab. Inspect or drive panes from the CLI with `tmate panes ls|read|send|stop`.

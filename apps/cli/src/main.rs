@@ -291,7 +291,7 @@ enum CompatCmd {
         /// Terminate a specific incompatible runner by pane_id or runner_id.
         #[arg(long)]
         runner: Option<String>,
-        /// Forget a specific incompatible peer by node_id or server_id.
+        /// Forget a specific incompatible peer by server name.
         #[arg(long)]
         peer: Option<String>,
     },
@@ -653,7 +653,6 @@ async fn main() -> anyhow::Result<()> {
                     st.daemon_version, st.protocol_version
                 );
                 println!("  server:            {}", st.server_slug);
-                println!("  node_id:           {}", st.node_id);
                 println!(
                     "  pid:               {}{}",
                     st.pid,
@@ -680,11 +679,23 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Servers { action } => match action {
             ServerCmd::Ls => {
+                let st = client.status().await.ok();
+                let local_slug = st
+                    .as_ref()
+                    .map(|s| s.server_slug.as_str())
+                    .unwrap_or("local");
+                let local_node_id = st.as_ref().map(|s| s.node_id.as_str()).unwrap_or("");
                 let servers = client.list_servers().await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&servers)?);
                 } else {
-                    for s in servers {
+                    for s in &servers {
+                        let display_id = tmate_domain::format_display_server_id(
+                            &s.id,
+                            local_slug,
+                            local_node_id,
+                            &servers,
+                        );
                         let tools = format!(
                             "copilot={} opencode={} docker={} gh={}",
                             if s.capabilities.copilot_cli.installed {
@@ -712,7 +723,7 @@ async fn main() -> anyhow::Result<()> {
                         );
                         println!(
                             "{:<20} {:<16} {:<12} {} (aliases={}, venvs={})",
-                            s.id,
+                            display_id,
                             format!("{:?}", s.status),
                             format!("{:?}", s.source),
                             tools,
@@ -1343,9 +1354,8 @@ async fn main() -> anyhow::Result<()> {
                             println!("Incompatible Mesh peers ({}):", report.peers.len());
                             for p in &report.peers {
                                 println!(
-                                    "  peer={} node_id={} addr={} proto=v{} app={} ({})",
+                                    "  peer={} addr={} proto=v{} app={} ({})",
                                     p.display_name,
-                                    p.node_id,
                                     p.mesh_addr,
                                     p.protocol_version,
                                     if p.app_version.is_empty() {

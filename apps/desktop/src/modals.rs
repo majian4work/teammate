@@ -1102,10 +1102,11 @@ impl TmateApp {
                 );
         }
 
+        let server_label = self.server_display_label(server_id);
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(format!("Manual Setup: {server_id}"), cx))
+            .child(self.render_modal_header(format!("Manual Setup: {server_label}"), cx))
             .child(os_tab_bar)
             .child(
                 div()
@@ -1985,9 +1986,8 @@ impl TmateApp {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "This server: {} ({}) · mTLS listener: {}",
+                            "This server: {} · mTLS listener: {}",
                             self.local_server_slug(),
-                            st.node_id,
                             st.mesh_listen_addr.as_deref().unwrap_or("disabled")
                         )),
                 );

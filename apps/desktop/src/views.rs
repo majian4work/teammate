@@ -929,23 +929,15 @@ impl TmateApp {
             let active_group_id = self.active_pane_group_id();
 
             for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
-                let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
-                let is_local =
-                    server_id == "local" || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let srv_rec = self.snapshot.servers.iter().find(|s| {
+                    s.id == server_id || s.node_id.as_deref() == Some(server_id.as_str())
+                });
+                let is_local = self.is_local_server_id(&server_id)
+                    || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
                 let srv_online = srv_rec
                     .map(|s| s.status == ServerStatus::Online)
-                    .unwrap_or(server_id == "local");
-                let srv_label = if is_local {
-                    if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
-                        format!("{server_id} {}", t(loc, TextKey::ServerLocalAliasSuffix))
-                    } else {
-                        "Local".to_string()
-                    }
-                } else {
-                    srv_rec
-                        .map(|s| s.display_name.clone())
-                        .unwrap_or_else(|| server_id.clone())
-                };
+                    .unwrap_or(is_local);
+                let srv_label = self.server_display_label(&server_id);
                 let srv_icon = if is_local {
                     gpui_kit::assets::IconName::Laptop
                 } else {
@@ -5040,9 +5032,8 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "Started: {started_local} · Build: {build_local} · Server: {} ({})",
+                                "Started: {started_local} · Build: {build_local} · Server: {}",
                                 self.local_server_slug(),
-                                st.node_id
                             )),
                     )
                     .child(

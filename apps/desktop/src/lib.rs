@@ -1969,40 +1969,54 @@ impl TmateApp {
             .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
         if let Some(custom) = srv_rec
             .and_then(|s| s.custom_display_name.as_ref())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
         {
             return custom.clone();
         }
-        let is_local = server_id == "local"
-            || self
-                .snapshot
-                .status
-                .as_ref()
-                .map(|st| st.node_id.as_str() == server_id)
-                .unwrap_or(false)
+        let local_slug = self.local_server_slug();
+        let local_node_id = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|st| st.node_id.as_str())
+            .unwrap_or("");
+        let is_local = self.is_local_server_id(server_id)
             || srv_rec
                 .map(|s| s.id == "local" || s.is_local_alias)
                 .unwrap_or(false);
         if is_local {
             if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
+                let alias_name = tmate_domain::format_display_server_name(
+                    server_id,
+                    &local_slug,
+                    local_node_id,
+                    &self.snapshot.servers,
+                );
                 format!(
-                    "{server_id} {}",
+                    "{alias_name} {}",
                     t(self.locale, TextKey::ServerLocalAliasSuffix)
                 )
             } else {
                 "Local".to_string()
             }
         } else {
-            srv_rec
-                .map(|s| s.display_name.clone())
-                .unwrap_or_else(|| server_id.to_string())
+            tmate_domain::format_display_server_name(
+                server_id,
+                &local_slug,
+                local_node_id,
+                &self.snapshot.servers,
+            )
         }
     }
 
     /// Server label for multi-client Team Chat views: avoid ambiguous `"Local"` by preferring
     /// the machine's actual hostname so multiple connected clients can distinguish hosts.
     pub(crate) fn team_server_label(&self, server_id: &str) -> String {
-        let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
+        let srv_rec = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
         let is_local = self.is_local_server_id(server_id)
             || srv_rec
                 .map(|s| s.id == "local" || s.is_local_alias)
@@ -2024,12 +2038,21 @@ impl TmateApp {
             {
                 return host.to_string();
             }
-            "Local".to_string()
-        } else {
-            srv_rec
-                .map(|s| s.display_name.clone())
-                .unwrap_or_else(|| server_id.to_string())
+            return self.local_server_slug();
         }
+        let local_slug = self.local_server_slug();
+        let local_node_id = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|st| st.node_id.as_str())
+            .unwrap_or("");
+        tmate_domain::format_display_server_name(
+            server_id,
+            &local_slug,
+            local_node_id,
+            &self.snapshot.servers,
+        )
     }
 
     /// Return the live coding agent running in this tab, falling back to live OSC title
@@ -3072,9 +3095,10 @@ impl TmateApp {
         if self.is_node_updating(&server_id) {
             return;
         }
+        let label = self.server_display_label(&server_id);
         self.node_update_status
             .insert(server_id.clone(), NodeUpdateUiStatus::Updating);
-        self.banner_message = Some(format!("Updating {server_id}…"));
+        self.banner_message = Some(format!("Updating {label}…"));
         cx.notify();
 
         let client = Arc::clone(&self.client);
@@ -3135,23 +3159,26 @@ impl TmateApp {
                         }
                     }
                     Ok(Ok(out)) => {
+                        let label = this.server_display_label(&server_id);
                         this.node_update_status.insert(
                             server_id.clone(),
                             NodeUpdateUiStatus::Failed(out.message.clone()),
                         );
-                        this.banner_message = Some(format!("Update {server_id}: {}", out.message));
+                        this.banner_message = Some(format!("Update {label}: {}", out.message));
                     }
                     Ok(Err(e)) => {
+                        let label = this.server_display_label(&server_id);
                         let msg = e.to_string();
                         this.node_update_status
                             .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
-                        this.banner_message = Some(format!("Update {server_id} failed: {msg}"));
+                        this.banner_message = Some(format!("Update {label} failed: {msg}"));
                     }
                     Err(e) => {
+                        let label = this.server_display_label(&server_id);
                         let msg = e.to_string();
                         this.node_update_status
                             .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
-                        this.banner_message = Some(format!("Update {server_id} failed: {msg}"));
+                        this.banner_message = Some(format!("Update {label} failed: {msg}"));
                     }
                 }
                 if let Some(bin_path) = restart_desktop {
@@ -5030,10 +5057,11 @@ impl TmateApp {
             cx.notify();
             return;
         }
+        let label = self.server_display_label(&server_id);
         self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
-        self.bootstrap_busy = Some(format!("Connecting to {server_id}"));
+        self.bootstrap_busy = Some(format!("Connecting to {label}"));
         self.connect_notice = Some(ServerConnectNotice::Connecting {
             server_id: server_id.clone(),
         });
@@ -5213,7 +5241,8 @@ impl TmateApp {
         if self.bootstrap_busy.is_some() {
             return;
         }
-        self.bootstrap_busy = Some(format!("Probing {server_id} over SSH"));
+        let label = self.server_display_label(&server_id);
+        self.bootstrap_busy = Some(format!("Probing {label} over SSH"));
         self.bootstrap_probe = None;
         cx.notify();
 
@@ -5259,7 +5288,8 @@ impl TmateApp {
         if self.bootstrap_busy.is_some() {
             return;
         }
-        self.bootstrap_busy = Some(format!("Connecting & bootstrapping {server_id} over SSH"));
+        let label = self.server_display_label(&server_id);
+        self.bootstrap_busy = Some(format!("Connecting & bootstrapping {label} over SSH"));
         self.bootstrap_outcome = None;
         cx.notify();
 
@@ -6396,9 +6426,10 @@ impl TmateApp {
     pub(crate) fn remove_server(&mut self, server_id: String, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
         let runtime = Arc::clone(&self.runtime);
+        let label = self.server_display_label(&server_id);
         let sid_bg = server_id.clone();
         self.banner_message = Some(format!(
-            "Removing server {server_id} (stopping remote processes & cleaning workspaces)…"
+            "Removing server {label} (stopping remote processes & cleaning workspaces)…"
         ));
         cx.notify();
 
@@ -6648,79 +6679,83 @@ impl TmateApp {
         let loc = self.locale;
 
         let card = match notice {
-            ServerConnectNotice::Connecting { server_id } => h_flex()
-                .items_center()
-                .gap_2p5()
-                .px_3()
-                .py_2p5()
-                .w(px(320.0))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(cx.theme().radius_lg)
-                .shadow_md()
-                .child(Spinner::new().small().color(cx.theme().primary))
-                .child(
-                    v_flex().flex_1().min_w_0().child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .truncate()
-                            .child(format!(
-                                "{} {server_id}",
-                                t(loc, TextKey::ConnectingToServer)
-                            )),
-                    ),
-                )
-                .into_any_element(),
-            ServerConnectNotice::Connected { server_id } => h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py_2p5()
-                .w(px(320.0))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().green)
-                .rounded(cx.theme().radius_lg)
-                .shadow_md()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::CircleCheck)
-                                .small()
-                                .text_color(cx.theme().green),
-                        )
-                        .child(
+            ServerConnectNotice::Connecting { server_id } => {
+                let label = self.server_display_label(server_id);
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2p5()
+                    .w(px(320.0))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius_lg)
+                    .shadow_md()
+                    .child(Spinner::new().small().color(cx.theme().primary))
+                    .child(
+                        v_flex().flex_1().min_w_0().child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(cx.theme().foreground)
                                 .truncate()
-                                .child(format!(
-                                    "{} {server_id}",
-                                    t(loc, TextKey::ConnectedToServer)
-                                )),
+                                .child(format!("{} {label}", t(loc, TextKey::ConnectingToServer))),
                         ),
-                )
-                .child(
-                    Button::new("toast-connect-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.connect_notice = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
+                    )
+                    .into_any_element()
+            }
+            ServerConnectNotice::Connected { server_id } => {
+                let label = self.server_display_label(server_id);
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .w(px(320.0))
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().green)
+                    .rounded(cx.theme().radius_lg)
+                    .shadow_md()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::CircleCheck)
+                                    .small()
+                                    .text_color(cx.theme().green),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} {label}",
+                                        t(loc, TextKey::ConnectedToServer)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("toast-connect-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.connect_notice = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
             ServerConnectNotice::Failed { server_id, detail } => {
+                let label = self.server_display_label(server_id);
                 let sid_retry = server_id.clone();
                 let sid_manual = server_id.clone();
                 v_flex()
@@ -6756,7 +6791,7 @@ impl TmateApp {
                                             .text_color(cx.theme().foreground)
                                             .truncate()
                                             .child(format!(
-                                                "{}: {server_id}",
+                                                "{}: {label}",
                                                 t(loc, TextKey::ConnectFailed)
                                             )),
                                     ),
@@ -8381,5 +8416,66 @@ mod tests {
             super::format_quick_switcher_pane_labels("~", None, "pwsh", "w1", "t1",),
             ("~ · pwsh".to_string(), "w1/t1".to_string())
         );
+    }
+
+    #[test]
+    fn desktop_display_helpers_never_expose_raw_node_ids() {
+        let servers = vec![
+            tmate_domain::ServerRecord {
+                id: "local".to_string(),
+                display_name: "Local".to_string(),
+                node_id: Some("node-aabbcc112233".to_string()),
+                ..Default::default()
+            },
+            tmate_domain::ServerRecord {
+                id: "bmg-dev".to_string(),
+                display_name: "BMG Dev".to_string(),
+                node_id: Some("node-ddeeff445566".to_string()),
+                ..Default::default()
+            },
+        ];
+        for raw in [
+            "local",
+            "node-aabbcc112233",
+            "node-ddeeff445566",
+            "node-unlisted9999",
+        ] {
+            let slug =
+                tmate_domain::format_display_server_id(raw, "my-pc", "node-aabbcc112233", &servers);
+            let name = tmate_domain::format_display_server_name(
+                raw,
+                "my-pc",
+                "node-aabbcc112233",
+                &servers,
+            );
+            assert!(
+                !slug.contains("node-"),
+                "slug leaked node-id for {raw}: {slug}"
+            );
+            assert!(
+                !name.contains("node-"),
+                "name leaked node-id for {raw}: {name}"
+            );
+        }
+
+        // Static guard: desktop UI code must not format `st.node_id` into visible UI text.
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["src/views.rs", "src/modals.rs"] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains("st.node_id"),
+                    "{rel}:{} renders internal `st.node_id` in UI text; use `self.local_server_slug()` instead.",
+                    idx + 1
+                );
+            }
+        }
     }
 }

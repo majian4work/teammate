@@ -2016,6 +2016,14 @@ impl TmatedEngine {
     }
 
     fn handle_forget_incompatible_peer(&self, node_id: String) -> ClientResponse {
+        let peer_label = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .find(|p| p.node_id == node_id)
+            .map(|p| p.display_name)
+            .filter(|n| !n.trim().is_empty() && !n.to_ascii_lowercase().starts_with("node-"))
+            .unwrap_or_else(|| self.display_server_slug(&node_id));
         let removed = self.mesh.forget_incompatible_peer(&node_id);
         // Also tombstone and remove any stale server record matching this node_id.
         if let Ok(servers) = self.store.list_servers() {
@@ -2032,12 +2040,12 @@ impl TmatedEngine {
         }
         if removed {
             ClientResponse::Ok {
-                message: format!("Forgot incompatible peer '{node_id}'"),
+                message: format!("Forgot incompatible peer '{peer_label}'"),
             }
         } else {
             err_resp(
                 "not_found",
-                format!("incompatible peer '{node_id}' not found"),
+                format!("incompatible peer '{peer_label}' not found"),
             )
         }
     }
@@ -3338,8 +3346,9 @@ impl TmatedEngine {
                 }
             }
         }
+        let server_label = self.display_server_slug(&server_id);
         let summary = format!(
-            "Removed server {server_id} (cleaned {ws_deleted} workspaces, {panes_deleted} panes; {remote_note})"
+            "Removed server {server_label} (cleaned {ws_deleted} workspaces, {panes_deleted} panes; {remote_note})"
         );
         self.record_audit("client", "server.removed", &server_id, &summary);
         self.emit_event(
@@ -5252,17 +5261,19 @@ impl TmatedEngine {
             server_id.as_str()
         };
         let Ok(Some(srv)) = self.store.get_server(server_lookup_id) else {
+            let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("server {server_id} not found"),
+                message: format!("server {label} not found"),
             };
         };
         let server_id = self.canonical_server_id(&server_id);
         if srv.status != ServerStatus::Online {
+            let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "server_not_online".into(),
                 message: format!(
-                    "server {server_id} is {:?}; initialize/connect it first",
+                    "server {label} is {:?}; initialize/connect it first",
                     srv.status
                 ),
             };
@@ -6510,15 +6521,16 @@ impl TmatedEngine {
                 (target_dir.to_string_lossy().to_string(), patches)
             };
 
-        let from_server_id = ws.primary_server_id.clone();
+        let from_server_label = self.display_server_slug(&ws.primary_server_id);
+        let target_server_label = self.display_server_slug(&target_server_id);
         ws.ownership = WorkspaceOwnership::HandedOffReadOnly;
         ws.updated_at = Utc::now();
         let _ = self.store.upsert_workspace(&ws);
 
         let report = HandoffReport {
             workspace_id: ws.id.clone(),
-            from_server_id,
-            to_server_id: target_server_id.clone(),
+            from_server_id: from_server_label,
+            to_server_id: target_server_label.clone(),
             target_path: target_path_str,
             repos_packaged: delta.repos.len(),
             patches_packaged: patches,
@@ -6530,9 +6542,9 @@ impl TmatedEngine {
             &ws.id,
             format!(
                 "Handed off '{}' to {} ({} patches, {} bytes)",
-                ws.name, target_server_id, patches, delta_bytes
+                ws.name, target_server_label, patches, delta_bytes
             ),
-            serde_json::json!({ "target_server": target_server_id, "patches": patches }),
+            serde_json::json!({ "target_server": target_server_label, "patches": patches }),
         );
         ClientResponse::Handoff(report)
     }
@@ -6601,19 +6613,21 @@ impl TmatedEngine {
                 (slot_dir.to_string_lossy().to_string(), patches)
             };
 
+        let from_server_label = self.display_server_slug(&ws.primary_server_id);
+        let target_server_label = self.display_server_slug(&target_server_id);
         self.emit_event(
             "workspace.remote_verify",
             &ws.id,
             format!(
                 "Prepared read-only Remote Verify slot on {} for `{command}`",
-                target_server_id
+                target_server_label
             ),
-            serde_json::json!({ "target_server": target_server_id, "command": command }),
+            serde_json::json!({ "target_server": target_server_label, "command": command }),
         );
         ClientResponse::Handoff(HandoffReport {
             workspace_id: ws.id,
-            from_server_id: ws.primary_server_id,
-            to_server_id: target_server_id,
+            from_server_id: from_server_label,
+            to_server_id: target_server_label,
             target_path: slot_path_str,
             repos_packaged: delta.repos.len(),
             patches_packaged: patches,

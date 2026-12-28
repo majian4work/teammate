@@ -454,6 +454,7 @@ pub fn server_id_matches_target(
 
 /// Map a stored `server_id` (which may be `"local"` or an internal `node-…` Mesh ID)
 /// to its canonical readable slug for user-facing addresses, CLI output, and the status bar.
+/// Never returns an internal `node-…` identifier.
 pub fn format_display_server_id(
     server_id: &str,
     local_slug: &str,
@@ -475,9 +476,62 @@ pub fn format_display_server_id(
                 .as_deref()
                 .is_some_and(|nid| normalize_server_id(nid) == norm)
     }) {
-        return normalize_server_id(&srv.id);
+        let id_slug = normalize_server_id(&srv.id);
+        if !id_slug.is_empty() && !id_slug.starts_with("node-") {
+            return id_slug;
+        }
+        for candidate in [
+            srv.custom_display_name.as_deref().unwrap_or(""),
+            srv.display_name.as_str(),
+            srv.capabilities.hostname.as_str(),
+        ] {
+            let s = sanitize_server_slug(candidate);
+            if !s.is_empty() && !s.starts_with("node-") {
+                return s;
+            }
+        }
+        return "remote".to_string();
     }
-    norm
+    if norm.starts_with("node-") || norm.is_empty() {
+        "remote".to_string()
+    } else {
+        norm
+    }
+}
+
+/// Resolve a user-facing server display name for banners, modals, errors, and summaries:
+/// prefers `custom_display_name`, then `display_name` (for remote servers), then the canonical
+/// `server_slug` from [`format_display_server_id`]. Never returns an internal `node-…` ID.
+pub fn format_display_server_name(
+    server_id: &str,
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[ServerRecord],
+) -> String {
+    let norm = normalize_server_id(server_id);
+    let srv_rec = servers.iter().find(|s| {
+        normalize_server_id(&s.id) == norm
+            || s.node_id
+                .as_deref()
+                .is_some_and(|nid| normalize_server_id(nid) == norm)
+    });
+    if let Some(custom) = srv_rec
+        .and_then(|s| s.custom_display_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
+    {
+        return custom.to_string();
+    }
+    if is_local_server_ref(server_id, local_slug, local_node_id, servers) {
+        return format_display_server_id(server_id, local_slug, local_node_id, servers);
+    }
+    if let Some(display) = srv_rec
+        .map(|s| s.display_name.trim())
+        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
+    {
+        return display.to_string();
+    }
+    format_display_server_id(server_id, local_slug, local_node_id, servers)
 }
 
 /// Canonical hierarchical address:
@@ -1786,6 +1840,59 @@ EMPTY=
         assert_eq!(
             local_pane.display_addr_with_server(&srv, true).to_string(),
             "majian-pc/w2/t1/p1"
+        );
+
+        // Neither helper may ever leak raw `node-*` IDs to user-facing strings.
+        assert_eq!(
+            format_display_server_id(
+                "node-unknown999",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "remote"
+        );
+        assert_eq!(
+            format_display_server_name(
+                "node-unknown999",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "remote"
+        );
+
+        let servers_with_custom = vec![
+            ServerRecord {
+                id: "local".to_string(),
+                node_id: Some("node-2232e8d7d1ae".to_string()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "node-rawpeer123".to_string(),
+                display_name: "GPU Box".to_string(),
+                custom_display_name: Some("Lab A100".to_string()),
+                node_id: Some("node-rawpeer123".to_string()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            format_display_server_id(
+                "node-rawpeer123",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers_with_custom
+            ),
+            "lab-a100"
+        );
+        assert_eq!(
+            format_display_server_name(
+                "node-rawpeer123",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers_with_custom
+            ),
+            "Lab A100"
         );
     }
 }
