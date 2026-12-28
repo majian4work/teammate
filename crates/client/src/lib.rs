@@ -1906,14 +1906,33 @@ where
         }
     }
 
-    let text = String::from_utf8_lossy(&resp_buf);
-    if text.contains(r#""type":"error""#) || text.contains(r#""type": "error""#) {
+    let val: serde_json::Value =
+        serde_json::from_slice(&resp_buf).map_err(|_| ClientError::UnexpectedResponse)?;
+    if is_legacy_error_reply(&val) {
         return Err(ClientError::Remote {
             code: "legacy_shutdown_rejected".to_string(),
-            message: text.into_owned(),
+            message: val.to_string(),
         });
     }
     Ok(())
+}
+
+fn is_legacy_error_reply(val: &serde_json::Value) -> bool {
+    let has_error_tag = |obj: &serde_json::Map<String, serde_json::Value>| {
+        obj.get("kind").and_then(|v| v.as_str()) == Some("error")
+            || obj.get("type").and_then(|v| v.as_str()) == Some("error")
+    };
+    if let Some(obj) = val.as_object() {
+        if has_error_tag(obj) {
+            return true;
+        }
+        if let Some(res) = obj.get("result").and_then(|v| v.as_object())
+            && has_error_tag(res)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn send_legacy_shutdown_frame(endpoint: &str, legacy_proto: u32) -> Result<(), ClientError> {
@@ -2166,9 +2185,7 @@ mod tests {
                     } else {
                         1
                     };
-                    let resp = format!(
-                        r#"{{"protocol_version":{proto},"request_id":"1","result":{{"type":"daemon_stopping","message":"stopping"}}}}"#
-                    );
+                    let resp = r#"{"kind":"ok","data":{"message":"tmated shutting down"}}"#;
                     let resp_bytes = resp.as_bytes();
                     let _ = stream
                         .write_all(&(resp_bytes.len() as u32).to_be_bytes())
@@ -2180,8 +2197,8 @@ mod tests {
                     }
                     break;
                 }
-                // Pre-L0 daemon fails to deserialize L0 ControlHello and returns a legacy error.
-                let err_resp = r#"{"protocol_version":2,"request_id":"legacy","result":{"type":"error","code":"bad_request","message":"unknown variant `control_hello`"}}"#;
+                // Pre-L0 daemon fails to deserialize L0 ControlHello and returns a legacy ClientResponse::Error.
+                let err_resp = r#"{"kind":"error","data":{"code":"bad_request","message":"unknown variant `control_hello`"}}"#;
                 let err_bytes = err_resp.as_bytes();
                 let _ = stream
                     .write_all(&(err_bytes.len() as u32).to_be_bytes())
@@ -2289,7 +2306,7 @@ mod tests {
                 if text.contains(r#""type":"shutdown_daemon""#) {
                     if text.contains(r#""protocol_version":1"#) {
                         seen_protos.push(1);
-                        let err_resp = r#"{"type":"error","code":"protocol_mismatch","message":"v1 rejected"}"#;
+                        let err_resp = r#"{"kind":"error","data":{"code":"protocol_mismatch","message":"client protocol v1 incompatible with daemon v2"}}"#;
                         let b = err_resp.as_bytes();
                         let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
                         let _ = stream.write_all(b).await;
@@ -2298,7 +2315,7 @@ mod tests {
                     }
                     if text.contains(r#""protocol_version":2"#) {
                         seen_protos.push(2);
-                        let ok_resp = r#"{"type":"ok","message":"shutting down"}"#;
+                        let ok_resp = r#"{"kind":"ok","data":{"message":"tmated shutting down"}}"#;
                         let b = ok_resp.as_bytes();
                         let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
                         let _ = stream.write_all(b).await;
@@ -2307,7 +2324,7 @@ mod tests {
                         break;
                     }
                 }
-                let err_resp = r#"{"type":"error","code":"bad_request","message":"unknown"}"#;
+                let err_resp = r#"{"kind":"error","data":{"code":"bad_request","message":"unknown variant `control_hello`"}}"#;
                 let b = err_resp.as_bytes();
                 let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
                 let _ = stream.write_all(b).await;
