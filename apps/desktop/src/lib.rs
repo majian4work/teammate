@@ -232,10 +232,18 @@ pub(crate) struct TeamContextMenu {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ServerContextMenu {
-    pub(crate) server_id: String,
+pub(crate) enum RowOverflowTarget {
+    RemoveServer(String),
+    DeleteBotRule(String),
+    RemoveGlobalEnv(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RowOverflowMenu {
+    pub(crate) target: RowOverflowTarget,
     pub(crate) position: Point<Pixels>,
-    pub(crate) confirming_remove: bool,
+    pub(crate) align_right: bool,
+    pub(crate) confirming: bool,
 }
 
 /// Case-insensitive multi-token fuzzy matcher (prefix > substring > ordered subsequence).
@@ -778,8 +786,7 @@ pub struct TmateApp {
     pub(crate) expanded_dispatch_ids: std::collections::BTreeSet<String>,
     pub(crate) team_add_member_picker_open: bool,
     pub(crate) team_context_menu: Option<TeamContextMenu>,
-    pub(crate) server_context_menu: Option<ServerContextMenu>,
-    pub(crate) confirm_remove_server_id: Option<String>,
+    pub(crate) row_overflow_menu: Option<RowOverflowMenu>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
     pub(crate) tab_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
@@ -1653,11 +1660,8 @@ impl TmateApp {
                         this.team_context_menu = None;
                         cx.notify();
                         true
-                    } else if this.server_context_menu.is_some()
-                        || this.confirm_remove_server_id.is_some()
-                    {
-                        this.server_context_menu = None;
-                        this.confirm_remove_server_id = None;
+                    } else if this.row_overflow_menu.is_some() {
+                        this.row_overflow_menu = None;
                         cx.notify();
                         true
                     } else if this.self_improve_menu_open {
@@ -1816,8 +1820,7 @@ impl TmateApp {
             expanded_dispatch_ids: std::collections::BTreeSet::new(),
             team_add_member_picker_open: false,
             team_context_menu: None,
-            server_context_menu: None,
-            confirm_remove_server_id: None,
+            row_overflow_menu: None,
             team_chat_scroll_handle: ScrollHandle::new(),
             tab_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
@@ -7075,7 +7078,7 @@ impl Render for TmateApp {
         let connect_toast = self.render_connect_toast(cx);
         let session_ctx_menu = self.render_session_context_menu(cx);
         let team_ctx_menu = self.render_team_context_menu(cx);
-        let server_ctx_menu = self.render_server_context_menu(cx);
+        let server_ctx_menu = self.render_row_overflow_menu(cx);
         let notifications_popover = self.render_notifications_popover(cx);
 
         div()

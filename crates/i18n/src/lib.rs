@@ -239,6 +239,8 @@ pub enum TextKey {
     PrCiUnknown,
     PrConflicts,
     ConfirmStopAction,
+    ConfirmRemoveAction,
+    ConfirmDeleteAction,
     MoreActionsTooltip,
     EmptyNoSessions,
     EmptyNoWorkspaces,
@@ -983,6 +985,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ConfirmStopAction) => "Confirm stop",
         (Locale::ZhCn, TextKey::ConfirmStopAction) => "确认停止",
+        (Locale::En, TextKey::ConfirmRemoveAction) => "Confirm remove",
+        (Locale::ZhCn, TextKey::ConfirmRemoveAction) => "确认移除",
+        (Locale::En, TextKey::ConfirmDeleteAction) => "Confirm delete",
+        (Locale::ZhCn, TextKey::ConfirmDeleteAction) => "确认删除",
         (Locale::En, TextKey::MoreActionsTooltip) => "More actions",
         (Locale::ZhCn, TextKey::MoreActionsTooltip) => "更多操作",
 
