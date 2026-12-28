@@ -1205,39 +1205,40 @@ pub fn execute_remote_local_binary_bootstrap(
     }
 }
 
-/// Restart (or start if offline) `tmated` on a remote host over SSH without touching
-/// detached `tmate-runner` panes or `~/.ssh/config`.
+/// Build the POSIX remote shell script used by `restart_remote_daemon_via_ssh`.
 ///
-/// Strategy order on the remote POSIX host:
-/// 1. `tmate daemon restart` (gracefully stops via L0/legacy and respawns `tmated`)
-/// 2. `systemctl --user restart tmated.service` (if a user unit is installed)
-/// 3. Stop `tmated` (`pkill -x tmated`) and relaunch `tmated` detached with `nohup`
-pub fn restart_remote_daemon_via_ssh(
-    server_id: &str,
-    ssh: &SshEndpoint,
-    timeout_secs: u64,
-) -> Result<(Option<u32>, String), String> {
-    let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
-    let remote_cmd = r#"set -e
+/// Records `OLD_PID` before attempting any restart, invokes only the `tmate` CLI
+/// binary sitting next to `tmated` (never an unrelated `tmate.io` binary on `PATH`),
+/// and requires exit 0 + a **different** live `tmated` PID before reporting `TM_RESTART_OK`.
+pub(crate) fn build_ssh_restart_remote_cmd() -> &'static str {
+    r#"set -e
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-if command -v tmate >/dev/null 2>&1; then
-  OUT="$(tmate daemon restart 2>&1 || true)"
-  PID="$(pgrep -n -x tmated 2>/dev/null || true)"
-  if [ -n "$PID" ]; then
-    echo "TM_RESTART_OK pid=$PID via=tmate_cli $OUT"
-    exit 0
-  fi
-fi
-if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files tmated.service 2>/dev/null | grep -q tmated.service; then
-  systemctl --user restart tmated.service
-  sleep 0.5
-  PID="$(pgrep -n -x tmated 2>/dev/null || true)"
-  echo "TM_RESTART_OK pid=${PID:-0} via=systemd"
-  exit 0
-fi
+OLD_PID="$(pgrep -n -x tmated 2>/dev/null || true)"
 TMATED_BIN="$(command -v tmated 2>/dev/null || true)"
 if [ -z "$TMATED_BIN" ] && [ -x "$HOME/.local/bin/tmated" ]; then
   TMATED_BIN="$HOME/.local/bin/tmated"
+fi
+if [ -n "$TMATED_BIN" ]; then
+  TMATE_CLI="$(dirname "$TMATED_BIN")/tmate"
+  if [ -x "$TMATE_CLI" ]; then
+    if OUT="$("$TMATE_CLI" daemon restart 2>&1)"; then
+      PID="$(pgrep -n -x tmated 2>/dev/null || true)"
+      if [ -n "$PID" ] && [ "$PID" != "$OLD_PID" ]; then
+        echo "TM_RESTART_OK pid=$PID via=tmate_cli $OUT"
+        exit 0
+      fi
+    fi
+  fi
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files tmated.service 2>/dev/null | grep -q tmated.service; then
+  if systemctl --user restart tmated.service; then
+    sleep 0.5
+    PID="$(pgrep -n -x tmated 2>/dev/null || true)"
+    if [ -n "$PID" ] && [ "$PID" != "$OLD_PID" ]; then
+      echo "TM_RESTART_OK pid=$PID via=systemd"
+      exit 0
+    fi
+  fi
 fi
 if [ -z "$TMATED_BIN" ]; then
   echo "tmated binary not found on remote host" >&2
@@ -1245,18 +1246,37 @@ if [ -z "$TMATED_BIN" ]; then
 fi
 pkill -x tmated 2>/dev/null || true
 sleep 0.4
+if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+  pkill -9 -x tmated 2>/dev/null || true
+  sleep 0.3
+fi
 nohup "$TMATED_BIN" >/dev/null 2>&1 </dev/null &
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   PID="$(pgrep -n -x tmated 2>/dev/null || true)"
-  if [ -n "$PID" ]; then
+  if [ -n "$PID" ] && [ "$PID" != "$OLD_PID" ]; then
     echo "TM_RESTART_OK pid=$PID via=nohup"
     exit 0
   fi
   sleep 0.3
 done
-echo "tmated did not come up after SSH restart" >&2
-exit 1"#;
-    args.push(remote_cmd.to_string());
+echo "tmated did not come up with a new PID after SSH restart (old_pid=${OLD_PID:-none})" >&2
+exit 1"#
+}
+
+/// Restart (or start if offline) `tmated` on a remote host over SSH without touching
+/// detached `tmate-runner` panes or `~/.ssh/config`.
+///
+/// Strategy order on the remote POSIX host:
+/// 1. Sibling `tmate daemon restart` next to `tmated` (must exit 0 AND yield a new PID)
+/// 2. `systemctl --user restart tmated.service` (must yield a new PID)
+/// 3. Stop `tmated` (`pkill -x tmated`, escalating to `-9` if hung) and relaunch via `nohup`
+pub fn restart_remote_daemon_via_ssh(
+    server_id: &str,
+    ssh: &SshEndpoint,
+    timeout_secs: u64,
+) -> Result<(Option<u32>, String), String> {
+    let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
+    args.push(build_ssh_restart_remote_cmd().to_string());
 
     match hidden_command("ssh").args(&args).output() {
         Ok(out) if out.status.success() => {
@@ -1549,6 +1569,32 @@ Host gpu-02 gpu-03 *.internal
         assert!(
             workflow.contains("SHA256SUMS.txt"),
             "release.yml must publish SHA256SUMS.txt"
+        );
+    }
+
+    #[test]
+    fn v3_ssh_restart_script_checks_new_pid_and_uses_sibling_tmate() {
+        let script = build_ssh_restart_remote_cmd();
+        assert!(
+            script.contains("OLD_PID=\"$(pgrep -n -x tmated"),
+            "must record OLD_PID before attempting restart"
+        );
+        assert!(
+            script.contains("TMATE_CLI=\"$(dirname \"$TMATED_BIN\")/tmate\""),
+            "must invoke sibling tmate next to tmated rather than arbitrary PATH tmate"
+        );
+        assert!(
+            !script.contains("tmate daemon restart 2>&1 || true"),
+            "must not swallow tmate daemon restart failures with || true"
+        );
+        assert_eq!(
+            script.matches("\"$PID\" != \"$OLD_PID\"").count(),
+            3,
+            "all three restart branches must verify a new PID != OLD_PID"
+        );
+        assert!(
+            script.contains("pkill -9 -x tmated"),
+            "fallback branch must escalate to SIGKILL if OLD_PID is hung"
         );
     }
 }
