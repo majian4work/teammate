@@ -652,12 +652,7 @@ async fn main() -> anyhow::Result<()> {
                     "tmated v{} (protocol v{})",
                     st.daemon_version, st.protocol_version
                 );
-                let slug = if st.server_slug.is_empty() {
-                    "local"
-                } else {
-                    st.server_slug.as_str()
-                };
-                println!("  server:            {slug}");
+                println!("  server:            {}", st.server_slug);
                 println!("  node_id:           {}", st.node_id);
                 println!(
                     "  pid:               {}{}",
