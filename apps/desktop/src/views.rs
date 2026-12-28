@@ -4337,12 +4337,8 @@ impl TmateApp {
                     }
                     .xsmall()
                     .label(Locale::En.display_name())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.locale != Locale::En {
-                            this.locale = Locale::En;
-                            this.persist_ui_prefs();
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_locale(Locale::En, window, cx);
                     })),
                 )
                 .child(
@@ -4353,12 +4349,8 @@ impl TmateApp {
                     }
                     .xsmall()
                     .label(Locale::ZhCn.display_name())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.locale != Locale::ZhCn {
-                            this.locale = Locale::ZhCn;
-                            this.persist_ui_prefs();
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_locale(Locale::ZhCn, window, cx);
                     })),
                 )
                 .into_any_element();

@@ -892,13 +892,17 @@ impl TmateApp {
         // Enforce dark-first developer theme on launch.
         Theme::change(ThemeMode::Dark, Some(window), cx);
 
+        let ui_prefs = load_ui_prefs();
+        let initial_locale = ui_prefs.locale;
+        let terminal_font_size = ui_prefs.terminal_font_size;
+
         let default_cwd = std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string());
 
         let diff_comment_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::ReviewCommentPlaceholder))
+                .placeholder(t(initial_locale, TextKey::ReviewCommentPlaceholder))
         });
 
         let ns_cwd_input = cx.new(|cx| {
@@ -908,64 +912,66 @@ impl TmateApp {
         });
         let ns_title_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::WorkspaceTitlePlaceholder))
+                .placeholder(t(initial_locale, TextKey::WorkspaceTitlePlaceholder))
         });
 
         let add_srv_ssh_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::SshInputPlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::SshInputPlaceholder))
         });
         let add_srv_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::FilterSshConfigPlaceholder))
+                .placeholder(t(initial_locale, TextKey::FilterSshConfigPlaceholder))
         });
 
         let evolve_idea_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::SelfImproveGoalPlaceholder))
+                .placeholder(t(initial_locale, TextKey::SelfImproveGoalPlaceholder))
         });
 
         let env_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvKeyPlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::EnvKeyPlaceholder))
         });
         let env_val_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvValuePlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::EnvValuePlaceholder))
         });
         let server_env_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvKeyPlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::EnvKeyPlaceholder))
         });
         let server_env_val_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvValuePlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::EnvValuePlaceholder))
         });
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let pr_number_input = cx.new(|cx| InputState::new(window, cx).placeholder("#"));
         let pr_title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::PrTitlePlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::PrTitlePlaceholder))
         });
 
         let bot_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotNamePlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::BotNamePlaceholder))
         });
         let bot_cron_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotCronPlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::BotCronPlaceholder))
         });
         let bot_precheck_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotPrecheckPlaceholder))
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::BotPrecheckPlaceholder))
         });
 
         let hindsight_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::HindsightUrlPlaceholder))
+                .placeholder(t(initial_locale, TextKey::HindsightUrlPlaceholder))
                 .default_value("http://localhost:8888")
         });
         let hindsight_prefix_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::HindsightPrefixPlaceholder))
+                .placeholder(t(initial_locale, TextKey::HindsightPrefixPlaceholder))
                 .default_value("tm-ws-")
         });
 
         let mesh_peer_addr_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::MeshPeerAddrPlaceholder))
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::MeshPeerAddrPlaceholder))
         });
         let mesh_peer_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("tmjoin-token"));
@@ -976,8 +982,6 @@ impl TmateApp {
             cx.theme().mono_font_family.clone(),
             &installed_fonts,
         );
-        let ui_prefs = load_ui_prefs();
-        let terminal_font_size = ui_prefs.terminal_font_size;
 
         let client = Arc::new(client);
         let poll_boost = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1431,7 +1435,7 @@ impl TmateApp {
 
         let term_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::SearchTerminalPlaceholder))
+                .placeholder(t(initial_locale, TextKey::SearchTerminalPlaceholder))
         });
 
         let search_sub = cx.subscribe_in(
@@ -1447,11 +1451,13 @@ impl TmateApp {
         );
 
         let rename_session_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::RenamePanePlaceholder))
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::RenamePanePlaceholder))
         });
 
         let rename_server_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::RenameServerPlaceholder))
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::RenameServerPlaceholder))
         });
 
         let team_chat_input = cx.new(|cx| {
@@ -1459,7 +1465,7 @@ impl TmateApp {
                 .auto_grow(1, 6)
                 .soft_wrap(true)
                 .submit_on_enter(true)
-                .placeholder(t(Locale::En, TextKey::TeamChatPlaceholder))
+                .placeholder(t(initial_locale, TextKey::TeamChatPlaceholder))
         });
         let team_chat_sub = cx.subscribe_in(
             &team_chat_input,
@@ -1482,7 +1488,7 @@ impl TmateApp {
             },
         );
         let team_new_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::TeamNamePlaceholder))
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::TeamNamePlaceholder))
         });
         let team_new_name_sub = cx.subscribe_in(
             &team_new_name_input,
@@ -1495,7 +1501,7 @@ impl TmateApp {
         );
         let team_new_member_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::TeamFilterMembersPlaceholder))
+                .placeholder(t(initial_locale, TextKey::TeamFilterMembersPlaceholder))
         });
         let team_new_member_filter_sub = cx.subscribe_in(
             &team_new_member_filter_input,
@@ -1530,7 +1536,8 @@ impl TmateApp {
         );
 
         let files_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::FilesFilterPlaceholder))
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::FilesFilterPlaceholder))
         });
         let files_filter_sub = cx.subscribe_in(
             &files_filter_input,
@@ -1548,7 +1555,7 @@ impl TmateApp {
 
         let quick_switcher_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::QuickSwitcherPlaceholder))
+                .placeholder(t(initial_locale, TextKey::QuickSwitcherPlaceholder))
         });
         let quick_switcher_sub = cx.subscribe_in(
             &quick_switcher_input,
@@ -3654,6 +3661,74 @@ impl TmateApp {
         .detach();
     }
 
+    pub(crate) fn apply_locale_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.locale;
+        let inputs: [(&Entity<InputState>, TextKey); 23] = [
+            (&self.diff_comment_input, TextKey::ReviewCommentPlaceholder),
+            (&self.ns_title_input, TextKey::WorkspaceTitlePlaceholder),
+            (&self.add_srv_ssh_cmd_input, TextKey::SshInputPlaceholder),
+            (
+                &self.add_srv_search_input,
+                TextKey::FilterSshConfigPlaceholder,
+            ),
+            (&self.evolve_idea_input, TextKey::SelfImproveGoalPlaceholder),
+            (&self.env_key_input, TextKey::EnvKeyPlaceholder),
+            (&self.env_val_input, TextKey::EnvValuePlaceholder),
+            (&self.server_env_key_input, TextKey::EnvKeyPlaceholder),
+            (&self.server_env_val_input, TextKey::EnvValuePlaceholder),
+            (&self.pr_title_input, TextKey::PrTitlePlaceholder),
+            (&self.bot_name_input, TextKey::BotNamePlaceholder),
+            (&self.bot_cron_input, TextKey::BotCronPlaceholder),
+            (&self.bot_precheck_input, TextKey::BotPrecheckPlaceholder),
+            (&self.hindsight_url_input, TextKey::HindsightUrlPlaceholder),
+            (
+                &self.hindsight_prefix_input,
+                TextKey::HindsightPrefixPlaceholder,
+            ),
+            (&self.mesh_peer_addr_input, TextKey::MeshPeerAddrPlaceholder),
+            (&self.term_search_input, TextKey::SearchTerminalPlaceholder),
+            (&self.rename_session_input, TextKey::RenamePanePlaceholder),
+            (&self.rename_server_input, TextKey::RenameServerPlaceholder),
+            (&self.team_new_name_input, TextKey::TeamNamePlaceholder),
+            (
+                &self.team_new_member_filter_input,
+                TextKey::TeamFilterMembersPlaceholder,
+            ),
+            (&self.files_filter_input, TextKey::FilesFilterPlaceholder),
+            (
+                &self.quick_switcher_input,
+                TextKey::QuickSwitcherPlaceholder,
+            ),
+        ];
+        for (input, key) in inputs {
+            input.update(cx, |st, cx| {
+                st.set_placeholder(t(loc, key), window, cx);
+            });
+        }
+        self.team_chat_input.update(cx, |st, cx| {
+            st.set_placeholder(t(loc, TextKey::TeamChatPlaceholder), window, cx);
+        });
+    }
+
+    pub(crate) fn set_locale(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.locale == locale {
+            return;
+        }
+        self.locale = locale;
+        self.apply_locale_placeholders(window, cx);
+        self.persist_ui_prefs();
+        cx.notify();
+    }
+
     pub(crate) fn persist_ui_prefs(&self) {
         save_ui_prefs(&UiPrefs {
             locale: self.locale,
@@ -4832,11 +4907,12 @@ impl TmateApp {
                 self.active_view = ActiveView::Settings;
             }
             QuickSwitcherAction::SwitchLanguage => {
-                self.locale = match self.locale {
+                let next = match self.locale {
                     Locale::En => Locale::ZhCn,
                     Locale::ZhCn => Locale::En,
                 };
-                self.persist_ui_prefs();
+                self.set_locale(next, window, cx);
+                return;
             }
         }
         cx.notify();
@@ -9048,6 +9124,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn input_placeholders_never_hardcode_english_locale() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut violations = Vec::new();
+        for rel in [
+            "src/lib.rs",
+            "src/views.rs",
+            "src/modals.rs",
+            "src/team_chat.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for needle in [".placeholder(", ".set_placeholder("] {
+                let mut rest = prod;
+                let mut offset = 0usize;
+                while let Some(pos) = rest.find(needle) {
+                    let abs = offset + pos;
+                    let after = &prod[abs + needle.len()..];
+                    let window_end = after
+                        .find('\n')
+                        .map(|n| (n + 120).min(after.len()))
+                        .unwrap_or(after.len());
+                    let call_slice = &after[..window_end.min(after.len())];
+                    if call_slice.contains("t(Locale::En,") {
+                        let line_no = prod[..abs].lines().count() + 1;
+                        violations
+                            .push(format!("{rel}:{line_no}: {needle} uses t(Locale::En, ...)"));
+                    }
+                    let step = pos + needle.len();
+                    rest = &rest[step..];
+                    offset += step;
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Input placeholders must use self.locale / loaded locale, not hardcoded Locale::En:\n{}",
+            violations.join("\n")
+        );
     }
 
     #[test]
