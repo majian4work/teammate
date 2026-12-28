@@ -182,6 +182,69 @@ fn l0_local_ipc_golden_snapshots_match() {
         &L0Envelope::new("req-l0-incompat-1", L0Request::ControlListIncompatible),
     );
     assert_golden(
+        "ipc_control_upgrade_status",
+        &L0Envelope::new(
+            "req-l0-upg-status-1",
+            L0Request::ControlUpgradeStatus {
+                server_id: Some("gpu-box".to_string()),
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_upgrade_status_result",
+        &L0Response::UpgradeStatus {
+            target: "gpu-box".to_string(),
+            has_record: true,
+            phase: "completed".to_string(),
+            result: "ok".to_string(),
+            rolled_back: false,
+            previous_version: Some("0.4.0".to_string()),
+            target_version: Some("0.4.1".to_string()),
+            message: "Upgrade healthy (pid 4343)".to_string(),
+            started_at: Some("2026-04-20T00:00:00Z".to_string()),
+            completed_at: Some("2026-04-20T00:00:05Z".to_string()),
+        },
+    );
+    assert_golden(
+        "ipc_control_rollback",
+        &L0Envelope::new(
+            "req-l0-rollback-1",
+            L0Request::ControlRollback {
+                server_id: Some("gpu-box".to_string()),
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_rollback_result",
+        &L0Response::RollbackResult {
+            target: "gpu-box".to_string(),
+            rolled_back: true,
+            restored_binaries: vec!["tmated".to_string(), "tmate-runner".to_string()],
+            message: "Restored 2 binary(ies) from *.prev".to_string(),
+        },
+    );
+    assert_golden(
+        "ipc_control_diagnostics",
+        &L0Envelope::new(
+            "req-l0-diag-1",
+            L0Request::ControlDiagnostics {
+                server_id: Some("gpu-box".to_string()),
+                tail_lines: Some(50),
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_diagnostics_result",
+        &L0Response::Diagnostics {
+            target: "gpu-box".to_string(),
+            app_version: "0.4.0".to_string(),
+            pid: 4242,
+            uptime_secs: 3600,
+            last_upgrade_result: Some("completed/ok: Upgrade healthy".to_string()),
+            log_tail: vec!["INFO tmated listening".to_string()],
+        },
+    );
+    assert_golden(
         "ipc_control_incompatible_list",
         &L0Response::IncompatibleList {
             items: vec![IncompatibleControlRow {
@@ -304,6 +367,63 @@ fn l0_mesh_golden_snapshots_match() {
             pid: Some(4242),
             app_version: Some("0.4.0".to_string()),
             message: "scheduled supervisor restart".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_upgrade_status",
+        &MeshFrame::ControlUpgradeStatus {
+            request_id: "req-mesh-upg-status-1".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_upgrade_status_ack",
+        &MeshFrame::ControlUpgradeStatusAck {
+            request_id: "req-mesh-upg-status-1".to_string(),
+            accepted: true,
+            has_record: true,
+            phase: "completed".to_string(),
+            result: "ok".to_string(),
+            rolled_back: false,
+            previous_version: Some("0.4.0".to_string()),
+            target_version: Some("0.4.1".to_string()),
+            message: "Upgrade healthy".to_string(),
+            started_at: Some("2026-04-20T00:00:00Z".to_string()),
+            completed_at: Some("2026-04-20T00:00:05Z".to_string()),
+        },
+    );
+    assert_golden(
+        "mesh_control_rollback",
+        &MeshFrame::ControlRollback {
+            request_id: "req-mesh-rollback-1".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_rollback_ack",
+        &MeshFrame::ControlRollbackAck {
+            request_id: "req-mesh-rollback-1".to_string(),
+            accepted: true,
+            restored_binaries: vec!["tmated".to_string()],
+            message: "Restored 1 binary(ies) from *.prev".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_diagnostics",
+        &MeshFrame::ControlDiagnostics {
+            request_id: "req-mesh-diag-1".to_string(),
+            tail_lines: Some(50),
+        },
+    );
+    assert_golden(
+        "mesh_control_diagnostics_ack",
+        &MeshFrame::ControlDiagnosticsAck {
+            request_id: "req-mesh-diag-1".to_string(),
+            accepted: true,
+            app_version: "0.4.0".to_string(),
+            pid: 4242,
+            uptime_secs: 3600,
+            last_upgrade_result: Some("completed/ok: Upgrade healthy".to_string()),
+            log_tail: vec!["INFO tmated listening".to_string()],
+            message: "ok".to_string(),
         },
     );
     assert_golden(

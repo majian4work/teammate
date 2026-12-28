@@ -1,0 +1,10 @@
+{
+  "plane": "l0",
+  "l0_version": 1,
+  "request_id": "req-l0-diag-1",
+  "request": {
+    "type": "control_diagnostics",
+    "server_id": "gpu-box",
+    "tail_lines": 50
+  }
+}

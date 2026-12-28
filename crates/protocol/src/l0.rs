@@ -35,6 +35,9 @@ pub const L0_CAP_LIST_INCOMPATIBLE: &str = "list_incompatible";
 pub const L0_CAP_MESH_CONTROL_ONLY: &str = "mesh_control_only";
 pub const L0_CAP_SUPERVISOR_UPGRADE: &str = "supervisor_upgrade";
 pub const L0_CAP_MESH_RESTART: &str = "mesh_restart";
+pub const L0_CAP_UPGRADE_STATUS: &str = "upgrade_status";
+pub const L0_CAP_ROLLBACK: &str = "rollback";
+pub const L0_CAP_DIAGNOSTICS: &str = "diagnostics";
 
 pub fn default_control_capabilities() -> Vec<String> {
     vec![
@@ -46,6 +49,9 @@ pub fn default_control_capabilities() -> Vec<String> {
         L0_CAP_MESH_CONTROL_ONLY.to_string(),
         L0_CAP_SUPERVISOR_UPGRADE.to_string(),
         L0_CAP_MESH_RESTART.to_string(),
+        L0_CAP_UPGRADE_STATUS.to_string(),
+        L0_CAP_ROLLBACK.to_string(),
+        L0_CAP_DIAGNOSTICS.to_string(),
     ]
 }
 
@@ -191,6 +197,24 @@ pub enum L0Request {
         dry_run: bool,
     },
     ControlListIncompatible,
+    ControlUpgradeStatus {
+        /// Optional remote server identifier (`None` or `"local"` queries the local node).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+    },
+    ControlRollback {
+        /// Optional remote server identifier (`None` or `"local"` rolls back the local node).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+    },
+    ControlDiagnostics {
+        /// Optional remote server identifier (`None` or `"local"` queries the local node).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        /// Optional number of trailing log lines to return (default 100, capped at 500).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_lines: Option<u32>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -268,6 +292,52 @@ pub enum L0Response {
         min_supported_protocol: u32,
         #[serde(default)]
         local_app_version: String,
+    },
+    UpgradeStatus {
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        has_record: bool,
+        #[serde(default)]
+        phase: String,
+        #[serde(default)]
+        result: String,
+        #[serde(default)]
+        rolled_back: bool,
+        #[serde(default)]
+        previous_version: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        started_at: Option<String>,
+        #[serde(default)]
+        completed_at: Option<String>,
+    },
+    RollbackResult {
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        rolled_back: bool,
+        #[serde(default)]
+        restored_binaries: Vec<String>,
+        #[serde(default)]
+        message: String,
+    },
+    Diagnostics {
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        app_version: String,
+        #[serde(default)]
+        pid: u32,
+        #[serde(default)]
+        uptime_secs: u64,
+        #[serde(default)]
+        last_upgrade_result: Option<String>,
+        #[serde(default)]
+        log_tail: Vec<String>,
     },
     Unsupported {
         #[serde(default)]

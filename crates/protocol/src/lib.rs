@@ -1180,6 +1180,72 @@ pub enum MeshFrame {
         #[serde(default)]
         message: String,
     },
+    ControlUpgradeStatus {
+        #[serde(default)]
+        request_id: String,
+    },
+    ControlUpgradeStatusAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        has_record: bool,
+        #[serde(default)]
+        phase: String,
+        #[serde(default)]
+        result: String,
+        #[serde(default)]
+        rolled_back: bool,
+        #[serde(default)]
+        previous_version: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        started_at: Option<String>,
+        #[serde(default)]
+        completed_at: Option<String>,
+    },
+    ControlRollback {
+        #[serde(default)]
+        request_id: String,
+    },
+    ControlRollbackAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        restored_binaries: Vec<String>,
+        #[serde(default)]
+        message: String,
+    },
+    ControlDiagnostics {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        tail_lines: Option<u32>,
+    },
+    ControlDiagnosticsAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        app_version: String,
+        #[serde(default)]
+        pid: u32,
+        #[serde(default)]
+        uptime_secs: u64,
+        #[serde(default)]
+        last_upgrade_result: Option<String>,
+        #[serde(default)]
+        log_tail: Vec<String>,
+        #[serde(default)]
+        message: String,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,
@@ -1208,6 +1274,12 @@ impl MeshFrame {
                 | Self::ControlUpgradeAck { .. }
                 | Self::ControlRestart { .. }
                 | Self::ControlRestartAck { .. }
+                | Self::ControlUpgradeStatus { .. }
+                | Self::ControlUpgradeStatusAck { .. }
+                | Self::ControlRollback { .. }
+                | Self::ControlRollbackAck { .. }
+                | Self::ControlDiagnostics { .. }
+                | Self::ControlDiagnosticsAck { .. }
                 | Self::StageBinaryChunk { .. }
                 | Self::StageBinaryChunkAck { .. }
                 | Self::CommitBinaryUpgrade { .. }

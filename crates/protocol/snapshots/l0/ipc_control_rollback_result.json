@@ -1,0 +1,10 @@
+{
+  "kind": "rollback_result",
+  "target": "gpu-box",
+  "rolled_back": true,
+  "restored_binaries": [
+    "tmated",
+    "tmate-runner"
+  ],
+  "message": "Restored 2 binary(ies) from *.prev"
+}

@@ -1,0 +1,13 @@
+{
+  "type": "control_diagnostics_ack",
+  "request_id": "req-mesh-diag-1",
+  "accepted": true,
+  "app_version": "0.4.0",
+  "pid": 4242,
+  "uptime_secs": 3600,
+  "last_upgrade_result": "completed/ok: Upgrade healthy",
+  "log_tail": [
+    "INFO tmated listening"
+  ],
+  "message": "ok"
+}

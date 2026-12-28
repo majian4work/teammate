@@ -1714,6 +1714,33 @@ impl TmateClient {
         .await
     }
 
+    pub async fn control_upgrade_status(
+        &self,
+        server_id: Option<String>,
+    ) -> Result<L0Response, ClientError> {
+        self.send_l0(L0Request::ControlUpgradeStatus { server_id })
+            .await
+    }
+
+    pub async fn control_rollback(
+        &self,
+        server_id: Option<String>,
+    ) -> Result<L0Response, ClientError> {
+        self.send_l0(L0Request::ControlRollback { server_id }).await
+    }
+
+    pub async fn control_diagnostics(
+        &self,
+        server_id: Option<String>,
+        tail_lines: Option<u32>,
+    ) -> Result<L0Response, ClientError> {
+        self.send_l0(L0Request::ControlDiagnostics {
+            server_id,
+            tail_lines,
+        })
+        .await
+    }
+
     /// Stream live Mesh/daemon events (`tmate events --json` & desktop live view updates).
     pub async fn stream_events<F>(&self, since_seq: u64, mut on_event: F) -> Result<(), ClientError>
     where

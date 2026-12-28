@@ -1,0 +1,9 @@
+{
+  "plane": "l0",
+  "l0_version": 1,
+  "request_id": "req-l0-rollback-1",
+  "request": {
+    "type": "control_rollback",
+    "server_id": "gpu-box"
+  }
+}

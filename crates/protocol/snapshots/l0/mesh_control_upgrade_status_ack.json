@@ -1,0 +1,14 @@
+{
+  "type": "control_upgrade_status_ack",
+  "request_id": "req-mesh-upg-status-1",
+  "accepted": true,
+  "has_record": true,
+  "phase": "completed",
+  "result": "ok",
+  "rolled_back": false,
+  "previous_version": "0.4.0",
+  "target_version": "0.4.1",
+  "message": "Upgrade healthy",
+  "started_at": "2026-04-20T00:00:00Z",
+  "completed_at": "2026-04-20T00:00:05Z"
+}

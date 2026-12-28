@@ -2004,6 +2004,149 @@ impl TmatedEngine {
                     },
                 }
             }
+            MeshFrame::ControlUpgradeStatus { request_id } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ControlUpgradeStatusAck {
+                        request_id,
+                        accepted: false,
+                        has_record: false,
+                        phase: String::new(),
+                        result: String::new(),
+                        rolled_back: false,
+                        previous_version: None,
+                        target_version: None,
+                        message: "unauthenticated peer cannot query ControlUpgradeStatus"
+                            .to_string(),
+                        started_at: None,
+                        completed_at: None,
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ControlUpgradeStatusAck {
+                        request_id,
+                        accepted: false,
+                        has_record: false,
+                        phase: String::new(),
+                        result: String::new(),
+                        rolled_back: false,
+                        previous_version: None,
+                        target_version: None,
+                        message: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ControlUpgradeStatus"
+                        ),
+                        started_at: None,
+                        completed_at: None,
+                    };
+                }
+                match self.read_upgrade_result() {
+                    Some(rec) => MeshFrame::ControlUpgradeStatusAck {
+                        request_id,
+                        accepted: true,
+                        has_record: true,
+                        phase: rec.phase,
+                        result: rec.result,
+                        rolled_back: rec.rolled_back,
+                        previous_version: rec.previous_version,
+                        target_version: rec.target_version,
+                        message: rec.message,
+                        started_at: Some(rec.started_at),
+                        completed_at: rec.completed_at,
+                    },
+                    None => MeshFrame::ControlUpgradeStatusAck {
+                        request_id,
+                        accepted: true,
+                        has_record: false,
+                        phase: "idle".to_string(),
+                        result: "none".to_string(),
+                        rolled_back: false,
+                        previous_version: None,
+                        target_version: None,
+                        message: "no upgrade recorded on this node".to_string(),
+                        started_at: None,
+                        completed_at: None,
+                    },
+                }
+            }
+            MeshFrame::ControlRollback { request_id } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ControlRollbackAck {
+                        request_id,
+                        accepted: false,
+                        restored_binaries: Vec::new(),
+                        message: "unauthenticated peer cannot trigger ControlRollback".to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ControlRollbackAck {
+                        request_id,
+                        accepted: false,
+                        restored_binaries: Vec::new(),
+                        message: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ControlRollback"
+                        ),
+                    };
+                }
+                match self.perform_local_rollback() {
+                    Ok((restored, msg)) => {
+                        self.record_audit(auth_id, "daemon.control_rollback", "local", &msg);
+                        MeshFrame::ControlRollbackAck {
+                            request_id,
+                            accepted: true,
+                            restored_binaries: restored,
+                            message: msg,
+                        }
+                    }
+                    Err(err) => MeshFrame::ControlRollbackAck {
+                        request_id,
+                        accepted: false,
+                        restored_binaries: Vec::new(),
+                        message: err,
+                    },
+                }
+            }
+            MeshFrame::ControlDiagnostics {
+                request_id,
+                tail_lines,
+            } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ControlDiagnosticsAck {
+                        request_id,
+                        accepted: false,
+                        app_version: String::new(),
+                        pid: 0,
+                        uptime_secs: 0,
+                        last_upgrade_result: None,
+                        log_tail: Vec::new(),
+                        message: "unauthenticated peer cannot query ControlDiagnostics".to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ControlDiagnosticsAck {
+                        request_id,
+                        accepted: false,
+                        app_version: String::new(),
+                        pid: 0,
+                        uptime_secs: 0,
+                        last_upgrade_result: None,
+                        log_tail: Vec::new(),
+                        message: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ControlDiagnostics"
+                        ),
+                    };
+                }
+                let (uptime_secs, last_upgrade_result, log_tail) =
+                    self.collect_local_diagnostics(tail_lines);
+                MeshFrame::ControlDiagnosticsAck {
+                    request_id,
+                    accepted: true,
+                    app_version: DAEMON_VERSION.to_string(),
+                    pid: std::process::id(),
+                    uptime_secs,
+                    last_upgrade_result,
+                    log_tail,
+                    message: "ok".to_string(),
+                }
+            }
             MeshFrame::StageBinaryChunk {
                 transfer_id,
                 binary_name,
@@ -2633,6 +2776,19 @@ impl TmatedEngine {
                     min_supported_protocol: report.min_supported_protocol,
                     local_app_version: report.local_app_version,
                 }
+            }
+            L0Request::ControlUpgradeStatus { server_id } => {
+                self.handle_l0_upgrade_status(server_id.as_deref()).await
+            }
+            L0Request::ControlRollback { server_id } => {
+                self.handle_l0_rollback(server_id.as_deref()).await
+            }
+            L0Request::ControlDiagnostics {
+                server_id,
+                tail_lines,
+            } => {
+                self.handle_l0_diagnostics(server_id.as_deref(), tail_lines)
+                    .await
             }
             L0Request::Unknown => L0Response::Unsupported {
                 message: "unsupported L0 control request".into(),
@@ -4273,6 +4429,376 @@ impl TmatedEngine {
     fn read_upgrade_result(&self) -> Option<UpgradeResultRecord> {
         let bytes = std::fs::read(self.upgrade_result_path()).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    fn resolve_peer_mesh_addr(&self, target: &str) -> Option<(String, String)> {
+        if let Some(p) = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .find(|p| p.server_id == target || p.display_name == target || p.node_id == target)
+        {
+            return Some((p.display_name, p.mesh_addr));
+        }
+        self.store.list_servers().ok().and_then(|list| {
+            list.into_iter()
+                .find(|s| {
+                    s.id == target
+                        || s.server_slug.as_deref() == Some(target)
+                        || s.display_name == target
+                        || s.node_id.as_deref() == Some(target)
+                })
+                .and_then(|s| {
+                    let name = s.server_slug.unwrap_or(s.display_name);
+                    s.mesh_addr.map(|addr| (name, addr))
+                })
+        })
+    }
+
+    fn perform_local_rollback(&self) -> Result<(Vec<String>, String), String> {
+        let install_dir = self.resolve_install_bin_dir();
+        let entries = std::fs::read_dir(&install_dir)
+            .map_err(|e| format!("cannot read install dir {}: {e}", install_dir.display()))?;
+        let mut prev_files: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(orig_owned) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".prev"))
+                .filter(|orig| is_allowed_upgrade_binary(orig))
+                .map(ToOwned::to_owned)
+            {
+                let dst = install_dir.join(&orig_owned);
+                prev_files.push((orig_owned, path, dst));
+            }
+        }
+        if prev_files.is_empty() {
+            return Err(format!(
+                "No *.prev binaries found in {} to roll back to",
+                install_dir.display()
+            ));
+        }
+
+        let mut restored = Vec::new();
+        let mut restored_tmated: Option<PathBuf> = None;
+        for (orig_name, prev_path, dst_path) in prev_files {
+            #[cfg(windows)]
+            {
+                if dst_path.exists() {
+                    let parked = install_dir
+                        .join(format!(".{orig_name}.rollback-old.{}", std::process::id()));
+                    let _ = std::fs::remove_file(&parked);
+                    std::fs::rename(&dst_path, &parked).map_err(|e| {
+                        format!("failed to park running '{orig_name}' for rollback: {e}")
+                    })?;
+                }
+            }
+            std::fs::rename(&prev_path, &dst_path)
+                .or_else(|_| std::fs::copy(&prev_path, &dst_path).map(|_| ()))
+                .map_err(|e| format!("failed to restore '{orig_name}' from .prev: {e}"))?;
+            if orig_name == "tmated" || orig_name == "tmated.exe" {
+                restored_tmated = Some(dst_path);
+            }
+            restored.push(orig_name);
+        }
+
+        // Restore most recent pre-upgrade DB backup if present.
+        let backups_dir = self.config.data_dir.join("backups");
+        if let Ok(entries) = std::fs::read_dir(&backups_dir) {
+            let latest_backup = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("tmated-pre-upgrade-"))
+                })
+                .max();
+            if let Some(bak) = latest_backup {
+                let db_path = self.config.data_dir.join("tmated.db");
+                let _ = std::fs::remove_file(self.config.data_dir.join("tmated.db-wal"));
+                let _ = std::fs::remove_file(self.config.data_dir.join("tmated.db-shm"));
+                let _ = std::fs::copy(&bak, &db_path);
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let msg = format!(
+            "Restored {} binary(ies) from *.prev ({}) and scheduled restart",
+            restored.len(),
+            restored.join(", ")
+        );
+        self.write_upgrade_result(&UpgradeResultRecord {
+            target: "local".to_string(),
+            phase: "rolled_back".to_string(),
+            result: "rolled_back".to_string(),
+            rolled_back: true,
+            previous_version: Some(DAEMON_VERSION.to_string()),
+            target_version: None,
+            message: msg.clone(),
+            started_at: now.clone(),
+            completed_at: Some(now),
+        });
+        if let Some(bin) = restored_tmated.or_else(|| self.resolve_self_daemon_binary().ok()) {
+            self.schedule_detached_self_restart(bin);
+        }
+        Ok((restored, msg))
+    }
+
+    fn collect_local_diagnostics(
+        &self,
+        tail_lines: Option<u32>,
+    ) -> (u64, Option<String>, Vec<String>) {
+        let uptime_secs = (Utc::now() - self.started_at).num_seconds().max(0) as u64;
+        let last_upgrade = self
+            .read_upgrade_result()
+            .map(|r| format!("{}/{}: {}", r.phase, r.result, r.message));
+        let limit = tail_lines.unwrap_or(100).clamp(1, 500) as usize;
+        let log_candidates = [
+            self.config.data_dir.join("tmated.log"),
+            self.config.data_dir.join("logs").join("tmated.log"),
+        ];
+        let mut lines = Vec::new();
+        for path in log_candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let all: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+                let start = all.len().saturating_sub(limit);
+                lines = all[start..].to_vec();
+                break;
+            }
+        }
+        (uptime_secs, last_upgrade, lines)
+    }
+
+    async fn handle_l0_upgrade_status(&self, server_id: Option<&str>) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "upg-st-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(
+                    &addr,
+                    &MeshFrame::ControlUpgradeStatus { request_id: req_id },
+                )
+                .await
+            {
+                Ok(MeshFrame::ControlUpgradeStatusAck {
+                    accepted: true,
+                    has_record,
+                    phase,
+                    result,
+                    rolled_back,
+                    previous_version,
+                    target_version,
+                    message,
+                    started_at,
+                    completed_at,
+                    ..
+                }) => L0Response::UpgradeStatus {
+                    target: canonical,
+                    has_record,
+                    phase,
+                    result,
+                    rolled_back,
+                    previous_version,
+                    target_version,
+                    message,
+                    started_at,
+                    completed_at,
+                },
+                Ok(MeshFrame::ControlUpgradeStatusAck {
+                    accepted: false,
+                    message,
+                    ..
+                }) => L0Response::Error {
+                    code: "remote_rejected".to_string(),
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        match self.read_upgrade_result() {
+            Some(rec) => L0Response::UpgradeStatus {
+                target: "local".to_string(),
+                has_record: true,
+                phase: rec.phase,
+                result: rec.result,
+                rolled_back: rec.rolled_back,
+                previous_version: rec.previous_version,
+                target_version: rec.target_version,
+                message: rec.message,
+                started_at: Some(rec.started_at),
+                completed_at: rec.completed_at,
+            },
+            None => L0Response::UpgradeStatus {
+                target: "local".to_string(),
+                has_record: false,
+                phase: "idle".to_string(),
+                result: "none".to_string(),
+                rolled_back: false,
+                previous_version: None,
+                target_version: None,
+                message: "no upgrade recorded on this node".to_string(),
+                started_at: None,
+                completed_at: None,
+            },
+        }
+    }
+
+    async fn handle_l0_rollback(&self, server_id: Option<&str>) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "rb-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(&addr, &MeshFrame::ControlRollback { request_id: req_id })
+                .await
+            {
+                Ok(MeshFrame::ControlRollbackAck {
+                    accepted,
+                    restored_binaries,
+                    message,
+                    ..
+                }) => L0Response::RollbackResult {
+                    target: canonical,
+                    rolled_back: accepted,
+                    restored_binaries,
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        match self.perform_local_rollback() {
+            Ok((restored_binaries, message)) => L0Response::RollbackResult {
+                target: "local".to_string(),
+                rolled_back: true,
+                restored_binaries,
+                message,
+            },
+            Err(message) => L0Response::RollbackResult {
+                target: "local".to_string(),
+                rolled_back: false,
+                restored_binaries: Vec::new(),
+                message,
+            },
+        }
+    }
+
+    async fn handle_l0_diagnostics(
+        &self,
+        server_id: Option<&str>,
+        tail_lines: Option<u32>,
+    ) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "diag-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(
+                    &addr,
+                    &MeshFrame::ControlDiagnostics {
+                        request_id: req_id,
+                        tail_lines,
+                    },
+                )
+                .await
+            {
+                Ok(MeshFrame::ControlDiagnosticsAck {
+                    accepted: true,
+                    app_version,
+                    pid,
+                    uptime_secs,
+                    last_upgrade_result,
+                    log_tail,
+                    ..
+                }) => L0Response::Diagnostics {
+                    target: canonical,
+                    app_version,
+                    pid,
+                    uptime_secs,
+                    last_upgrade_result,
+                    log_tail,
+                },
+                Ok(MeshFrame::ControlDiagnosticsAck {
+                    accepted: false,
+                    message,
+                    ..
+                }) => L0Response::Error {
+                    code: "remote_rejected".to_string(),
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        let (uptime_secs, last_upgrade_result, log_tail) =
+            self.collect_local_diagnostics(tail_lines);
+        L0Response::Diagnostics {
+            target: "local".to_string(),
+            app_version: DAEMON_VERSION.to_string(),
+            pid: std::process::id(),
+            uptime_secs,
+            last_upgrade_result,
+            log_tail,
+        }
     }
 
     fn resolve_self_daemon_binary(&self) -> Result<PathBuf, String> {

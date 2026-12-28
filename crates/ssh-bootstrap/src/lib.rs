@@ -1480,4 +1480,74 @@ Host gpu-02 gpu-03 *.internal
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"-J".to_string()));
     }
+
+    /// R5 L0 contract: release artifact names, SHA256SUMS.txt format, and archive layout
+    /// must remain in sync with `.github/workflows/release.yml` so L0 self-upgrade never breaks.
+    #[test]
+    fn r5_release_artifact_contract_matches_workflow() {
+        let linux_x64 = build_github_release_plan(
+            "gpu-1",
+            None,
+            "linux",
+            "x86_64",
+            "v0.4.0",
+            "10.0.0.1:41931",
+            "tok",
+        );
+        assert_eq!(
+            linux_x64.archive_filename,
+            "tmate-server-v0.4.0-linux-x86_64.tar.gz"
+        );
+        assert!(
+            linux_x64
+                .checksums_url
+                .ends_with("/releases/download/v0.4.0/SHA256SUMS.txt")
+        );
+
+        let linux_arm64 = build_github_release_plan(
+            "arm-1",
+            None,
+            "linux",
+            "aarch64",
+            "v0.4.0",
+            "10.0.0.1:41931",
+            "tok",
+        );
+        assert_eq!(
+            linux_arm64.archive_filename,
+            "tmate-server-v0.4.0-linux-aarch64.tar.gz"
+        );
+
+        let win_x64 = build_github_release_plan(
+            "win-1",
+            None,
+            "windows",
+            "x86_64",
+            "v0.4.0",
+            "10.0.0.1:41931",
+            "tok",
+        );
+        assert_eq!(
+            win_x64.archive_filename,
+            "tmate-server-v0.4.0-windows-x86_64.zip"
+        );
+
+        let workflow = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.github/workflows/release.yml"),
+        )
+        .expect("read .github/workflows/release.yml");
+        assert!(
+            workflow.contains("tmate-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"),
+            "release.yml must publish tmate-server-${{TAG}}-linux-<arch>.tar.gz"
+        );
+        assert!(
+            workflow.contains("tmate-server-$TAG-windows-${{ matrix.arch }}.zip"),
+            "release.yml must publish tmate-server-$TAG-windows-<arch>.zip"
+        );
+        assert!(
+            workflow.contains("SHA256SUMS.txt"),
+            "release.yml must publish SHA256SUMS.txt"
+        );
+    }
 }

@@ -15,6 +15,9 @@
     "list_incompatible",
     "mesh_control_only",
     "supervisor_upgrade",
-    "mesh_restart"
+    "mesh_restart",
+    "upgrade_status",
+    "rollback",
+    "diagnostics"
   ]
 }

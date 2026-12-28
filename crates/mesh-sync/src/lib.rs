@@ -1040,6 +1040,12 @@ impl MeshSyncEngine {
             | MeshFrame::ControlUpgradeAck { .. }
             | MeshFrame::ControlRestart { .. }
             | MeshFrame::ControlRestartAck { .. }
+            | MeshFrame::ControlUpgradeStatus { .. }
+            | MeshFrame::ControlUpgradeStatusAck { .. }
+            | MeshFrame::ControlRollback { .. }
+            | MeshFrame::ControlRollbackAck { .. }
+            | MeshFrame::ControlDiagnostics { .. }
+            | MeshFrame::ControlDiagnosticsAck { .. }
             | MeshFrame::StageBinaryChunk { .. }
             | MeshFrame::StageBinaryChunkAck { .. }
             | MeshFrame::CommitBinaryUpgrade { .. }

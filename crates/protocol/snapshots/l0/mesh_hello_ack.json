@@ -17,7 +17,10 @@
     "list_incompatible",
     "mesh_control_only",
     "supervisor_upgrade",
-    "mesh_restart"
+    "mesh_restart",
+    "upgrade_status",
+    "rollback",
+    "diagnostics"
   ],
   "assigned_server_slug": "beta",
   "control_only": true,

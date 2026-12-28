@@ -1,0 +1,9 @@
+{
+  "type": "control_rollback_ack",
+  "request_id": "req-mesh-rollback-1",
+  "accepted": true,
+  "restored_binaries": [
+    "tmated"
+  ],
+  "message": "Restored 1 binary(ies) from *.prev"
+}
