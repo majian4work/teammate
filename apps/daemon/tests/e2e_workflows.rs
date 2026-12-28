@@ -307,7 +307,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
 
     // 5b. Live PTY terminal stream & automatic PR URL detection
     let sess = client
-        .create_session(
+        .create_pane(
             "local".into(),
             ws_root.to_string_lossy().to_string(),
             Some(ws.name.clone()),
@@ -348,7 +348,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         }
     }
     let sess_id_for_pr = sess.id.clone();
-    let _ = client.stop_session(sess.id).await;
+    let _ = client.stop_pane(sess.id).await;
 
     // 6. Auto-linked PR from terminal + Manual Link PR + `gh` toggle guard
     let auto_prs = client.list_prs().await.unwrap();
@@ -356,7 +356,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .iter()
         .find(|p| p.repo == "majian4work/teammate" && p.number == 99)
         .expect("expected PR #99 to be auto-linked from live terminal output");
-    assert_eq!(auto_pr.session_id.as_deref(), Some(sess_id_for_pr.as_str()));
+    assert_eq!(auto_pr.pane_id.as_deref(), Some(sess_id_for_pr.as_str()));
 
     // When Dynamic GitHub CLI credential is toggled OFF, sync_prs refuses to invoke `gh` cleanly.
     client
@@ -468,8 +468,8 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
             .exists()
     );
     assert!(std::path::Path::new(&launched.brief_path).is_file());
-    assert_eq!(launched.session.working_dir, launched.plan.worktree_path);
-    let _ = client.stop_session(launched.session.id).await;
+    assert_eq!(launched.pane.working_dir, launched.plan.worktree_path);
+    let _ = client.stop_pane(launched.pane.id).await;
 
     // 8. Launch a real Login Shell session with local alias projected into `.tm/models`
     let alias_shell_args: Vec<String> = if cfg!(windows) {
@@ -483,7 +483,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         vec!["-c".into(), "echo SHELL_ALIAS_OK && ls .tm/models".into()]
     };
     let sess = client
-        .create_session(
+        .create_pane(
             "local".into(),
             ws_root.to_string_lossy().to_string(),
             Some("rag-platform".into()),
@@ -516,7 +516,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         "alias symlink missing in shell output: {output:?}"
     );
 
-    client.stop_session(sess.id).await.unwrap();
+    client.stop_pane(sess.id).await.unwrap();
     client.shutdown_daemon().await.unwrap();
     daemon_task.await.unwrap().unwrap();
 }
@@ -568,7 +568,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
     assert_eq!(scanned_a.primary_server_id, node_id);
 
     let sess_a = client
-        .create_session(
+        .create_pane(
             "local".into(),
             ws_a.to_string_lossy().to_string(),
             Some("alpha".into()),
@@ -584,7 +584,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
     assert_eq!(sess_a.server_id, node_id);
 
     let sess_b = client
-        .create_session(
+        .create_pane(
             "local".into(),
             ws_b.to_string_lossy().to_string(),
             Some("beta".into()),
@@ -609,7 +609,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     id: String::new(),
                     server_id: "local".into(),
                     workspace_id: sess_a.workspace_id.clone(),
-                    session_id: Some(sess_a.id.clone()),
+                    pane_id: Some(sess_a.id.clone()),
                     alias: "alpha".into(),
                     role_label: "Coder".into(),
                     synced_generation: 0,
@@ -619,7 +619,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     id: String::new(),
                     server_id: "local".into(),
                     workspace_id: sess_b.workspace_id.clone(),
-                    session_id: Some(sess_b.id.clone()),
+                    pane_id: Some(sess_b.id.clone()),
                     alias: "beta".into(),
                     role_label: "Reviewer".into(),
                     synced_generation: 0,
@@ -645,7 +645,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
             vec![],
             Some(tmate_domain::TeamMessageAuthor::Member {
                 server_id: "local".into(),
-                session_id: sess_a.id.clone(),
+                pane_id: sess_a.id.clone(),
                 label: "alpha".into(),
             }),
             None,
@@ -696,8 +696,8 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
     }
     assert!(cancelled, "rejected chain dispatch should be Cancelled");
 
-    let _ = client.stop_session(sess_a.id).await;
-    let _ = client.stop_session(sess_b.id).await;
+    let _ = client.stop_pane(sess_a.id).await;
+    let _ = client.stop_pane(sess_b.id).await;
     client.shutdown_daemon().await.unwrap();
     daemon_task.await.unwrap().unwrap();
 }
@@ -773,7 +773,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
     // 3. Record an incompatible local runner & verify strict isolation via IPC client.
     engine.record_incompatible_runner(tmate_protocol::IncompatibleRunnerInfo {
         runner_id: "run-old-1".into(),
-        session_id: "sess-old-1".into(),
+        pane_id: "pane-old-1".into(),
         pid: 0,
         endpoint: "dead-endpoint".into(),
         protocol_version: 99,
@@ -807,7 +807,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
     assert_eq!(report.peers.len(), 1);
     assert_eq!(report.runners.len(), 1);
     assert_eq!(report.peers[0].node_id, "node-incompat-peer");
-    assert_eq!(report.runners[0].session_id, "sess-old-1");
+    assert_eq!(report.runners[0].pane_id, "pane-old-1");
 
     // Ignore Incompatible & Continue policy persists on the daemon.
     let updated = client.set_incompatible_policy(true).await.unwrap();
@@ -815,7 +815,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
 
     // Cleanup runner & forget peer remove both cleanly.
     client
-        .cleanup_incompatible_runner("sess-old-1".into())
+        .cleanup_incompatible_runner("pane-old-1".into())
         .await
         .unwrap();
     client
@@ -872,7 +872,7 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
         });
 
         let s_live = client
-            .create_session(
+            .create_pane(
                 "local".into(),
                 ws_live_dir.to_string_lossy().to_string(),
                 Some("live-ws".into()),
@@ -886,7 +886,7 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
             .await
             .unwrap();
         let s_closed = client
-            .create_session(
+            .create_pane(
                 "local".into(),
                 ws_closed_dir.to_string_lossy().to_string(),
                 Some("closed-ws".into()),
@@ -900,7 +900,7 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
             .await
             .unwrap();
         let s_gone = client
-            .create_session(
+            .create_pane(
                 "local".into(),
                 ws_gone_dir.to_string_lossy().to_string(),
                 Some("gone-ws".into()),
@@ -915,10 +915,10 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
             .unwrap();
 
         // Explicit user close for s_closed.
-        client.stop_session(s_closed.id.clone()).await.unwrap();
+        client.stop_pane(s_closed.id.clone()).await.unwrap();
 
         // Simulate OS reboot: terminate the underlying runners directly WITHOUT calling
-        // StopSession so SQLite still records s_live and s_gone as `Running`.
+        // StopPane so SQLite still records s_live and s_gone as `Running`.
         for sock in [
             s_live.runner_socket.as_deref(),
             s_gone.runner_socket.as_deref(),
@@ -971,7 +971,7 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
         daemon_binary: None,
     });
 
-    let sessions = client2.list_sessions().await.unwrap();
+    let sessions = client2.list_panes().await.unwrap();
     let restored = sessions
         .iter()
         .find(|s| s.id == live_sess.id)
@@ -986,14 +986,14 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
         .expect("deleted-dir session must still exist");
 
     // 1. User-closed session MUST remain Completed and NEVER auto-restore.
-    assert_eq!(closed.status, tmate_domain::SessionStatus::Completed);
+    assert_eq!(closed.status, tmate_domain::PaneStatus::Completed);
 
     // 2. Deleted-directory session MUST transition to Completed without recreating the dir.
-    assert_eq!(gone.status, tmate_domain::SessionStatus::Completed);
+    assert_eq!(gone.status, tmate_domain::PaneStatus::Completed);
     assert!(!ws_gone_dir.exists());
 
     // 3. Orphaned Running session with existing directory MUST be auto-restored in place!
-    assert_eq!(restored.status, tmate_domain::SessionStatus::Running);
+    assert_eq!(restored.status, tmate_domain::PaneStatus::Running);
     assert_eq!(restored.workspace_id, live_sess.workspace_id);
     assert_eq!(restored.workspace_num, live_sess.workspace_num);
     assert_eq!(restored.tab_num, live_sess.tab_num);
@@ -1012,7 +1012,7 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
     assert!(!chunk.exited);
 
     // Clean up restored runner & daemon.
-    client2.stop_session(restored.id.clone()).await.unwrap();
+    client2.stop_pane(restored.id.clone()).await.unwrap();
     client2.shutdown_daemon().await.unwrap();
     daemon_task2.await.unwrap().unwrap();
 }

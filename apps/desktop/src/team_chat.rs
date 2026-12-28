@@ -18,8 +18,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use tmate_domain::{
-    DispatchStatus, SessionRecord, SessionStatus, Team, TeamDispatch, TeamKind, TeamMember,
-    TeamMessage, TeamMessageAuthor, new_id,
+    DispatchStatus, PaneRecord, PaneStatus, Team, TeamDispatch, TeamKind, TeamMember, TeamMessage,
+    TeamMessageAuthor, new_id,
 };
 use tmate_i18n::{TextKey, t};
 
@@ -139,38 +139,34 @@ pub(crate) fn atomic_mention_backspace_range(
 }
 
 impl TmateApp {
-    pub(crate) fn session_is_agent_pane(&self, sess: &SessionRecord) -> bool {
-        self.session_detected_agent(sess).is_some() || sess.is_agent_pane()
+    pub(crate) fn pane_is_agent_pane(&self, sess: &PaneRecord) -> bool {
+        self.pane_detected_agent(sess).is_some() || sess.is_agent_pane()
     }
 
-    pub(crate) fn session_matches_team_kind(
-        &self,
-        sess: &SessionRecord,
-        kind: Option<TeamKind>,
-    ) -> bool {
+    pub(crate) fn pane_matches_team_kind(&self, sess: &PaneRecord, kind: Option<TeamKind>) -> bool {
         match kind {
             None => true,
-            Some(TeamKind::Agent) => self.session_is_agent_pane(sess),
-            Some(TeamKind::Shell) => !self.session_is_agent_pane(sess),
+            Some(TeamKind::Agent) => self.pane_is_agent_pane(sess),
+            Some(TeamKind::Shell) => !self.pane_is_agent_pane(sess),
         }
     }
 
     /// Returns the live pane bound to `member` if it is running AND still matches `team_kind`.
     /// When an Agent inside an Agent Team pane exits back to a plain shell, this returns `None`
     /// so the member is shown as offline and cannot be `@`-mentioned.
-    pub(crate) fn member_live_session<'a>(
+    pub(crate) fn member_live_pane<'a>(
         &'a self,
         member: &TeamMember,
         team_kind: Option<TeamKind>,
-    ) -> Option<&'a SessionRecord> {
-        let mut matches: Vec<&SessionRecord> = self
+    ) -> Option<&'a PaneRecord> {
+        let mut matches: Vec<&PaneRecord> = self
             .snapshot
             .sessions
             .iter()
             .filter(|s| {
-                matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
-                    && self.session_matches_team_kind(s, team_kind)
-                    && if let Some(sid) = member.session_id.as_deref().filter(|x| !x.is_empty()) {
+                matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                    && self.pane_matches_team_kind(s, team_kind)
+                    && if let Some(sid) = member.pane_id.as_deref().filter(|x| !x.is_empty()) {
                         s.id == sid
                     } else {
                         s.workspace_key() == member.workspace_id
@@ -183,11 +179,8 @@ impl TmateApp {
 
     /// Returns the running pane bound to `member` regardless of `team_kind`, used so clicking
     /// an offline member pill can still jump to the underlying terminal pane.
-    pub(crate) fn member_jump_session<'a>(
-        &'a self,
-        member: &TeamMember,
-    ) -> Option<&'a SessionRecord> {
-        self.member_live_session(member, None)
+    pub(crate) fn member_jump_pane<'a>(&'a self, member: &TeamMember) -> Option<&'a PaneRecord> {
+        self.member_live_pane(member, None)
     }
 
     pub(crate) fn team_server_slug(&self, server_id: &str) -> String {
@@ -281,7 +274,7 @@ impl TmateApp {
         else {
             return;
         };
-        let selected_sessions: Vec<SessionRecord> = self
+        let selected_sessions: Vec<PaneRecord> = self
             .team_new_selected_sessions
             .iter()
             .filter_map(|sid| {
@@ -351,7 +344,7 @@ impl TmateApp {
                 .iter()
                 .find(|s| s.id == *sid)
                 .map(|s| {
-                    if self.session_is_agent_pane(s) {
+                    if self.pane_is_agent_pane(s) {
                         TeamKind::Agent
                     } else {
                         TeamKind::Shell
@@ -360,21 +353,17 @@ impl TmateApp {
         })
     }
 
-    pub(crate) fn toggle_create_team_session(
-        &mut self,
-        session_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_create_team_pane(&mut self, pane_id: String, cx: &mut Context<Self>) {
         if let Some(pos) = self
             .team_new_selected_sessions
             .iter()
-            .position(|id| id == &session_id)
+            .position(|id| id == &pane_id)
         {
             self.team_new_selected_sessions.remove(pos);
             cx.notify();
             return;
         }
-        let Some(sess) = self.snapshot.sessions.iter().find(|s| s.id == session_id) else {
+        let Some(sess) = self.snapshot.sessions.iter().find(|s| s.id == pane_id) else {
             return;
         };
         let active_team_kind = if self.active_modal == Some(ActiveModal::AddTeamMember) {
@@ -386,7 +375,7 @@ impl TmateApp {
         };
         let locked = active_team_kind.or_else(|| self.create_team_selected_kind());
         if let Some(kind) = locked {
-            let sess_kind = if self.session_is_agent_pane(sess) {
+            let sess_kind = if self.pane_is_agent_pane(sess) {
                 TeamKind::Agent
             } else {
                 TeamKind::Shell
@@ -395,7 +384,7 @@ impl TmateApp {
                 return;
             }
         }
-        self.team_new_selected_sessions.push(session_id);
+        self.team_new_selected_sessions.push(pane_id);
         cx.notify();
     }
 
@@ -622,7 +611,7 @@ impl TmateApp {
             ));
         }
         for m in &team.members {
-            let is_live = self.member_live_session(m, team.kind).is_some();
+            let is_live = self.member_live_pane(m, team.kind).is_some();
             let alias = if !m.alias.is_empty() {
                 m.alias.clone()
             } else {
@@ -700,7 +689,7 @@ impl TmateApp {
 
         // Build initial pane-bound members from the selected sessions, disambiguating
         // duplicate workspace aliases with `/t{tab}` or `/t{tab}/p{pane}`.
-        let selected_sessions: Vec<SessionRecord> = self
+        let selected_sessions: Vec<PaneRecord> = self
             .team_new_selected_sessions
             .iter()
             .filter_map(|sid| {
@@ -742,7 +731,7 @@ impl TmateApp {
                 id: String::new(),
                 server_id: sess.server_id.clone(),
                 workspace_id: ws_key,
-                session_id: Some(sess.id.clone()),
+                pane_id: Some(sess.id.clone()),
                 alias,
                 role_label: String::new(),
                 synced_generation: 0,
@@ -799,7 +788,7 @@ impl TmateApp {
         &mut self,
         server_id: String,
         workspace_id: String,
-        session_id: String,
+        pane_id: String,
         alias: String,
         cx: &mut Context<Self>,
     ) {
@@ -811,7 +800,7 @@ impl TmateApp {
             id: new_id("tm"),
             server_id,
             workspace_id,
-            session_id: Some(session_id),
+            pane_id: Some(pane_id),
             alias,
             role_label: String::new(),
             ..Default::default()
@@ -854,7 +843,7 @@ impl TmateApp {
     pub(crate) fn remove_member_from_active_team(
         &mut self,
         workspace_id: String,
-        session_id: Option<String>,
+        pane_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(team_id) = self.effective_team_id() else {
@@ -867,7 +856,7 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move {
                     client
-                        .remove_team_member_pane(team_id, workspace_id, session_id)
+                        .remove_team_member_pane(team_id, workspace_id, pane_id)
                         .await
                 })
                 .await;
@@ -986,15 +975,15 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn jump_to_session_pane(&mut self, session_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn jump_to_pane(&mut self, pane_id: String, cx: &mut Context<Self>) {
         if let Some(sess) = self
             .snapshot
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == pane_id)
             .cloned()
         {
-            self.selected_session_id = Some(sess.id);
+            self.selected_pane_id = Some(sess.id);
             self.active_view = ActiveView::Sessions;
             self.refresh_workspace_inspector(cx);
             cx.notify();
@@ -1015,7 +1004,7 @@ impl TmateApp {
         // Collect all live candidate panes, compute disambiguated aliases, and filter by
         // locked TeamKind + search query.
         struct CreatePaneCand {
-            session_id: String,
+            pane_id: String,
             alias: String,
             server_label: String,
             workspace_name: String,
@@ -1025,11 +1014,11 @@ impl TmateApp {
             selected: bool,
         }
 
-        let live_sessions: Vec<&SessionRecord> = self
+        let live_sessions: Vec<&PaneRecord> = self
             .snapshot
             .sessions
             .iter()
-            .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .filter(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
             .collect();
         let mut alias_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -1061,9 +1050,9 @@ impl TmateApp {
             } else {
                 format!("t{tab_num}")
             };
-            let is_agent = self.session_is_agent_pane(sess);
+            let is_agent = self.pane_is_agent_pane(sess);
             let agent_label = self
-                .session_detected_agent(sess)
+                .pane_detected_agent(sess)
                 .or_else(|| sess.detected_agent.clone());
             let selected = self
                 .team_new_selected_sessions
@@ -1071,7 +1060,7 @@ impl TmateApp {
                 .any(|id| id == &sess.id);
             let server_label = self.team_server_label(&sess.server_id);
             all_cands.push(CreatePaneCand {
-                session_id: sess.id.clone(),
+                pane_id: sess.id.clone(),
                 alias,
                 server_label,
                 workspace_name: sess.workspace_name.clone(),
@@ -1094,7 +1083,7 @@ impl TmateApp {
         let selected_cands: Vec<&CreatePaneCand> = self
             .team_new_selected_sessions
             .iter()
-            .filter_map(|sid| all_cands.iter().find(|c| c.session_id == *sid))
+            .filter_map(|sid| all_cands.iter().find(|c| c.pane_id == *sid))
             .collect();
 
         let visible_cands: Vec<&CreatePaneCand> = all_cands
@@ -1173,7 +1162,7 @@ impl TmateApp {
         let selected_strip = if !selected_cands.is_empty() {
             let mut row = h_flex().flex_wrap().items_center().gap_1p5();
             for cand in &selected_cands {
-                let sid = cand.session_id.clone();
+                let sid = cand.pane_id.clone();
                 let icon = if cand.is_agent {
                     Icon::new(IconName::Bot)
                         .size(px(11.0))
@@ -1213,7 +1202,7 @@ impl TmateApp {
                             div()
                                 .id(gpui::SharedString::from(format!(
                                     "create-team-sel-rm-{}",
-                                    cand.session_id
+                                    cand.pane_id
                                 )))
                                 .flex()
                                 .items_center()
@@ -1226,7 +1215,7 @@ impl TmateApp {
                                         .text_color(cx.theme().foreground)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_create_team_session(sid.clone(), cx);
+                                    this.toggle_create_team_pane(sid.clone(), cx);
                                 }))
                                 .child(Icon::new(IconName::Close).size(px(10.0))),
                         ),
@@ -1256,7 +1245,7 @@ impl TmateApp {
             );
         } else {
             for (idx, cand) in visible_cands.into_iter().enumerate() {
-                let sid = cand.session_id.clone();
+                let sid = cand.pane_id.clone();
                 let is_sel = cand.selected;
                 let is_agent = cand.is_agent;
                 let role_icon = if is_agent {
@@ -1293,7 +1282,7 @@ impl TmateApp {
                         })
                         .hover(|el| el.bg(cx.theme().secondary))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_create_team_session(sid.clone(), cx);
+                            this.toggle_create_team_pane(sid.clone(), cx);
                         }))
                         .child(
                             h_flex()
@@ -1505,7 +1494,7 @@ impl TmateApp {
             .or_else(|| self.create_team_selected_kind());
 
         struct AddPaneCand {
-            session_id: String,
+            pane_id: String,
             alias: String,
             server_label: String,
             workspace_name: String,
@@ -1515,16 +1504,16 @@ impl TmateApp {
             selected: bool,
         }
 
-        let live_sessions: Vec<&SessionRecord> = self
+        let live_sessions: Vec<&PaneRecord> = self
             .snapshot
             .sessions
             .iter()
-            .filter(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .filter(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
             .filter(|s| {
                 let ws_key = s.workspace_key();
                 !team.is_some_and(|tm| {
                     tm.members.iter().any(|m| {
-                        if let Some(sid) = m.session_id.as_deref().filter(|id| !id.is_empty()) {
+                        if let Some(sid) = m.pane_id.as_deref().filter(|id| !id.is_empty()) {
                             sid == s.id
                         } else {
                             m.workspace_id == ws_key
@@ -1574,9 +1563,9 @@ impl TmateApp {
             } else {
                 format!("t{tab_num}")
             };
-            let is_agent = self.session_is_agent_pane(sess);
+            let is_agent = self.pane_is_agent_pane(sess);
             let agent_label = self
-                .session_detected_agent(sess)
+                .pane_detected_agent(sess)
                 .or_else(|| sess.detected_agent.clone());
             let selected = self
                 .team_new_selected_sessions
@@ -1584,7 +1573,7 @@ impl TmateApp {
                 .any(|id| id == &sess.id);
             let server_label = self.team_server_label(&sess.server_id);
             all_cands.push(AddPaneCand {
-                session_id: sess.id.clone(),
+                pane_id: sess.id.clone(),
                 alias,
                 server_label,
                 workspace_name: sess.workspace_name.clone(),
@@ -1606,7 +1595,7 @@ impl TmateApp {
         let selected_cands: Vec<&AddPaneCand> = self
             .team_new_selected_sessions
             .iter()
-            .filter_map(|sid| all_cands.iter().find(|c| c.session_id == *sid))
+            .filter_map(|sid| all_cands.iter().find(|c| c.pane_id == *sid))
             .collect();
 
         let visible_cands: Vec<&AddPaneCand> = all_cands
@@ -1683,7 +1672,7 @@ impl TmateApp {
         let selected_strip = if !selected_cands.is_empty() {
             let mut row = h_flex().flex_wrap().items_center().gap_1p5();
             for cand in &selected_cands {
-                let sid = cand.session_id.clone();
+                let sid = cand.pane_id.clone();
                 let icon = if cand.is_agent {
                     Icon::new(IconName::Bot)
                         .size(px(11.0))
@@ -1723,7 +1712,7 @@ impl TmateApp {
                             div()
                                 .id(gpui::SharedString::from(format!(
                                     "add-member-sel-rm-{}",
-                                    cand.session_id
+                                    cand.pane_id
                                 )))
                                 .flex()
                                 .items_center()
@@ -1736,7 +1725,7 @@ impl TmateApp {
                                         .text_color(cx.theme().foreground)
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_create_team_session(sid.clone(), cx);
+                                    this.toggle_create_team_pane(sid.clone(), cx);
                                 }))
                                 .child(Icon::new(IconName::Close).size(px(10.0))),
                         ),
@@ -1765,7 +1754,7 @@ impl TmateApp {
             );
         } else {
             for (idx, cand) in visible_cands.into_iter().enumerate() {
-                let sid = cand.session_id.clone();
+                let sid = cand.pane_id.clone();
                 let is_sel = cand.selected;
                 let is_agent = cand.is_agent;
                 let role_icon = if is_agent {
@@ -1802,7 +1791,7 @@ impl TmateApp {
                         })
                         .hover(|el| el.bg(cx.theme().secondary))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_create_team_session(sid.clone(), cx);
+                            this.toggle_create_team_pane(sid.clone(), cx);
                         }))
                         .child(
                             h_flex()
@@ -1961,9 +1950,9 @@ impl TmateApp {
         }
         let mut has_live = false;
         for m in &team.members {
-            if let Some(sess) = self.member_live_session(m, None) {
+            if let Some(sess) = self.member_live_pane(m, None) {
                 has_live = true;
-                if self.session_is_agent_pane(sess) {
+                if self.pane_is_agent_pane(sess) {
                     return Some(TeamKind::Agent);
                 }
             }
@@ -2005,7 +1994,7 @@ impl TmateApp {
                 let live_count = team
                     .members
                     .iter()
-                    .filter(|m| self.member_live_session(m, team.kind).is_some())
+                    .filter(|m| self.member_live_pane(m, team.kind).is_some())
                     .count();
 
                 // Distinct per-team kind badge (always expresses Agent vs Shell, never Link2)
@@ -2179,9 +2168,9 @@ impl TmateApp {
                 if is_active && !team.members.is_empty() {
                     let mut members_col = v_flex().pl_4().gap_0p5();
                     for member in &team.members {
-                        let live_sess = self.member_live_session(member, team.kind);
+                        let live_sess = self.member_live_pane(member, team.kind);
                         let is_live = live_sess.is_some();
-                        let jump_sess = live_sess.or_else(|| self.member_jump_session(member));
+                        let jump_sess = live_sess.or_else(|| self.member_jump_pane(member));
                         let alias = if !member.alias.is_empty() {
                             member.alias.clone()
                         } else {
@@ -2198,7 +2187,7 @@ impl TmateApp {
                         };
                         let jump_sid = jump_sess.map(|s| s.id.clone());
                         let rm_ws_id = member.workspace_id.clone();
-                        let rm_sess_id = member.session_id.clone();
+                        let rm_sess_id = member.pane_id.clone();
 
                         members_col = members_col.child(
                             h_flex()
@@ -2216,7 +2205,7 @@ impl TmateApp {
                                 .hover(|el| el.bg(cx.theme().secondary))
                                 .when_some(jump_sid, |el, sid| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.jump_to_session_pane(sid.clone(), cx);
+                                        this.jump_to_pane(sid.clone(), cx);
                                     }))
                                 })
                                 .child(
@@ -2854,7 +2843,7 @@ impl TmateApp {
         let d_id_toggle = dispatch.id.clone();
         let d_id_cancel = dispatch.id.clone();
         let d_id_interrupt = dispatch.id.clone();
-        let open_sid = dispatch.resolved_session_id.clone();
+        let open_sid = dispatch.resolved_pane_id.clone();
 
         v_flex()
             .p_2()
@@ -2971,7 +2960,7 @@ impl TmateApp {
                                 .label(t(loc, TextKey::TeamOpenPane))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.jump_to_session_pane(open_sid.clone(), cx);
+                                        this.jump_to_pane(open_sid.clone(), cx);
                                     },
                                 )),
                             ),

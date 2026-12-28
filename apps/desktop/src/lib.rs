@@ -38,7 +38,7 @@ use term::{
 use tmate_client::TmateClient;
 use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, MemoryEntry,
-    PrRecord, RuntimeKind, ServerRecord, SessionRecord, SessionStatus, WorkspaceRecord, new_id,
+    PaneRecord, PaneStatus, PrRecord, RuntimeKind, ServerRecord, WorkspaceRecord, new_id,
 };
 use tmate_i18n::{Locale, TextKey, t};
 use tmate_protocol::{
@@ -99,7 +99,7 @@ pub enum ActiveModal {
         server_id: String,
     },
     PairMesh,
-    RenameSession {
+    RenamePane {
         group_id: String,
     },
     ServerEnv {
@@ -219,7 +219,7 @@ pub(crate) fn rank_quick_switcher_items(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SessionContextMenu {
+pub(crate) struct PaneContextMenu {
     pub(crate) group_id: String,
     pub(crate) position: Point<Pixels>,
 }
@@ -554,7 +554,7 @@ pub(crate) fn shorten_path_display(path: &str) -> String {
 /// Live terminal state for one session: raw-offset bookkeeping for the 250ms PTY-output poll
 /// loop, plus a real VT100 grid (`alacritty_terminal`) fed from that polled output so the
 /// center pane can render actual colors/cursor-addressed redraws instead of flat stripped text.
-pub struct SessionTerminalBuffer {
+pub struct PaneTerminalBuffer {
     pub next_offset: u64,
     pub exited: bool,
     pub grid: TermGrid,
@@ -569,7 +569,7 @@ pub struct SessionTerminalBuffer {
     pub hovered_link: Option<HoveredLink>,
 }
 
-impl SessionTerminalBuffer {
+impl PaneTerminalBuffer {
     fn new() -> Self {
         const DEFAULT_COLS: usize = 120;
         const DEFAULT_ROWS: usize = 32;
@@ -610,7 +610,7 @@ pub struct WorkbenchSnapshot {
     pub status: Option<DaemonStatus>,
     pub servers: Vec<ServerRecord>,
     pub workspaces: Vec<WorkspaceRecord>,
-    pub sessions: Vec<SessionRecord>,
+    pub sessions: Vec<PaneRecord>,
     pub teams: Vec<tmate_domain::Team>,
     pub prs: Vec<PrRecord>,
     pub credentials: Option<CredentialCatalogView>,
@@ -649,10 +649,10 @@ pub struct TmateApp {
     pub(crate) server_sub_tab: ServerSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) compat_modal_dismissed: bool,
-    pub(crate) selected_session_id: Option<String>,
+    pub(crate) selected_pane_id: Option<String>,
     pub(crate) open_terminal_tabs: Vec<String>,
     pub(crate) tabs_initialized: bool,
-    pub(crate) terminal_buffers: BTreeMap<String, SessionTerminalBuffer>,
+    pub(crate) terminal_buffers: BTreeMap<String, PaneTerminalBuffer>,
     /// Per-session ordered FIFO input queues so rapid keystrokes never race out-of-order
     /// across concurrent Mesh RPCs and back-to-back bytes automatically coalesce.
     pub(crate) input_txs: BTreeMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -668,7 +668,7 @@ pub struct TmateApp {
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
-    pub(crate) session_context_menu: Option<SessionContextMenu>,
+    pub(crate) session_context_menu: Option<PaneContextMenu>,
     pub(crate) notifications_open: bool,
     pub(crate) session_group_aliases: BTreeMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
@@ -740,7 +740,7 @@ pub struct TmateApp {
     pub(crate) settings_sub_tab: SettingsSubTab,
     pub(crate) self_improve_menu_open: bool,
     pub(crate) self_improve_confirm_stop: bool,
-    pub(crate) self_evolve_session_id: Option<String>,
+    pub(crate) self_evolve_pane_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
     pub(crate) self_evolve_launching: bool,
     #[allow(dead_code)]
@@ -933,9 +933,9 @@ impl TmateApp {
                         let primary_sid = if this.active_view == ActiveView::SelfImproveDebug
                             && this.self_improve_tab == SelfImproveSubTab::SelfImprove
                         {
-                            this.active_self_evolve_session().map(|s| s.id.clone())
+                            this.active_self_evolve_pane().map(|s| s.id.clone())
                         } else {
-                            this.selected_session_id.clone()
+                            this.selected_pane_id.clone()
                         };
                         if let Some(sid) = primary_sid {
                             let offset = this
@@ -1064,8 +1064,8 @@ impl TmateApp {
                         for chunk in &chunks {
                             let buf = this
                                 .terminal_buffers
-                                .entry(chunk.session_id.clone())
-                                .or_insert_with(SessionTerminalBuffer::new);
+                                .entry(chunk.pane_id.clone())
+                                .or_insert_with(PaneTerminalBuffer::new);
                             // Ensure background tabs also replay into the real viewport size
                             // before feeding any buffered output.
                             if buf.negotiated_cols == 0
@@ -1094,14 +1094,14 @@ impl TmateApp {
                                 // back into a live PTY during initial ring-buffer replay.
                                 if !is_initial_replay {
                                     for bytes in generated {
-                                        all_answerbacks.push((chunk.session_id.clone(), bytes));
+                                        all_answerbacks.push((chunk.pane_id.clone(), bytes));
                                     }
                                 }
                                 let next_cwd = buf.grid.cwd().map(str::to_string);
                                 if next_cwd != prev_cwd
                                     && let Some(cwd) = next_cwd
                                 {
-                                    cwd_updates.push((chunk.session_id.clone(), cwd));
+                                    cwd_updates.push((chunk.pane_id.clone(), cwd));
                                 }
                                 buf.next_offset = chunk.next_offset;
                             }
@@ -1115,7 +1115,7 @@ impl TmateApp {
                         // and default display name; non-lead tabs/panes stay independent.
                         let mut prefs_changed = false;
                         let mut refresh_inspector = false;
-                        let active_gid = this.active_session_group_id();
+                        let active_gid = this.active_pane_group_id();
                         for (sid, cwd) in cwd_updates {
                             if let Some(gid) = this
                                 .snapshot
@@ -1123,7 +1123,7 @@ impl TmateApp {
                                 .iter()
                                 .find(|s| s.id == sid)
                                 .map(|s| s.workspace_key().to_string())
-                                && this.is_workspace_lead_session(&gid, &sid)
+                                && this.is_workspace_lead_pane(&gid, &sid)
                                 && this.workspace_root_paths.get(&gid).map(String::as_str)
                                     != Some(cwd.as_str())
                             {
@@ -1170,7 +1170,7 @@ impl TmateApp {
                 } else {
                     let _ = weak.update(cx, |this, cx| {
                         let mut changed = false;
-                        if let Some(sid) = this.selected_session_id.clone()
+                        if let Some(sid) = this.selected_pane_id.clone()
                             && let Some(buf) = this.terminal_buffers.get_mut(&sid)
                         {
                             if buf.grid.flush_stale_sync_update() {
@@ -1276,7 +1276,7 @@ impl TmateApp {
 
                     let sessions_res = cx
                         .background_executor()
-                        .spawn(async move { rt.block_on(c.list_sessions()) })
+                        .spawn(async move { rt.block_on(c.list_panes()) })
                         .await;
 
                     if let Ok(fresh_sessions) = sessions_res {
@@ -1354,8 +1354,7 @@ impl TmateApp {
         );
 
         let rename_session_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(Locale::En, TextKey::RenameSessionPlaceholder))
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::RenamePanePlaceholder))
         });
 
         let team_chat_input = cx.new(|cx| {
@@ -1476,7 +1475,7 @@ impl TmateApp {
             window,
             |this, _entity, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.confirm_rename_session(cx);
+                    this.confirm_rename_pane(cx);
                 }
             },
         );
@@ -1574,7 +1573,7 @@ impl TmateApp {
                             && this.active_modal.is_none()
                             && !this.term_search_open
                             && this.term_focus_handle.is_focused(window)
-                            && let Some(sid) = this.selected_session_id.clone()
+                            && let Some(sid) = this.selected_pane_id.clone()
                         {
                             let app_cursor = this
                                 .terminal_buffers
@@ -1718,7 +1717,7 @@ impl TmateApp {
             server_sub_tab: ServerSubTab::Nodes,
             active_modal: None,
             compat_modal_dismissed: false,
-            selected_session_id: None,
+            selected_pane_id: None,
             open_terminal_tabs: Vec::new(),
             tabs_initialized: false,
             terminal_buffers: BTreeMap::new(),
@@ -1789,7 +1788,7 @@ impl TmateApp {
             settings_sub_tab: SettingsSubTab::General,
             self_improve_menu_open: false,
             self_improve_confirm_stop: false,
-            self_evolve_session_id: None,
+            self_evolve_pane_id: None,
             self_evolve_agent_id: "copilot".to_string(),
             self_evolve_launching: false,
             evolve_idea_input,
@@ -1879,22 +1878,22 @@ impl TmateApp {
         app
     }
 
-    pub(crate) fn is_self_evolve_session(sess: &SessionRecord) -> bool {
+    pub(crate) fn is_self_evolve_pane(sess: &PaneRecord) -> bool {
         sess.workspace_name.starts_with("self-evolve-")
     }
 
-    pub(crate) fn active_session(&self) -> Option<&SessionRecord> {
-        let id = self.selected_session_id.as_deref()?;
+    pub(crate) fn active_pane(&self) -> Option<&PaneRecord> {
+        let id = self.selected_pane_id.as_deref()?;
         self.snapshot
             .sessions
             .iter()
-            .find(|s| s.id == id && !Self::is_self_evolve_session(s))
+            .find(|s| s.id == id && !Self::is_self_evolve_pane(s))
     }
 
     /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
     /// when available; otherwise prefer a custom session title, or fall back to the working
     /// directory basename / shell name instead of generic `"Login Shell"`.
-    pub(crate) fn session_display_title(&self, sess: &SessionRecord) -> String {
+    pub(crate) fn pane_display_title(&self, sess: &PaneRecord) -> String {
         if let Some(title) = self
             .terminal_buffers
             .get(&sess.id)
@@ -1909,7 +1908,7 @@ impl TmateApp {
         if !is_generic_shell {
             return clean_terminal_tab_title(raw);
         }
-        let cwd = self.session_display_cwd(sess);
+        let cwd = self.pane_display_cwd(sess);
         let trimmed_cwd = cwd.trim().trim_end_matches(['/', '\\']);
         if let Some(name) = trimmed_cwd
             .rsplit(['/', '\\'])
@@ -1929,7 +1928,7 @@ impl TmateApp {
     }
 
     /// Prefer the live OSC 7 working directory reported by the shell when available.
-    pub(crate) fn session_display_cwd(&self, sess: &SessionRecord) -> String {
+    pub(crate) fn pane_display_cwd(&self, sess: &PaneRecord) -> String {
         if let Some(cwd) = self
             .terminal_buffers
             .get(&sess.id)
@@ -2035,7 +2034,7 @@ impl TmateApp {
 
     /// Return the live coding agent running in this tab, falling back to live OSC title
     /// detection for remote sessions where local process-tree inspection is unavailable.
-    pub(crate) fn session_detected_agent(&self, sess: &SessionRecord) -> Option<String> {
+    pub(crate) fn pane_detected_agent(&self, sess: &PaneRecord) -> Option<String> {
         if let Some(agent) = sess.detected_agent.as_deref()
             && !agent.trim().is_empty()
         {
@@ -2052,24 +2051,24 @@ impl TmateApp {
         detect_agent_from_title(&sess.title).map(ToString::to_string)
     }
 
-    /// Returns true if `session_id` is currently the Lead tab/pane for `group_id`.
-    pub(crate) fn is_workspace_lead_session(&self, group_id: &str, session_id: &str) -> bool {
+    /// Returns true if `pane_id` is currently the Lead tab/pane for `group_id`.
+    pub(crate) fn is_workspace_lead_pane(&self, group_id: &str, pane_id: &str) -> bool {
         if let Some(lead) = self.workspace_lead_sessions.get(group_id) {
-            return lead == session_id;
+            return lead == pane_id;
         }
-        elect_workspace_lead_session(&self.snapshot.sessions, group_id, None).as_deref()
-            == Some(session_id)
+        elect_workspace_lead_pane(&self.snapshot.sessions, group_id, None).as_deref()
+            == Some(pane_id)
     }
 
     /// Re-elects Lead tab/pane for every live workspace and syncs `workspace_root_paths` whenever
     /// leadership transfers (e.g. previous Lead pane/tab closed). Returns `true` if the active
     /// workspace's root path changed so callers can refresh the Files/Git inspector.
-    pub(crate) fn sync_workspace_leads(&mut self, sessions: &[SessionRecord]) -> bool {
-        let active_gid = self.active_session_group_id();
+    pub(crate) fn sync_workspace_leads(&mut self, sessions: &[PaneRecord]) -> bool {
+        let active_gid = self.active_pane_group_id();
         let mut live_gids = std::collections::BTreeSet::new();
         for s in sessions {
-            if !Self::is_self_evolve_session(s)
-                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            if !Self::is_self_evolve_pane(s)
+                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
             {
                 live_gids.insert(s.workspace_key().to_string());
             }
@@ -2091,7 +2090,7 @@ impl TmateApp {
 
         for gid in live_gids {
             let prev = self.workspace_lead_sessions.get(&gid).cloned();
-            let elected = elect_workspace_lead_session(sessions, &gid, prev.as_deref());
+            let elected = elect_workspace_lead_pane(sessions, &gid, prev.as_deref());
             if let Some(new_sid) = elected {
                 if prev.as_deref() != Some(new_sid.as_str()) {
                     self.workspace_lead_sessions
@@ -2102,7 +2101,7 @@ impl TmateApp {
                 // Always keep the workspace root aligned with the Lead's live CWD
                 // (covers both leadership handoff and runner `/proc/<pid>/cwd` updates).
                 if let Some(lead_sess) = sessions.iter().find(|s| s.id == new_sid) {
-                    let new_cwd = self.session_display_cwd(lead_sess);
+                    let new_cwd = self.pane_display_cwd(lead_sess);
                     if !new_cwd.trim().is_empty()
                         && self.workspace_root_paths.get(&gid).map(String::as_str)
                             != Some(new_cwd.as_str())
@@ -2124,11 +2123,7 @@ impl TmateApp {
     }
 
     /// Resolve a Workspace's canonical root directory: follows its Lead tab/pane's live CWD.
-    pub(crate) fn workspace_root_dir(
-        &self,
-        group_id: &str,
-        fallback_sess: &SessionRecord,
-    ) -> String {
+    pub(crate) fn workspace_root_dir(&self, group_id: &str, fallback_sess: &PaneRecord) -> String {
         if let Some(root) = self.workspace_root_paths.get(group_id)
             && !root.trim().is_empty()
         {
@@ -2137,13 +2132,13 @@ impl TmateApp {
         if let Some(lead_id) = self.workspace_lead_sessions.get(group_id)
             && let Some(lead_sess) = self.snapshot.sessions.iter().find(|s| &s.id == lead_id)
         {
-            return self.session_display_cwd(lead_sess);
+            return self.pane_display_cwd(lead_sess);
         }
-        self.session_display_cwd(fallback_sess)
+        self.pane_display_cwd(fallback_sess)
     }
 
     pub(crate) fn active_working_dir(&self) -> String {
-        if let Some(sess) = self.active_session() {
+        if let Some(sess) = self.active_pane() {
             return self.workspace_root_dir(sess.workspace_key(), sess);
         }
         std::env::current_dir()
@@ -2171,14 +2166,14 @@ impl TmateApp {
 
     pub(crate) fn cleanup_incompatible_runner_action(
         &mut self,
-        session_id: String,
+        pane_id: String,
         cx: &mut Context<Self>,
     ) {
         let client = Arc::clone(&self.client);
         let rt = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { client.cleanup_incompatible_runner(session_id).await })
+                .spawn(async move { client.cleanup_incompatible_runner(pane_id).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_async(cx);
@@ -2256,19 +2251,19 @@ impl TmateApp {
         self.open_terminal_tabs.retain(|id| {
             snap.sessions.iter().any(|s| {
                 &s.id == id
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && !Self::is_self_evolve_session(s)
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
             })
         });
 
         if !self.tabs_initialized && !snap.sessions.is_empty() {
             self.tabs_initialized = true;
-            let mut active_rows: Vec<&SessionRecord> = snap
+            let mut active_rows: Vec<&PaneRecord> = snap
                 .sessions
                 .iter()
                 .filter(|s| {
-                    !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                        && !Self::is_self_evolve_session(s)
+                    !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                        && !Self::is_self_evolve_pane(s)
                 })
                 .collect();
             // Sort ascending by creation time so tab order matches creation order across restarts
@@ -2277,15 +2272,15 @@ impl TmateApp {
             let active: Vec<String> = active_rows.into_iter().map(|s| s.id.clone()).collect();
             if !active.is_empty() {
                 self.open_terminal_tabs = active;
-                self.selected_session_id = self.open_terminal_tabs.first().cloned();
+                self.selected_pane_id = self.open_terminal_tabs.first().cloned();
             }
         }
 
-        if let Some(sid) = self.selected_session_id.clone() {
+        if let Some(sid) = self.selected_pane_id.clone() {
             let is_active = snap.sessions.iter().any(|s| {
                 s.id == sid
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && !Self::is_self_evolve_session(s)
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
             });
             if is_active {
                 if !self.open_terminal_tabs.contains(&sid) {
@@ -2293,44 +2288,44 @@ impl TmateApp {
                 }
                 self.terminal_buffers
                     .entry(sid)
-                    .or_insert_with(SessionTerminalBuffer::new);
+                    .or_insert_with(PaneTerminalBuffer::new);
             } else {
-                self.selected_session_id = self.open_terminal_tabs.first().cloned();
+                self.selected_pane_id = self.open_terminal_tabs.first().cloned();
             }
         }
 
         self.sync_workspace_leads(&snap.sessions);
     }
 
-    pub(crate) fn open_session_tab(&mut self, sid: String) {
-        self.open_session_tab_with_size(sid, None);
+    pub(crate) fn open_pane_tab(&mut self, sid: String) {
+        self.open_pane_tab_with_size(sid, None);
     }
 
-    pub(crate) fn open_session_tab_with_size(&mut self, sid: String, size: Option<(u16, u16)>) {
+    pub(crate) fn open_pane_tab_with_size(&mut self, sid: String, size: Option<(u16, u16)>) {
         if !self.open_terminal_tabs.contains(&sid) {
             self.open_terminal_tabs.push(sid.clone());
         }
         self.terminal_buffers
             .entry(sid.clone())
             .or_insert_with(|| match size {
-                Some((cols, rows)) => SessionTerminalBuffer::with_size(cols, rows),
-                None => SessionTerminalBuffer::new(),
+                Some((cols, rows)) => PaneTerminalBuffer::with_size(cols, rows),
+                None => PaneTerminalBuffer::new(),
             });
-        self.selected_session_id = Some(sid);
+        self.selected_pane_id = Some(sid);
     }
 
-    pub(crate) fn close_session_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn close_pane_group(&mut self, group_id: String, cx: &mut Context<Self>) {
         self.session_context_menu = None;
         let group_tabs: Vec<(String, String, bool)> = self
             .snapshot
             .sessions
             .iter()
-            .filter(|s| !Self::is_self_evolve_session(s) && s.workspace_key() == group_id)
+            .filter(|s| !Self::is_self_evolve_pane(s) && s.workspace_key() == group_id)
             .map(|s| {
                 (
                     s.id.clone(),
                     s.server_id.clone(),
-                    matches!(s.status, SessionStatus::Running | SessionStatus::Starting),
+                    matches!(s.status, PaneStatus::Running | PaneStatus::Starting),
                 )
             })
             .collect();
@@ -2340,7 +2335,7 @@ impl TmateApp {
         let mut ids_to_stop: Vec<String> = Vec::new();
 
         for (sid, _, is_running) in group_tabs {
-            if self.selected_session_id.as_deref() == Some(sid.as_str()) {
+            if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
                 closed_selected = true;
             }
             self.open_terminal_tabs.retain(|id| id != &sid);
@@ -2349,14 +2344,14 @@ impl TmateApp {
             // Optimistically mark completed so the sidebar & tabs update immediately without
             // waiting on remote Mesh/SSH stop round-trips.
             if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid) {
-                sess.status = SessionStatus::Completed;
+                sess.status = PaneStatus::Completed;
             }
             if is_running {
                 ids_to_stop.push(sid);
             }
         }
 
-        self.purge_session_group_prefs(&group_id);
+        self.purge_pane_group_prefs(&group_id);
 
         if closed_selected {
             let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
@@ -2371,7 +2366,7 @@ impl TmateApp {
                     })
                     .cloned()
             });
-            self.selected_session_id =
+            self.selected_pane_id =
                 same_server_next.or_else(|| self.open_terminal_tabs.first().cloned());
         }
 
@@ -2389,7 +2384,7 @@ impl TmateApp {
                         rt.block_on(async move {
                             let mut err_msg: Option<String> = None;
                             for stop_id in ids_to_stop {
-                                if let Err(e) = client.stop_session(stop_id).await
+                                if let Err(e) = client.stop_pane(stop_id).await
                                     && err_msg.is_none()
                                 {
                                     err_msg = Some(e.to_string());
@@ -2414,7 +2409,7 @@ impl TmateApp {
 
     /// Remove all persisted UI state (custom alias, virtual group membership, unlink flag)
     /// associated with a closed logical session group.
-    pub(crate) fn purge_session_group_prefs(&mut self, group_id: &str) {
+    pub(crate) fn purge_pane_group_prefs(&mut self, group_id: &str) {
         let mut changed = self.session_group_aliases.remove(group_id).is_some();
         if self.workspace_root_paths.remove(group_id).is_some() {
             changed = true;
@@ -2427,7 +2422,7 @@ impl TmateApp {
         }
     }
 
-    pub(crate) fn open_rename_session_modal(
+    pub(crate) fn open_rename_pane_modal(
         &mut self,
         group_id: String,
         window: &mut Window,
@@ -2438,14 +2433,14 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .find(|s| !Self::is_self_evolve_session(s) && s.workspace_key() == group_id)
-            .map(|s| self.session_group_display_name(s))
+            .find(|s| !Self::is_self_evolve_pane(s) && s.workspace_key() == group_id)
+            .map(|s| self.pane_group_display_name(s))
             .unwrap_or_default();
         self.rename_session_input.update(cx, |input, cx| {
             input.set_value(current_name, window, cx);
             input.focus(window, cx);
         });
-        self.active_modal = Some(ActiveModal::RenameSession { group_id });
+        self.active_modal = Some(ActiveModal::RenamePane { group_id });
         cx.notify();
     }
 
@@ -2463,8 +2458,8 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn confirm_rename_session(&mut self, cx: &mut Context<Self>) {
-        let Some(ActiveModal::RenameSession { group_id }) = self.active_modal.clone() else {
+    pub(crate) fn confirm_rename_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenamePane { group_id }) = self.active_modal.clone() else {
             return;
         };
         let next_name = self.rename_session_input.read(cx).value().to_string();
@@ -2504,12 +2499,12 @@ impl TmateApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| matches!(s.status, SessionStatus::Running | SessionStatus::Starting))
+            .map(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
             .unwrap_or(false);
 
         // Optimistically mark completed so the tab disappears immediately without UI stall.
         if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid) {
-            sess.status = SessionStatus::Completed;
+            sess.status = PaneStatus::Completed;
         }
         self.terminal_buffers.remove(&sid);
 
@@ -2518,19 +2513,19 @@ impl TmateApp {
         let mut lead_root_changed = false;
         if let Some(ref gid) = closed_group_id {
             let group_still_live = self.snapshot.sessions.iter().any(|s| {
-                !Self::is_self_evolve_session(s)
-                    && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                !Self::is_self_evolve_pane(s)
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
                     && s.workspace_key() == gid
             });
             if !group_still_live {
-                self.purge_session_group_prefs(gid);
+                self.purge_pane_group_prefs(gid);
             } else {
                 let sessions_clone = self.snapshot.sessions.clone();
                 lead_root_changed = self.sync_workspace_leads(&sessions_clone);
             }
         }
 
-        if self.selected_session_id.as_deref() == Some(sid.as_str()) {
+        if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
             let same_group_next = closed_group_id.as_deref().and_then(|gid| {
                 self.open_terminal_tabs
                     .iter()
@@ -2565,7 +2560,7 @@ impl TmateApp {
                     self.open_terminal_tabs.get(next_idx).cloned()
                 }
             });
-            self.selected_session_id = next_sid;
+            self.selected_pane_id = next_sid;
         }
 
         if lead_root_changed && self.right_panel_open {
@@ -2586,11 +2581,7 @@ impl TmateApp {
                     .background_executor()
                     .spawn(async move {
                         rt.block_on(async move {
-                            client
-                                .stop_session(stop_id)
-                                .await
-                                .err()
-                                .map(|e| e.to_string())
+                            client.stop_pane(stop_id).await.err().map(|e| e.to_string())
                         })
                     })
                     .await;
@@ -2608,14 +2599,14 @@ impl TmateApp {
     }
 
     pub(crate) fn active_server_id(&self) -> Option<String> {
-        self.active_session().map(|s| s.server_id.clone())
+        self.active_pane().map(|s| s.server_id.clone())
     }
 
-    pub(crate) fn active_session_group_id(&self) -> Option<String> {
-        self.active_session().map(|s| s.workspace_key().to_string())
+    pub(crate) fn active_pane_group_id(&self) -> Option<String> {
+        self.active_pane().map(|s| s.workspace_key().to_string())
     }
 
-    pub(crate) fn session_group_display_name(&self, first_tab: &SessionRecord) -> String {
+    pub(crate) fn pane_group_display_name(&self, first_tab: &PaneRecord) -> String {
         if let Some(custom) = self.session_group_aliases.get(first_tab.workspace_key())
             && !custom.trim().is_empty()
         {
@@ -2840,9 +2831,9 @@ impl TmateApp {
         }
     }
 
-    pub(crate) fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
-        let prev_group = self.active_session_group_id();
-        self.open_session_tab(sid.clone());
+    pub(crate) fn select_pane(&mut self, sid: String, cx: &mut Context<Self>) {
+        let prev_group = self.active_pane_group_id();
+        self.open_pane_tab(sid.clone());
         // Clear unread completed-turn attention dot on focus.
         if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
             && sess.unread_completed
@@ -2851,10 +2842,10 @@ impl TmateApp {
             let client = Arc::clone(&self.client);
             let read_sid = sid.clone();
             self.runtime.spawn(async move {
-                let _ = client.mark_session_read(read_sid).await;
+                let _ = client.mark_pane_read(read_sid).await;
             });
         }
-        let next_group = self.active_session_group_id();
+        let next_group = self.active_pane_group_id();
         self.poll_boost
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if prev_group != next_group {
@@ -2871,7 +2862,7 @@ impl TmateApp {
     }
 
     pub(crate) fn cycle_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let active_group = self.active_session_group_id();
+        let active_group = self.active_pane_group_id();
         let visible_tabs: Vec<String> = self
             .open_terminal_tabs
             .iter()
@@ -2891,42 +2882,42 @@ impl TmateApp {
             return;
         }
         let current = self
-            .selected_session_id
+            .selected_pane_id
             .as_deref()
             .and_then(|sid| visible_tabs.iter().position(|id| id == sid))
             .unwrap_or(0);
         let len = visible_tabs.len() as isize;
         let next = ((current as isize + delta).rem_euclid(len)) as usize;
         if let Some(sid) = visible_tabs.get(next).cloned() {
-            self.select_session(sid, cx);
+            self.select_pane(sid, cx);
         }
     }
 
     pub(crate) fn scroll_terminal(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         delta_lines: i32,
         cx: &mut Context<Self>,
     ) {
-        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             buf.grid.scroll_display(delta_lines);
             cx.notify();
         }
     }
 
-    pub(crate) fn paste_clipboard_to_terminal(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn paste_clipboard_to_terminal(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         let Some(text) = item.text() else {
             return;
         };
-        self.paste_text_to_terminal(session_id, &text, cx);
+        self.paste_text_to_terminal(pane_id, &text, cx);
     }
 
     pub(crate) fn paste_text_to_terminal(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         text: &str,
         cx: &mut Context<Self>,
     ) {
@@ -2935,16 +2926,16 @@ impl TmateApp {
         }
         let bracketed = self
             .terminal_buffers
-            .get(session_id)
+            .get(pane_id)
             .map(|b| b.grid.bracketed_paste())
             .unwrap_or(false);
         let bytes = encode_terminal_paste(text, bracketed);
-        self.send_terminal_bytes(session_id, bytes, cx);
+        self.send_terminal_bytes(pane_id, bytes, cx);
     }
 
     pub(crate) fn handle_terminal_external_paths_drop(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2953,7 +2944,7 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == pane_id)
             .and_then(|sess| {
                 self.snapshot
                     .servers
@@ -2966,17 +2957,17 @@ impl TmateApp {
         if formatted.is_empty() {
             return;
         }
-        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             buf.selection = None;
             buf.grid.scroll_to_bottom();
         }
-        self.paste_text_to_terminal(session_id, &formatted, cx);
+        self.paste_text_to_terminal(pane_id, &formatted, cx);
         window.focus(&self.term_focus_handle, cx);
         cx.notify();
     }
 
     pub(crate) fn cycle_active_workspace_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(active) = self.active_session().cloned() else {
+        let Some(active) = self.active_pane().cloned() else {
             return;
         };
         let ws_key = active.workspace_key().to_string();
@@ -3000,7 +2991,7 @@ impl TmateApp {
             .position(|sid| sid == &active.id)
             .unwrap_or(0);
         let next_idx = (cur_idx as isize + delta).rem_euclid(ws_tabs.len() as isize) as usize;
-        self.select_session(ws_tabs[next_idx].clone(), cx);
+        self.select_pane(ws_tabs[next_idx].clone(), cx);
     }
 
     pub(crate) fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
@@ -3466,10 +3457,10 @@ impl TmateApp {
 
     pub(crate) fn copy_terminal_selection(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(buf) = self.terminal_buffers.get(session_id) else {
+        let Some(buf) = self.terminal_buffers.get(pane_id) else {
             return false;
         };
         let Some(sel) = buf.selection else {
@@ -3483,11 +3474,11 @@ impl TmateApp {
         true
     }
 
-    pub(crate) fn active_terminal_session_id(&self) -> Option<String> {
+    pub(crate) fn active_terminal_pane_id(&self) -> Option<String> {
         if self.active_view == ActiveView::SelfImproveDebug {
-            self.self_evolve_session_id.clone()
+            self.self_evolve_pane_id.clone()
         } else {
-            self.selected_session_id.clone()
+            self.selected_pane_id.clone()
         }
     }
 
@@ -3509,7 +3500,7 @@ impl TmateApp {
 
     pub(crate) fn refresh_terminal_search(&mut self, cx: &mut Context<Self>) {
         let query = self.term_search_input.read(cx).value().to_string();
-        let Some(sid) = self.active_terminal_session_id() else {
+        let Some(sid) = self.active_terminal_pane_id() else {
             self.term_search_matches.clear();
             self.term_search_active_idx = 0;
             cx.notify();
@@ -3541,7 +3532,7 @@ impl TmateApp {
         let next = ((self.term_search_active_idx as isize + delta).rem_euclid(len)) as usize;
         self.term_search_active_idx = next;
         let target_line = self.term_search_matches[next].line;
-        if let Some(sid) = self.active_terminal_session_id()
+        if let Some(sid) = self.active_terminal_pane_id()
             && let Some(buf) = self.terminal_buffers.get_mut(&sid)
         {
             buf.grid.scroll_to_line(target_line);
@@ -3551,7 +3542,7 @@ impl TmateApp {
 
     pub(crate) fn handle_terminal_key_down(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3561,7 +3552,7 @@ impl TmateApp {
 
         // Copy: Ctrl+Shift+C (Linux/Win) or Cmd+C (macOS when selection exists).
         if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("c") {
-            if self.copy_terminal_selection(session_id, cx) {
+            if self.copy_terminal_selection(pane_id, cx) {
                 cx.stop_propagation();
                 window.prevent_default();
                 return;
@@ -3575,11 +3566,11 @@ impl TmateApp {
 
         // Paste: Ctrl+Shift+V or Cmd+V.
         if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("v") {
-            if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+            if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
                 buf.grid.scroll_to_bottom();
             }
-            self.paste_clipboard_to_terminal(session_id, cx);
+            self.paste_clipboard_to_terminal(pane_id, cx);
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -3609,7 +3600,7 @@ impl TmateApp {
             && !m.alt
             && key.eq_ignore_ascii_case("w")
         {
-            self.close_terminal_tab(session_id.to_string(), cx);
+            self.close_terminal_tab(pane_id.to_string(), cx);
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -3619,25 +3610,25 @@ impl TmateApp {
         if m.shift && !m.control && !m.alt && !m.platform {
             let scrolled = match key {
                 "pageup" => {
-                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                         buf.grid.scroll_page_up();
                     }
                     true
                 }
                 "pagedown" => {
-                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                         buf.grid.scroll_page_down();
                     }
                     true
                 }
                 "home" => {
-                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                         buf.grid.scroll_to_top();
                     }
                     true
                 }
                 "end" => {
-                    if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                         buf.grid.scroll_to_bottom();
                     }
                     true
@@ -3676,17 +3667,17 @@ impl TmateApp {
 
         let app_cursor = self
             .terminal_buffers
-            .get(session_id)
+            .get(pane_id)
             .map(|b| b.grid.app_cursor_keys())
             .unwrap_or(false);
         if let Some(bytes) = crate::term::encode_keystroke(&ev.keystroke, app_cursor) {
-            if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+            if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
                 if buf.grid.display_offset() > 0 {
                     buf.grid.scroll_to_bottom();
                 }
             }
-            self.send_terminal_bytes(session_id, bytes, cx);
+            self.send_terminal_bytes(pane_id, bytes, cx);
             cx.stop_propagation();
             window.prevent_default();
         }
@@ -3694,13 +3685,13 @@ impl TmateApp {
 
     pub(crate) fn handle_terminal_mouse_down(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         ev: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.term_focus_handle, cx);
-        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
@@ -3729,7 +3720,7 @@ impl TmateApp {
                     mouse_mode.sgr,
                 )
             {
-                self.send_terminal_bytes(session_id, bytes, cx);
+                self.send_terminal_bytes(pane_id, bytes, cx);
             }
             return;
         }
@@ -3738,7 +3729,7 @@ impl TmateApp {
         if ev.button == MouseButton::Middle {
             buf.selection = None;
             buf.grid.scroll_to_bottom();
-            self.paste_clipboard_to_terminal(session_id, cx);
+            self.paste_clipboard_to_terminal(pane_id, cx);
             return;
         }
 
@@ -3777,11 +3768,11 @@ impl TmateApp {
 
     pub(crate) fn handle_terminal_mouse_up(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         ev: &MouseUpEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
@@ -3807,7 +3798,7 @@ impl TmateApp {
                         mouse_mode.sgr,
                     )
                 {
-                    self.send_terminal_bytes(session_id, bytes, cx);
+                    self.send_terminal_bytes(pane_id, bytes, cx);
                 }
             }
             return;
@@ -3822,11 +3813,11 @@ impl TmateApp {
 
     pub(crate) fn handle_terminal_mouse_move(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         ev: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(buf) = self.terminal_buffers.get_mut(session_id) else {
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
@@ -3856,7 +3847,7 @@ impl TmateApp {
                     ev.modifiers.control,
                     mouse_mode.sgr,
                 ) {
-                    self.send_terminal_bytes(session_id, bytes, cx);
+                    self.send_terminal_bytes(pane_id, bytes, cx);
                 }
             }
             return;
@@ -3891,7 +3882,7 @@ impl TmateApp {
 
     pub(crate) fn handle_terminal_scroll(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         ev: &ScrollEvent,
         cx: &mut Context<Self>,
     ) {
@@ -3902,7 +3893,7 @@ impl TmateApp {
         if lines == 0 {
             return;
         }
-        let mouse_send = self.terminal_buffers.get(session_id).and_then(|buf| {
+        let mouse_send = self.terminal_buffers.get(pane_id).and_then(|buf| {
             let mm = buf.grid.mouse_mode();
             if mm.is_active() && !ev.modifiers.shift {
                 let (row, col) = buf.layout.get().point_to_cell(ev.position)?;
@@ -3927,10 +3918,10 @@ impl TmateApp {
             }
         });
         if let Some(bytes) = mouse_send {
-            self.send_terminal_bytes(session_id, bytes, cx);
+            self.send_terminal_bytes(pane_id, bytes, cx);
             return;
         }
-        self.scroll_terminal(session_id, lines, cx);
+        self.scroll_terminal(pane_id, lines, cx);
     }
 
     pub(crate) fn open_workspace_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
@@ -3981,8 +3972,8 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn send_text_to_active_session(&mut self, text: String, cx: &mut Context<Self>) {
-        let Some(sid) = self.selected_session_id.clone() else {
+    pub(crate) fn send_text_to_active_pane(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_pane_id.clone() else {
             self.banner_message = Some("No active workspace selected.".into());
             cx.notify();
             return;
@@ -4014,7 +4005,7 @@ impl TmateApp {
     /// newline, no line buffering).
     pub(crate) fn send_terminal_bytes(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
     ) {
@@ -4025,10 +4016,10 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .find(|s| s.id == session_id)
+            .find(|s| s.id == pane_id)
             .is_some_and(|s| !self.is_local_server_id(&s.server_id));
 
-        if let Some(buf) = self.terminal_buffers.get_mut(session_id) {
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             buf.grid.scroll_to_bottom();
             // Mosh-style speculative local echo on remote sessions (safe: primary screen only,
             // auto-reconciles on PTY echo and auto-clears on mismatch/password/alt-screen).
@@ -4042,16 +4033,16 @@ impl TmateApp {
 
         // Route through a per-session ordered FIFO sender that coalesces any back-to-back
         // queued bytes into a single RPC and guarantees strict keystroke ordering.
-        if let Some(tx) = self.input_txs.get(session_id)
+        if let Some(tx) = self.input_txs.get(pane_id)
             && tx.send(bytes.clone()).is_ok()
         {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let _ = tx.send(bytes);
-        self.input_txs.insert(session_id.to_string(), tx);
+        self.input_txs.insert(pane_id.to_string(), tx);
         let client = Arc::clone(&self.client);
-        let sid = session_id.to_string();
+        let sid = pane_id.to_string();
         self.runtime.spawn(async move {
             while let Some(mut batch) = rx.recv().await {
                 // Coalesce any additional keystrokes already queued while the previous RPC was
@@ -4072,7 +4063,7 @@ impl TmateApp {
     /// local VT100 grid and the remote PTY (`ResizeTerminal`) to match.
     pub(crate) fn handle_terminal_resize(
         &mut self,
-        session_id: &str,
+        pane_id: &str,
         cols: usize,
         rows: usize,
         cx: &mut Context<Self>,
@@ -4082,8 +4073,8 @@ impl TmateApp {
         self.last_viewport_size = Some((cols, rows));
         let buf = self
             .terminal_buffers
-            .entry(session_id.to_string())
-            .or_insert_with(SessionTerminalBuffer::new);
+            .entry(pane_id.to_string())
+            .or_insert_with(PaneTerminalBuffer::new);
         if buf.negotiated_cols == cols && buf.negotiated_rows == rows {
             return;
         }
@@ -4092,7 +4083,7 @@ impl TmateApp {
         buf.grid.resize(cols as usize, rows as usize);
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
-        let sid = session_id.to_string();
+        let sid = pane_id.to_string();
         cx.background_executor()
             .spawn(async move {
                 let _ = rt.block_on(async move { client.resize_terminal(sid, cols, rows).await });
@@ -4114,7 +4105,7 @@ impl TmateApp {
         self.diff_comment_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let formatted = format!("# Review comment on {repo}/{path}: {}", note.trim());
-        self.send_text_to_active_session(formatted, cx);
+        self.send_text_to_active_pane(formatted, cx);
         self.banner_message = Some(format!("Sent diff review note on {path}."));
         cx.notify();
     }
@@ -4190,13 +4181,13 @@ impl TmateApp {
         if !commands_mode {
             // Ctrl+K Quick Switcher: strictly LIVE (non-completed/failed) panes & workspaces,
             // matching the sidebar 1:1 so closed historical sessions never pollute the list.
-            let active_sessions: Vec<&SessionRecord> = self
+            let active_panes: Vec<&PaneRecord> = self
                 .snapshot
                 .sessions
                 .iter()
                 .filter(|s| {
-                    !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                        && !Self::is_self_evolve_session(s)
+                    !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                        && !Self::is_self_evolve_pane(s)
                 })
                 .collect();
 
@@ -4213,7 +4204,7 @@ impl TmateApp {
                 }
             };
 
-            let mut sessions = active_sessions;
+            let mut sessions = active_panes;
             sessions.sort_by(|a, b| {
                 let a_local = !self.is_local_server_id(&a.server_id);
                 let b_local = !self.is_local_server_id(&b.server_id);
@@ -4232,10 +4223,10 @@ impl TmateApp {
             let has_query = !query.is_empty();
             let mut items = Vec::with_capacity(sessions.len());
             for sess in sessions {
-                let ws_name = self.session_group_display_name(sess);
-                let detected_agent = self.session_detected_agent(sess);
+                let ws_name = self.pane_group_display_name(sess);
+                let detected_agent = self.pane_detected_agent(sess);
                 let tab_title = clean_terminal_tab_title(&sess.title);
-                let (title, short_addr) = format_quick_switcher_session_labels(
+                let (title, short_addr) = format_quick_switcher_pane_labels(
                     &ws_name,
                     detected_agent.as_deref(),
                     &tab_title,
@@ -4245,7 +4236,7 @@ impl TmateApp {
 
                 let srv_label = server_display(&sess.server_id);
                 let is_local = self.is_local_server_id(&sess.server_id);
-                let live_cwd = self.session_display_cwd(sess);
+                let live_cwd = self.pane_display_cwd(sess);
                 let short_dir = shorten_quick_switcher_path(&live_cwd, is_local);
                 let right_label = if has_query {
                     format!("{srv_label} · {short_addr}")
@@ -4253,7 +4244,7 @@ impl TmateApp {
                     short_addr.clone()
                 };
                 let addr = sess.addr().to_string();
-                let is_active = self.selected_session_id.as_deref() == Some(sess.id.as_str());
+                let is_active = self.selected_pane_id.as_deref() == Some(sess.id.as_str());
 
                 items.push(QuickSwitcherItem {
                     id: format!("qs-pane-{}", sess.id),
@@ -4499,7 +4490,7 @@ impl TmateApp {
         match action {
             QuickSwitcherAction::SelectSession(sid) => {
                 self.active_view = ActiveView::Sessions;
-                self.select_session(sid, cx);
+                self.select_pane(sid, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::NewTerminalTab => {
@@ -4508,7 +4499,7 @@ impl TmateApp {
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::CloseActiveTab => {
-                if let Some(sid) = self.selected_session_id.clone() {
+                if let Some(sid) = self.selected_pane_id.clone() {
                     self.close_terminal_tab(sid, cx);
                 }
             }
@@ -4536,11 +4527,11 @@ impl TmateApp {
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::OpenNewSessionModal => {
-                self.open_new_session_modal(None, window, cx);
+                self.open_new_pane_modal(None, window, cx);
             }
             QuickSwitcherAction::RenameActiveWorkspace => {
-                if let Some(gid) = self.active_session_group_id() {
-                    self.open_rename_session_modal(gid, window, cx);
+                if let Some(gid) = self.active_pane_group_id() {
+                    self.open_rename_pane_modal(gid, window, cx);
                 }
             }
             QuickSwitcherAction::ToggleRightInspector => {
@@ -4607,7 +4598,7 @@ impl TmateApp {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn open_new_session_modal(
+    pub(crate) fn open_new_pane_modal(
         &mut self,
         server_id: Option<String>,
         window: &mut Window,
@@ -4650,7 +4641,7 @@ impl TmateApp {
     }
 
     pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
-        if let Some(active) = self.active_session()
+        if let Some(active) = self.active_pane()
             && active.server_id == server_id
             && !active.working_dir.is_empty()
         {
@@ -4663,9 +4654,7 @@ impl TmateApp {
             return root;
         }
         if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-            s.server_id == server_id
-                && !s.working_dir.is_empty()
-                && !Self::is_self_evolve_session(s)
+            s.server_id == server_id && !s.working_dir.is_empty() && !Self::is_self_evolve_pane(s)
         }) {
             return sess.working_dir.clone();
         }
@@ -4690,7 +4679,7 @@ impl TmateApp {
             push_unique(root.clone());
         }
         for sess in &self.snapshot.sessions {
-            if sess.server_id == server_id && !Self::is_self_evolve_session(sess) {
+            if sess.server_id == server_id && !Self::is_self_evolve_pane(sess) {
                 push_unique(sess.working_dir.clone());
             }
         }
@@ -4785,7 +4774,7 @@ impl TmateApp {
         }
     }
 
-    pub(crate) fn select_new_session_server(
+    pub(crate) fn select_new_pane_server(
         &mut self,
         server_id: String,
         window: &mut Window,
@@ -4801,7 +4790,7 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn submit_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let server_id = self.ns_server_id.clone();
         let cwd = self.ns_cwd_input.read(cx).value().trim().to_string();
         let title_raw = self.ns_title_input.read(cx).value().trim().to_string();
@@ -4833,7 +4822,7 @@ impl TmateApp {
                 .spawn(async move {
                     rt.block_on(async move {
                         let sess = client
-                            .create_session_with_size(
+                            .create_pane_with_size(
                                 server_id,
                                 if cwd.is_empty() { ".".into() } else { cwd },
                                 None,
@@ -4858,7 +4847,7 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok((sess, maybe_snap)) => {
-                        this.open_session_tab_with_size(sess.id.clone(), viewport_size);
+                        this.open_pane_tab_with_size(sess.id.clone(), viewport_size);
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
@@ -4880,7 +4869,7 @@ impl TmateApp {
     /// falling back to `local`) without going through the full New Session modal.
     /// Create a brand-new logical Session (with its first Login Shell tab in `$HOME`) on `server_id`.
     pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
-        let active_info = self.active_session().map(|s| {
+        let active_info = self.active_pane().map(|s| {
             let gid = s.workspace_key().to_string();
             let root = self.workspace_root_dir(&gid, s);
             (s.server_id.clone(), gid, root)
@@ -4892,11 +4881,7 @@ impl TmateApp {
         self.spawn_shell_tab(server_id, workspace_id, working_dir, cx);
     }
 
-    pub(crate) fn create_new_session_on_server(
-        &mut self,
-        server_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn create_new_pane_on_server(&mut self, server_id: String, cx: &mut Context<Self>) {
         self.spawn_shell_tab(server_id, None, "~".to_string(), cx);
     }
 
@@ -4920,7 +4905,7 @@ impl TmateApp {
                 .spawn(async move {
                     rt.block_on(async move {
                         let sess = client
-                            .create_session_with_size(
+                            .create_pane_with_size(
                                 server_id,
                                 working_dir,
                                 None,
@@ -4945,7 +4930,7 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok((sess, maybe_snap)) => {
-                        this.open_session_tab_with_size(sess.id.clone(), viewport_size);
+                        this.open_pane_tab_with_size(sess.id.clone(), viewport_size);
                         this.banner_message = None;
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
@@ -5322,10 +5307,10 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn active_self_evolve_session(&self) -> Option<&SessionRecord> {
-        if let Some(id) = self.self_evolve_session_id.as_deref()
+    pub(crate) fn active_self_evolve_pane(&self) -> Option<&PaneRecord> {
+        if let Some(id) = self.self_evolve_pane_id.as_deref()
             && let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-                s.id == id && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                s.id == id && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
             })
         {
             return Some(sess);
@@ -5333,7 +5318,7 @@ impl TmateApp {
         // Re-attach to any already-running Self-Improve session after a desktop restart.
         self.snapshot.sessions.iter().find(|s| {
             s.workspace_name.starts_with("self-evolve-")
-                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
         })
     }
 
@@ -5381,7 +5366,7 @@ impl TmateApp {
         if self.self_evolve_launching {
             return;
         }
-        if self.active_self_evolve_session().is_some() {
+        if self.active_self_evolve_pane().is_some() {
             window.focus(&self.term_focus_handle, cx);
         }
         self.refresh_async(cx);
@@ -5449,7 +5434,7 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_session_id = Some(launched.session.id.clone());
+                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
@@ -5472,13 +5457,13 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn stop_self_evolve_session(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = self.active_self_evolve_session().map(|s| s.id.clone()) else {
+    pub(crate) fn stop_self_evolve_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_self_evolve_pane().map(|s| s.id.clone()) else {
             return;
         };
         self.terminal_buffers.remove(&sid);
-        if self.self_evolve_session_id.as_deref() == Some(sid.as_str()) {
-            self.self_evolve_session_id = None;
+        if self.self_evolve_pane_id.as_deref() == Some(sid.as_str()) {
+            self.self_evolve_pane_id = None;
         }
         cx.notify();
 
@@ -5490,7 +5475,7 @@ impl TmateApp {
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
-                        let _ = client.stop_session(stop_id).await;
+                        let _ = client.stop_pane(stop_id).await;
                         fetch_snapshot(client).await.ok()
                     })
                 })
@@ -5576,10 +5561,10 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_session_id = Some(launched.session.id.clone());
+                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
                         this.terminal_buffers
-                            .entry(launched.session.id.clone())
-                            .or_insert_with(SessionTerminalBuffer::new);
+                            .entry(launched.pane.id.clone())
+                            .or_insert_with(PaneTerminalBuffer::new);
                         this.active_view = ActiveView::SelfImproveDebug;
                         this.self_improve_tab = SelfImproveSubTab::SelfImprove;
                         this.active_modal = None;
@@ -6426,12 +6411,12 @@ impl TmateApp {
                 match res {
                     Ok(msg) => {
                         if this
-                            .selected_session_id
+                            .selected_pane_id
                             .as_deref()
                             .and_then(|sid| this.snapshot.sessions.iter().find(|s| s.id == sid))
                             .is_some_and(|s| s.server_id == server_id)
                         {
-                            this.selected_session_id = None;
+                            this.selected_pane_id = None;
                         }
                         this.banner_message = Some(msg);
                         this.refresh_async(cx);
@@ -6917,7 +6902,7 @@ impl TmateApp {
         "local".to_string()
     }
 
-    pub(crate) fn active_session_addr_label(&self) -> Option<String> {
+    pub(crate) fn active_pane_addr_label(&self) -> Option<String> {
         let local_slug = self.local_server_slug();
         let local_node_id = self
             .snapshot
@@ -6925,7 +6910,7 @@ impl TmateApp {
             .as_ref()
             .map(|st| st.node_id.as_str())
             .unwrap_or("");
-        self.active_session().map(|s| {
+        self.active_pane().map(|s| {
             let is_split = self
                 .snapshot
                 .sessions
@@ -6952,7 +6937,7 @@ impl TmateApp {
         let left = if self.snapshot.status.is_none() {
             "Connecting".to_string()
         } else if left_is_addr {
-            self.active_session_addr_label().unwrap_or_default()
+            self.active_pane_addr_label().unwrap_or_default()
         } else {
             String::new()
         };
@@ -7083,7 +7068,7 @@ impl Render for TmateApp {
             });
         }
         let main_body = match self.active_view {
-            ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
+            ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
             ActiveView::PullRequests if self.labs_prs_enabled => {
                 self.render_prs_view(cx).into_any_element()
@@ -7096,7 +7081,7 @@ impl Render for TmateApp {
                 self.render_memory_view(cx).into_any_element()
             }
             ActiveView::PullRequests | ActiveView::Bots | ActiveView::Memory => {
-                self.render_sessions_view(cx).into_any_element()
+                self.render_panes_view(cx).into_any_element()
             }
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
@@ -7106,7 +7091,7 @@ impl Render for TmateApp {
 
         let modal = self.render_active_modal(cx);
         let connect_toast = self.render_connect_toast(cx);
-        let session_ctx_menu = self.render_session_context_menu(cx);
+        let session_ctx_menu = self.render_pane_context_menu(cx);
         let team_ctx_menu = self.render_team_context_menu(cx);
         let server_ctx_menu = self.render_row_overflow_menu(cx);
         let notifications_popover = self.render_notifications_popover(cx);
@@ -7160,7 +7145,7 @@ async fn fetch_core_snapshot(
     let (servers, workspaces, sessions, teams) = tokio::join!(
         client.list_servers(),
         client.list_workspaces(),
-        client.list_sessions(),
+        client.list_panes(),
         client.list_teams(),
     );
     Ok(WorkbenchSnapshot {
@@ -7179,7 +7164,7 @@ async fn fetch_snapshot(
     let status = client.status().await?;
     let servers = client.list_servers().await.unwrap_or_default();
     let workspaces = client.list_workspaces().await.unwrap_or_default();
-    let sessions = client.list_sessions().await.unwrap_or_default();
+    let sessions = client.list_panes().await.unwrap_or_default();
     let teams = client.list_teams().await.unwrap_or_default();
     let prs = client.list_prs().await.unwrap_or_default();
     let credentials = client.list_credentials().await.ok();
@@ -7420,7 +7405,7 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
 
 /// Formats `(title, short_addr)` for a live session in the `Ctrl+K` Quick Switcher so both
 /// local and remote Workspaces consistently expand to Tab granularity (`wX/tY`).
-pub(crate) fn format_quick_switcher_session_labels(
+pub(crate) fn format_quick_switcher_pane_labels(
     ws_name: &str,
     detected_agent: Option<&str>,
     tab_title: &str,
@@ -7477,16 +7462,16 @@ fn clean_terminal_tab_title(raw: &str) -> String {
 /// 3. If that tab has no live panes left, promotes the first pane of the next live tab
 ///    (`tab_num > prev.tab_num`, else lowest remaining `(tab_num, pane_num)`).
 /// 4. On initial election (no previous Lead), picks the lowest live `(tab_num, pane_num)`.
-pub(crate) fn elect_workspace_lead_session(
-    sessions: &[SessionRecord],
+pub(crate) fn elect_workspace_lead_pane(
+    sessions: &[PaneRecord],
     group_id: &str,
     current_lead_id: Option<&str>,
 ) -> Option<String> {
-    let mut live: Vec<&SessionRecord> = sessions
+    let mut live: Vec<&PaneRecord> = sessions
         .iter()
         .filter(|s| {
-            !TmateApp::is_self_evolve_session(s)
-                && !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
+            !TmateApp::is_self_evolve_pane(s)
+                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
                 && s.workspace_key() == group_id
         })
         .collect();
@@ -7512,7 +7497,7 @@ pub(crate) fn elect_workspace_lead_session(
         && let Some(prev) = sessions.iter().find(|s| s.id == prev_id)
     {
         // Rule 1: Next pane within the same tab.
-        let same_tab: Vec<&&SessionRecord> =
+        let same_tab: Vec<&&PaneRecord> =
             live.iter().filter(|s| s.tab_num == prev.tab_num).collect();
         if !same_tab.is_empty() {
             if let Some(next_pane) = same_tab.iter().find(|s| s.pane_num > prev.pane_num) {
@@ -7582,8 +7567,8 @@ pub(crate) enum AttentionDotKind {
     ActiveTool,
 }
 
-pub(crate) fn session_attention_dot_kind(sess: &SessionRecord) -> Option<AttentionDotKind> {
-    if sess.status == SessionStatus::NeedsApproval {
+pub(crate) fn pane_attention_dot_kind(sess: &PaneRecord) -> Option<AttentionDotKind> {
+    if sess.status == PaneStatus::NeedsApproval {
         Some(AttentionDotKind::NeedsApproval)
     } else if sess.unread_completed {
         Some(AttentionDotKind::UnreadCompleted)
@@ -7614,20 +7599,20 @@ pub(crate) fn format_short_tool_label(raw: &str) -> String {
 }
 
 /// Return the next session needing user attention, prioritizing `NeedsApproval` over `unread_completed`.
-pub(crate) fn next_attention_session_id(
-    sessions: &[SessionRecord],
+pub(crate) fn next_attention_pane_id(
+    sessions: &[PaneRecord],
     current_sid: Option<&str>,
 ) -> Option<String> {
-    let mut candidates: Vec<&SessionRecord> = sessions
+    let mut candidates: Vec<&PaneRecord> = sessions
         .iter()
-        .filter(|s| s.status == SessionStatus::NeedsApproval || s.unread_completed)
+        .filter(|s| s.status == PaneStatus::NeedsApproval || s.unread_completed)
         .collect();
     if candidates.is_empty() {
         return None;
     }
     candidates.sort_by_key(|s| {
         (
-            if s.status == SessionStatus::NeedsApproval {
+            if s.status == PaneStatus::NeedsApproval {
                 0u8
             } else {
                 1u8
@@ -7786,12 +7771,12 @@ mod tests {
     use super::{
         AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
         compute_outdated_dev_sync_targets, compute_outdated_release_targets,
-        format_short_tool_label, next_attention_session_id, parse_ssh_command,
-        session_attention_dot_kind,
+        format_short_tool_label, next_attention_pane_id, pane_attention_dot_kind,
+        parse_ssh_command,
     };
     use tmate_domain::{
-        CiStatus, DynamicCredentialKind, DynamicCredentialState, PrRecord, PrState, ReviewDecision,
-        RuntimeKind, ServerRecord, ServerSource, ServerStatus, SessionRecord, SessionStatus,
+        CiStatus, DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, PrRecord,
+        PrState, ReviewDecision, RuntimeKind, ServerRecord, ServerSource, ServerStatus,
     };
     use tmate_i18n::{Locale, TextKey, t};
     use tmate_protocol::CredentialCatalogView;
@@ -7872,25 +7857,25 @@ mod tests {
     }
 
     #[test]
-    fn session_attention_dot_prioritizes_approval_then_unread_then_active_tool() {
-        let mut sess = SessionRecord::default();
-        assert_eq!(session_attention_dot_kind(&sess), None);
+    fn pane_attention_dot_prioritizes_approval_then_unread_then_active_tool() {
+        let mut sess = PaneRecord::default();
+        assert_eq!(pane_attention_dot_kind(&sess), None);
 
         sess.active_tool = Some("Bash".to_string());
         assert_eq!(
-            session_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess),
             Some(AttentionDotKind::ActiveTool)
         );
 
         sess.unread_completed = true;
         assert_eq!(
-            session_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess),
             Some(AttentionDotKind::UnreadCompleted)
         );
 
-        sess.status = SessionStatus::NeedsApproval;
+        sess.status = PaneStatus::NeedsApproval;
         assert_eq!(
-            session_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess),
             Some(AttentionDotKind::NeedsApproval)
         );
 
@@ -7900,23 +7885,23 @@ mod tests {
         );
         assert_eq!(format_short_tool_label("Bash"), "Bash");
 
-        let s_unread = SessionRecord {
+        let s_unread = PaneRecord {
             id: "s-unread".into(),
             unread_completed: true,
             ..Default::default()
         };
-        let s_approval = SessionRecord {
+        let s_approval = PaneRecord {
             id: "s-approval".into(),
-            status: SessionStatus::NeedsApproval,
+            status: PaneStatus::NeedsApproval,
             ..Default::default()
         };
         let list = vec![s_unread, s_approval];
         assert_eq!(
-            next_attention_session_id(&list, None).as_deref(),
+            next_attention_pane_id(&list, None).as_deref(),
             Some("s-approval")
         );
         assert_eq!(
-            next_attention_session_id(&list, Some("s-approval")).as_deref(),
+            next_attention_pane_id(&list, Some("s-approval")).as_deref(),
             Some("s-unread")
         );
     }
@@ -7942,15 +7927,15 @@ mod tests {
                 },
             ],
             workspaces: Vec::new(),
-            sessions: vec![SessionRecord {
-                id: "sess-1".into(),
+            sessions: vec![PaneRecord {
+                id: "pane-1".into(),
                 title: "copilot-cli · rag-platform".into(),
                 workspace_name: "rag-platform".into(),
                 server_id: "local".into(),
                 working_dir: "/srv/ws/rag-platform".into(),
                 runtime: RuntimeKind::CopilotCli,
                 agent_label: "copilot-cli".into(),
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 ..Default::default()
             }],
             teams: Vec::new(),
@@ -8111,9 +8096,9 @@ mod tests {
 
     #[test]
     fn workspace_lead_election_follows_pane_then_next_tab_then_wraps() {
-        use crate::elect_workspace_lead_session;
+        use crate::elect_workspace_lead_pane;
 
-        let mk = |id: &str, tab: u32, pane: u32, status: SessionStatus| SessionRecord {
+        let mk = |id: &str, tab: u32, pane: u32, status: PaneStatus| PaneRecord {
             id: id.into(),
             workspace_id: "ws-1".into(),
             tab_num: tab,
@@ -8124,40 +8109,40 @@ mod tests {
 
         // Initial election picks t1/p1.
         let mut sessions = vec![
-            mk("s-t1-p1", 1, 1, SessionStatus::Running),
-            mk("s-t1-p2", 1, 2, SessionStatus::Running),
-            mk("s-t2-p1", 2, 1, SessionStatus::Running),
-            mk("s-t3-p1", 3, 1, SessionStatus::Running),
+            mk("s-t1-p1", 1, 1, PaneStatus::Running),
+            mk("s-t1-p2", 1, 2, PaneStatus::Running),
+            mk("s-t2-p1", 2, 1, PaneStatus::Running),
+            mk("s-t3-p1", 3, 1, PaneStatus::Running),
         ];
         assert_eq!(
-            elect_workspace_lead_session(&sessions, "ws-1", None).as_deref(),
+            elect_workspace_lead_pane(&sessions, "ws-1", None).as_deref(),
             Some("s-t1-p1")
         );
 
         // Current lead stays lead while live.
         assert_eq!(
-            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
+            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
             Some("s-t1-p1")
         );
 
         // Closing Lead pane t1/p1 promotes next pane in same tab (t1/p2).
-        sessions[0].status = SessionStatus::Completed;
+        sessions[0].status = PaneStatus::Completed;
         assert_eq!(
-            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
+            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
             Some("s-t1-p2")
         );
 
         // Closing last pane of t1 (t1/p2) promotes first pane of next tab (t2/p1).
-        sessions[1].status = SessionStatus::Completed;
+        sessions[1].status = PaneStatus::Completed;
         assert_eq!(
-            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t1-p2")).as_deref(),
+            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p2")).as_deref(),
             Some("s-t2-p1")
         );
 
         // Closing t3/p1 when t2/p1 is the only earlier remaining tab wraps cleanly to t2/p1.
-        sessions[3].status = SessionStatus::Completed;
+        sessions[3].status = PaneStatus::Completed;
         assert_eq!(
-            elect_workspace_lead_session(&sessions, "ws-1", Some("s-t3-p1")).as_deref(),
+            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t3-p1")).as_deref(),
             Some("s-t2-p1")
         );
     }
@@ -8369,7 +8354,7 @@ mod tests {
     #[test]
     fn quick_switcher_labels_expand_single_tab_remote_workspaces_to_tab_granularity() {
         assert_eq!(
-            super::format_quick_switcher_session_labels(
+            super::format_quick_switcher_pane_labels(
                 "vllm-workspace1",
                 None,
                 "Login Shell · bmg-dev",
@@ -8379,7 +8364,7 @@ mod tests {
             ("vllm-workspace1 · t2".to_string(), "w1/t2".to_string())
         );
         assert_eq!(
-            super::format_quick_switcher_session_labels(
+            super::format_quick_switcher_pane_labels(
                 "teammate",
                 Some("copilot-cli"),
                 "copilot-cli",
@@ -8389,7 +8374,7 @@ mod tests {
             ("teammate · copilot-cli".to_string(), "w2/t3".to_string())
         );
         assert_eq!(
-            super::format_quick_switcher_session_labels("~", None, "pwsh", "w1", "t1",),
+            super::format_quick_switcher_pane_labels("~", None, "pwsh", "w1", "t1",),
             ("~ · pwsh".to_string(), "w1/t1".to_string())
         );
     }

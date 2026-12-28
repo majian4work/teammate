@@ -92,7 +92,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
             Some(&st_a.node_id),
             &tmate_protocol::MeshFrame::ForwardRequest {
                 origin_node_id: rogue_id.node_id,
-                request: Box::new(tmate_protocol::ClientRequest::ListSessions),
+                request: Box::new(tmate_protocol::ClientRequest::ListPanes),
             },
         )
         .await
@@ -130,8 +130,8 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     } else {
         vec!["-c".into(), "echo MESH_REMOTE_PTY_VERIFIED && cat".into()]
     };
-    let remote_sess = client_a
-        .create_session(
+    let remote_pane = client_a
+        .create_pane(
             "server-b".into(),
             remote_dir.to_string_lossy().to_string(),
             Some("remote-project".into()),
@@ -144,14 +144,14 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         )
         .await
         .unwrap();
-    assert_eq!(remote_sess.server_id, "server-b");
+    assert_eq!(remote_pane.server_id, "server-b");
 
     let mut out = String::new();
     let max_banner_polls = if cfg!(windows) { 100 } else { 30 };
     for _ in 0..max_banner_polls {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let chunk = client_a
-            .read_terminal(remote_sess.id.clone(), 0)
+            .read_terminal(remote_pane.id.clone(), 0)
             .await
             .unwrap();
         out = String::from_utf8_lossy(&chunk.data).into_owned();
@@ -170,7 +170,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         b"ECHO_THROUGH_MESH\n"
     };
     client_a
-        .write_terminal(remote_sess.id.clone(), input_line.to_vec())
+        .write_terminal(remote_pane.id.clone(), input_line.to_vec())
         .await
         .unwrap();
 
@@ -178,7 +178,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
     for _ in 0..max_echo_polls {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let chunk = client_a
-            .read_terminal(remote_sess.id.clone(), 0)
+            .read_terminal(remote_pane.id.clone(), 0)
             .await
             .unwrap();
         out = String::from_utf8_lossy(&chunk.data).into_owned();
@@ -217,7 +217,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
         .unwrap();
     assert!(md.content.contains("Hello from Server B"));
 
-    client_a.stop_session(remote_sess.id).await.unwrap();
+    client_a.stop_pane(remote_pane.id).await.unwrap();
 
     // 4. Real over-the-Mesh `HandoffWorkspace` from `server-a` -> `server-b`!
     let ws_a_root = tmp_a.path().join("ml-workspace");

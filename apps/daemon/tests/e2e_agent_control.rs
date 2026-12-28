@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tempfile::tempdir;
-use tmate_domain::{RuntimeKind, SessionRecord, SessionStatus, new_id};
+use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, new_id};
 use tmate_protocol::{ClientEnvelope, ClientRequest, ClientResponse, PROTOCOL_VERSION};
 use tmated::{DaemonConfig, TmatedEngine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,8 +62,8 @@ async fn http_post_json(
     (status, parsed)
 }
 
-fn seed_session(engine: &TmatedEngine, id: &str, runtime: RuntimeKind) -> SessionRecord {
-    let sess = SessionRecord {
+fn seed_session(engine: &TmatedEngine, id: &str, runtime: RuntimeKind) -> PaneRecord {
+    let sess = PaneRecord {
         id: id.to_string(),
         title: format!("Agent {id}"),
         workspace_id: "ws-1".to_string(),
@@ -75,10 +75,10 @@ fn seed_session(engine: &TmatedEngine, id: &str, runtime: RuntimeKind) -> Sessio
         working_dir: "/tmp/teammate".to_string(),
         runtime,
         agent_label: "copilot-cli".to_string(),
-        status: SessionStatus::Starting,
+        status: PaneStatus::Starting,
         ..Default::default()
     };
-    engine.store.upsert_session(&sess).unwrap();
+    engine.store.upsert_pane(&sess).unwrap();
     sess
 }
 
@@ -102,13 +102,13 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
         .expect("agent control server should be running")
         .clone();
 
-    seed_session(&engine, "sess-copilot", RuntimeKind::CopilotCli);
-    seed_session(&engine, "sess-gemini", RuntimeKind::GeminiCli);
+    seed_session(&engine, "pane-copilot", RuntimeKind::CopilotCli);
+    seed_session(&engine, "pane-gemini", RuntimeKind::GeminiCli);
 
     // 1. Missing or wrong bearer token must be rejected with 401.
     let (status, _) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         None,
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
@@ -118,7 +118,7 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     let (status, _) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some("wrong-token"),
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
@@ -128,8 +128,8 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     // 2. Enqueue invisible additionalContext via IPC and verify Copilot receives & drains it once.
     let resp = engine
-        .handle_request(env(ClientRequest::EnqueueSessionContext {
-            session_id: "sess-copilot".to_string(),
+        .handle_request(env(ClientRequest::EnqueuePaneContext {
+            pane_id: "pane-copilot".to_string(),
             context: "Peer bmg-dev finished cargo test".to_string(),
             source: Some("team".to_string()),
         }))
@@ -138,7 +138,7 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     let (status, body) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hookEventName": "userPromptSubmitted", "prompt": "deploy" }),
@@ -149,14 +149,14 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert!(ctx_str.contains("[Teammate Context]"));
     assert!(ctx_str.contains("Peer bmg-dev finished cargo test"));
 
-    let s = engine.store.get_session("sess-copilot").unwrap().unwrap();
-    assert_eq!(s.status, SessionStatus::Running);
+    let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
+    assert_eq!(s.status, PaneStatus::Running);
     assert_eq!(s.detected_agent.as_deref(), Some("Copilot"));
 
     // Second TurnStarted has no leftover context.
     let (status, body2) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
@@ -168,55 +168,55 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     // 3. ToolStarted -> ApprovalRequested -> TurnCompleted transitions + unread_completed.
     let (status, _) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hookEventName": "preToolUse", "toolName": "powershell" }),
     )
     .await;
     assert_eq!(status, 200);
-    let s = engine.store.get_session("sess-copilot").unwrap().unwrap();
+    let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
     assert_eq!(s.active_tool.as_deref(), Some("powershell"));
 
     let (status, _) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "PermissionRequest", "tool_name": "powershell" }),
     )
     .await;
     assert_eq!(status, 200);
-    let s = engine.store.get_session("sess-copilot").unwrap().unwrap();
-    assert_eq!(s.status, SessionStatus::NeedsApproval);
+    let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
+    assert_eq!(s.status, PaneStatus::NeedsApproval);
 
     let (status, _) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-copilot&agent=copilot",
+        "/agent-hook?pane=pane-copilot&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hookEventName": "agentStop", "stop_reason": "end_turn" }),
     )
     .await;
     assert_eq!(status, 200);
-    let s = engine.store.get_session("sess-copilot").unwrap().unwrap();
-    assert_eq!(s.status, SessionStatus::Idle);
+    let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
+    assert_eq!(s.status, PaneStatus::Idle);
     assert_eq!(s.active_tool, None);
     assert!(s.unread_completed);
 
-    // MarkSessionRead clears unread_completed.
+    // MarkPaneRead clears unread_completed.
     let _ = engine
-        .handle_request(env(ClientRequest::MarkSessionRead {
-            session_id: "sess-copilot".to_string(),
+        .handle_request(env(ClientRequest::MarkPaneRead {
+            pane_id: "pane-copilot".to_string(),
         }))
         .await;
-    let s = engine.store.get_session("sess-copilot").unwrap().unwrap();
+    let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
     assert!(!s.unread_completed);
 
     // 4. Gemini invariant: SessionStart must NOT drain context, BeforeAgent MUST drain it.
     let _ = engine
-        .handle_request(env(ClientRequest::EnqueueSessionContext {
-            session_id: "sess-gemini".to_string(),
+        .handle_request(env(ClientRequest::EnqueuePaneContext {
+            pane_id: "pane-gemini".to_string(),
             context: "Keep changes scoped to crates/domain".to_string(),
             source: None,
         }))
@@ -224,7 +224,7 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     let (status, g_start) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-gemini&agent=gemini",
+        "/agent-hook?pane=pane-gemini&agent=gemini",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "SessionStart" }),
@@ -235,7 +235,7 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     let (status, g_before) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-gemini&agent=gemini",
+        "/agent-hook?pane=pane-gemini&agent=gemini",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "BeforeAgent" }),
@@ -276,7 +276,7 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
         .expect("agent control server should be running")
         .clone();
 
-    seed_session(&engine, "sess-claude", RuntimeKind::ClaudeCode);
+    seed_session(&engine, "pane-claude", RuntimeKind::ClaudeCode);
 
     // 1. initialize
     let (status, init_resp) = http_post_json(
@@ -360,14 +360,14 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
     assert_eq!(panes_resp["result"]["isError"], false);
     let panes_text = panes_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(panes_text.contains("local/w1/t1/p1"));
-    assert!(panes_text.contains("sess-claude"));
+    assert!(panes_text.contains("pane-claude"));
 
     // 5. tools/call -> tmate_dispatch_pane (context mode) + verify via /agent-hook!
     let (status, disp_resp) = http_post_json(
         ctrl.addr,
         "/mcp",
         Some(&ctrl.token),
-        Some(("X-Tmate-Session-Id", "sess-caller")),
+        Some(("X-Tmate-Pane-Id", "pane-caller")),
         &json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -388,7 +388,7 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
 
     let (status, hook_resp) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-claude&agent=claude",
+        "/agent-hook?pane=pane-claude&agent=claude",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "UserPromptSubmit" }),
@@ -399,7 +399,7 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
         .as_str()
         .unwrap_or("");
     assert!(injected.contains("Please review crates/protocol/src/lib.rs"));
-    assert!(injected.contains("mcp:sess-caller"));
+    assert!(injected.contains("mcp:pane-caller"));
 
     // 6. tools/call -> tmate_team_post
     let team_id = match engine
@@ -504,8 +504,8 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     let now = chrono::Utc::now();
     engine
         .store
-        .upsert_session(&SessionRecord {
-            id: "sess-evolve".to_string(),
+        .upsert_pane(&PaneRecord {
+            id: "pane-evolve".to_string(),
             title: "Self-Evolve · teammate".to_string(),
             workspace_id: "ws-evolve".to_string(),
             workspace_name: "teammate".to_string(),
@@ -518,7 +518,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             runtime: RuntimeKind::CopilotCli,
             agent_label: "copilot".to_string(),
             use_devcontainer: false,
-            status: SessionStatus::Running,
+            status: PaneStatus::Running,
             runner_id: None,
             runner_socket: None,
             attached_aliases: Vec::new(),
@@ -540,7 +540,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     // 1. First turn: receives interop + Self-Evolve guardrails + HANDOFF.md
     let (status, first) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-evolve&agent=copilot",
+        "/agent-hook?pane=pane-evolve&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Check crate boundaries" }),
@@ -559,7 +559,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     // 2. Second turn (ordinary local prompt): zero noise!
     let (status, second) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-evolve&agent=copilot",
+        "/agent-hook?pane=pane-evolve&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Run cargo test locally" }),
@@ -574,7 +574,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     // 3. Third turn (mentions remote peer `bmg-dev`): lazy 1-line Mesh status injected!
     let (status, third) = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-evolve&agent=copilot",
+        "/agent-hook?pane=pane-evolve&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Can you check build on bmg-dev?" }),
@@ -589,8 +589,8 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     let old_created = chrono::Utc::now() - chrono::Duration::seconds(90);
     engine
         .store
-        .upsert_session(&SessionRecord {
-            id: "sess-silent".to_string(),
+        .upsert_pane(&PaneRecord {
+            id: "pane-silent".to_string(),
             title: "Silent Copilot".to_string(),
             workspace_id: "ws-evolve".to_string(),
             workspace_name: "teammate".to_string(),
@@ -603,7 +603,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             runtime: RuntimeKind::CopilotCli,
             agent_label: "copilot".to_string(),
             use_devcontainer: false,
-            status: SessionStatus::Running,
+            status: PaneStatus::Running,
             runner_id: None,
             runner_socket: None,
             attached_aliases: Vec::new(),
@@ -625,7 +625,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     // Also fire one MCP call + one secret-containing prompt hook to verify metadata-only sanitization.
     let _ = http_post_json(
         ctrl.addr,
-        "/agent-hook?session=sess-evolve&agent=copilot",
+        "/agent-hook?pane=pane-evolve&agent=copilot",
         Some(&ctrl.token),
         None,
         &json!({
@@ -638,7 +638,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
         ctrl.addr,
         "/mcp",
         Some(&ctrl.token),
-        Some(("X-Tmate-Session-Id", "sess-evolve")),
+        Some(("X-Tmate-Pane-Id", "pane-evolve")),
         &json!({
             "jsonrpc": "2.0",
             "id": 99,
@@ -662,24 +662,24 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     assert_eq!(snap.silent_warning_count, 1);
 
     let connected = snap
-        .sessions
+        .panes
         .iter()
-        .find(|s| s.session_id == "sess-evolve")
-        .expect("sess-evolve should be in diagnostics");
+        .find(|s| s.pane_id == "pane-evolve")
+        .expect("pane-evolve should be in diagnostics");
     assert_eq!(
         connected.state,
-        tmate_protocol::SessionHookHealthState::Connected
+        tmate_protocol::PaneHookHealthState::Connected
     );
     assert_eq!(connected.mcp_call_count, 1);
 
     let silent = snap
-        .sessions
+        .panes
         .iter()
-        .find(|s| s.session_id == "sess-silent")
-        .expect("sess-silent should be in diagnostics");
+        .find(|s| s.pane_id == "pane-silent")
+        .expect("pane-silent should be in diagnostics");
     assert_eq!(
         silent.state,
-        tmate_protocol::SessionHookHealthState::SilentWarning
+        tmate_protocol::PaneHookHealthState::SilentWarning
     );
 
     // Privacy invariant: serialized diagnostics must NEVER contain prompt text or tool arguments.

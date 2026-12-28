@@ -500,7 +500,7 @@ impl MeshSyncEngine {
                 );
                 if compat == CompatibilityState::Incompatible {
                     let reason = format!(
-                        "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                        "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to 0.4)"
                     );
                     self.record_incompatible_peer(IncompatiblePeerInfo {
                         node_id: node_id.clone(),
@@ -1021,7 +1021,7 @@ impl MeshSyncEngine {
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         // Apply `"server"` events first so remote `origin_node_id -> server_id` mappings are
-        // available before materializing `"workspace"` / `"session"` events in the same batch.
+        // available before materializing `"workspace"` / `"pane"` events in the same batch.
         let ordered = events
             .iter()
             .filter(|ev| ev.entity_type == "server")
@@ -1055,40 +1055,40 @@ impl MeshSyncEngine {
                             let _ = self.store.upsert_workspace(&ws);
                         }
                     }
-                    "session" => {
-                        if let Ok(mut sess) =
-                            serde_json::from_str::<tmate_domain::SessionRecord>(&ev.payload_json)
+                    "pane" => {
+                        if let Ok(mut pane) =
+                            serde_json::from_str::<tmate_domain::PaneRecord>(&ev.payload_json)
                         {
-                            if is_remote && sess.server_id == "local" {
-                                sess.server_id = self
+                            if is_remote && pane.server_id == "local" {
+                                pane.server_id = self
                                     .resolve_origin_server_id(&ev.origin_node_id)
                                     .unwrap_or_else(|| ev.origin_node_id.clone());
                             }
                             // Never treat a remote runner's local socket path as local on another node.
-                            sess.runner_socket = None;
+                            pane.runner_socket = None;
                             // N-1 compatibility: an older remote daemon omits workspace_id /
                             // wX/tY/pZ (deserialized as "" / 0). Preserve locally assigned
                             // hierarchy numbers instead of wiping them back to 0.
-                            if (sess.workspace_id.is_empty()
-                                || sess.workspace_num == 0
-                                || sess.tab_num == 0
-                                || sess.pane_num == 0)
-                                && let Ok(Some(existing)) = self.store.get_session(&sess.id)
+                            if (pane.workspace_id.is_empty()
+                                || pane.workspace_num == 0
+                                || pane.tab_num == 0
+                                || pane.pane_num == 0)
+                                && let Ok(Some(existing)) = self.store.get_pane(&pane.id)
                             {
-                                if sess.workspace_id.is_empty() {
-                                    sess.workspace_id = existing.workspace_id;
+                                if pane.workspace_id.is_empty() {
+                                    pane.workspace_id = existing.workspace_id;
                                 }
-                                if sess.workspace_num == 0 {
-                                    sess.workspace_num = existing.workspace_num;
+                                if pane.workspace_num == 0 {
+                                    pane.workspace_num = existing.workspace_num;
                                 }
-                                if sess.tab_num == 0 {
-                                    sess.tab_num = existing.tab_num;
+                                if pane.tab_num == 0 {
+                                    pane.tab_num = existing.tab_num;
                                 }
-                                if sess.pane_num == 0 {
-                                    sess.pane_num = existing.pane_num;
+                                if pane.pane_num == 0 {
+                                    pane.pane_num = existing.pane_num;
                                 }
                             }
-                            let _ = self.store.upsert_session(&sess);
+                            let _ = self.store.upsert_pane(&pane);
                         }
                     }
                     "pr" => {
@@ -1217,14 +1217,14 @@ mod tests {
         let engine_a = MeshSyncEngine::new(
             id_a.clone(),
             "server-a".into(),
-            "0.1.0".into(),
+            "0.4.0".into(),
             store_a.clone(),
         )
         .unwrap();
         let engine_b = MeshSyncEngine::new(
             id_b.clone(),
             "server-b".into(),
-            "0.1.0".into(),
+            "0.4.0".into(),
             store_b.clone(),
         )
         .unwrap();
@@ -1273,7 +1273,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let id = NodeIdentity::generate_ephemeral().unwrap();
         let engine =
-            MeshSyncEngine::new(id, "local".into(), "0.1.0".into(), store.clone()).unwrap();
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
 
         engine.forget_peer("dvt02", Some("node-remote-1"), Some("10.0.0.2:9876"));
 
@@ -1316,7 +1316,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let id = NodeIdentity::generate_ephemeral().unwrap();
         let engine =
-            MeshSyncEngine::new(id, "local".into(), "0.1.0".into(), store.clone()).unwrap();
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
 
         // Point at a closed local port so connection fails immediately.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

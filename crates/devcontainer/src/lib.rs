@@ -254,7 +254,7 @@ pub fn build_container_exec_args(
 
 pub fn build_container_run_plan(
     engine: &str,
-    session_id: &str,
+    pane_id: &str,
     workspace_root: &Path,
     aliases: &[PathAlias],
     config: Option<&DevContainerConfig>,
@@ -294,7 +294,7 @@ pub fn build_container_run_plan(
     }
 
     let ws_label = workspace_container_label(workspace_root);
-    let container_name = format!("tm-{}", session_id.replace('_', "-"));
+    let container_name = format!("tm-{}", pane_id.replace('_', "-"));
     let workspace_mount = format!("{host_ws}:{container_ws}:rw");
 
     let mut command_args = vec![
@@ -377,7 +377,7 @@ mod tests {
         };
         let plan = build_container_run_plan(
             "docker",
-            "sess-1",
+            "pane-1",
             Path::new("/srv/ws/rag"),
             &[alias],
             Some(&cfg),
@@ -399,7 +399,7 @@ mod tests {
         assert!(matches!(
             build_container_run_plan(
                 "docker",
-                "sess-2",
+                "pane-2",
                 Path::new("/srv/ws"),
                 &[bad_alias],
                 None,

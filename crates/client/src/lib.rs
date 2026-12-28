@@ -16,8 +16,8 @@ fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
 use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, DynamicCredentialKind,
-    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, PathAlias, PrRecord,
-    RuntimeKind, ServerId, ServerRecord, SessionId, SessionRecord, Team, TeamDispatch, TeamId,
+    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, PaneId, PaneRecord,
+    PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, Team, TeamDispatch, TeamId,
     TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
 };
 use tmate_protocol::{
@@ -521,16 +521,16 @@ impl TmateClient {
         }
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionRecord>, ClientError> {
+    pub async fn list_panes(&self) -> Result<Vec<PaneRecord>, ClientError> {
         self.ensure_connected().await?;
-        match self.send(ClientRequest::ListSessions).await? {
-            ClientResponse::Sessions(s) => Ok(s),
+        match self.send(ClientRequest::ListPanes).await? {
+            ClientResponse::Panes(s) => Ok(s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_session(
+    pub async fn create_pane(
         &self,
         server_id: ServerId,
         working_dir: String,
@@ -541,8 +541,8 @@ impl TmateClient {
         aliases: Vec<String>,
         venv: Option<String>,
         extra_args: Vec<String>,
-    ) -> Result<SessionRecord, ClientError> {
-        self.create_session_in_workspace(
+    ) -> Result<PaneRecord, ClientError> {
+        self.create_pane_in_workspace(
             server_id,
             working_dir,
             workspace_name,
@@ -559,7 +559,7 @@ impl TmateClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_session_in_workspace(
+    pub async fn create_pane_in_workspace(
         &self,
         server_id: ServerId,
         working_dir: String,
@@ -572,8 +572,8 @@ impl TmateClient {
         extra_args: Vec<String>,
         workspace_id: Option<WorkspaceId>,
         tab_num: Option<u32>,
-    ) -> Result<SessionRecord, ClientError> {
-        self.create_session_with_size(
+    ) -> Result<PaneRecord, ClientError> {
+        self.create_pane_with_size(
             server_id,
             working_dir,
             workspace_name,
@@ -592,7 +592,7 @@ impl TmateClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_session_with_size(
+    pub async fn create_pane_with_size(
         &self,
         server_id: ServerId,
         working_dir: String,
@@ -607,10 +607,10 @@ impl TmateClient {
         tab_num: Option<u32>,
         cols: Option<u16>,
         rows: Option<u16>,
-    ) -> Result<SessionRecord, ClientError> {
+    ) -> Result<PaneRecord, ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::CreateSession {
+            .send(ClientRequest::CreatePane {
                 server_id,
                 working_dir,
                 workspace_name,
@@ -627,38 +627,37 @@ impl TmateClient {
             })
             .await?
         {
-            ClientResponse::Session(s) => Ok(s),
+            ClientResponse::Pane(s) => Ok(s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
-    pub async fn stop_session(&self, session_id: SessionId) -> Result<SessionRecord, ClientError> {
+    pub async fn stop_pane(&self, pane_id: PaneId) -> Result<PaneRecord, ClientError> {
         self.ensure_connected().await?;
-        match self.send(ClientRequest::StopSession { session_id }).await? {
-            ClientResponse::Session(s) => Ok(s),
+        match self.send(ClientRequest::StopPane { pane_id }).await? {
+            ClientResponse::Pane(s) => Ok(s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     pub async fn read_terminal(
         &self,
-        session_id: SessionId,
+        pane_id: PaneId,
         since_offset: u64,
     ) -> Result<TerminalChunk, ClientError> {
-        self.read_terminal_wait(session_id, since_offset, None)
-            .await
+        self.read_terminal_wait(pane_id, since_offset, None).await
     }
 
     pub async fn read_terminal_wait(
         &self,
-        session_id: SessionId,
+        pane_id: PaneId,
         since_offset: u64,
         wait_ms: Option<u64>,
     ) -> Result<TerminalChunk, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ReadTerminal {
-                session_id,
+                pane_id,
                 since_offset,
                 wait_ms,
             })
@@ -669,14 +668,10 @@ impl TmateClient {
         }
     }
 
-    pub async fn write_terminal(
-        &self,
-        session_id: SessionId,
-        data: Vec<u8>,
-    ) -> Result<(), ClientError> {
+    pub async fn write_terminal(&self, pane_id: PaneId, data: Vec<u8>) -> Result<(), ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::WriteTerminal { session_id, data })
+            .send(ClientRequest::WriteTerminal { pane_id, data })
             .await?
         {
             ClientResponse::Ok { .. } => Ok(()),
@@ -686,14 +681,14 @@ impl TmateClient {
 
     pub async fn resize_terminal(
         &self,
-        session_id: SessionId,
+        pane_id: PaneId,
         cols: u16,
         rows: u16,
     ) -> Result<(), ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ResizeTerminal {
-                session_id,
+                pane_id,
                 cols,
                 rows,
             })
@@ -704,16 +699,16 @@ impl TmateClient {
         }
     }
 
-    pub async fn enqueue_session_context(
+    pub async fn enqueue_pane_context(
         &self,
-        session_id: SessionId,
+        pane_id: PaneId,
         context: String,
         source: Option<String>,
     ) -> Result<(), ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::EnqueueSessionContext {
-                session_id,
+            .send(ClientRequest::EnqueuePaneContext {
+                pane_id,
                 context,
                 source,
             })
@@ -724,12 +719,9 @@ impl TmateClient {
         }
     }
 
-    pub async fn mark_session_read(&self, session_id: SessionId) -> Result<(), ClientError> {
+    pub async fn mark_pane_read(&self, pane_id: PaneId) -> Result<(), ClientError> {
         self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::MarkSessionRead { session_id })
-            .await?
-        {
+        match self.send(ClientRequest::MarkPaneRead { pane_id }).await? {
             ClientResponse::Ok { .. } => Ok(()),
             _ => Err(ClientError::UnexpectedResponse),
         }
@@ -760,7 +752,7 @@ impl TmateClient {
         title: String,
         branch: String,
         workspace_id: Option<WorkspaceId>,
-        session_id: Option<SessionId>,
+        pane_id: Option<PaneId>,
     ) -> Result<PrRecord, ClientError> {
         self.ensure_connected().await?;
         match self
@@ -770,7 +762,7 @@ impl TmateClient {
                 title,
                 branch,
                 workspace_id,
-                session_id,
+                pane_id,
             })
             .await?
         {
@@ -1210,14 +1202,14 @@ impl TmateClient {
         &self,
         team_id: TeamId,
         workspace_id: WorkspaceId,
-        session_id: Option<SessionId>,
+        pane_id: Option<PaneId>,
     ) -> Result<Team, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::RemoveTeamMember {
                 team_id,
                 workspace_id,
-                session_id,
+                pane_id,
             })
             .await?
         {
@@ -1318,11 +1310,11 @@ impl TmateClient {
 
     pub async fn cleanup_incompatible_runner(
         &self,
-        session_id: SessionId,
+        pane_id: PaneId,
     ) -> Result<String, ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::CleanupIncompatibleRunner { session_id })
+            .send(ClientRequest::CleanupIncompatibleRunner { pane_id })
             .await?
         {
             ClientResponse::Ok { message } => Ok(message),
@@ -1349,7 +1341,7 @@ impl TmateClient {
     }
 
     /// Gracefully shut down the currently running local `tmated` (leaving detached
-    /// `tmate-runner` sessions untouched) and immediately auto-spawn the latest binary.
+    /// `tmate-runner` panes untouched) and immediately auto-spawn the latest binary.
     pub async fn restart_local_daemon(&self) -> Result<DaemonStatus, ClientError> {
         if self.ping().await.is_ok() {
             let _ = self.shutdown_daemon().await;

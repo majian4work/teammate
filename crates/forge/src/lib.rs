@@ -79,7 +79,7 @@ pub fn make_linked_pr(
     branch: String,
     workspace_id: Option<String>,
     workspace_name: Option<String>,
-    session_id: Option<String>,
+    pane_id: Option<String>,
     server_id: Option<String>,
 ) -> PrRecord {
     PrRecord {
@@ -95,7 +95,7 @@ pub fn make_linked_pr(
         has_conflicts: false,
         workspace_id,
         workspace_name,
-        session_id,
+        pane_id,
         server_id,
         etag: None,
         synced_at: Utc::now(),
@@ -217,7 +217,7 @@ fn convert_gh_pr(repo: &str, raw: GhPrJson) -> PrRecord {
         has_conflicts,
         workspace_id: None,
         workspace_name: None,
-        session_id: None,
+        pane_id: None,
         server_id: None,
         etag: None,
         synced_at: Utc::now(),

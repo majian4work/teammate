@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use tmate_domain::RuntimeKind;
 use tmate_protocol::{AgentHookEvent, AgentHookEventKind, AgentHookResponse, HookDecision};
 
-/// Loopback control-plane endpoints injected into every spawned agent session.
+/// Loopback control-plane endpoints injected into every spawned agent pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentControlEndpoints {
     /// Loopback HTTP URL for Layer 1 hooks, e.g. `http://127.0.0.1:54321/agent-hook`.
@@ -21,11 +21,11 @@ pub struct AgentControlEndpoints {
     pub mcp_url: String,
     /// Ephemeral per-daemon bearer token authenticating loopback requests.
     pub token: String,
-    /// Teammate session ID owning this pane.
-    pub session_id: String,
+    /// Teammate pane ID.
+    pub pane_id: String,
     /// Path to `tmate` CLI binary for command-only hook agents (Codex, Gemini).
     pub tmate_bin: Option<String>,
-    /// Per-session temp directory under `<data_dir>/agent-hooks/<session_id>/`.
+    /// Per-pane temp directory under `<data_dir>/agent-hooks/<pane_id>/`.
     pub state_dir: PathBuf,
 }
 
@@ -34,7 +34,7 @@ pub struct AgentControlEndpoints {
 pub struct AgentControlWiring {
     /// CLI flags to prepend before user-supplied `extra_args`.
     pub prepend_args: Vec<String>,
-    /// Environment variables to inject into the session process.
+    /// Environment variables to inject into the pane process.
     pub env: BTreeMap<String, String>,
     /// Config files written under `endpoints.state_dir` (zero edits to user repos).
     pub written_files: Vec<PathBuf>,
@@ -52,7 +52,7 @@ pub fn agent_kind_slug(runtime: RuntimeKind) -> &'static str {
     }
 }
 
-/// Materialize non-invasive per-session Hook & MCP configs under `endpoints.state_dir`.
+/// Materialize non-invasive per-pane Hook & MCP configs under `endpoints.state_dir`.
 /// Never modifies user repositories, `~/.ssh/config`, or `CODEX_HOME`.
 pub fn materialize_agent_wiring(
     runtime: RuntimeKind,
@@ -60,16 +60,16 @@ pub fn materialize_agent_wiring(
 ) -> std::io::Result<AgentControlWiring> {
     let mut wiring = AgentControlWiring::default();
     let slug = agent_kind_slug(runtime);
-    let session_hook_url = format!(
-        "{}?session={}&agent={}",
-        endpoints.hook_url, endpoints.session_id, slug
+    let pane_hook_url = format!(
+        "{}?pane={}&agent={}",
+        endpoints.hook_url, endpoints.pane_id, slug
     );
 
     // Always expose loopback control env vars so both native adapters and agents manually
     // started inside a Login Shell can call `tmate hook-emit` or reach the MCP endpoint.
     wiring
         .env
-        .insert("TMATE_HOOK_URL".to_string(), session_hook_url.clone());
+        .insert("TMATE_HOOK_URL".to_string(), pane_hook_url.clone());
     wiring
         .env
         .insert("TMATE_MCP_URL".to_string(), endpoints.mcp_url.clone());
@@ -93,7 +93,7 @@ pub fn materialize_agent_wiring(
                 "tools": ["*"],
                 "headers": {
                     "Authorization": format!("Bearer {}", endpoints.token),
-                    "X-Tmate-Session-Id": endpoints.session_id,
+                    "X-Tmate-Pane-Id": endpoints.pane_id,
                 }
             }
         }
@@ -109,7 +109,7 @@ pub fn materialize_agent_wiring(
     match runtime {
         RuntimeKind::CopilotCli => {
             // Copilot CLI requires explicit opt-in for loopback HTTP hooks & auth hooks,
-            // loads per-session MCP via `--additional-mcp-config @<path>`, and reads command
+            // loads per-pane MCP via `--additional-mcp-config @<path>`, and reads command
             // hooks from `$COPILOT_HOME/hooks/*.json` (`version: 1`).
             wiring
                 .env
@@ -137,7 +137,7 @@ pub fn materialize_agent_wiring(
             // Claude Code supports non-invasive per-launch `--settings <file>` + `--mcp-config <file>`.
             // IMPORTANT: Never pass `--bare` when hooks are needed (disables hooks even via `--settings`).
             let settings_json = build_http_hooks_json(
-                &session_hook_url,
+                &pane_hook_url,
                 &endpoints.token,
                 &[
                     "SessionStart",
@@ -347,16 +347,16 @@ fn quote_cmd_arg(s: &str) -> String {
 /// OpenCode, or canonical Teammate format into an [`AgentHookEvent`].
 pub fn parse_raw_agent_hook_payload(
     agent_hint: Option<&str>,
-    session_hint: Option<&str>,
+    pane_hint: Option<&str>,
     raw: &Value,
 ) -> AgentHookEvent {
-    let session_id = session_hint
+    let pane_id = pane_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            raw.get("tmate_session_id")
-                .or_else(|| raw.get("session_id"))
+            raw.get("tmate_pane_id")
+                .or_else(|| raw.get("pane_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -422,7 +422,7 @@ pub fn parse_raw_agent_hook_payload(
         .map(ToOwned::to_owned);
 
     AgentHookEvent {
-        session_id,
+        pane_id,
         agent_kind,
         kind,
         raw_event_name,
@@ -572,7 +572,7 @@ mod tests {
             hook_url: "http://127.0.0.1:41234/agent-hook".to_string(),
             mcp_url: "http://127.0.0.1:41234/mcp".to_string(),
             token: "tok-secret-123".to_string(),
-            session_id: "sess-abc".to_string(),
+            pane_id: "pane-abc".to_string(),
             tmate_bin: Some("/usr/local/bin/tmate".to_string()),
             state_dir: dir,
         }
@@ -657,7 +657,7 @@ mod tests {
         // Copilot camelCase
         let ev = parse_raw_agent_hook_payload(
             Some("copilot"),
-            Some("sess-1"),
+            Some("pane-1"),
             &json!({ "hookEventName": "userPromptSubmitted", "prompt": "fix build" }),
         );
         assert_eq!(ev.kind, Some(AgentHookEventKind::TurnStarted));
@@ -666,7 +666,7 @@ mod tests {
         // Claude PascalCase tool + permission
         let ev = parse_raw_agent_hook_payload(
             Some("claude"),
-            Some("sess-2"),
+            Some("pane-2"),
             &json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash" }),
         );
         assert_eq!(ev.kind, Some(AgentHookEventKind::ApprovalRequested));
@@ -675,7 +675,7 @@ mod tests {
         // Gemini BeforeAgent / AfterAgent
         let ev = parse_raw_agent_hook_payload(
             Some("gemini"),
-            Some("sess-3"),
+            Some("pane-3"),
             &json!({ "hook_event_name": "AfterAgent", "stop_reason": "end_turn" }),
         );
         assert_eq!(ev.kind, Some(AgentHookEventKind::TurnCompleted));
@@ -684,7 +684,7 @@ mod tests {
         // Codex Stop
         let ev = parse_raw_agent_hook_payload(
             Some("codex"),
-            Some("sess-4"),
+            Some("pane-4"),
             &json!({ "hook_event_name": "Stop" }),
         );
         assert_eq!(ev.kind, Some(AgentHookEventKind::TurnCompleted));

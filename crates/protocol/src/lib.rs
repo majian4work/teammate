@@ -9,14 +9,15 @@ use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
     DynamicCredentialKind, DynamicCredentialState, HindsightConfig, LocalVenv, MemoryEntry,
-    MemoryKind, MentionTarget, NodeId, PathAlias, PrRecord, RuntimeKind, ServerCapabilities,
-    ServerId, ServerRecord, SessionId, SessionRecord, Team, TeamDispatch, TeamId, TeamMember,
+    MemoryKind, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind,
+    ServerCapabilities, ServerId, ServerRecord, Team, TeamDispatch, TeamId, TeamMember,
     TeamMessage, TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = 2;
+pub const MIN_COMPAT_VERSION: &str = "0.4.0";
 /// Hard cap on a single wire frame (16 MiB) to bound memory usage.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -29,7 +30,7 @@ pub enum ProtocolError {
     #[error("frame too large: {0} bytes (max {MAX_FRAME_BYTES})")]
     FrameTooLarge(usize),
     #[error(
-        "protocol version mismatch: peer={peer}, supported={MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}"
+        "protocol version mismatch: peer={peer}, supported={MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION} (peer needs upgrade to {MIN_COMPAT_VERSION})"
     )]
     VersionMismatch { peer: u32 },
     #[error("unexpected EOF while reading frame")]
@@ -112,7 +113,7 @@ pub struct IncompatiblePeerInfo {
 #[serde(default)]
 pub struct IncompatibleRunnerInfo {
     pub runner_id: String,
-    pub session_id: SessionId,
+    pub pane_id: PaneId,
     pub pid: u32,
     pub endpoint: String,
     pub protocol_version: u32,
@@ -207,8 +208,8 @@ pub enum ClientRequest {
     RemoveServer {
         server_id: ServerId,
     },
-    /// Gracefully tear down the target node: terminate all local runner/inline sessions,
-    /// purge local workspace/session state, and exit `tmated` after replying `Ok`.
+    /// Gracefully tear down the target node: terminate all local runner/inline panes,
+    /// purge local workspace/pane state, and exit `tmated` after replying `Ok`.
     TeardownNode,
     SetServerAliases {
         server_id: ServerId,
@@ -288,8 +289,8 @@ pub enum ClientRequest {
         #[serde(default)]
         server_id: Option<ServerId>,
     },
-    ListSessions,
-    CreateSession {
+    ListPanes,
+    CreatePane {
         server_id: ServerId,
         working_dir: String,
         workspace_name: Option<String>,
@@ -309,11 +310,11 @@ pub enum ClientRequest {
         #[serde(default)]
         rows: Option<u16>,
     },
-    StopSession {
-        session_id: SessionId,
+    StopPane {
+        pane_id: PaneId,
     },
     ReadTerminal {
-        session_id: SessionId,
+        pane_id: PaneId,
         since_offset: u64,
         /// Optional server-side long-poll wait budget in milliseconds (capped at 1000ms).
         /// When set, the owning `tmated` returns immediately once PTY bytes arrive, giving
@@ -322,11 +323,11 @@ pub enum ClientRequest {
         wait_ms: Option<u64>,
     },
     WriteTerminal {
-        session_id: SessionId,
+        pane_id: PaneId,
         data: Vec<u8>,
     },
     ResizeTerminal {
-        session_id: SessionId,
+        pane_id: PaneId,
         cols: u16,
         rows: u16,
     },
@@ -337,7 +338,7 @@ pub enum ClientRequest {
         title: String,
         branch: String,
         workspace_id: Option<WorkspaceId>,
-        session_id: Option<SessionId>,
+        pane_id: Option<PaneId>,
     },
     SyncPrs {
         #[serde(default)]
@@ -476,7 +477,7 @@ pub enum ClientRequest {
         team_id: TeamId,
         workspace_id: WorkspaceId,
         #[serde(default)]
-        session_id: Option<SessionId>,
+        pane_id: Option<PaneId>,
     },
     ListTeamMessages {
         team_id: TeamId,
@@ -507,21 +508,21 @@ pub enum ClientRequest {
         ignore_incompatible: bool,
     },
     CleanupIncompatibleRunner {
-        session_id: SessionId,
+        pane_id: PaneId,
     },
     ForgetIncompatiblePeer {
         node_id: NodeId,
     },
-    /// Queue invisible `additionalContext` to be injected into an agent session on its next hook turn.
-    EnqueueSessionContext {
-        session_id: SessionId,
+    /// Queue invisible `additionalContext` to be injected into an agent pane on its next hook turn.
+    EnqueuePaneContext {
+        pane_id: PaneId,
         context: String,
         #[serde(default)]
         source: Option<String>,
     },
-    /// Mark a session's completed-turn indicator (`unread_completed`) as read when focused.
-    MarkSessionRead {
-        session_id: SessionId,
+    /// Mark a pane's completed-turn indicator (`unread_completed`) as read when focused.
+    MarkPaneRead {
+        pane_id: PaneId,
     },
     /// Fetch strictly local, sanitized Layer 1/2 Agent Hook & MCP observability diagnostics.
     GetAgentDiagnostics,
@@ -555,7 +556,7 @@ pub enum HookDecision {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentHookEvent {
-    pub session_id: SessionId,
+    pub pane_id: PaneId,
     pub agent_kind: String,
     pub kind: Option<AgentHookEventKind>,
     pub raw_event_name: Option<String>,
@@ -585,15 +586,15 @@ pub enum AgentDiagnosticKind {
     Mcp,
 }
 
-/// Per-session Hook connectivity health computed locally by `tmated`.
+/// Per-pane Hook connectivity health computed locally by `tmated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionHookHealthState {
-    /// At least one hook event has been received for this session.
+pub enum PaneHookHealthState {
+    /// At least one hook event has been received for this pane.
     Connected,
     /// Running a hook-capable agent for > 30s with 0 hook events received.
     SilentWarning,
-    /// Newly started session or plain shell not expected to emit hooks.
+    /// Newly started pane or plain shell not expected to emit hooks.
     #[default]
     NoHooks,
 }
@@ -605,7 +606,7 @@ pub enum SessionHookHealthState {
 pub struct AgentDiagnosticEvent {
     pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
     pub kind: AgentDiagnosticKind,
-    pub session_id: String,
+    pub pane_id: String,
     pub agent_kind: String,
     /// Canonical hook event name or MCP JSON-RPC method (e.g. `turn_started`, `tools/call`).
     pub action: String,
@@ -617,14 +618,14 @@ pub struct AgentDiagnosticEvent {
     pub error_code: Option<String>,
 }
 
-/// Per-session live Hook & MCP health summary.
+/// Per-pane live Hook & MCP health summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SessionHookHealth {
-    pub session_id: SessionId,
+pub struct PaneHookHealth {
+    pub pane_id: PaneId,
     pub title: String,
     pub agent_kind: String,
-    pub state: SessionHookHealthState,
+    pub state: PaneHookHealthState,
     pub hook_count: u64,
     pub injected_count: u64,
     pub mcp_call_count: u64,
@@ -643,7 +644,7 @@ pub struct AgentDiagnosticsSnapshot {
     pub total_mcp_calls: u64,
     pub total_errors: u64,
     pub silent_warning_count: u64,
-    pub sessions: Vec<SessionHookHealth>,
+    pub panes: Vec<PaneHookHealth>,
     pub recent_events: Vec<AgentDiagnosticEvent>,
 }
 
@@ -666,7 +667,7 @@ pub struct DaemonStatus {
     pub mesh_tls: bool,
     pub online_servers: usize,
     pub total_servers: usize,
-    pub active_sessions: usize,
+    pub active_panes: usize,
     pub pending_approvals: usize,
     pub started_at: DateTime<Utc>,
     #[serde(default)]
@@ -815,7 +816,7 @@ pub struct RemoteBootstrapOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalChunk {
-    pub session_id: SessionId,
+    pub pane_id: PaneId,
     pub next_offset: u64,
     pub data: Vec<u8>,
     pub exited: bool,
@@ -853,7 +854,7 @@ pub struct SelfEvolveLaunchView {
     pub plan: SelfEvolvePlanView,
     pub worktree_created: bool,
     pub brief_path: String,
-    pub session: SessionRecord,
+    pub pane: PaneRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -947,8 +948,8 @@ pub enum ClientResponse {
     WorkspaceFileContent(WorkspaceFileContent),
     WorkspaceDiff(Vec<RepoDiffFile>),
     DevContainerInfo(DevContainerInfoView),
-    Sessions(Vec<SessionRecord>),
-    Session(SessionRecord),
+    Panes(Vec<PaneRecord>),
+    Pane(PaneRecord),
     Terminal(TerminalChunk),
     Prs(Vec<PrRecord>),
     Pr(PrRecord),
@@ -1028,7 +1029,7 @@ pub enum MeshFrame {
     SyncBatch {
         events: Vec<CausalEvent>,
     },
-    /// Authoritative cross-server request relay (sessions, on-demand terminal streams, workspace files/diffs).
+    /// Authoritative cross-server request relay (panes, on-demand terminal streams, workspace files/diffs).
     ForwardRequest {
         origin_node_id: NodeId,
         request: Box<ClientRequest>,
@@ -1122,7 +1123,7 @@ pub enum RunnerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerInfo {
     pub runner_id: String,
-    pub session_id: SessionId,
+    pub pane_id: PaneId,
     pub pid: u32,
     pub command: String,
     pub working_dir: String,
@@ -1177,7 +1178,7 @@ pub enum RunnerResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerDescriptor {
     pub runner_id: String,
-    pub session_id: String,
+    pub pane_id: String,
     pub endpoint: String,
     pub pid: u32,
     pub command: String,
@@ -1243,8 +1244,11 @@ mod tests {
     #[test]
     fn protocol_version_compatibility_check() {
         assert!(is_compatible_version(PROTOCOL_VERSION));
+        assert!(!is_compatible_version(1));
         assert!(!is_compatible_version(0));
         assert!(!is_compatible_version(999));
+        let msg = ProtocolError::VersionMismatch { peer: 1 }.to_string();
+        assert!(msg.contains("upgrade to 0.4"));
     }
 
     #[test]
@@ -1253,29 +1257,34 @@ mod tests {
             classify_compatibility(
                 PROTOCOL_VERSION,
                 Some(MIN_COMPAT_PROTOCOL_VERSION),
-                "0.2.5",
-                "0.2.5"
+                "0.4.1",
+                "0.4.1"
             ),
             CompatibilityState::Matched
         );
         assert_eq!(
-            classify_compatibility(PROTOCOL_VERSION, Some(1), "0.2.5", "0.2.4"),
+            classify_compatibility(PROTOCOL_VERSION, Some(2), "0.4.1", "0.4.0"),
             CompatibilityState::CompatibleUpgradeAvailable
         );
         assert_eq!(
-            classify_compatibility(PROTOCOL_VERSION, Some(1), "0.2.5", "0.2.6"),
+            classify_compatibility(PROTOCOL_VERSION, Some(2), "0.4.1", "0.4.2"),
             CompatibilityState::Matched
         );
+        // v0.3.x peer (protocol 1) is strictly incompatible with v0.4.0 (protocol 2).
         assert_eq!(
-            classify_compatibility(99, Some(1), "0.2.5", "0.2.5"),
+            classify_compatibility(1, Some(1), "0.4.0", "0.3.1"),
+            CompatibilityState::Incompatible
+        );
+        assert_eq!(
+            classify_compatibility(99, Some(2), "0.4.0", "0.4.0"),
             CompatibilityState::Incompatible
         );
         assert_eq!(
             classify_compatibility(
                 PROTOCOL_VERSION,
                 Some(PROTOCOL_VERSION + 1),
-                "0.2.5",
-                "0.2.5"
+                "0.4.0",
+                "0.4.0"
             ),
             CompatibilityState::Incompatible
         );

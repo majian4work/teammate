@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub type NodeId = String;
 pub type ServerId = String;
 pub type WorkspaceId = String;
-pub type SessionId = String;
+pub type PaneId = String;
 pub type PrId = String;
 pub type BotRuleId = String;
 pub type CredentialId = String;
@@ -180,7 +180,7 @@ impl ServerCapabilities {
 }
 
 /// Server-local path alias (never synced across machines).
-/// Projected into sessions as `.tm/<name>`, `$TM_<UPPER_NAME>`, and `/tm/<name>:ro` in containers.
+/// Projected into panes as `.tm/<name>`, `$TM_<UPPER_NAME>`, and `/tm/<name>:ro` in containers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathAlias {
@@ -625,7 +625,7 @@ pub enum RuntimeKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionStatus {
+pub enum PaneStatus {
     Starting,
     Running,
     Idle,
@@ -648,8 +648,8 @@ where
 /// A live interactive Pane inside a Tab inside a Workspace (`server_id/wX/tY/pZ`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SessionRecord {
-    pub id: SessionId,
+pub struct PaneRecord {
+    pub id: PaneId,
     pub title: String,
     /// Parent Workspace ID on `server_id` (unique per `(server_id, root_path)`).
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -667,7 +667,7 @@ pub struct SessionRecord {
     pub runtime: RuntimeKind,
     pub agent_label: String,
     pub use_devcontainer: bool,
-    pub status: SessionStatus,
+    pub status: PaneStatus,
     pub runner_id: Option<String>,
     pub runner_socket: Option<String>,
     pub attached_aliases: Vec<String>,
@@ -678,7 +678,7 @@ pub struct SessionRecord {
     /// Live coding agent CLI detected in this pane's process tree (e.g. `"Copilot"`, `"OpenCode"`).
     #[serde(default)]
     pub detected_agent: Option<String>,
-    /// Transient diagnostics populated live from `tmate-runner` on `ListSessions`.
+    /// Transient diagnostics populated live from `tmate-runner` on `ListPanes`.
     #[serde(default)]
     pub runner_version: Option<String>,
     #[serde(default)]
@@ -743,7 +743,7 @@ pub fn detect_agent_from_title(title: &str) -> Option<&'static str> {
     }
 }
 
-impl SessionRecord {
+impl PaneRecord {
     /// Returns true when this pane is currently running a coding agent (either launched
     /// with an agent runtime or detected dynamically via process tree / OSC title).
     pub fn is_agent_pane(&self) -> bool {
@@ -840,7 +840,7 @@ impl SessionRecord {
     }
 }
 
-impl Default for SessionRecord {
+impl Default for PaneRecord {
     fn default() -> Self {
         let now = Utc::now();
         Self {
@@ -857,7 +857,7 @@ impl Default for SessionRecord {
             runtime: RuntimeKind::LoginShell,
             agent_label: "Login Shell".to_string(),
             use_devcontainer: false,
-            status: SessionStatus::Starting,
+            status: PaneStatus::Starting,
             runner_id: None,
             runner_socket: None,
             attached_aliases: Vec::new(),
@@ -919,7 +919,7 @@ pub struct PrRecord {
     pub has_conflicts: bool,
     pub workspace_id: Option<WorkspaceId>,
     pub workspace_name: Option<String>,
-    pub session_id: Option<SessionId>,
+    pub pane_id: Option<PaneId>,
     pub server_id: Option<ServerId>,
     pub etag: Option<String>,
     pub synced_at: DateTime<Utc>,
@@ -941,7 +941,7 @@ impl Default for PrRecord {
             has_conflicts: false,
             workspace_id: None,
             workspace_name: None,
-            session_id: None,
+            pane_id: None,
             server_id: None,
             etag: None,
             synced_at: Utc::now(),
@@ -1080,7 +1080,7 @@ pub enum ApprovalStatus {
 #[serde(default)]
 pub struct ApprovalItem {
     pub id: ApprovalId,
-    pub session_id: Option<SessionId>,
+    pub pane_id: Option<PaneId>,
     pub bot_run_id: Option<String>,
     pub server_id: ServerId,
     pub kind: String,
@@ -1094,7 +1094,7 @@ impl Default for ApprovalItem {
     fn default() -> Self {
         Self {
             id: String::new(),
-            session_id: None,
+            pane_id: None,
             bot_run_id: None,
             server_id: String::new(),
             kind: String::new(),
@@ -1395,7 +1395,7 @@ pub fn shell_single_quote(s: &str) -> String {
 pub type TeamId = String;
 
 /// First-class, daemon-managed Team entity synced across the Mesh.
-/// Evolves UI-only VirtualSessionGroup into a collaborative multi-machine Team with Team Chat
+/// Evolves UI-only VirtualPaneGroup into a collaborative multi-machine Team with Team Chat
 /// and optional Handoff replica tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1414,7 +1414,7 @@ pub struct Team {
     /// `None` when the team has no members yet (unlocked).
     pub kind: Option<TeamKind>,
     pub members: Vec<TeamMember>,
-    /// Optional handoff replica generation (replaces UI-only VirtualSessionGroup).
+    /// Optional handoff replica generation (replaces UI-only VirtualPaneGroup).
     pub handoff_generation: u64,
     pub active_group_id: Option<String>,
     /// When true, multi-hop agent-to-agent `@mention` dispatches (`hop_depth > 0`)
@@ -1431,9 +1431,9 @@ pub struct TeamMember {
     /// Canonical server identifier (`node_id` preferred, or server slug).
     pub server_id: ServerId,
     pub workspace_id: WorkspaceId,
-    /// Exact Pane (`SessionId`) bound to this member. When `Some`, routing and
+    /// Exact Pane (`PaneId`) bound to this member. When `Some`, routing and
     /// lifecycle tracking bind directly to this pane rather than the whole workspace.
-    pub session_id: Option<SessionId>,
+    pub pane_id: Option<PaneId>,
     /// Optional handle alias for `@mentions` (e.g. `"backend"`, `"gpu-test"`).
     pub alias: String,
     /// Optional role hint (e.g. `"Coder"`, `"Reviewer"`, `"Test Runner"`).
@@ -1462,7 +1462,7 @@ pub enum MentionTarget {
     },
     Pane {
         server_id: ServerId,
-        session_id: SessionId,
+        pane_id: PaneId,
         #[serde(default)]
         label: String,
     },
@@ -1475,7 +1475,7 @@ pub enum TeamMessageAuthor {
     User,
     Member {
         server_id: ServerId,
-        session_id: SessionId,
+        pane_id: PaneId,
         #[serde(default)]
         label: String,
     },
@@ -1499,7 +1499,7 @@ pub struct TeamDispatch {
     pub id: String,
     pub message_id: String,
     pub target: MentionTarget,
-    pub resolved_session_id: SessionId,
+    pub resolved_pane_id: PaneId,
     pub resolved_server_id: ServerId,
     pub status: DispatchStatus,
     pub output_excerpt: String,
@@ -1513,7 +1513,7 @@ impl Default for TeamDispatch {
             id: String::new(),
             message_id: String::new(),
             target: MentionTarget::All,
-            resolved_session_id: String::new(),
+            resolved_pane_id: String::new(),
             resolved_server_id: String::new(),
             status: DispatchStatus::Queued,
             output_excerpt: String::new(),
@@ -1669,7 +1669,7 @@ EMPTY=
             "bmg-dev/w1/t2/p3"
         );
         // display_addr omits /p1 when unsplit and preserves /pZ when split.
-        let unsplit = SessionRecord {
+        let unsplit = PaneRecord {
             server_id: "DVT02".to_string(),
             workspace_num: 1,
             tab_num: 2,
@@ -1766,7 +1766,7 @@ EMPTY=
             "bmg-dev"
         );
 
-        let local_sess = SessionRecord {
+        let local_pane = PaneRecord {
             server_id: "node-2232e8d7d1ae".to_string(),
             workspace_num: 2,
             tab_num: 1,
@@ -1774,17 +1774,17 @@ EMPTY=
             ..Default::default()
         };
         let srv = format_display_server_id(
-            &local_sess.server_id,
+            &local_pane.server_id,
             "majian-pc",
             "node-2232e8d7d1ae",
             &servers,
         );
         assert_eq!(
-            local_sess.display_addr_with_server(&srv, false).to_string(),
+            local_pane.display_addr_with_server(&srv, false).to_string(),
             "majian-pc/w2/t1"
         );
         assert_eq!(
-            local_sess.display_addr_with_server(&srv, true).to_string(),
+            local_pane.display_addr_with_server(&srv, true).to_string(),
             "majian-pc/w2/t1/p1"
         );
     }

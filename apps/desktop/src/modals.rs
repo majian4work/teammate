@@ -35,14 +35,14 @@ impl TmateApp {
             | ActiveModal::AddTeamMember
             | ActiveModal::LinkPr
             | ActiveModal::AddBotRule => px(440.0),
-            ActiveModal::RenameSession { .. } => px(400.0),
+            ActiveModal::RenamePane { .. } => px(400.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::QuickSwitcher { .. } => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
             _ => px(640.0),
         };
         let body = match modal {
-            ActiveModal::NewSession => self.render_new_session_modal(cx).into_any_element(),
+            ActiveModal::NewSession => self.render_new_pane_modal(cx).into_any_element(),
             ActiveModal::CreateTeam => self.render_create_team_modal(cx).into_any_element(),
             ActiveModal::AddTeamMember => self.render_add_team_member_modal(cx).into_any_element(),
             ActiveModal::AddServer => self.render_add_server_modal(cx).into_any_element(),
@@ -50,9 +50,7 @@ impl TmateApp {
                 .render_setup_server_modal(&server_id, cx)
                 .into_any_element(),
             ActiveModal::PairMesh => self.render_pair_mesh_modal(cx).into_any_element(),
-            ActiveModal::RenameSession { .. } => {
-                self.render_rename_session_modal(cx).into_any_element()
-            }
+            ActiveModal::RenamePane { .. } => self.render_rename_pane_modal(cx).into_any_element(),
             ActiveModal::ServerEnv {
                 server_id,
                 display_name,
@@ -121,7 +119,7 @@ impl TmateApp {
             )
     }
 
-    fn render_new_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_new_pane_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let mut online_servers: Vec<tmate_domain::ServerRecord> = self
             .snapshot
@@ -188,7 +186,7 @@ impl TmateApp {
                             .on_click(move |_, window, cx| {
                                 let sid = sid.clone();
                                 _ = weak.update(cx, |this, cx| {
-                                    this.select_new_session_server(sid, window, cx);
+                                    this.select_new_pane_server(sid, window, cx);
                                 });
                             }),
                     );
@@ -396,9 +394,9 @@ impl TmateApp {
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
                             .disabled(!is_online)
-                            .label(t(loc, TextKey::ActionStartSession))
+                            .label(t(loc, TextKey::ActionStartPane))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_new_session(window, cx);
+                                this.submit_new_pane(window, cx);
                             })),
                     ),
             )
@@ -1489,11 +1487,11 @@ impl TmateApp {
             )
     }
 
-    fn render_rename_session_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_rename_pane_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         v_flex()
             .size_full()
-            .child(self.render_modal_header(t(loc, TextKey::RenameSession), cx))
+            .child(self.render_modal_header(t(loc, TextKey::RenamePane), cx))
             .child(
                 v_flex()
                     .p_4()
@@ -1509,7 +1507,7 @@ impl TmateApp {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new("rename-sess-cancel")
+                        Button::new("rename-pane-cancel")
                             .outline()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
@@ -1520,13 +1518,13 @@ impl TmateApp {
                             })),
                     )
                     .child(
-                        Button::new("rename-sess-save")
+                        Button::new("rename-pane-save")
                             .primary()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
                             .label(t(loc, TextKey::ActionSave))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_rename_session(cx);
+                                this.confirm_rename_pane(cx);
                             })),
                     ),
             )

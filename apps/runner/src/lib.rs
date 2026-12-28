@@ -1,4 +1,4 @@
-//! Minimal persistent PTY/ConPTY session host (`tmate-runner`) core.
+//! Minimal persistent PTY/ConPTY pane host (`tmate-runner`) core.
 //!
 //! Deliberately avoids SQLite, Mesh networking, and GUI dependencies.
 //! Keeps a bounded ring buffer with monotonic byte offsets and exposes a dedicated local IPC
@@ -14,13 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_protocol::{
-    CompatibilityState, MIN_COMPAT_PROTOCOL_VERSION, PROTOCOL_VERSION, RunnerDescriptor,
-    RunnerInfo, RunnerRequest, RunnerResponse, classify_compatibility, read_frame, write_frame,
+    CompatibilityState, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, PROTOCOL_VERSION,
+    RunnerDescriptor, RunnerInfo, RunnerRequest, RunnerResponse, classify_compatibility,
+    read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use vt_snapshot::RunnerVtScreen;
 
-/// Default bounded output ring buffer per session (2 MiB) to keep memory footprint tiny.
+/// Default bounded output ring buffer per pane (2 MiB) to keep memory footprint tiny.
 pub const DEFAULT_RING_CAPACITY: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -102,7 +103,7 @@ impl OutputRingBuffer {
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub runner_id: String,
-    pub session_id: String,
+    pub pane_id: String,
     pub program: String,
     pub args: Vec<String>,
     pub working_dir: PathBuf,
@@ -118,9 +119,9 @@ struct SharedPtyState {
     exit_code: Option<i32>,
 }
 
-pub struct PtySessionHost {
+pub struct PtyPaneHost {
     runner_id: String,
-    session_id: String,
+    pane_id: String,
     command_display: String,
     working_dir: String,
     child_pid: u32,
@@ -133,7 +134,7 @@ pub struct PtySessionHost {
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
 }
 
-impl PtySessionHost {
+impl PtyPaneHost {
     pub fn spawn(spec: SpawnSpec) -> Result<Self, RunnerError> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -208,7 +209,7 @@ impl PtySessionHost {
                             // (`\x1b[6n`) on startup and blocks all shell output until it
                             // receives `\x1b[row;colR`. Since `read_output(0)` returns a VT
                             // snapshot rather than raw bytes, answer DSR queries directly so
-                            // headless/unattached ConPTY sessions never stall.
+                            // headless/unattached ConPTY panes never stall.
                             #[cfg(windows)]
                             if !pty_writes.is_empty()
                                 && let Ok(mut w) = reader_writer.lock()
@@ -251,7 +252,7 @@ impl PtySessionHost {
 
         Ok(Self {
             runner_id: spec.runner_id,
-            session_id: spec.session_id,
+            pane_id: spec.pane_id,
             command_display,
             working_dir: spec.working_dir.to_string_lossy().to_string(),
             child_pid,
@@ -278,7 +279,7 @@ impl PtySessionHost {
         let (executable_path, build_mtime) = current_binary_metadata();
         RunnerInfo {
             runner_id: self.runner_id.clone(),
-            session_id: self.session_id.clone(),
+            pane_id: self.pane_id.clone(),
             pid: self.child_pid,
             command: self.command_display.clone(),
             working_dir: live_cwd,
@@ -366,7 +367,7 @@ impl PtySessionHost {
                     return (
                         RunnerResponse::Error {
                             message: format!(
-                                "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
+                                "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
                             ),
                         },
                         false,
@@ -701,7 +702,7 @@ fn expand_tilde(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
-impl PtySessionHost {
+impl PtyPaneHost {
     /// Event-driven long-poll read: registers notification before checking the ring buffer
     /// so zero wakeups are lost and idle terminals consume ~0% CPU.
     pub async fn read_output_async(
@@ -728,9 +729,9 @@ impl PtySessionHost {
     }
 }
 
-/// Serve a single connected `tmated` control stream against a live `PtySessionHost`.
+/// Serve a single connected `tmated` control stream against a live `PtyPaneHost`.
 pub async fn serve_runner_stream<S>(
-    host: Arc<PtySessionHost>,
+    host: Arc<PtyPaneHost>,
     mut stream: S,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) where
@@ -757,7 +758,7 @@ pub async fn serve_runner_stream<S>(
 /// Serve `tmate-runner` on its dedicated local IPC endpoint (Unix socket on Unix, Named Pipe on Windows).
 #[cfg(unix)]
 pub async fn run_runner_ipc_server(
-    host: Arc<PtySessionHost>,
+    host: Arc<PtyPaneHost>,
     endpoint: &str,
     descriptor_path: Option<&Path>,
 ) -> Result<(), RunnerError> {
@@ -777,7 +778,7 @@ pub async fn run_runner_ipc_server(
         let info = host.info();
         let desc = RunnerDescriptor {
             runner_id: info.runner_id,
-            session_id: info.session_id,
+            pane_id: info.pane_id,
             endpoint: endpoint.to_string(),
             pid: std::process::id(),
             command: info.command,
@@ -821,7 +822,7 @@ pub async fn run_runner_ipc_server(
 
 #[cfg(windows)]
 pub async fn run_runner_ipc_server(
-    host: Arc<PtySessionHost>,
+    host: Arc<PtyPaneHost>,
     endpoint: &str,
     descriptor_path: Option<&Path>,
 ) -> Result<(), RunnerError> {
@@ -834,7 +835,7 @@ pub async fn run_runner_ipc_server(
         let info = host.info();
         let desc = RunnerDescriptor {
             runner_id: info.runner_id,
-            session_id: info.session_id,
+            pane_id: info.pane_id,
             endpoint: endpoint.to_string(),
             pid: std::process::id(),
             command: info.command,
@@ -955,9 +956,9 @@ mod tests {
             )
         };
 
-        let host = PtySessionHost::spawn(SpawnSpec {
+        let host = PtyPaneHost::spawn(SpawnSpec {
             runner_id: "run-test".into(),
-            session_id: "sess-test".into(),
+            pane_id: "pane-test".into(),
             program,
             args,
             working_dir: dir.path().to_path_buf(),

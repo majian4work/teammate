@@ -19,7 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashMap};
-use tmate_domain::{ApprovalStatus, CiStatus, PrRecord, PrState, ServerStatus, SessionStatus};
+use tmate_domain::{ApprovalStatus, CiStatus, PaneStatus, PrRecord, PrState, ServerStatus};
 use tmate_i18n::{TextKey, t};
 
 /// Convert any embedded UTC build timestamp (`YYYY-MM-DD HH:MMZ`) in a version
@@ -119,7 +119,7 @@ impl TmateApp {
     /// Compact unified TitleBar (Herdr / Chrome style): combines window dragging &
     /// native minimize/maximize/close controls with the active session's terminal tab strip
     /// on a single 36px top row.
-    pub(crate) fn render_session_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_pane_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.session_context_menu.clone()?;
         let loc = self.locale;
         let rename_gid = menu.group_id.clone();
@@ -168,7 +168,7 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .child(
-                            Button::new("ctx-sess-rename")
+                            Button::new("ctx-pane-rename")
                                 .ghost()
                                 .small()
                                 .w_full()
@@ -182,17 +182,15 @@ impl TmateApp {
                                                 .size(px(13.0))
                                                 .text_color(cx.theme().muted_foreground),
                                         )
-                                        .child(
-                                            div().text_xs().child(t(loc, TextKey::RenameSession)),
-                                        ),
+                                        .child(div().text_xs().child(t(loc, TextKey::RenamePane))),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_rename_session_modal(rename_gid.clone(), window, cx);
+                                    this.open_rename_pane_modal(rename_gid.clone(), window, cx);
                                 })),
                         )
                         .when(is_locked, |el| {
                             el.child(
-                                Button::new("ctx-sess-reset-name")
+                                Button::new("ctx-pane-reset-name")
                                     .ghost()
                                     .small()
                                     .w_full()
@@ -219,7 +217,7 @@ impl TmateApp {
                         })
                         .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
                         .child(
-                            Button::new("ctx-sess-close")
+                            Button::new("ctx-pane-close")
                                 .ghost()
                                 .small()
                                 .w_full()
@@ -241,7 +239,7 @@ impl TmateApp {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_session_group(close_gid.clone(), cx);
+                                    this.close_pane_group(close_gid.clone(), cx);
                                 })),
                         ),
                 )
@@ -346,14 +344,14 @@ impl TmateApp {
                     }
                 }));
 
-            let active_group_id = self.active_session_group_id();
+            let active_group_id = self.active_pane_group_id();
             let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
             for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
                 let Some(sess) = self
                     .snapshot
                     .sessions
                     .iter()
-                    .find(|s| &s.id == tab_sid && !Self::is_self_evolve_session(s))
+                    .find(|s| &s.id == tab_sid && !Self::is_self_evolve_pane(s))
                 else {
                     continue;
                 };
@@ -362,10 +360,10 @@ impl TmateApp {
                 {
                     continue;
                 }
-                let is_active = self.selected_session_id.as_deref() == Some(tab_sid.as_str());
+                let is_active = self.selected_pane_id.as_deref() == Some(tab_sid.as_str());
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
-                let tab_agent = self.session_detected_agent(sess);
+                let tab_agent = self.pane_detected_agent(sess);
                 let agent_color = tab_agent.as_deref().map(|agent| {
                     let count = seen_tab_agents.entry(agent.to_string()).or_insert(0);
                     let dup_idx = *count;
@@ -373,10 +371,8 @@ impl TmateApp {
                     agent_tab_color(agent, dup_idx, cx.theme())
                 });
                 let tab_icon_color = match sess.status {
-                    SessionStatus::NeedsApproval | SessionStatus::WaitingCredential => {
-                        cx.theme().warning
-                    }
-                    SessionStatus::Failed => cx.theme().danger,
+                    PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
+                    PaneStatus::Failed => cx.theme().danger,
                     _ => match agent_color {
                         Some(c) => c,
                         None if is_active => cx.theme().foreground,
@@ -389,8 +385,8 @@ impl TmateApp {
                         .text_color(tab_icon_color)
                         .into_any_element()
                 });
-                let is_lead_tab = self.is_workspace_lead_session(sess.workspace_key(), &sess.id);
-                let dir_label = self.session_display_title(sess);
+                let is_lead_tab = self.is_workspace_lead_pane(sess.workspace_key(), &sess.id);
+                let dir_label = self.pane_display_title(sess);
 
                 let pref_tab_w = if tab_agent.is_some() {
                     px(200.0)
@@ -411,7 +407,7 @@ impl TmateApp {
                         cx.stop_propagation();
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_session(select_sid.clone(), cx);
+                        this.select_pane(select_sid.clone(), cx);
                         window.focus(&this.term_focus_handle, cx);
                     }));
 
@@ -481,7 +477,7 @@ impl TmateApp {
                 };
 
                 let attention_indicator =
-                    crate::session_attention_dot_kind(sess).map(|kind| match kind {
+                    crate::pane_attention_dot_kind(sess).map(|kind| match kind {
                         crate::AttentionDotKind::NeedsApproval => (
                             cx.theme().warning,
                             t(self.locale, TextKey::AgentWaitingApproval).to_string(),
@@ -706,7 +702,7 @@ impl TmateApp {
         bar
     }
 
-    pub(crate) fn render_session_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_pane_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
         let Some(buf) = self.terminal_buffers.get(sid) else {
             return v_flex().flex_1().size_full();
         };
@@ -860,18 +856,18 @@ impl TmateApp {
         container
     }
 
-    pub(crate) fn render_sessions_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_panes_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
 
         // 1. Left Session Sidebar — shows active sessions aligned with the top terminal tabs.
-        let active_sessions: Vec<(usize, &tmate_domain::SessionRecord)> = self
+        let active_panes: Vec<(usize, &tmate_domain::PaneRecord)> = self
             .snapshot
             .sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| {
-                !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && !Self::is_self_evolve_session(s)
+                !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
             })
             .collect();
 
@@ -896,7 +892,7 @@ impl TmateApp {
                 })
                 .map(|s| s.id.clone())
                 .collect();
-            for &(_, sess) in &active_sessions {
+            for &(_, sess) in &active_panes {
                 let bucket_id = if self.is_local_server_id(&sess.server_id) {
                     "local".to_string()
                 } else {
@@ -930,7 +926,7 @@ impl TmateApp {
                     .then_with(|| a.cmp(b))
             });
 
-            let active_group_id = self.active_session_group_id();
+            let active_group_id = self.active_pane_group_id();
 
             for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
                 let srv_rec = self.snapshot.servers.iter().find(|s| s.id == server_id);
@@ -1011,7 +1007,7 @@ impl TmateApp {
                                             t(loc, TextKey::NewWorkspace)
                                         ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.create_new_session_on_server(
+                                            this.create_new_pane_on_server(
                                                 add_server_id.clone(),
                                                 cx,
                                             );
@@ -1049,9 +1045,9 @@ impl TmateApp {
 
                 // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
                 // Every workspace always stays visible under its Server even when linked across servers.
-                let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::SessionRecord)>)> =
+                let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::PaneRecord)>)> =
                     Vec::new();
-                for &(idx, sess) in &active_sessions {
+                for &(idx, sess) in &active_panes {
                     let matches_server = if is_local {
                         self.is_local_server_id(&sess.server_id)
                     } else {
@@ -1077,7 +1073,7 @@ impl TmateApp {
                     let (first_idx, first_tab) = tabs[0];
                     let selected = active_group_id.as_deref() == Some(gid.as_str());
                     let target_sid = if selected {
-                        self.selected_session_id
+                        self.selected_pane_id
                             .clone()
                             .unwrap_or_else(|| first_tab.id.clone())
                     } else {
@@ -1085,15 +1081,15 @@ impl TmateApp {
                     };
                     let has_agents = tabs
                         .iter()
-                        .any(|(_, s)| self.session_detected_agent(s).is_some());
+                        .any(|(_, s)| self.pane_detected_agent(s).is_some());
                     let term_icon_color = if tabs.iter().any(|(_, s)| {
                         matches!(
                             s.status,
-                            SessionStatus::NeedsApproval | SessionStatus::WaitingCredential
+                            PaneStatus::NeedsApproval | PaneStatus::WaitingCredential
                         )
                     }) {
                         cx.theme().yellow
-                    } else if tabs.iter().any(|(_, s)| s.status == SessionStatus::Failed) {
+                    } else if tabs.iter().any(|(_, s)| s.status == PaneStatus::Failed) {
                         cx.theme().red
                     } else if has_agents {
                         cx.theme().primary
@@ -1102,7 +1098,7 @@ impl TmateApp {
                     } else {
                         cx.theme().muted_foreground
                     };
-                    let session_name = self.session_group_display_name(first_tab);
+                    let session_name = self.pane_group_display_name(first_tab);
                     let is_name_locked = self.is_workspace_name_locked(first_tab.workspace_key());
                     let ws_root_path =
                         self.workspace_root_dir(first_tab.workspace_key(), first_tab);
@@ -1111,7 +1107,7 @@ impl TmateApp {
                     let ws_num_label = first_tab.workspace_label();
                     let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
                         .iter()
-                        .any(|(_, s)| s.status == SessionStatus::NeedsApproval)
+                        .any(|(_, s)| s.status == PaneStatus::NeedsApproval)
                     {
                         Some((
                             cx.theme().warning,
@@ -1135,7 +1131,7 @@ impl TmateApp {
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.session_context_menu = Some(crate::SessionContextMenu {
+                                    this.session_context_menu = Some(crate::PaneContextMenu {
                                         group_id: ctx_group_id.clone(),
                                         position: ev.position,
                                     });
@@ -1143,7 +1139,7 @@ impl TmateApp {
                                 }),
                             )
                             .child(
-                                Button::new(("sess-row", first_idx))
+                                Button::new(("pane-row", first_idx))
                                     .ghost()
                                     .small()
                                     .w_full()
@@ -1239,7 +1235,7 @@ impl TmateApp {
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.session_context_menu = None;
-                                        this.select_session(target_sid.clone(), cx);
+                                        this.select_pane(target_sid.clone(), cx);
                                         window.focus(&this.term_focus_handle, cx);
                                     })),
                             ),
@@ -1254,13 +1250,13 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .filter(|s| s.status == SessionStatus::NeedsApproval)
+            .filter(|s| s.status == PaneStatus::NeedsApproval)
             .count();
         let attention_count = self
             .snapshot
             .sessions
             .iter()
-            .filter(|s| s.status == SessionStatus::NeedsApproval || s.unread_completed)
+            .filter(|s| s.status == PaneStatus::NeedsApproval || s.unread_completed)
             .count();
 
         let sidebar = v_flex()
@@ -1349,11 +1345,11 @@ impl TmateApp {
                                         ),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(sid) = crate::next_attention_session_id(
+                                    if let Some(sid) = crate::next_attention_pane_id(
                                         &this.snapshot.sessions,
-                                        this.selected_session_id.as_deref(),
+                                        this.selected_pane_id.as_deref(),
                                     ) {
-                                        this.select_session(sid, cx);
+                                        this.select_pane(sid, cx);
                                         window.focus(&this.term_focus_handle, cx);
                                     }
                                 })),
@@ -1369,11 +1365,11 @@ impl TmateApp {
         // colors/cursor and real-time keyboard capture — no separate bordered input box or
         // "Send" button; typing goes straight to the PTY like any native terminal emulator.
         let primary_pane = match self
-            .selected_session_id
+            .selected_pane_id
             .clone()
             .and_then(|sid| self.terminal_buffers.get(&sid).map(|_| sid))
         {
-            Some(sid) => self.render_session_terminal(&sid, cx),
+            Some(sid) => self.render_pane_terminal(&sid, cx),
             None => v_flex()
                 .flex_1()
                 .h_full()
@@ -3765,7 +3761,7 @@ impl TmateApp {
                     .child(t(loc, TextKey::CompatRunnersHeading)),
             );
             for (idx, runner) in report.runners.iter().enumerate() {
-                let sid = runner.session_id.clone();
+                let sid = runner.pane_id.clone();
                 runners_col = runners_col.child(
                     h_flex()
                         .px_2p5()
@@ -4456,7 +4452,7 @@ impl TmateApp {
 
         let mut actions: Vec<AnyElement> = Vec::new();
         if is_improve {
-            if self.active_self_evolve_session().is_some() {
+            if self.active_self_evolve_pane().is_some() {
                 actions.push(
                     Button::new("evolve-new-worktree")
                         .outline()
@@ -4593,9 +4589,8 @@ impl TmateApp {
             self.render_debug_tab(cx).into_any_element()
         };
 
-        let show_overflow_menu = is_improve
-            && self.self_improve_menu_open
-            && self.active_self_evolve_session().is_some();
+        let show_overflow_menu =
+            is_improve && self.self_improve_menu_open && self.active_self_evolve_pane().is_some();
         let confirm_stop = self.self_improve_confirm_stop;
 
         v_flex()
@@ -4660,7 +4655,7 @@ impl TmateApp {
                                             if this.self_improve_confirm_stop {
                                                 this.self_improve_menu_open = false;
                                                 this.self_improve_confirm_stop = false;
-                                                this.stop_self_evolve_session(cx);
+                                                this.stop_self_evolve_pane(cx);
                                             } else {
                                                 this.self_improve_confirm_stop = true;
                                                 cx.notify();
@@ -4676,7 +4671,7 @@ impl TmateApp {
         let loc = self.locale;
         let mono = cx.theme().mono_font_family.clone();
 
-        if self.self_evolve_launching && self.active_self_evolve_session().is_none() {
+        if self.self_evolve_launching && self.active_self_evolve_pane().is_none() {
             return v_flex()
                 .flex_1()
                 .size_full()
@@ -4711,7 +4706,7 @@ impl TmateApp {
                 );
         }
 
-        if let Some(sess) = self.active_self_evolve_session() {
+        if let Some(sess) = self.active_self_evolve_pane() {
             let sid = sess.id.clone();
             let branch_label = self
                 .last_evolve_plan
@@ -4756,7 +4751,7 @@ impl TmateApp {
                 );
 
             let terminal_body = match self.terminal_buffers.get(&sid) {
-                Some(_) => self.render_session_terminal(&sid, cx),
+                Some(_) => self.render_pane_terminal(&sid, cx),
                 None => v_flex()
                     .flex_1()
                     .size_full()
@@ -5061,7 +5056,7 @@ impl TmateApp {
                                 mesh_str,
                                 st.online_servers,
                                 st.total_servers,
-                                st.active_sessions
+                                st.active_panes
                             )),
                     )
                     .when_some(st.executable_path.as_ref(), |el, path| {
@@ -5235,22 +5230,22 @@ impl TmateApp {
                         }),
                 );
 
-                if !diag.sessions.is_empty() {
-                    let mut sess_list = v_flex().gap_1();
-                    for s in &diag.sessions {
+                if !diag.panes.is_empty() {
+                    let mut pane_list = v_flex().gap_1();
+                    for s in &diag.panes {
                         let (badge_text, badge_color) = match s.state {
-                            tmate_protocol::SessionHookHealthState::Connected => {
+                            tmate_protocol::PaneHookHealthState::Connected => {
                                 (t(loc, TextKey::DebugHookConnected), cx.theme().green)
                             }
-                            tmate_protocol::SessionHookHealthState::SilentWarning => {
+                            tmate_protocol::PaneHookHealthState::SilentWarning => {
                                 (t(loc, TextKey::DebugHookSilentWarning), cx.theme().yellow)
                             }
-                            tmate_protocol::SessionHookHealthState::NoHooks => {
+                            tmate_protocol::PaneHookHealthState::NoHooks => {
                                 (t(loc, TextKey::DebugHookNone), cx.theme().muted_foreground)
                             }
                         };
-                        sess_list =
-                            sess_list.child(
+                        pane_list =
+                            pane_list.child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
@@ -5288,7 +5283,7 @@ impl TmateApp {
                                     ),
                             );
                     }
-                    hooks_card = hooks_card.child(sess_list);
+                    hooks_card = hooks_card.child(pane_list);
                 }
 
                 hooks_card = hooks_card.child(
@@ -5374,11 +5369,11 @@ impl TmateApp {
         }
 
         // 3. Live Runners & Tabs Inspector.
-        let active_sessions: Vec<&tmate_domain::SessionRecord> = self
+        let active_panes: Vec<&tmate_domain::PaneRecord> = self
             .snapshot
             .sessions
             .iter()
-            .filter(|s| !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed))
+            .filter(|s| !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed))
             .collect();
 
         let mut runners_card = v_flex()
@@ -5390,7 +5385,7 @@ impl TmateApp {
             .child(div().text_sm().font_semibold().child(format!(
                 "{} ({})",
                 t(loc, TextKey::DebugRunnersTitle),
-                active_sessions.len()
+                active_panes.len()
             )))
             .child(
                 div()
@@ -5399,15 +5394,15 @@ impl TmateApp {
                     .child(t(loc, TextKey::DebugRunnersSubtitle)),
             );
 
-        if active_sessions.is_empty() {
+        if active_panes.is_empty() {
             runners_card = runners_card.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoSessions)),
+                    .child(t(loc, TextKey::EmptyNoPanes)),
             );
         } else {
-            for (idx, sess) in active_sessions.iter().enumerate() {
+            for (idx, sess) in active_panes.iter().enumerate() {
                 let sid_open = sess.id.clone();
                 let sid_stop = sess.id.clone();
                 let dir_short = crate::shorten_path_display(&sess.working_dir);
@@ -5508,7 +5503,7 @@ impl TmateApp {
                                         .label(t(loc, TextKey::DebugActionOpenTab))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.active_view = crate::ActiveView::Sessions;
-                                            this.select_session(sid_open.clone(), cx);
+                                            this.select_pane(sid_open.clone(), cx);
                                             this.term_focus_handle.focus(window, cx);
                                         })),
                                 )

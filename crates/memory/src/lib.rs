@@ -483,7 +483,7 @@ impl HindsightProvider {
     }
 
     /// Environment variables automatically injected into `copilot-cli`, `opencode`, and Dev Container
-    /// sessions when Hindsight integration is enabled.
+    /// panes when Hindsight integration is enabled.
     pub fn build_agent_env_vars(&self, workspace_name: &str) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         if !self.config.enabled {

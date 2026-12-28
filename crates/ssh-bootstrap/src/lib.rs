@@ -1194,7 +1194,7 @@ pub fn execute_remote_local_binary_bootstrap(
 
 /// Best-effort remote teardown when removing a server from Teammate:
 /// stops all remote Teammate daemon/runner processes and clears Teammate's
-/// workspace/session/runner state on the remote host without touching user projects
+/// workspace/pane/runner state on the remote host without touching user projects
 /// or `~/.ssh/config`.
 pub fn teardown_remote_server(
     server_id: &str,

@@ -41,7 +41,7 @@ enum Cmd {
         file: PathBuf,
     },
     /// Stage a candidate `tmated` binary into `versions/<version>/`, back up SQLite WAL,
-    /// verify IPC health (preserving live `tmate-runner` sessions), and automatically roll back
+    /// verify IPC health (preserving live `tmate-runner` panes), and automatically roll back
     /// to the previous version on failure.
     OnlineUpgrade {
         #[arg(long)]
@@ -65,7 +65,7 @@ enum Cmd {
         health_timeout_secs: u64,
     },
     /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
-    /// probe IPC health (`status`, `servers`, `sessions`), and capture crash stderr on failure.
+    /// probe IPC health (`status`, `servers`, `panes`), and capture crash stderr on failure.
     SandboxTrial {
         #[arg(long)]
         candidate_daemon: PathBuf,
@@ -268,10 +268,10 @@ async fn run_online_upgrade(
             };
             write_current_pointer_atomic(&pointer_path, &ptr)?;
             Ok(format!(
-                "Online upgrade succeeded: version={} pid={} active_sessions={} backup={}",
+                "Online upgrade succeeded: version={} pid={} active_panes={} backup={}",
                 status.daemon_version,
                 status.pid,
-                status.active_sessions,
+                status.active_panes,
                 backup_path
                     .as_ref()
                     .map(|p| p.display().to_string())
@@ -357,16 +357,16 @@ async fn run_sandbox_trial(
     match probe_res {
         Ok(st) => {
             let servers = client.list_servers().await.unwrap_or_default();
-            let sessions = client.list_sessions().await.unwrap_or_default();
+            let panes = client.list_panes().await.unwrap_or_default();
             let _ = client.shutdown_daemon().await;
             let _ = child.wait();
             Ok(format!(
-                "Sandbox trial PASSED: daemon={} protocol=v{} sandbox={} servers={} sessions={}",
+                "Sandbox trial PASSED: daemon={} protocol=v{} sandbox={} servers={} panes={}",
                 st.daemon_version,
                 st.protocol_version,
                 st.sandbox_mode,
                 servers.len(),
-                sessions.len()
+                panes.len()
             ))
         }
         Err(err) => {

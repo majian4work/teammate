@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tmate_domain::{
-    DispatchStatus, MentionTarget, SessionId, SessionRecord, SessionStatus, Team, TeamDispatch,
-    TeamId, TeamKind, TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, new_id,
+    DispatchStatus, MentionTarget, PaneId, PaneRecord, PaneStatus, Team, TeamDispatch, TeamId,
+    TeamKind, TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, new_id,
 };
 use tmate_protocol::ClientResponse;
 use tokio::sync::watch;
@@ -29,9 +29,9 @@ pub(crate) struct PendingDispatch {
 
 #[derive(Default)]
 pub(crate) struct TeamDispatchRuntime {
-    /// Currently running dispatch per `session_id` -> `(dispatch_id, cancel_tx)`.
+    /// Currently running dispatch per `pane_id` -> `(dispatch_id, cancel_tx)`.
     active: BTreeMap<String, (String, watch::Sender<bool>)>,
-    /// FIFO queue of waiting dispatches per `session_id`.
+    /// FIFO queue of waiting dispatches per `pane_id`.
     queues: BTreeMap<String, VecDeque<PendingDispatch>>,
 }
 
@@ -94,14 +94,13 @@ impl TmatedEngine {
                 for team in &mut teams {
                     let before = team.members.len();
                     team.members.retain(|m| {
-                        let Some(sid) = m.session_id.as_deref().filter(|s| !s.is_empty()) else {
+                        let Some(sid) = m.pane_id.as_deref().filter(|s| !s.is_empty()) else {
                             return true;
                         };
-                        match self.store.get_session(sid).ok().flatten() {
-                            Some(sess) => !matches!(
-                                sess.status,
-                                SessionStatus::Completed | SessionStatus::Failed
-                            ),
+                        match self.store.get_pane(sid).ok().flatten() {
+                            Some(sess) => {
+                                !matches!(sess.status, PaneStatus::Completed | PaneStatus::Failed)
+                            }
                             None => true,
                         }
                     });
@@ -156,15 +155,12 @@ impl TmatedEngine {
                 }
             }
             m.server_id = self.resolve_member_server_id(&m.workspace_id, &m.server_id);
-            let _ =
-                self.detach_member_from_other_teams(&m.workspace_id, m.session_id.as_deref(), "");
+            let _ = self.detach_member_from_other_teams(&m.workspace_id, m.pane_id.as_deref(), "");
             let dup = normalized_members.iter().any(|x| {
-                if let (Some(a), Some(b)) = (x.session_id.as_deref(), m.session_id.as_deref()) {
+                if let (Some(a), Some(b)) = (x.pane_id.as_deref(), m.pane_id.as_deref()) {
                     a == b
                 } else {
-                    x.session_id.is_none()
-                        && m.session_id.is_none()
-                        && x.workspace_id == m.workspace_id
+                    x.pane_id.is_none() && m.pane_id.is_none() && x.workspace_id == m.workspace_id
                 }
             });
             if !dup {
@@ -287,18 +283,18 @@ impl TmatedEngine {
         member.server_id = self.resolve_member_server_id(&member.workspace_id, &member.server_id);
         let _ = self.detach_member_from_other_teams(
             &member.workspace_id,
-            member.session_id.as_deref(),
+            member.pane_id.as_deref(),
             &team_id,
         );
 
-        let existing = if let Some(sid) = member.session_id.as_deref().filter(|s| !s.is_empty()) {
+        let existing = if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
             team.members
                 .iter_mut()
-                .find(|m| m.session_id.as_deref() == Some(sid))
+                .find(|m| m.pane_id.as_deref() == Some(sid))
         } else {
             team.members
                 .iter_mut()
-                .find(|m| m.session_id.is_none() && m.workspace_id == member.workspace_id)
+                .find(|m| m.pane_id.is_none() && m.workspace_id == member.workspace_id)
         };
         if let Some(existing) = existing {
             if !member.alias.trim().is_empty() {
@@ -324,7 +320,7 @@ impl TmatedEngine {
         &self,
         team_id: TeamId,
         workspace_id: WorkspaceId,
-        session_id: Option<SessionId>,
+        pane_id: Option<PaneId>,
     ) -> ClientResponse {
         let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
             return ClientResponse::Error {
@@ -332,9 +328,8 @@ impl TmatedEngine {
                 message: format!("Team '{team_id}' not found"),
             };
         };
-        if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
-            team.members
-                .retain(|m| m.session_id.as_deref() != Some(sid));
+        if let Some(sid) = pane_id.as_deref().filter(|s| !s.is_empty()) {
+            team.members.retain(|m| m.pane_id.as_deref() != Some(sid));
         } else {
             team.members.retain(|m| m.workspace_id != workspace_id);
         }
@@ -402,13 +397,13 @@ impl TmatedEngine {
         {
             *server_id = self.node_id.clone();
         }
-        let sender_session_id: Option<&str> = match &msg_author {
-            TeamMessageAuthor::Member { session_id, .. } if !session_id.is_empty() => {
-                Some(session_id.as_str())
+        let sender_pane_id: Option<&str> = match &msg_author {
+            TeamMessageAuthor::Member { pane_id, .. } if !pane_id.is_empty() => {
+                Some(pane_id.as_str())
             }
             _ => None,
         };
-        let sessions = self.store.list_sessions().unwrap_or_default();
+        let sessions = self.store.list_panes().unwrap_or_default();
         let workspaces = self.store.list_workspaces().unwrap_or_default();
 
         // Parse `@mentions` from body if caller did not pass structured mentions.
@@ -428,7 +423,7 @@ impl TmatedEngine {
                 // Never self-dispatch a Member post back into the sender's own pane,
                 // and never dispatch to incompatible peers or runners.
                 .filter(|(_, sess)| {
-                    sender_session_id != Some(sess.id.as_str()) && !self.is_session_isolated(sess)
+                    sender_pane_id != Some(sess.id.as_str()) && !self.is_pane_isolated(sess)
                 })
                 .collect()
         } else {
@@ -465,7 +460,7 @@ impl TmatedEngine {
                 id: new_id("tdsp"),
                 message_id: msg_id.clone(),
                 target,
-                resolved_session_id: sess.id.clone(),
+                resolved_pane_id: sess.id.clone(),
                 resolved_server_id: canonical_server_id,
                 status: DispatchStatus::Queued,
                 output_excerpt: String::new(),
@@ -712,11 +707,11 @@ impl TmatedEngine {
     }
 
     /// Resolve the pane's `TeamKind` (and fill in `workspace_id`/`server_id` when a
-    /// `session_id` is supplied). Falls back to inspecting a live session in `workspace_id`
+    /// `pane_id` is supplied). Falls back to inspecting a live session in `workspace_id`
     /// for legacy workspace-level adds.
     fn resolve_member_pane_kind(&self, member: &mut TeamMember) -> Option<TeamKind> {
-        if let Some(sid) = member.session_id.as_deref().filter(|s| !s.is_empty())
-            && let Ok(Some(sess)) = self.store.get_session(sid)
+        if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty())
+            && let Ok(Some(sess)) = self.store.get_pane(sid)
         {
             if member.workspace_id.trim().is_empty() {
                 member.workspace_id = sess.workspace_key().to_string();
@@ -727,10 +722,10 @@ impl TmatedEngine {
             return Some(sess.team_kind());
         }
         if !member.workspace_id.trim().is_empty()
-            && let Ok(sessions) = self.store.list_sessions()
+            && let Ok(sessions) = self.store.list_panes()
             && let Some(sess) = sessions
                 .iter()
-                .filter(|s| is_live_session(s) && s.workspace_key() == member.workspace_id)
+                .filter(|s| is_live_pane(s) && s.workspace_key() == member.workspace_id)
                 .max_by_key(|s| s.updated_at)
         {
             return Some(sess.team_kind());
@@ -741,23 +736,21 @@ impl TmatedEngine {
     fn detach_member_from_other_teams(
         &self,
         workspace_id: &str,
-        session_id: Option<&str>,
+        pane_id: Option<&str>,
         keep_team_id: &str,
     ) -> Result<(), tmate_storage::StorageError> {
-        let session_id = session_id.filter(|s| !s.is_empty());
+        let pane_id = pane_id.filter(|s| !s.is_empty());
         for mut other in self.store.list_teams()? {
             if other.id == keep_team_id {
                 continue;
             }
             let before = other.members.len();
-            if let Some(sid) = session_id {
-                other
-                    .members
-                    .retain(|m| m.session_id.as_deref() != Some(sid));
+            if let Some(sid) = pane_id {
+                other.members.retain(|m| m.pane_id.as_deref() != Some(sid));
             } else {
                 other
                     .members
-                    .retain(|m| m.session_id.is_some() || m.workspace_id != workspace_id);
+                    .retain(|m| m.pane_id.is_some() || m.workspace_id != workspace_id);
             }
             if other.members.len() != before {
                 if other.members.is_empty() {
@@ -771,10 +764,10 @@ impl TmatedEngine {
         Ok(())
     }
 
-    /// Remove any Team members bound to a pane (`session_id`) that has been closed/exited
+    /// Remove any Team members bound to a pane (`pane_id`) that has been closed/exited
     /// on its server. Unlocks `team.kind` if the team becomes empty.
-    pub(crate) fn prune_closed_session_from_teams(&self, session_id: &str) {
-        if session_id.is_empty() {
+    pub(crate) fn prune_closed_pane_from_teams(&self, pane_id: &str) {
+        if pane_id.is_empty() {
             return;
         }
         let Ok(teams) = self.store.list_teams() else {
@@ -783,7 +776,7 @@ impl TmatedEngine {
         for mut team in teams {
             let before = team.members.len();
             team.members
-                .retain(|m| m.session_id.as_deref() != Some(session_id));
+                .retain(|m| m.pane_id.as_deref() != Some(pane_id));
             if team.members.len() != before {
                 if team.members.is_empty() {
                     team.kind = None;
@@ -829,24 +822,24 @@ impl TmatedEngine {
     }
 
     fn enqueue_team_dispatch(&self, pending: PendingDispatch) {
-        let session_id = pending.dispatch.resolved_session_id.clone();
+        let pane_id = pending.dispatch.resolved_pane_id.clone();
         let should_start = {
             let mut rt = self
                 .team_dispatch_runtime
                 .lock()
                 .expect("team dispatch mutex poisoned");
             rt.queues
-                .entry(session_id.clone())
+                .entry(pane_id.clone())
                 .or_default()
                 .push_back(pending);
-            !rt.active.contains_key(&session_id)
+            !rt.active.contains_key(&pane_id)
         };
         if should_start {
-            self.start_next_dispatch_for_session(session_id);
+            self.start_next_dispatch_for_pane(pane_id);
         }
     }
 
-    fn start_next_dispatch_for_session(&self, session_id: String) {
+    fn start_next_dispatch_for_pane(&self, pane_id: String) {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
@@ -855,16 +848,16 @@ impl TmatedEngine {
                 .team_dispatch_runtime
                 .lock()
                 .expect("team dispatch mutex poisoned");
-            if rt.active.contains_key(&session_id) {
+            if rt.active.contains_key(&pane_id) {
                 return;
             }
-            let Some(item) = rt.queues.get_mut(&session_id).and_then(|q| q.pop_front()) else {
-                rt.queues.remove(&session_id);
+            let Some(item) = rt.queues.get_mut(&pane_id).and_then(|q| q.pop_front()) else {
+                rt.queues.remove(&pane_id);
                 return;
             };
             let (cancel_tx, cancel_rx) = watch::channel(false);
             rt.active
-                .insert(session_id.clone(), (item.dispatch.id.clone(), cancel_tx));
+                .insert(pane_id.clone(), (item.dispatch.id.clone(), cancel_tx));
             (item, cancel_rx)
         };
 
@@ -878,9 +871,9 @@ impl TmatedEngine {
                     .team_dispatch_runtime
                     .lock()
                     .expect("team dispatch mutex poisoned");
-                rt.active.remove(&session_id);
+                rt.active.remove(&pane_id);
             }
-            engine.start_next_dispatch_for_session(session_id);
+            engine.start_next_dispatch_for_pane(pane_id);
         });
     }
 
@@ -889,7 +882,7 @@ impl TmatedEngine {
         pending: PendingDispatch,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let session_id = pending.dispatch.resolved_session_id.clone();
+        let pane_id = pending.dispatch.resolved_pane_id.clone();
         let dispatch_id = pending.dispatch.id.clone();
 
         // Transition Queued -> Running.
@@ -900,14 +893,14 @@ impl TmatedEngine {
             self.emit_event(
                 "team.dispatch_updated",
                 &d.id,
-                format!("Dispatch {} running on {}", d.id, session_id),
+                format!("Dispatch {} running on {}", d.id, pane_id),
                 serde_json::json!({ "team_id": team_id, "dispatch": d }),
             );
         }
 
         // Capture current PTY cursor before writing so we only collect output from this turn.
         let mut cursor = match self
-            .handle_read_terminal(session_id.clone(), u64::MAX, Some(0), false)
+            .handle_read_terminal(pane_id.clone(), u64::MAX, Some(0), false)
             .await
         {
             ClientResponse::Terminal(chunk) => chunk.next_offset,
@@ -918,16 +911,16 @@ impl TmatedEngine {
         let payload = format_prompt_for_pty(&pending.prompt_body);
         let mut raw_buf: Vec<u8> = Vec::new();
         let write_res = self
-            .handle_write_terminal(session_id.clone(), payload, false)
+            .handle_write_terminal(pane_id.clone(), payload, false)
             .await;
         if let ClientResponse::Error { message, .. } = write_res {
             if message.contains("has no live runner")
-                && let Ok(Some(mut dead_sess)) = self.store.get_session(&session_id)
+                && let Ok(Some(mut dead_sess)) = self.store.get_pane(&pane_id)
             {
-                dead_sess.status = SessionStatus::Completed;
+                dead_sess.status = PaneStatus::Completed;
                 dead_sess.updated_at = Utc::now();
-                let _ = self.store.upsert_session(&dead_sess);
-                self.prune_closed_session_from_teams(&session_id);
+                let _ = self.store.upsert_pane(&dead_sess);
+                self.prune_closed_pane_from_teams(&pane_id);
             }
             let now = Utc::now().timestamp_millis();
             if let Ok(Some((team_id, d))) = self.store.update_team_dispatch(
@@ -979,7 +972,7 @@ impl TmatedEngine {
                 break;
             }
 
-            let read_fut = self.handle_read_terminal(session_id.clone(), cursor, Some(350), false);
+            let read_fut = self.handle_read_terminal(pane_id.clone(), cursor, Some(350), false);
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
@@ -988,10 +981,10 @@ impl TmatedEngine {
                     }
                 }
                 Ok(done_sid) = turn_done_rx.recv() => {
-                    if done_sid == session_id {
+                    if done_sid == pane_id {
                         // Drain any trailing PTY bytes buffered right before the Stop hook fired.
                         if let ClientResponse::Terminal(chunk) = self
-                            .handle_read_terminal(session_id.clone(), cursor, Some(50), false)
+                            .handle_read_terminal(pane_id.clone(), cursor, Some(50), false)
                             .await
                             && !chunk.data.is_empty()
                             && raw_buf.len() < 64 * 1024
@@ -1072,7 +1065,7 @@ pub fn format_prompt_for_pty(prompt: &str) -> Vec<u8> {
 pub fn parse_mentions_from_body(
     body: &str,
     team: &Team,
-    sessions: &[SessionRecord],
+    sessions: &[PaneRecord],
     workspaces: &[tmate_domain::WorkspaceRecord],
 ) -> Vec<MentionTarget> {
     let mut out = Vec::new();
@@ -1104,13 +1097,13 @@ pub fn parse_mentions_from_body(
             {
                 let head = parts[..parts.len() - 2].join("/");
                 if let Some(member) = find_member_by_token(&head, team, sessions, workspaces)
-                    && let Some(sess) = find_live_session_for_member(member, team.kind, sessions)
+                    && let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
                         .into_iter()
                         .find(|s| s.tab_num == tab_num && s.pane_num == pane_num)
                 {
                     out.push(MentionTarget::Pane {
                         server_id: sess.server_id.clone(),
-                        session_id: sess.id.clone(),
+                        pane_id: sess.id.clone(),
                         label: format!("@{tok}"),
                     });
                     continue;
@@ -1130,13 +1123,13 @@ pub fn parse_mentions_from_body(
                     continue;
                 }
                 if let Some(pane_num) = parse_numbered(tail, 'p')
-                    && let Some(sess) = find_live_session_for_member(member, team.kind, sessions)
+                    && let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
                         .into_iter()
                         .find(|s| s.pane_num == pane_num)
                 {
                     out.push(MentionTarget::Pane {
                         server_id: sess.server_id.clone(),
-                        session_id: sess.id.clone(),
+                        pane_id: sess.id.clone(),
                         label: format!("@{tok}"),
                     });
                     continue;
@@ -1146,13 +1139,13 @@ pub fn parse_mentions_from_body(
 
         // Direct `@pZ` (match across team member panes)
         if let Some(pane_num) = parse_numbered(tok, 'p')
-            && let Some(sess) = team_live_sessions(team, sessions)
+            && let Some(sess) = team_live_panes(team, sessions)
                 .into_iter()
                 .find(|s| s.pane_num == pane_num)
         {
             out.push(MentionTarget::Pane {
                 server_id: sess.server_id.clone(),
-                session_id: sess.id.clone(),
+                pane_id: sess.id.clone(),
                 label: format!("@p{pane_num}"),
             });
             continue;
@@ -1160,7 +1153,7 @@ pub fn parse_mentions_from_body(
 
         // Direct `@tY` (match across team member tabs)
         if let Some(tab_num) = parse_numbered(tok, 't')
-            && let Some(sess) = team_live_sessions(team, sessions)
+            && let Some(sess) = team_live_panes(team, sessions)
                 .into_iter()
                 .find(|s| s.tab_num == tab_num)
         {
@@ -1180,10 +1173,10 @@ pub fn parse_mentions_from_body(
             } else {
                 format!("@{tok}")
             };
-            if let Some(sid) = member.session_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
                 out.push(MentionTarget::Pane {
                     server_id: member.server_id.clone(),
-                    session_id: sid.to_string(),
+                    pane_id: sid.to_string(),
                     label,
                 });
             } else {
@@ -1198,22 +1191,22 @@ pub fn parse_mentions_from_body(
     out
 }
 
-/// Resolve structured `MentionTarget`s to concrete live `SessionRecord`s (deduplicated by `session_id`).
+/// Resolve structured `MentionTarget`s to concrete live `PaneRecord`s (deduplicated by `pane_id`).
 /// Enforces `team.kind`: panes whose current runtime no longer matches `team.kind` (e.g. an Agent
 /// pane whose agent exited back to a plain shell) are treated as offline and excluded from dispatch.
 pub fn resolve_mention_targets(
     mentions: &[MentionTarget],
     team: &Team,
-    sessions: &[SessionRecord],
-) -> Vec<(MentionTarget, SessionRecord)> {
-    let mut resolved: Vec<(MentionTarget, SessionRecord)> = Vec::new();
+    sessions: &[PaneRecord],
+) -> Vec<(MentionTarget, PaneRecord)> {
+    let mut resolved: Vec<(MentionTarget, PaneRecord)> = Vec::new();
     let mut seen_sessions = std::collections::BTreeSet::new();
 
     for mention in mentions {
         match mention {
             MentionTarget::All => {
                 for member in &team.members {
-                    if let Some(sess) = find_live_session_for_member(member, team.kind, sessions)
+                    if let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
                         .into_iter()
                         .next()
                         && seen_sessions.insert(sess.id.clone())
@@ -1223,11 +1216,10 @@ pub fn resolve_mention_targets(
                         } else {
                             format!("@{}", sess.workspace_name)
                         };
-                        let target = if member.session_id.as_deref().is_some_and(|s| !s.is_empty())
-                        {
+                        let target = if member.pane_id.as_deref().is_some_and(|s| !s.is_empty()) {
                             MentionTarget::Pane {
                                 server_id: sess.server_id.clone(),
-                                session_id: sess.id.clone(),
+                                pane_id: sess.id.clone(),
                                 label,
                             }
                         } else {
@@ -1245,9 +1237,9 @@ pub fn resolve_mention_targets(
                 if let Some(sess) = sessions
                     .iter()
                     .filter(|s| {
-                        is_live_session(s)
+                        is_live_pane(s)
                             && s.workspace_key() == workspace_id
-                            && session_matches_team_kind(s, team.kind)
+                            && pane_matches_team_kind(s, team.kind)
                     })
                     .max_by_key(|s| s.updated_at)
                     && seen_sessions.insert(sess.id.clone())
@@ -1264,10 +1256,10 @@ pub fn resolve_mention_targets(
                 if let Some(sess) = sessions
                     .iter()
                     .filter(|s| {
-                        is_live_session(s)
+                        is_live_pane(s)
                             && s.workspace_key() == workspace_id
                             && s.tab_num == tab_num
-                            && session_matches_team_kind(s, team.kind)
+                            && pane_matches_team_kind(s, team.kind)
                     })
                     .max_by_key(|s| s.updated_at)
                     && seen_sessions.insert(sess.id.clone())
@@ -1275,11 +1267,9 @@ pub fn resolve_mention_targets(
                     resolved.push((mention.clone(), sess.clone()));
                 }
             }
-            MentionTarget::Pane { session_id, .. } => {
+            MentionTarget::Pane { pane_id, .. } => {
                 if let Some(sess) = sessions.iter().find(|s| {
-                    is_live_session(s)
-                        && s.id == *session_id
-                        && session_matches_team_kind(s, team.kind)
+                    is_live_pane(s) && s.id == *pane_id && pane_matches_team_kind(s, team.kind)
                 }) && seen_sessions.insert(sess.id.clone())
                 {
                     resolved.push((mention.clone(), sess.clone()));
@@ -1300,7 +1290,7 @@ pub fn canonicalize_server_id(server_id: &str, local_node_id: &str) -> String {
     }
 }
 
-pub fn session_matches_team_kind(s: &SessionRecord, kind: Option<TeamKind>) -> bool {
+pub fn pane_matches_team_kind(s: &PaneRecord, kind: Option<TeamKind>) -> bool {
     match kind {
         None => true,
         Some(TeamKind::Agent) => s.is_agent_pane(),
@@ -1308,40 +1298,40 @@ pub fn session_matches_team_kind(s: &SessionRecord, kind: Option<TeamKind>) -> b
     }
 }
 
-fn member_matches_session(member: &TeamMember, s: &SessionRecord) -> bool {
-    if let Some(sid) = member.session_id.as_deref().filter(|s| !s.is_empty()) {
+fn member_matches_pane(member: &TeamMember, s: &PaneRecord) -> bool {
+    if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
         s.id == sid
     } else {
         s.workspace_key() == member.workspace_id
     }
 }
 
-fn is_live_session(s: &SessionRecord) -> bool {
-    matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+fn is_live_pane(s: &PaneRecord) -> bool {
+    matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
 }
 
-fn team_live_sessions<'a>(team: &Team, sessions: &'a [SessionRecord]) -> Vec<&'a SessionRecord> {
+fn team_live_panes<'a>(team: &Team, sessions: &'a [PaneRecord]) -> Vec<&'a PaneRecord> {
     sessions
         .iter()
         .filter(|s| {
-            is_live_session(s)
-                && session_matches_team_kind(s, team.kind)
-                && team.members.iter().any(|m| member_matches_session(m, s))
+            is_live_pane(s)
+                && pane_matches_team_kind(s, team.kind)
+                && team.members.iter().any(|m| member_matches_pane(m, s))
         })
         .collect()
 }
 
-fn find_live_session_for_member<'a>(
+fn find_live_pane_for_member<'a>(
     member: &TeamMember,
     team_kind: Option<TeamKind>,
-    sessions: &'a [SessionRecord],
-) -> Vec<&'a SessionRecord> {
-    let mut rows: Vec<&SessionRecord> = sessions
+    sessions: &'a [PaneRecord],
+) -> Vec<&'a PaneRecord> {
+    let mut rows: Vec<&PaneRecord> = sessions
         .iter()
         .filter(|s| {
-            is_live_session(s)
-                && member_matches_session(member, s)
-                && session_matches_team_kind(s, team_kind)
+            is_live_pane(s)
+                && member_matches_pane(member, s)
+                && pane_matches_team_kind(s, team_kind)
         })
         .collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
@@ -1351,7 +1341,7 @@ fn find_live_session_for_member<'a>(
 fn find_member_by_token<'a>(
     tok: &str,
     team: &'a Team,
-    sessions: &[SessionRecord],
+    sessions: &[PaneRecord],
     workspaces: &[tmate_domain::WorkspaceRecord],
 ) -> Option<&'a TeamMember> {
     // 1. Exact alias match (case-insensitive)
@@ -1604,15 +1594,15 @@ mod tests {
             }],
             ..Default::default()
         };
-        let sess = SessionRecord {
-            id: "sess-1".into(),
+        let sess = PaneRecord {
+            id: "pane-1".into(),
             server_id: "node-a".into(),
             workspace_id: "ws-1".into(),
             workspace_name: "api".into(),
             workspace_num: 1,
             tab_num: 2,
             pane_num: 3,
-            status: SessionStatus::Running,
+            status: PaneStatus::Running,
             ..Default::default()
         };
         let mentions = parse_mentions_from_body(
@@ -1625,7 +1615,7 @@ mod tests {
         let resolved = resolve_mention_targets(&mentions, &team, &[sess]);
         // Deduplicated to the single matching live session.
         assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].1.id, "sess-1");
+        assert_eq!(resolved[0].1.id, "pane-1");
     }
 
     #[test]
@@ -1652,37 +1642,37 @@ mod tests {
             ..Default::default()
         };
         let sessions = vec![
-            SessionRecord {
-                id: "sess-local-t1-p1".into(),
+            PaneRecord {
+                id: "pane-local-t1-p1".into(),
                 server_id: "local".into(),
                 workspace_id: "ws-local".into(),
                 workspace_name: "majian".into(),
                 workspace_num: 1,
                 tab_num: 1,
                 pane_num: 1,
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 ..Default::default()
             },
-            SessionRecord {
-                id: "sess-local-t2-p2".into(),
+            PaneRecord {
+                id: "pane-local-t2-p2".into(),
                 server_id: "local".into(),
                 workspace_id: "ws-local".into(),
                 workspace_name: "majian".into(),
                 workspace_num: 1,
                 tab_num: 2,
                 pane_num: 2,
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 ..Default::default()
             },
-            SessionRecord {
-                id: "sess-dvt02-t1-p1".into(),
+            PaneRecord {
+                id: "pane-dvt02-t1-p1".into(),
                 server_id: "dvt02".into(),
                 workspace_id: "ws-dvt02".into(),
                 workspace_name: "majian".into(),
                 workspace_num: 1,
                 tab_num: 1,
                 pane_num: 1,
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 ..Default::default()
             },
         ];
@@ -1706,7 +1696,7 @@ mod tests {
         let m3 = parse_mentions_from_body("@local/majian/t2/p2 echo hi", &team, &sessions, &[]);
         assert!(matches!(
             m3.as_slice(),
-            [MentionTarget::Pane { session_id, .. }] if session_id == "sess-local-t2-p2"
+            [MentionTarget::Pane { pane_id, .. }] if pane_id == "pane-local-t2-p2"
         ));
 
         // Distinct server with identical workspace name
@@ -1741,7 +1731,7 @@ mod tests {
                     id: "tm-1".into(),
                     server_id: "node-a".into(),
                     workspace_id: "ws-1".into(),
-                    session_id: Some("sess-agent-live".into()),
+                    pane_id: Some("pane-agent-live".into()),
                     alias: "coder".into(),
                     ..Default::default()
                 },
@@ -1749,7 +1739,7 @@ mod tests {
                     id: "tm-2".into(),
                     server_id: "node-a".into(),
                     workspace_id: "ws-1".into(),
-                    session_id: Some("sess-agent-exited".into()),
+                    pane_id: Some("pane-agent-exited".into()),
                     alias: "reviewer".into(),
                     ..Default::default()
                 },
@@ -1757,21 +1747,21 @@ mod tests {
             ..Default::default()
         };
         let sessions = vec![
-            SessionRecord {
-                id: "sess-agent-live".into(),
+            PaneRecord {
+                id: "pane-agent-live".into(),
                 server_id: "node-a".into(),
                 workspace_id: "ws-1".into(),
                 workspace_name: "app".into(),
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 detected_agent: Some("copilot".into()),
                 ..Default::default()
             },
-            SessionRecord {
-                id: "sess-agent-exited".into(),
+            PaneRecord {
+                id: "pane-agent-exited".into(),
                 server_id: "node-a".into(),
                 workspace_id: "ws-1".into(),
                 workspace_name: "app".into(),
-                status: SessionStatus::Running,
+                status: PaneStatus::Running,
                 detected_agent: None, // agent exited back to plain login shell
                 ..Default::default()
             },
@@ -1780,13 +1770,13 @@ mod tests {
         // @all only dispatches to the pane still running an agent.
         let resolved_all = resolve_mention_targets(&[MentionTarget::All], &team, &sessions);
         assert_eq!(resolved_all.len(), 1);
-        assert_eq!(resolved_all[0].1.id, "sess-agent-live");
+        assert_eq!(resolved_all[0].1.id, "pane-agent-live");
 
         // Direct @reviewer mention resolves to nothing because its agent exited.
         let mentions_rev = parse_mentions_from_body("@reviewer check diff", &team, &sessions, &[]);
         assert!(matches!(
             mentions_rev.as_slice(),
-            [MentionTarget::Pane { session_id, .. }] if session_id == "sess-agent-exited"
+            [MentionTarget::Pane { pane_id, .. }] if pane_id == "pane-agent-exited"
         ));
         let resolved_rev = resolve_mention_targets(&mentions_rev, &team, &sessions);
         assert!(resolved_rev.is_empty());
@@ -1798,6 +1788,6 @@ mod tests {
         };
         let resolved_shell = resolve_mention_targets(&[MentionTarget::All], &shell_team, &sessions);
         assert_eq!(resolved_shell.len(), 1);
-        assert_eq!(resolved_shell[0].1.id, "sess-agent-exited");
+        assert_eq!(resolved_shell[0].1.id, "pane-agent-exited");
     }
 }

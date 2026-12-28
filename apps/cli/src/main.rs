@@ -107,8 +107,6 @@ enum Commands {
         extra_args: Vec<String>,
     },
     /// List, inspect, send input to, or stop panes.
-    // COMPAT(sunset: v0.5.0, scope: cli/panes, reason: keep `tmate sessions` as hidden alias for `tmate panes`)
-    #[command(alias = "sessions")]
     Panes {
         #[command(subcommand)]
         action: PaneCmd,
@@ -210,7 +208,7 @@ enum Commands {
         /// Agent slug (`copilot`, `claude`, `codex`, `gemini`, `opencode`).
         #[arg(long)]
         agent: Option<String>,
-        /// Optional Teammate session ID override (defaults to `$TMATE_SESSION_ID`).
+        /// Optional Teammate session ID override (defaults to `$TMATE_PANE_ID`).
         #[arg(long)]
         session: Option<String>,
         /// Optional loopback hook URL override (defaults to `$TMATE_HOOK_URL`).
@@ -290,7 +288,7 @@ enum CompatCmd {
         /// Clean up all incompatible runners and peers.
         #[arg(long, default_value_t = false)]
         all: bool,
-        /// Terminate a specific incompatible runner by session_id or runner_id.
+        /// Terminate a specific incompatible runner by pane_id or runner_id.
         #[arg(long)]
         runner: Option<String>,
         /// Forget a specific incompatible peer by node_id or server_id.
@@ -419,23 +417,23 @@ enum PaneCmd {
     Ls,
     Read {
         /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
-        session_id: String,
+        pane_id: String,
         #[arg(long, default_value_t = 0)]
         since: u64,
     },
     Send {
         /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
-        session_id: String,
+        pane_id: String,
         text: String,
     },
     Stop {
         /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
-        session_id: String,
+        pane_id: String,
     },
     /// Queue invisible `additionalContext` to be injected into an agent pane on its next hook turn.
     InjectContext {
         /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
-        session_id: String,
+        pane_id: String,
         text: String,
         #[arg(long)]
         source: Option<String>,
@@ -455,7 +453,7 @@ enum PrCmd {
         #[arg(long)]
         workspace_id: Option<String>,
         #[arg(long)]
-        session_id: Option<String>,
+        pane_id: Option<String>,
     },
     /// Sync PR status, CI checks, and reviews from GitHub via local `gh` CLI.
     Sync {
@@ -604,9 +602,9 @@ async fn main() -> anyhow::Result<()> {
                     snap.total_errors,
                     snap.silent_warning_count
                 );
-                if !snap.sessions.is_empty() {
-                    println!("  sessions:");
-                    for s in &snap.sessions {
+                if !snap.panes.is_empty() {
+                    println!("panes:");
+                    for s in &snap.panes {
                         println!(
                             "    - {} ({}) [{}] hooks={} inj={} mcp={} err={}",
                             s.title,
@@ -675,7 +673,7 @@ async fn main() -> anyhow::Result<()> {
                     "  servers:           {}/{} online",
                     st.online_servers, st.total_servers
                 );
-                println!("  active_panes:      {}", st.active_sessions);
+                println!("  active_panes:      {}", st.active_panes);
                 println!("  pending_approvals: {}", st.pending_approvals);
                 if st.incompatible_count > 0 {
                     println!(
@@ -968,7 +966,7 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|_| ".".to_string())
             });
             let sess = client
-                .create_session(
+                .create_pane(
                     server,
                     working_dir,
                     None,
@@ -993,7 +991,7 @@ async fn main() -> anyhow::Result<()> {
             extra_args,
         } => {
             let sess = client
-                .create_session(
+                .create_pane(
                     server,
                     cwd,
                     None,
@@ -1009,13 +1007,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Panes { action } => match action {
             PaneCmd::Ls => {
-                let list = client.list_sessions().await?;
+                let list = client.list_panes().await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
                     let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
                     for s in &list {
-                        let addr = format_session_display_addr(
+                        let addr = format_pane_display_addr(
                             s,
                             &list,
                             &local_slug,
@@ -1032,8 +1030,8 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            PaneCmd::Read { session_id, since } => {
-                let resolved = resolve_target_session(&client, &session_id).await?;
+            PaneCmd::Read { pane_id, since } => {
+                let resolved = resolve_target_pane(&client, &pane_id).await?;
                 let chunk = client.read_terminal(resolved, since).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&chunk)?);
@@ -1041,34 +1039,34 @@ async fn main() -> anyhow::Result<()> {
                     print!("{}", String::from_utf8_lossy(&chunk.data));
                 }
             }
-            PaneCmd::Send { session_id, text } => {
-                let resolved = resolve_target_session(&client, &session_id).await?;
+            PaneCmd::Send { pane_id, text } => {
+                let resolved = resolve_target_pane(&client, &pane_id).await?;
                 let mut bytes = text.into_bytes();
                 bytes.push(b'\n');
                 client.write_terminal(resolved, bytes).await?;
                 println!("sent");
             }
-            PaneCmd::Stop { session_id } => {
-                let resolved = resolve_target_session(&client, &session_id).await?;
-                let s = client.stop_session(resolved).await?;
+            PaneCmd::Stop { pane_id } => {
+                let resolved = resolve_target_pane(&client, &pane_id).await?;
+                let s = client.stop_pane(resolved).await?;
                 println!("{}", serde_json::to_string_pretty(&s)?);
             }
             PaneCmd::InjectContext {
-                session_id,
+                pane_id,
                 text,
                 source,
             } => {
-                let resolved = resolve_target_session(&client, &session_id).await?;
+                let resolved = resolve_target_pane(&client, &pane_id).await?;
                 client
-                    .enqueue_session_context(resolved.clone(), text, source)
+                    .enqueue_pane_context(resolved.clone(), text, source)
                     .await?;
                 let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
-                let sessions = client.list_sessions().await.unwrap_or_default();
+                let sessions = client.list_panes().await.unwrap_or_default();
                 let label = sessions
                     .iter()
                     .find(|s| s.id == resolved)
                     .map(|s| {
-                        format_session_display_addr(
+                        format_pane_display_addr(
                             s,
                             &sessions,
                             &local_slug,
@@ -1111,10 +1109,10 @@ async fn main() -> anyhow::Result<()> {
                 title,
                 branch,
                 workspace_id,
-                session_id,
+                pane_id,
             } => {
                 let pr = client
-                    .link_pr(repo, number, title, branch, workspace_id, session_id)
+                    .link_pr(repo, number, title, branch, workspace_id, pane_id)
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&pr)?);
             }
@@ -1361,7 +1359,7 @@ async fn main() -> anyhow::Result<()> {
                                 println!(
                                     "  runner={} session={} pid={} proto=v{} app={} ({})",
                                     r.runner_id,
-                                    r.session_id,
+                                    r.pane_id,
                                     r.pid,
                                     r.protocol_version,
                                     if r.app_version.is_empty() {
@@ -1381,7 +1379,7 @@ async fn main() -> anyhow::Result<()> {
                     let report = client.list_incompatible_entities().await?;
                     let mut cleaned = 0usize;
                     for r in report.runners {
-                        match client.cleanup_incompatible_runner(r.session_id).await {
+                        match client.cleanup_incompatible_runner(r.pane_id).await {
                             Ok(msg) => {
                                 println!("{msg}");
                                 cleaned += 1;
@@ -1455,7 +1453,7 @@ async fn main() -> anyhow::Result<()> {
                     println!("No teams yet. Create one with `tmate team create <name>`.");
                 } else {
                     let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
-                    let sessions = client.list_sessions().await.unwrap_or_default();
+                    let sessions = client.list_panes().await.unwrap_or_default();
                     for t in teams {
                         println!("{}\t{}\t({} member(s))", t.id, t.name, t.members.len());
                         for m in &t.members {
@@ -1534,11 +1532,11 @@ async fn main() -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&msg)?);
                 } else {
                     let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
-                    let sessions = client.list_sessions().await.unwrap_or_default();
+                    let sessions = client.list_panes().await.unwrap_or_default();
                     println!("Sent {} ({} dispatch(es))", msg.id, msg.dispatches.len());
                     for d in &msg.dispatches {
                         let target_label = format_dispatch_pane_label(
-                            &d.resolved_session_id,
+                            &d.resolved_pane_id,
                             &d.resolved_server_id,
                             &sessions,
                             &local_slug,
@@ -1562,14 +1560,14 @@ async fn main() -> anyhow::Result<()> {
                         anyhow::anyhow!("missing --team-id (or TMATE_TEAM_ID environment variable)")
                     })?;
                 let server_id = std::env::var("TMATE_SERVER_ID").unwrap_or_else(|_| "local".into());
-                let session_id = std::env::var("TMATE_SESSION_ID").unwrap_or_default();
+                let pane_id = std::env::var("TMATE_PANE_ID").unwrap_or_default();
                 let resolved_alias = alias
                     .or_else(|| std::env::var("TMATE_TEAM_ALIAS").ok())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "agent".into());
                 let author = tmate_domain::TeamMessageAuthor::Member {
                     server_id,
-                    session_id,
+                    pane_id,
                     label: resolved_alias,
                 };
                 let effective_hop = if hop_depth > 0 {
@@ -1621,7 +1619,7 @@ async fn main() -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&msgs)?);
                 } else {
                     let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
-                    let sessions = client.list_sessions().await.unwrap_or_default();
+                    let sessions = client.list_panes().await.unwrap_or_default();
                     for m in msgs {
                         let who = match &m.author {
                             tmate_domain::TeamMessageAuthor::User => "You".to_string(),
@@ -1633,7 +1631,7 @@ async fn main() -> anyhow::Result<()> {
                         println!("[{}] {}: {}", m.id, who, m.body);
                         for d in &m.dispatches {
                             let target_label = format_dispatch_pane_label(
-                                &d.resolved_session_id,
+                                &d.resolved_pane_id,
                                 &d.resolved_server_id,
                                 &sessions,
                                 &local_slug,
@@ -1690,9 +1688,9 @@ async fn fetch_address_context(
     (local_slug, local_node_id, servers)
 }
 
-fn format_session_display_addr(
-    s: &tmate_domain::SessionRecord,
-    all_sessions: &[tmate_domain::SessionRecord],
+fn format_pane_display_addr(
+    s: &tmate_domain::PaneRecord,
+    all_sessions: &[tmate_domain::PaneRecord],
     local_slug: &str,
     local_node_id: &str,
     servers: &[tmate_domain::ServerRecord],
@@ -1709,32 +1707,32 @@ fn format_session_display_addr(
 }
 
 fn format_dispatch_pane_label(
-    session_id: &str,
+    pane_id: &str,
     server_id: &str,
-    sessions: &[tmate_domain::SessionRecord],
+    sessions: &[tmate_domain::PaneRecord],
     local_slug: &str,
     local_node_id: &str,
     servers: &[tmate_domain::ServerRecord],
 ) -> String {
-    if let Some(sess) = sessions.iter().find(|s| s.id == session_id) {
-        return format_session_display_addr(sess, sessions, local_slug, local_node_id, servers);
+    if let Some(sess) = sessions.iter().find(|s| s.id == pane_id) {
+        return format_pane_display_addr(sess, sessions, local_slug, local_node_id, servers);
     }
     let display_srv =
         tmate_domain::format_display_server_id(server_id, local_slug, local_node_id, servers);
-    format!("{session_id} [{display_srv}]")
+    format!("{pane_id} [{display_srv}]")
 }
 
 /// Format a single `tmate team ls` member line showing its hierarchical pane address
 /// (e.g. `bmg-dev/w1/t2/p1` or `<local-slug>/w1/t1`) instead of `[server:ws-…]`.
 fn format_team_member_line(
     member: &tmate_domain::TeamMember,
-    sessions: &[tmate_domain::SessionRecord],
+    sessions: &[tmate_domain::PaneRecord],
     local_slug: &str,
     local_node_id: &str,
     servers: &[tmate_domain::ServerRecord],
 ) -> String {
     let matched_session = member
-        .session_id
+        .pane_id
         .as_deref()
         .filter(|sid| !sid.is_empty())
         .and_then(|sid| sessions.iter().find(|s| s.id == sid))
@@ -1781,11 +1779,11 @@ fn format_team_member_line(
     format!("  - @{alias}  [{target_label}]")
 }
 
-/// Pure resolver for `resolve_target_session` so address matching (slug + legacy node-id)
+/// Pure resolver for `resolve_target_pane` so address matching (slug + legacy node-id)
 /// can be unit-tested without a live daemon.
 fn resolve_target_from_list(
     target: &str,
-    sessions: &[tmate_domain::SessionRecord],
+    sessions: &[tmate_domain::PaneRecord],
     local_slug: &str,
     local_node_id: &str,
     servers: &[tmate_domain::ServerRecord],
@@ -1835,9 +1833,9 @@ fn resolve_target_from_list(
     }
 }
 
-/// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `SessionId`
-/// to the concrete `SessionId` for terminal read/write/stop operations.
-async fn resolve_target_session(
+/// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `PaneId`
+/// to the concrete `PaneId` for terminal read/write/stop operations.
+async fn resolve_target_pane(
     client: &tmate_client::TmateClient,
     target: &str,
 ) -> anyhow::Result<String> {
@@ -1845,7 +1843,7 @@ async fn resolve_target_session(
         return Ok(target.to_string());
     }
     let (local_slug, local_node_id, servers) = fetch_address_context(client).await;
-    let sessions = client.list_sessions().await?;
+    let sessions = client.list_panes().await?;
     resolve_target_from_list(target, &sessions, &local_slug, &local_node_id, &servers)
 }
 
@@ -1905,15 +1903,15 @@ async fn run_hook_emit(
         b"{}".to_vec()
     };
 
-    let session_id = session
-        .or_else(|| std::env::var("TMATE_SESSION_ID").ok())
+    let pane_id = session
+        .or_else(|| std::env::var("TMATE_PANE_ID").ok())
         .filter(|s| !s.trim().is_empty());
 
     match post_loopback_hook(
         &hook_url,
         &hook_token,
         agent.as_deref(),
-        session_id.as_deref(),
+        pane_id.as_deref(),
         &body,
     )
     .await
@@ -1956,7 +1954,7 @@ async fn post_loopback_hook(
     hook_url: &str,
     token: &str,
     agent: Option<&str>,
-    session_id: Option<&str>,
+    pane_id: Option<&str>,
     body: &[u8],
 ) -> anyhow::Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1973,7 +1971,7 @@ async fn post_loopback_hook(
         };
         path_and_query.push_str(&format!("{sep}agent={}", a.trim()));
     }
-    if let Some(s) = session_id
+    if let Some(s) = pane_id
         && !s.trim().is_empty()
         && !path_and_query.contains("session=")
     {
@@ -1995,7 +1993,7 @@ async fn post_loopback_hook(
         "POST {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(sid) = session_id {
+    if let Some(sid) = pane_id {
         req.push_str(&format!("X-Tmate-Session-Id: {sid}\r\n"));
     }
     req.push_str("\r\n");
@@ -2041,7 +2039,7 @@ mod tests {
             let mut buf = vec![0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(req_text.contains("POST /agent-hook?agent=codex&session=sess-9 HTTP/1.1"));
+            assert!(req_text.contains("POST /agent-hook?agent=codex&session=pane-9 HTTP/1.1"));
             assert!(req_text.contains("Authorization: Bearer tok-xyz"));
             assert!(req_text.contains("\"Stop\""));
 
@@ -2058,7 +2056,7 @@ mod tests {
             &format!("http://{addr}/agent-hook"),
             "tok-xyz",
             Some("codex"),
-            Some("sess-9"),
+            Some("pane-9"),
             body,
         )
         .await
@@ -2068,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn panes_command_and_hidden_sessions_compat_alias_parse() {
+    fn panes_command_parses_and_legacy_sessions_alias_is_removed() {
         let panes_cli = Cli::try_parse_from(["tmate", "panes", "ls"]).expect("tmate panes ls");
         assert!(matches!(
             panes_cli.cmd,
@@ -2077,14 +2075,10 @@ mod tests {
             }
         ));
 
-        let alias_cli =
-            Cli::try_parse_from(["tmate", "sessions", "ls"]).expect("tmate sessions ls alias");
-        assert!(matches!(
-            alias_cli.cmd,
-            Commands::Panes {
-                action: PaneCmd::Ls
-            }
-        ));
+        assert!(
+            Cli::try_parse_from(["tmate", "sessions", "ls"]).is_err(),
+            "v0.4.0 breaking rename removes legacy `tmate sessions` alias"
+        );
     }
 
     #[test]
@@ -2102,16 +2096,16 @@ mod tests {
             },
         ];
         let sessions = vec![
-            tmate_domain::SessionRecord {
-                id: "sess-local-1".to_string(),
+            tmate_domain::PaneRecord {
+                id: "pane-local-1".to_string(),
                 server_id: "local".to_string(),
                 workspace_num: 2,
                 tab_num: 1,
                 pane_num: 1,
                 ..Default::default()
             },
-            tmate_domain::SessionRecord {
-                id: "sess-remote-1".to_string(),
+            tmate_domain::PaneRecord {
+                id: "pane-remote-1".to_string(),
                 server_id: "bmg-dev".to_string(),
                 workspace_num: 1,
                 tab_num: 2,
@@ -2129,7 +2123,7 @@ mod tests {
                 &servers,
             )
             .expect(addr);
-            assert_eq!(resolved, "sess-local-1");
+            assert_eq!(resolved, "pane-local-1");
         }
 
         for addr in ["bmg-dev/w1/t2/p1", "node-remote9988/w1/t2/p1"] {
@@ -2141,7 +2135,7 @@ mod tests {
                 &servers,
             )
             .expect(addr);
-            assert_eq!(resolved, "sess-remote-1");
+            assert_eq!(resolved, "pane-remote-1");
         }
     }
 
@@ -2160,8 +2154,8 @@ mod tests {
             },
         ];
         let sessions = vec![
-            tmate_domain::SessionRecord {
-                id: "sess-bmg-t2".to_string(),
+            tmate_domain::PaneRecord {
+                id: "pane-bmg-t2".to_string(),
                 server_id: "bmg-dev".to_string(),
                 workspace_id: "ws-bmg-1".to_string(),
                 workspace_num: 1,
@@ -2169,8 +2163,8 @@ mod tests {
                 pane_num: 1,
                 ..Default::default()
             },
-            tmate_domain::SessionRecord {
-                id: "sess-local-t1".to_string(),
+            tmate_domain::PaneRecord {
+                id: "pane-local-t1".to_string(),
                 server_id: "node-2232e8d7d1ae".to_string(),
                 workspace_id: "ws-local-2".to_string(),
                 workspace_num: 2,
@@ -2183,7 +2177,7 @@ mod tests {
         let remote_member = tmate_domain::TeamMember {
             server_id: "bmg-dev".to_string(),
             workspace_id: "ws-bmg-1".to_string(),
-            session_id: Some("sess-bmg-t2".to_string()),
+            pane_id: Some("pane-bmg-t2".to_string()),
             alias: "bmg-dev/t2".to_string(),
             ..Default::default()
         };
@@ -2201,7 +2195,7 @@ mod tests {
         let local_member = tmate_domain::TeamMember {
             server_id: "node-2232e8d7d1ae".to_string(),
             workspace_id: "ws-local-2".to_string(),
-            session_id: Some("sess-local-t1".to_string()),
+            pane_id: Some("pane-local-t1".to_string()),
             alias: "local-dev".to_string(),
             ..Default::default()
         };

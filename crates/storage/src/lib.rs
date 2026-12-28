@@ -8,11 +8,10 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent, DynamicCredentialState,
-    HlcTimestamp, PrRecord, ServerRecord, SessionRecord, SessionStatus, VersionVector,
-    WorkspaceRecord,
+    HlcTimestamp, PaneRecord, PaneStatus, PrRecord, ServerRecord, VersionVector, WorkspaceRecord,
 };
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -98,7 +97,7 @@ impl Store {
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS sessions (
+            CREATE TABLE IF NOT EXISTS panes (
                 id TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -180,10 +179,118 @@ impl Store {
             "#,
         )?;
 
+        Self::migrate_v03_sessions_to_v04_panes(&conn)?;
+
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        Ok(())
+    }
+
+    /// One-shot forward migration from v0.3.x (`sessions` table + `sess-*` IDs + `session_id` JSON keys)
+    /// to v0.4.0 (`panes` table + `pane-*` IDs + `pane_id` JSON keys). Idempotent.
+    fn migrate_v03_sessions_to_v04_panes(conn: &Connection) -> Result<(), StorageError> {
+        let has_legacy_sessions_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        let current_schema: i64 = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        if !has_legacy_sessions_table && current_schema >= SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        if has_legacy_sessions_table {
+            let mut stmt = conn.prepare("SELECT id, payload_json, updated_at FROM sessions")?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            for (old_id, payload, updated_at) in rows {
+                let new_id = rewrite_sess_id(&old_id);
+                let new_payload = rewrite_v03_json_to_v04(&payload);
+                conn.execute(
+                    "INSERT OR IGNORE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![new_id, new_payload, updated_at],
+                )?;
+            }
+            conn.execute("DROP TABLE sessions", [])?;
+        }
+
+        // Rewrite JSON payloads in all tables that may contain `session_id`, `resolved_session_id`, or `sess-*` IDs.
+        for table in [
+            "panes",
+            "teams",
+            "team_messages",
+            "audit_log",
+            "approvals",
+            "bot_runs",
+            "workspaces",
+            "servers",
+            "prs",
+            "bot_rules",
+        ] {
+            let select_sql = format!("SELECT id, payload_json FROM {table}");
+            let update_sql = format!("UPDATE {table} SET payload_json = ?1 WHERE id = ?2");
+            let mut stmt = conn.prepare(&select_sql)?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (id, payload) in rows {
+                let rewritten = rewrite_v03_json_to_v04(&payload);
+                if rewritten != payload {
+                    conn.execute(&update_sql, params![rewritten, id])?;
+                }
+            }
+        }
+
+        // Rewrite causal_events: entity_type 'session' -> 'pane', entity_id 'sess-*' -> 'pane-*', and payload_json.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT origin_node_id, origin_seq, entity_type, entity_id, payload_json FROM causal_events",
+            )?;
+            let rows: Vec<(String, i64, String, String, String)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (origin_node_id, origin_seq, entity_type, entity_id, payload) in rows {
+                let new_type = if entity_type == "session" {
+                    "pane".to_string()
+                } else {
+                    entity_type.clone()
+                };
+                let new_eid = rewrite_sess_id(&entity_id);
+                let new_payload = rewrite_v03_json_to_v04(&payload);
+                if new_type != entity_type || new_eid != entity_id || new_payload != payload {
+                    conn.execute(
+                        "UPDATE causal_events SET entity_type = ?1, entity_id = ?2, payload_json = ?3
+                         WHERE origin_node_id = ?4 AND origin_seq = ?5",
+                        params![new_type, new_eid, new_payload, origin_node_id, origin_seq],
+                    )?;
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -274,7 +381,7 @@ impl Store {
 
     /// Remove a server along with all of its local workspaces, sessions, and
     /// monotonic hierarchy counters (`next_num:w:*`, `next_num:t:*`, `next_num:p:*`).
-    /// Returns `(workspaces_deleted, sessions_deleted)`.
+    /// Returns `(workspaces_deleted, panes_deleted)`.
     pub fn purge_server_state(&self, server_id: &str) -> Result<(usize, usize), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
 
@@ -296,13 +403,13 @@ impl Store {
 
         let mut sess_ids = Vec::new();
         {
-            let mut stmt = conn.prepare("SELECT id, payload_json FROM sessions")?;
+            let mut stmt = conn.prepare("SELECT id, payload_json FROM panes")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
                 let (id, json) = row?;
-                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&json)
+                if let Ok(sess) = serde_json::from_str::<PaneRecord>(&json)
                     && sess.server_id == server_id
                 {
                     sess_ids.push(id);
@@ -311,7 +418,7 @@ impl Store {
         }
 
         for sid in &sess_ids {
-            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+            conn.execute("DELETE FROM panes WHERE id = ?1", params![sid])?;
         }
         for wid in &ws_ids {
             conn.execute("DELETE FROM workspaces WHERE id = ?1", params![wid])?;
@@ -342,10 +449,10 @@ impl Store {
 
     /// Clear all workspaces, sessions, and `next_num:*` hierarchy counters in this store
     /// (used when a remote node receives `ClientRequest::TeardownNode`).
-    /// Returns `(workspaces_deleted, sessions_deleted)`.
-    pub fn purge_all_workspaces_and_sessions(&self) -> Result<(usize, usize), StorageError> {
+    /// Returns `(workspaces_deleted, panes_deleted)`.
+    pub fn purge_all_workspaces_and_panes(&self) -> Result<(usize, usize), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let sess_del = conn.execute("DELETE FROM sessions", [])?;
+        let sess_del = conn.execute("DELETE FROM panes", [])?;
         let ws_del = conn.execute("DELETE FROM workspaces", [])?;
         conn.execute("DELETE FROM meta WHERE key LIKE 'next_num:%'", [])?;
         drop(conn);
@@ -394,9 +501,9 @@ impl Store {
             }
 
             // Migrate sessions referencing old_id.
-            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut sessions: Vec<SessionRecord> = Vec::new();
+            let mut sessions: Vec<PaneRecord> = Vec::new();
             for row in sess_rows {
                 sessions.push(serde_json::from_str(&row?)?);
             }
@@ -406,7 +513,7 @@ impl Store {
                     sess.server_id = new_id.to_string();
                     let sj = serde_json::to_string(&sess)?;
                     conn.execute(
-                        "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                         params![sess.id, sj, sess.updated_at.to_rfc3339()],
                     )?;
                 }
@@ -447,7 +554,7 @@ impl Store {
     /// Migrate legacy `"local"` `server_id` values in `workspaces`, `sessions`, `teams`,
     /// and workspace number counters (`next_num:w:local`) to the daemon's canonical `node_id`.
     /// The `"local"` `ServerRecord` row itself is intentionally preserved as an IPC/CLI ingress alias.
-    /// Returns `(workspaces_migrated, sessions_migrated)`.
+    /// Returns `(workspaces_migrated, panes_migrated)`.
     pub fn migrate_local_server_id(
         &self,
         canonical_node_id: &str,
@@ -480,9 +587,9 @@ impl Store {
                 }
             }
 
-            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut sessions: Vec<SessionRecord> = Vec::new();
+            let mut sessions: Vec<PaneRecord> = Vec::new();
             for row in sess_rows {
                 sessions.push(serde_json::from_str(&row?)?);
             }
@@ -492,7 +599,7 @@ impl Store {
                     sess.server_id = target.to_string();
                     let sj = serde_json::to_string(&sess)?;
                     conn.execute(
-                        "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                        "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                         params![sess.id, sj, sess.updated_at.to_rfc3339()],
                     )?;
                     sess_migrated += 1;
@@ -653,22 +760,20 @@ impl Store {
     pub fn alloc_workspace_num(&self, server_id: &str) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut used = std::collections::HashSet::new();
-        let mut ws_with_any_session = std::collections::HashSet::new();
+        let mut ws_with_any_pane = std::collections::HashSet::new();
 
         {
-            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.server_id == server_id
                 {
                     if !sess.workspace_id.is_empty() {
-                        ws_with_any_session.insert(sess.workspace_id.clone());
+                        ws_with_any_pane.insert(sess.workspace_id.clone());
                     }
-                    if matches!(
-                        sess.status,
-                        SessionStatus::Running | SessionStatus::Starting
-                    ) && sess.workspace_num > 0
+                    if matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                        && sess.workspace_num > 0
                     {
                         used.insert(sess.workspace_num);
                     }
@@ -682,7 +787,7 @@ impl Store {
                 if let Ok(ws) = serde_json::from_str::<WorkspaceRecord>(&row?)
                     && ws.primary_server_id == server_id
                     && ws.workspace_num > 0
-                    && !ws_with_any_session.contains(&ws.id)
+                    && !ws_with_any_pane.contains(&ws.id)
                 {
                     // Freshly created or empty workspace still owns its wX slot.
                     used.insert(ws.workspace_num);
@@ -699,15 +804,12 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut used = std::collections::HashSet::new();
         {
-            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.workspace_id == workspace_id
-                    && matches!(
-                        sess.status,
-                        SessionStatus::Running | SessionStatus::Starting
-                    )
+                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
                     && sess.tab_num > 0
                 {
                     used.insert(sess.tab_num);
@@ -723,16 +825,13 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut used = std::collections::HashSet::new();
         {
-            let mut stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                if let Ok(sess) = serde_json::from_str::<SessionRecord>(&row?)
+                if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.workspace_id == workspace_id
                     && sess.tab_num == tab_num
-                    && matches!(
-                        sess.status,
-                        SessionStatus::Running | SessionStatus::Starting
-                    )
+                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
                     && sess.pane_num > 0
                 {
                     used.insert(sess.pane_num);
@@ -846,9 +945,9 @@ impl Store {
 
         // 2. Backfill workspace_id / workspace_num / tab_num / pane_num on sessions.
         let mut sess_stmt =
-            conn.prepare("SELECT payload_json FROM sessions ORDER BY updated_at ASC")?;
+            conn.prepare("SELECT payload_json FROM panes ORDER BY updated_at ASC")?;
         let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut sessions: Vec<SessionRecord> = Vec::new();
+        let mut sessions: Vec<PaneRecord> = Vec::new();
         for row in sess_rows {
             sessions.push(serde_json::from_str(&row?)?);
         }
@@ -932,7 +1031,7 @@ impl Store {
             if dirty {
                 let json = serde_json::to_string(sess)?;
                 conn.execute(
-                    "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                     params![sess.id, json, sess.updated_at.to_rfc3339()],
                 )?;
             }
@@ -995,21 +1094,21 @@ impl Store {
                     params![primary.id, json, primary.updated_at.to_rfc3339()],
                 )?;
             }
-            let mut sess_stmt = conn.prepare("SELECT payload_json FROM sessions")?;
+            let mut sess_stmt = conn.prepare("SELECT payload_json FROM panes")?;
             let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut sessions_to_update = Vec::new();
+            let mut panes_to_update = Vec::new();
             for row in sess_rows {
-                let mut sess: SessionRecord = serde_json::from_str(&row?)?;
+                let mut sess: PaneRecord = serde_json::from_str(&row?)?;
                 if let Some(new_wid) = remap.get(&sess.workspace_id) {
                     sess.workspace_id = new_wid.clone();
-                    sessions_to_update.push(sess);
+                    panes_to_update.push(sess);
                 }
             }
             drop(sess_stmt);
-            for sess in sessions_to_update {
+            for sess in panes_to_update {
                 let json = serde_json::to_string(&sess)?;
                 conn.execute(
-                    "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                    "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                     params![sess.id, json, sess.updated_at.to_rfc3339()],
                 )?;
             }
@@ -1080,34 +1179,31 @@ impl Store {
         Ok(out)
     }
 
-    // --- Sessions ---
-    pub fn upsert_session(&self, session: &SessionRecord) -> Result<(), StorageError> {
+    // --- Panes ---
+    pub fn upsert_pane(&self, pane: &PaneRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let json = serde_json::to_string(session)?;
+        let json = serde_json::to_string(pane)?;
         conn.execute(
-            "INSERT OR REPLACE INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-            params![session.id, json, session.updated_at.to_rfc3339()],
+            "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![pane.id, json, pane.updated_at.to_rfc3339()],
         )?;
         drop(conn);
-        if !matches!(
-            session.status,
-            SessionStatus::Running | SessionStatus::Starting
-        ) {
-            self.release_recent_alloc(&format!("t:{}", session.workspace_id), session.tab_num);
+        if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+            self.release_recent_alloc(&format!("t:{}", pane.workspace_id), pane.tab_num);
             self.release_recent_alloc(
-                &format!("p:{}:{}", session.workspace_id, session.tab_num),
-                session.pane_num,
+                &format!("p:{}:{}", pane.workspace_id, pane.tab_num),
+                pane.pane_num,
             );
-            self.release_recent_alloc(&format!("w:{}", session.server_id), session.workspace_num);
+            self.release_recent_alloc(&format!("w:{}", pane.server_id), pane.workspace_num);
         }
         Ok(())
     }
 
-    pub fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, StorageError> {
+    pub fn get_pane(&self, id: &str) -> Result<Option<PaneRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let raw: Option<String> = conn
             .query_row(
-                "SELECT payload_json FROM sessions WHERE id = ?1",
+                "SELECT payload_json FROM panes WHERE id = ?1",
                 params![id],
                 |row| row.get(0),
             )
@@ -1118,10 +1214,9 @@ impl Store {
         }
     }
 
-    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, StorageError> {
+    pub fn list_panes(&self) -> Result<Vec<PaneRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt =
-            conn.prepare("SELECT payload_json FROM sessions ORDER BY updated_at DESC")?;
+        let mut stmt = conn.prepare("SELECT payload_json FROM panes ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1434,7 +1529,7 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?;
             let mut sess_stmt = conn.prepare(
                 "SELECT DISTINCT entity_id FROM causal_events
-                 WHERE origin_node_id = ?1 AND entity_type = 'session'",
+                 WHERE origin_node_id = ?1 AND entity_type = 'pane'",
             )?;
             let sess_ids = sess_stmt
                 .query_map(params![origin_node_id], |row| row.get::<_, String>(0))?
@@ -1452,11 +1547,11 @@ impl Store {
             }
         }
         for sid in sess_ids {
-            if let Some(mut sess) = self.get_session(&sid)?
+            if let Some(mut sess) = self.get_pane(&sid)?
                 && (sess.server_id == "local" || sess.server_id == origin_node_id)
             {
                 sess.server_id = peer_server_id.to_string();
-                self.upsert_session(&sess)?;
+                self.upsert_pane(&sess)?;
                 updated += 1;
             }
         }
@@ -1691,6 +1786,53 @@ impl Store {
     }
 }
 
+fn rewrite_sess_id(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("sess-") {
+        format!("pane-{rest}")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn rewrite_v03_value_to_v04(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.contains("sess-") {
+                *s = s.replace("sess-", "pane-");
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_v03_value_to_v04(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old_entries: Vec<(String, serde_json::Value)> =
+                std::mem::take(map).into_iter().collect();
+            for (k, mut v) in old_entries {
+                rewrite_v03_value_to_v04(&mut v);
+                let new_key = match k.as_str() {
+                    "session_id" => "pane_id".to_string(),
+                    "resolved_session_id" => "resolved_pane_id".to_string(),
+                    _ => k,
+                };
+                map.insert(new_key, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_v03_json_to_v04(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut val) => {
+            rewrite_v03_value_to_v04(&mut val);
+            serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
+        }
+        Err(_) => raw.replace("sess-", "pane-"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1832,7 +1974,7 @@ mod tests {
         assert_eq!(w1_again.id, w1.id);
         assert_eq!(w1_again.workspace_num, 1);
 
-        // Concurrent/sequential allocations reserve distinct slots before upsert_session.
+        // Concurrent/sequential allocations reserve distinct slots before upsert_pane.
         let t1 = store.alloc_tab_num(&w1.id).unwrap();
         let t2 = store.alloc_tab_num(&w1.id).unwrap();
         assert_eq!((t1, t2), (1, 2));
@@ -1843,36 +1985,36 @@ mod tests {
         assert_eq!(store.alloc_pane_num(&w1.id, t2).unwrap(), 1);
 
         // Persist t1 and t2 as Running sessions in w1, then close t1 -> next tab reuses t1!
-        let mut s1 = SessionRecord {
-            id: "sess-t1".to_string(),
+        let mut s1 = PaneRecord {
+            id: "pane-t1".to_string(),
             server_id: "gpu-1".to_string(),
             workspace_id: w1.id.clone(),
             workspace_num: w1.workspace_num,
             tab_num: t1,
             pane_num: 1,
-            status: SessionStatus::Running,
+            status: PaneStatus::Running,
             ..Default::default()
         };
-        let mut s2 = SessionRecord {
-            id: "sess-t2".to_string(),
+        let mut s2 = PaneRecord {
+            id: "pane-t2".to_string(),
             server_id: "gpu-1".to_string(),
             workspace_id: w1.id.clone(),
             workspace_num: w1.workspace_num,
             tab_num: t2,
             pane_num: 1,
-            status: SessionStatus::Running,
+            status: PaneStatus::Running,
             ..Default::default()
         };
-        store.upsert_session(&s1).unwrap();
-        store.upsert_session(&s2).unwrap();
+        store.upsert_pane(&s1).unwrap();
+        store.upsert_pane(&s2).unwrap();
 
-        s1.status = SessionStatus::Completed;
-        store.upsert_session(&s1).unwrap();
+        s1.status = PaneStatus::Completed;
+        store.upsert_pane(&s1).unwrap();
         assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 1);
 
         // Close the remaining tab in w1 (while w2 stays alive) -> new workspace reuses w1!
-        s2.status = SessionStatus::Completed;
-        store.upsert_session(&s2).unwrap();
+        s2.status = PaneStatus::Completed;
+        store.upsert_pane(&s2).unwrap();
         let w_reused = store
             .create_workspace("gpu-1", "/work/app-c", None)
             .unwrap();
@@ -1884,18 +2026,18 @@ mod tests {
     #[test]
     fn backfill_assigns_hierarchy_numbers_to_legacy_records() {
         let store = Store::open_in_memory().unwrap();
-        let legacy_sess = SessionRecord {
-            id: "sess-legacy".to_string(),
+        let legacy_sess = PaneRecord {
+            id: "pane-legacy".to_string(),
             title: "Shell".to_string(),
             server_id: "local".to_string(),
             working_dir: "/tmp/proj".to_string(),
             workspace_name: "proj".to_string(),
             ..Default::default()
         };
-        store.upsert_session(&legacy_sess).unwrap();
+        store.upsert_pane(&legacy_sess).unwrap();
         store.backfill_hierarchy_numbers().unwrap();
 
-        let updated = store.get_session("sess-legacy").unwrap().unwrap();
+        let updated = store.get_pane("pane-legacy").unwrap().unwrap();
         assert!(!updated.workspace_id.is_empty());
         assert_eq!(updated.workspace_num, 1);
         assert_eq!(updated.tab_num, 1);
@@ -1917,7 +2059,7 @@ mod tests {
                 id: "tm-1".into(),
                 server_id: "node-a".into(),
                 workspace_id: "ws-1".into(),
-                session_id: Some("sess-1".into()),
+                pane_id: Some("pane-1".into()),
                 alias: "backend".into(),
                 role_label: "Coder".into(),
                 synced_generation: 0,
@@ -1951,10 +2093,10 @@ mod tests {
                 message_id: "tmsg-1".into(),
                 target: tmate_domain::MentionTarget::Pane {
                     server_id: "node-a".into(),
-                    session_id: "sess-1".into(),
+                    pane_id: "pane-1".into(),
                     label: "p1".into(),
                 },
-                resolved_session_id: "sess-1".into(),
+                resolved_pane_id: "pane-1".into(),
                 resolved_server_id: "node-a".into(),
                 status: tmate_domain::DispatchStatus::Running,
                 output_excerpt: String::new(),
@@ -1992,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn purge_server_state_deletes_server_workspaces_sessions_and_counters() {
+    fn purge_server_state_deletes_server_workspaces_panes_and_counters() {
         let store = Store::open_in_memory().unwrap();
         let srv = ServerRecord {
             id: "gpu01".to_string(),
@@ -2013,8 +2155,8 @@ mod tests {
             .unwrap();
         let _ = store.alloc_tab_num(&ws_gpu.id).unwrap();
 
-        let mut s_gpu = SessionRecord {
-            id: "sess-gpu".to_string(),
+        let mut s_gpu = PaneRecord {
+            id: "pane-gpu".to_string(),
             server_id: "gpu01".to_string(),
             workspace_id: ws_gpu.id.clone(),
             workspace_num: ws_gpu.workspace_num,
@@ -2022,8 +2164,8 @@ mod tests {
             pane_num: 1,
             ..Default::default()
         };
-        let s_loc = SessionRecord {
-            id: "sess-loc".to_string(),
+        let s_loc = PaneRecord {
+            id: "pane-loc".to_string(),
             server_id: "local".to_string(),
             workspace_id: ws_loc.id.clone(),
             workspace_num: ws_loc.workspace_num,
@@ -2031,10 +2173,10 @@ mod tests {
             pane_num: 1,
             ..Default::default()
         };
-        store.upsert_session(&s_gpu).unwrap();
-        s_gpu.id = "sess-gpu-2".to_string();
-        store.upsert_session(&s_gpu).unwrap();
-        store.upsert_session(&s_loc).unwrap();
+        store.upsert_pane(&s_gpu).unwrap();
+        s_gpu.id = "pane-gpu-2".to_string();
+        store.upsert_pane(&s_gpu).unwrap();
+        store.upsert_pane(&s_loc).unwrap();
 
         let (ws_del, sess_del) = store.purge_server_state("gpu01").unwrap();
         assert_eq!(ws_del, 1);
@@ -2042,19 +2184,19 @@ mod tests {
         assert!(store.get_server("gpu01").unwrap().is_none());
         assert!(store.get_server("local").unwrap().is_some());
         assert_eq!(store.list_workspaces().unwrap().len(), 1);
-        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        assert_eq!(store.list_panes().unwrap().len(), 1);
         // Counter for gpu01 was reset so a freshly re-added gpu01 starts cleanly at w1.
         assert_eq!(store.alloc_workspace_num("gpu01").unwrap(), 1);
     }
 
     #[test]
-    fn migrate_local_server_id_canonicalizes_workspaces_sessions_and_teams() {
+    fn migrate_local_server_id_canonicalizes_workspaces_panes_and_teams() {
         let store = Store::open_in_memory().unwrap();
         let ws = store
             .create_workspace("local", "/tmp/project", Some("project".into()))
             .unwrap();
-        let sess = SessionRecord {
-            id: "sess-legacy-local".into(),
+        let sess = PaneRecord {
+            id: "pane-legacy-local".into(),
             title: "Shell".into(),
             server_id: "local".into(),
             workspace_id: ws.id.clone(),
@@ -2063,7 +2205,7 @@ mod tests {
             pane_num: 1,
             ..Default::default()
         };
-        store.upsert_session(&sess).unwrap();
+        store.upsert_pane(&sess).unwrap();
         let team = tmate_domain::Team {
             id: "team-legacy".into(),
             name: "Legacy".into(),
@@ -2091,7 +2233,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_session("sess-legacy-local")
+                .get_pane("pane-legacy-local")
                 .unwrap()
                 .unwrap()
                 .server_id,
@@ -2106,5 +2248,164 @@ mod tests {
             store.migrate_local_server_id("node-canon-42").unwrap(),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn migrates_v03_sessions_db_to_v04_panes_and_rewrites_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-v03.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+                CREATE TABLE servers (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE workspaces (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE teams (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                CREATE TABLE team_messages (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL);
+                CREATE TABLE audit_log (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, payload_json TEXT NOT NULL);
+                CREATE TABLE causal_events (
+                    origin_node_id TEXT NOT NULL, origin_seq INTEGER NOT NULL,
+                    hlc_wall_ms INTEGER NOT NULL, hlc_logical INTEGER NOT NULL,
+                    entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+                    PRIMARY KEY (origin_node_id, origin_seq)
+                );
+                "#,
+            )
+            .unwrap();
+
+            let now = Utc::now().to_rfc3339();
+            let sess_json = serde_json::json!({
+                "id": "sess-abc123",
+                "server_id": "node-local",
+                "workspace_id": "ws-1",
+                "workspace_num": 1,
+                "tab_num": 1,
+                "pane_num": 1,
+                "name": "Shell",
+                "root_path": "/tmp/proj",
+                "runtime": "login_shell",
+                "status": "running",
+                "updated_at": now
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                params!["sess-abc123", sess_json, now],
+            )
+            .unwrap();
+
+            let team_json = serde_json::json!({
+                "id": "team-1",
+                "name": "core",
+                "members": [{
+                    "alias": "coder",
+                    "server_id": "node-local",
+                    "workspace_id": "ws-1",
+                    "session_id": "sess-abc123"
+                }],
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO teams (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                params!["team-1", team_json, 1i64],
+            )
+            .unwrap();
+
+            let msg_json = serde_json::json!({
+                "id": "msg-1",
+                "team_id": "team-1",
+                "author": { "kind": "user" },
+                "body": "hi @coder",
+                "mentions": [{ "kind": "pane", "server_id": "node-local", "session_id": "sess-abc123", "display": "coder" }],
+                "dispatches": [{
+                    "target_display": "coder",
+                    "resolved_session_id": "sess-abc123",
+                    "status": "done",
+                    "updated_at_ms": 1
+                }],
+                "created_at_ms": 1
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO team_messages (id, team_id, created_at, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                params!["msg-1", "team-1", 1i64, msg_json],
+            )
+            .unwrap();
+
+            let audit_json = serde_json::json!({
+                "id": "aud-1",
+                "timestamp": now,
+                "actor": "user",
+                "action": "pane.created",
+                "target": "sess-abc123",
+                "server_id": "node-local",
+                "session_id": "sess-abc123",
+                "detail": "opened sess-abc123"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO audit_log (id, timestamp, payload_json) VALUES (?1, ?2, ?3)",
+                params!["aud-1", now, audit_json],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO causal_events (origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params!["node-local", 1i64, 100i64, 0i64, "session", "sess-abc123", sess_json],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+
+        // Legacy sessions table must be dropped.
+        let has_sessions_table: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_sessions_table, 0);
+
+        // Pane migrated with pane-abc123 id.
+        let pane = store
+            .get_pane("pane-abc123")
+            .unwrap()
+            .expect("migrated pane");
+        assert_eq!(pane.id, "pane-abc123");
+
+        // Team member migrated.
+        let team = store.get_team("team-1").unwrap().expect("migrated team");
+        assert_eq!(team.members[0].pane_id.as_deref(), Some("pane-abc123"));
+
+        // Team message dispatch migrated.
+        let msgs = store.list_team_messages("team-1", 10, None).unwrap();
+        assert_eq!(msgs[0].dispatches[0].resolved_pane_id, "pane-abc123");
+
+        // Audit log migrated.
+        let audits = store.list_audit(10).unwrap();
+        assert_eq!(audits[0].target, "pane-abc123");
+        assert!(audits[0].detail.contains("pane-abc123"));
+
+        // Causal event migrated.
+        let evs = store.events_missing_for(&VersionVector::default()).unwrap();
+        assert_eq!(evs[0].entity_type, "pane");
+        assert_eq!(evs[0].entity_id, "pane-abc123");
+        let ev_pane: PaneRecord = serde_json::from_str(&evs[0].payload_json).unwrap();
+        assert_eq!(ev_pane.id, "pane-abc123");
     }
 }

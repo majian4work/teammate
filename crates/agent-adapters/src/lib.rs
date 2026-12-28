@@ -323,7 +323,7 @@ impl AgentAdapter for GeminiCliAdapter {
 
 /// Resolve a requested runtime + optional Dev Container security isolation into a runnable command.
 pub fn resolve_launch_command(
-    session_id: &str,
+    pane_id: &str,
     runtime: RuntimeKind,
     use_devcontainer: bool,
     workspace_root: &Path,
@@ -403,7 +403,7 @@ pub fn resolve_launch_command(
         }
         let plan = build_container_run_plan(
             engine,
-            session_id,
+            pane_id,
             workspace_root,
             aliases,
             devcfg.as_ref(),
@@ -432,7 +432,7 @@ pub enum PromptInjectionMode {
     ContextFileOnly,
 }
 
-/// Extensible profile describing a well-known coding agent CLI for Self-Improve sessions.
+/// Extensible profile describing a well-known coding agent CLI for Self-Improve panes.
 /// Adding support for a new agent requires only appending an entry to [`SELF_IMPROVE_AGENT_PROFILES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SelfImproveAgentProfile {

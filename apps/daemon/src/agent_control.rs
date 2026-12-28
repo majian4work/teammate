@@ -16,13 +16,11 @@ use std::time::Instant;
 use tmate_agent_adapters::{
     format_agent_hook_response, parse_raw_agent_hook_payload, supports_hidden_context_injection,
 };
-use tmate_domain::{
-    RuntimeKind, SessionRecord, SessionStatus, TargetAddr, TeamMessageAuthor, new_id,
-};
+use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, new_id};
 use tmate_protocol::{
     AgentDiagnosticEvent, AgentDiagnosticKind, AgentDiagnosticsSnapshot, AgentHookEvent,
     AgentHookEventKind, AgentHookResponse, ClientEnvelope, ClientRequest, ClientResponse,
-    PROTOCOL_VERSION, SessionHookHealth, SessionHookHealthState,
+    PROTOCOL_VERSION, PaneHookHealth, PaneHookHealthState,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -40,7 +38,7 @@ pub struct QueuedContextItem {
 }
 
 #[derive(Debug, Clone, Default)]
-struct SessionDiagnosticCounters {
+struct PaneDiagnosticCounters {
     agent_kind: String,
     hook_count: u64,
     injected_count: u64,
@@ -56,7 +54,7 @@ struct DiagnosticsState {
     total_injections: u64,
     total_mcp_calls: u64,
     total_errors: u64,
-    per_session: HashMap<String, SessionDiagnosticCounters>,
+    per_pane: HashMap<String, PaneDiagnosticCounters>,
     recent_events: VecDeque<AgentDiagnosticEvent>,
 }
 
@@ -64,7 +62,7 @@ struct DiagnosticsState {
 pub struct AgentControlRuntime {
     pub token: String,
     pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
-    bootstrapped_sessions: Mutex<HashSet<String>>,
+    bootstrapped_panes: Mutex<HashSet<String>>,
     diagnostics: Mutex<DiagnosticsState>,
     turn_completed_tx: broadcast::Sender<String>,
 }
@@ -75,7 +73,7 @@ impl Default for AgentControlRuntime {
         Self {
             token: new_id("hook"),
             pending_context: Mutex::new(HashMap::new()),
-            bootstrapped_sessions: Mutex::new(HashSet::new()),
+            bootstrapped_panes: Mutex::new(HashSet::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
             turn_completed_tx,
         }
@@ -84,14 +82,14 @@ impl Default for AgentControlRuntime {
 
 impl AgentControlRuntime {
     /// Returns `true` the first time a session triggers scenario bootstrap injection.
-    pub fn claim_first_turn_bootstrap(&self, session_id: &str) -> bool {
+    pub fn claim_first_turn_bootstrap(&self, pane_id: &str) -> bool {
         let mut set = self
-            .bootstrapped_sessions
+            .bootstrapped_panes
             .lock()
-            .expect("agent_control bootstrapped_sessions lock");
-        set.insert(session_id.to_string())
+            .expect("agent_control bootstrapped_panes lock");
+        set.insert(pane_id.to_string())
     }
-    pub fn enqueue_context(&self, session_id: &str, text: String, source: Option<String>) {
+    pub fn enqueue_context(&self, pane_id: &str, text: String, source: Option<String>) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -100,7 +98,7 @@ impl AgentControlRuntime {
             .pending_context
             .lock()
             .expect("agent_control pending_context lock");
-        let queue = map.entry(session_id.to_string()).or_default();
+        let queue = map.entry(pane_id.to_string()).or_default();
         if queue.len() >= MAX_QUEUED_CONTEXT_PER_SESSION {
             queue.remove(0);
         }
@@ -110,13 +108,13 @@ impl AgentControlRuntime {
         });
     }
 
-    pub fn drain_context(&self, session_id: &str) -> Option<String> {
+    pub fn drain_context(&self, pane_id: &str) -> Option<String> {
         let items = {
             let mut map = self
                 .pending_context
                 .lock()
                 .expect("agent_control pending_context lock");
-            map.remove(session_id)?
+            map.remove(pane_id)?
         };
         if items.is_empty() {
             return None;
@@ -132,8 +130,8 @@ impl AgentControlRuntime {
         Some(lines.join("\n"))
     }
 
-    pub fn notify_turn_completed(&self, session_id: &str) {
-        let _ = self.turn_completed_tx.send(session_id.to_string());
+    pub fn notify_turn_completed(&self, pane_id: &str) {
+        let _ = self.turn_completed_tx.send(pane_id.to_string());
     }
 
     pub fn subscribe_turn_completed(&self) -> broadcast::Receiver<String> {
@@ -161,8 +159,8 @@ impl AgentControlRuntime {
             diag.total_errors = diag.total_errors.saturating_add(1);
         }
 
-        if !ev.session_id.is_empty() {
-            let entry = diag.per_session.entry(ev.session_id.clone()).or_default();
+        if !ev.pane_id.is_empty() {
+            let entry = diag.per_pane.entry(ev.pane_id.clone()).or_default();
             if !ev.agent_kind.is_empty() && ev.agent_kind != "unknown" {
                 entry.agent_kind = ev.agent_kind.clone();
             }
@@ -196,22 +194,22 @@ impl AgentControlRuntime {
     /// Build a live, local-only Hook & MCP observability snapshot across local sessions.
     pub fn snapshot_diagnostics(
         &self,
-        local_sessions: &[SessionRecord],
+        local_panes: &[PaneRecord],
         endpoint_active: bool,
     ) -> AgentDiagnosticsSnapshot {
         let diag = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now();
-        let mut sessions = Vec::new();
+        let mut panes = Vec::new();
         let mut silent_warning_count = 0u64;
 
-        for sess in local_sessions {
-            let counters = diag.per_session.get(&sess.id);
+        for sess in local_panes {
+            let counters = diag.per_pane.get(&sess.id);
             let is_active = matches!(
                 sess.status,
-                SessionStatus::Running
-                    | SessionStatus::Idle
-                    | SessionStatus::Starting
-                    | SessionStatus::NeedsApproval
+                PaneStatus::Running
+                    | PaneStatus::Idle
+                    | PaneStatus::Starting
+                    | PaneStatus::NeedsApproval
             );
             let hook_count = counters.map(|c| c.hook_count).unwrap_or(0);
             let mcp_call_count = counters.map(|c| c.mcp_call_count).unwrap_or(0);
@@ -219,15 +217,15 @@ impl AgentControlRuntime {
                 continue;
             }
 
-            let hook_capable = is_hook_capable_session(sess);
+            let hook_capable = is_hook_capable_pane(sess);
             let age_secs = now.signed_duration_since(sess.created_at).num_seconds();
             let state = if hook_count > 0 {
-                SessionHookHealthState::Connected
+                PaneHookHealthState::Connected
             } else if is_active && hook_capable && age_secs >= SILENT_HOOK_WARNING_SECS {
                 silent_warning_count = silent_warning_count.saturating_add(1);
-                SessionHookHealthState::SilentWarning
+                PaneHookHealthState::SilentWarning
             } else {
-                SessionHookHealthState::NoHooks
+                PaneHookHealthState::NoHooks
             };
 
             let agent_kind = counters
@@ -236,8 +234,8 @@ impl AgentControlRuntime {
                 .or_else(|| sess.detected_agent.clone())
                 .unwrap_or_else(|| format!("{:?}", sess.runtime));
 
-            sessions.push(SessionHookHealth {
-                session_id: sess.id.clone(),
+            panes.push(PaneHookHealth {
+                pane_id: sess.id.clone(),
                 title: sess.title.clone(),
                 agent_kind,
                 state,
@@ -260,13 +258,13 @@ impl AgentControlRuntime {
             total_mcp_calls: diag.total_mcp_calls,
             total_errors: diag.total_errors,
             silent_warning_count,
-            sessions,
+            panes,
             recent_events,
         }
     }
 }
 
-fn is_hook_capable_session(sess: &SessionRecord) -> bool {
+fn is_hook_capable_pane(sess: &PaneRecord) -> bool {
     if matches!(
         sess.runtime,
         RuntimeKind::CopilotCli
@@ -398,10 +396,10 @@ async fn handle_http_connection(
         "/agent-hook" => {
             let started = Instant::now();
             let params = parse_query_params(query);
-            let session_hint = params
-                .get("session")
+            let pane_hint = params
+                .get("pane")
                 .map(String::as_str)
-                .or_else(|| headers.get("x-tmate-session-id").map(String::as_str));
+                .or_else(|| headers.get("x-tmate-pane-id").map(String::as_str));
             let agent_hint = params.get("agent").map(String::as_str);
 
             let raw: Value = if body.is_empty() {
@@ -415,7 +413,7 @@ async fn handle_http_connection(
                             .record_diagnostic(AgentDiagnosticEvent {
                                 timestamp: Some(Utc::now()),
                                 kind: AgentDiagnosticKind::Hook,
-                                session_id: session_hint.unwrap_or_default().to_string(),
+                                pane_id: pane_hint.unwrap_or_default().to_string(),
                                 agent_kind: agent_hint.unwrap_or("unknown").to_string(),
                                 action: "parse_error".to_string(),
                                 tool_name: None,
@@ -435,7 +433,7 @@ async fn handle_http_connection(
                 }
             };
 
-            let event = parse_raw_agent_hook_payload(agent_hint, session_hint, &raw);
+            let event = parse_raw_agent_hook_payload(agent_hint, pane_hint, &raw);
             let resp = engine.process_agent_hook_event(&event);
             let action = event
                 .kind
@@ -448,7 +446,7 @@ async fn handle_http_connection(
                 .record_diagnostic(AgentDiagnosticEvent {
                     timestamp: Some(Utc::now()),
                     kind: AgentDiagnosticKind::Hook,
-                    session_id: event.session_id.clone(),
+                    pane_id: event.pane_id.clone(),
                     agent_kind: event.agent_kind.clone(),
                     action,
                     tool_name: event.tool_name.clone(),
@@ -473,7 +471,7 @@ async fn handle_http_connection(
         }
         "/mcp" => {
             let started = Instant::now();
-            let caller_session = headers.get("x-tmate-session-id").cloned();
+            let caller_pane = headers.get("x-tmate-pane-id").cloned();
             let req: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -482,7 +480,7 @@ async fn handle_http_connection(
                         .record_diagnostic(AgentDiagnosticEvent {
                             timestamp: Some(Utc::now()),
                             kind: AgentDiagnosticKind::Mcp,
-                            session_id: caller_session.unwrap_or_default(),
+                            pane_id: caller_pane.unwrap_or_default(),
                             agent_kind: "mcp".to_string(),
                             action: "parse_error".to_string(),
                             tool_name: None,
@@ -517,7 +515,7 @@ async fn handle_http_connection(
             } else {
                 None
             };
-            let resp = handle_mcp_jsonrpc(&engine, req, caller_session.as_deref()).await;
+            let resp = handle_mcp_jsonrpc(&engine, req, caller_pane.as_deref()).await;
             let err_code = resp
                 .as_ref()
                 .and_then(|p| p.get("error"))
@@ -537,7 +535,7 @@ async fn handle_http_connection(
                 .record_diagnostic(AgentDiagnosticEvent {
                     timestamp: Some(Utc::now()),
                     kind: AgentDiagnosticKind::Mcp,
-                    session_id: caller_session.unwrap_or_default(),
+                    pane_id: caller_pane.unwrap_or_default(),
                     agent_kind: "mcp".to_string(),
                     action: mcp_method,
                     tool_name: mcp_tool,
@@ -572,8 +570,8 @@ impl TmatedEngine {
             ..Default::default()
         };
 
-        if !event.session_id.is_empty()
-            && let Ok(Some(mut sess)) = self.store.get_session(&event.session_id)
+        if !event.pane_id.is_empty()
+            && let Ok(Some(mut sess)) = self.store.get_pane(&event.pane_id)
         {
             let mut changed = false;
 
@@ -587,46 +585,46 @@ impl TmatedEngine {
 
             match event.kind {
                 Some(AgentHookEventKind::SessionStarted) => {
-                    if sess.status == SessionStatus::Starting {
-                        sess.status = SessionStatus::Idle;
+                    if sess.status == PaneStatus::Starting {
+                        sess.status = PaneStatus::Idle;
                     }
                     sess.active_tool = None;
                     changed = true;
                 }
                 Some(AgentHookEventKind::TurnStarted) => {
-                    sess.status = SessionStatus::Running;
+                    sess.status = PaneStatus::Running;
                     sess.unread_completed = false;
                     changed = true;
                 }
                 Some(AgentHookEventKind::ToolStarted) => {
-                    sess.status = SessionStatus::Running;
+                    sess.status = PaneStatus::Running;
                     sess.active_tool = event.tool_name.clone();
                     changed = true;
                 }
                 Some(AgentHookEventKind::ToolFinished) => {
-                    sess.status = SessionStatus::Running;
+                    sess.status = PaneStatus::Running;
                     sess.active_tool = None;
                     changed = true;
                 }
                 Some(AgentHookEventKind::ApprovalRequested) => {
-                    sess.status = SessionStatus::NeedsApproval;
+                    sess.status = PaneStatus::NeedsApproval;
                     if event.tool_name.is_some() {
                         sess.active_tool = event.tool_name.clone();
                     }
                     changed = true;
                 }
                 Some(AgentHookEventKind::TurnCompleted) => {
-                    sess.status = SessionStatus::Idle;
+                    sess.status = PaneStatus::Idle;
                     sess.active_tool = None;
                     sess.unread_completed = true;
                     changed = true;
-                    self.agent_control.notify_turn_completed(&event.session_id);
+                    self.agent_control.notify_turn_completed(&event.pane_id);
                 }
                 Some(AgentHookEventKind::SessionEnded) => {
-                    sess.status = SessionStatus::Completed;
+                    sess.status = PaneStatus::Completed;
                     sess.active_tool = None;
                     changed = true;
-                    self.agent_control.notify_turn_completed(&event.session_id);
+                    self.agent_control.notify_turn_completed(&event.pane_id);
                 }
                 Some(AgentHookEventKind::Notification) | None => {}
             }
@@ -634,32 +632,32 @@ impl TmatedEngine {
             if changed {
                 sess.updated_at = Utc::now();
                 sess.version = sess.version.saturating_add(1);
-                let _ = self.store.upsert_session(&sess);
+                let _ = self.store.upsert_pane(&sess);
             }
         } else if matches!(
             event.kind,
             Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded)
-        ) && !event.session_id.is_empty()
+        ) && !event.pane_id.is_empty()
         {
-            self.agent_control.notify_turn_completed(&event.session_id);
+            self.agent_control.notify_turn_completed(&event.pane_id);
         }
 
-        if !event.session_id.is_empty()
+        if !event.pane_id.is_empty()
             && supports_hidden_context_injection(&event.agent_kind, event.kind)
         {
             self.enqueue_dynamic_scenario_context(event);
-            response.additional_context = self.agent_control.drain_context(&event.session_id);
+            response.additional_context = self.agent_control.drain_context(&event.pane_id);
         }
 
         self.emit_event(
-            "session.hook_event",
-            &event.session_id,
+            "pane.hook_event",
+            &event.pane_id,
             format!(
                 "Agent hook {:?} ({}) on {}",
-                event.kind, event.agent_kind, event.session_id
+                event.kind, event.agent_kind, event.pane_id
             ),
             json!({
-                "session_id": event.session_id,
+                "pane_id": event.pane_id,
                 "agent_kind": event.agent_kind,
                 "kind": event.kind,
                 "tool_name": event.tool_name,
@@ -677,13 +675,13 @@ impl TmatedEngine {
     /// 2. Lazy Mesh freshness on `TurnStarted`: ONLY when the user prompt explicitly mentions
     ///    a remote Mesh server, attach a 1-line live status snapshot of that server.
     fn enqueue_dynamic_scenario_context(&self, event: &AgentHookEvent) {
-        let Ok(Some(sess)) = self.store.get_session(&event.session_id) else {
+        let Ok(Some(sess)) = self.store.get_pane(&event.pane_id) else {
             return;
         };
 
         if self
             .agent_control
-            .claim_first_turn_bootstrap(&event.session_id)
+            .claim_first_turn_bootstrap(&event.pane_id)
         {
             let interop = format!(
                 "Teammate pane {} (workspace '{}'). When you need cross-machine state or peer panes, call MCP tmate_list_servers or tmate_list_panes on demand.",
@@ -691,7 +689,7 @@ impl TmatedEngine {
                 sess.workspace_name
             );
             self.agent_control.enqueue_context(
-                &event.session_id,
+                &event.pane_id,
                 interop,
                 Some("teammate-interop".to_string()),
             );
@@ -700,7 +698,7 @@ impl TmatedEngine {
             let lower_title = sess.title.to_ascii_lowercase();
             if lower_dir.contains("self-evolve") || lower_title.contains("self-evolve") {
                 self.agent_control.enqueue_context(
-                    &event.session_id,
+                    &event.pane_id,
                     "Self-Evolve guardrails: keep crate boundaries (apps/desktop & apps/ctl communicate via tmate-client only; apps/runner has no SQLite/Mesh/GUI), mark new protocol fields #[serde(default)], add en+zh-CN i18n keys, and trial daemon/protocol changes in --sandbox.".to_string(),
                     Some("self-evolve".to_string()),
                 );
@@ -712,7 +710,7 @@ impl TmatedEngine {
                 if !trimmed.is_empty() {
                     let excerpt: String = trimmed.chars().take(1000).collect();
                     self.agent_control.enqueue_context(
-                        &event.session_id,
+                        &event.pane_id,
                         excerpt,
                         Some("HANDOFF.md".to_string()),
                     );
@@ -751,7 +749,7 @@ impl TmatedEngine {
             }
             if !mentioned.is_empty() {
                 self.agent_control.enqueue_context(
-                    &event.session_id,
+                    &event.pane_id,
                     format!("Live Mesh peer status: {}", mentioned.join("; ")),
                     Some("mesh-topology".to_string()),
                 );
@@ -791,7 +789,7 @@ fn display_agent_name(slug: &str) -> &str {
 async fn handle_mcp_jsonrpc(
     engine: &Arc<TmatedEngine>,
     req: Value,
-    caller_session: Option<&str>,
+    caller_pane: Option<&str>,
 ) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -836,7 +834,7 @@ async fn handle_mcp_jsonrpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let (text, is_error) = execute_mcp_tool(engine, tool_name, &args, caller_session).await;
+            let (text, is_error) = execute_mcp_tool(engine, tool_name, &args, caller_pane).await;
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -869,7 +867,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_list_panes",
-            "description": "List live Teammate panes (sessions) across local and Mesh peer servers with their hierarchical server/w/t/p addresses and status.",
+            "description": "List live Teammate panes across local and Mesh peer servers with their hierarchical server/w/t/p addresses and status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -888,7 +886,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Pane hierarchical address (e.g. 'local/w1/t1/p1' or 'bmg-dev/w1/t2') or session_id."
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1/p1' or 'bmg-dev/w1/t2') or pane_id."
                     },
                     "lines": {
                         "type": "integer",
@@ -919,7 +917,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Pane hierarchical address (e.g. 'local/w1/t1') or session_id."
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1') or pane_id."
                     },
                     "prompt": {
                         "type": "string",
@@ -988,7 +986,7 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "workspace": {
                         "type": "string",
-                        "description": "Optional source workspace_id, hierarchical address ('local/w1' or 'local/w1/t1/p1'), or session_id. Omit to use the caller session's workspace."
+                        "description": "Optional source workspace_id, hierarchical address ('local/w1' or 'local/w1/t1/p1'), or pane_id. Omit to use the caller pane's workspace."
                     },
                     "target_root_path": {
                         "type": "string",
@@ -1009,7 +1007,7 @@ async fn execute_mcp_tool(
     engine: &Arc<TmatedEngine>,
     tool_name: &str,
     args: &Value,
-    caller_session: Option<&str>,
+    caller_pane: Option<&str>,
 ) -> (String, bool) {
     match tool_name {
         "tmate_list_servers" => {
@@ -1041,7 +1039,7 @@ async fn execute_mcp_tool(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let sessions = engine.store.list_sessions().unwrap_or_default();
+            let sessions = engine.store.list_panes().unwrap_or_default();
             let rows: Vec<Value> = sessions
                 .into_iter()
                 .filter(|s| {
@@ -1051,7 +1049,7 @@ async fn execute_mcp_tool(
                 })
                 .map(|s| {
                     json!({
-                        "session_id": s.id,
+                        "pane_id": s.id,
                         "addr": s.addr().to_string(),
                         "server_id": s.server_id,
                         "workspace_name": s.workspace_name,
@@ -1080,12 +1078,12 @@ async fn execute_mcp_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(80)
                 .clamp(1, 400) as usize;
-            let Some(sess) = resolve_session_target(engine, target) else {
+            let Some(sess) = resolve_pane_target(engine, target) else {
                 return (format!("pane '{target}' not found"), true);
             };
             match engine
                 .handle_request(wrap_envelope(ClientRequest::ReadTerminal {
-                    session_id: sess.id.clone(),
+                    pane_id: sess.id.clone(),
                     since_offset: 0,
                     wait_ms: Some(0),
                 }))
@@ -1099,7 +1097,7 @@ async fn execute_mcp_tool(
                     let tail = all_lines[start..].join("\n");
                     (
                         serde_json::to_string_pretty(&json!({
-                            "session_id": sess.id,
+                            "pane_id": sess.id,
                             "addr": sess.addr().to_string(),
                             "status": sess.status,
                             "exited": chunk.exited,
@@ -1129,7 +1127,7 @@ async fn execute_mcp_tool(
                 .to_string();
             let author = TeamMessageAuthor::Member {
                 server_id: "local".to_string(),
-                session_id: caller_session.unwrap_or("mcp").to_string(),
+                pane_id: caller_pane.unwrap_or("mcp").to_string(),
                 label: author_label,
             };
             match engine
@@ -1167,13 +1165,13 @@ async fn execute_mcp_tool(
                 .get("mode")
                 .and_then(Value::as_str)
                 .unwrap_or("context");
-            let Some(sess) = resolve_session_target(engine, target) else {
+            let Some(sess) = resolve_pane_target(engine, target) else {
                 return (format!("pane '{target}' not found"), true);
             };
 
             match mode {
                 "context" => {
-                    let src = caller_session.map(|s| format!("mcp:{s}"));
+                    let src = caller_pane.map(|s| format!("mcp:{s}"));
                     engine
                         .agent_control
                         .enqueue_context(&sess.id, prompt.to_string(), src);
@@ -1181,7 +1179,7 @@ async fn execute_mcp_tool(
                         serde_json::to_string_pretty(&json!({
                             "ok": true,
                             "mode": "context",
-                            "session_id": sess.id,
+                            "pane_id": sess.id,
                             "addr": sess.addr().to_string(),
                         }))
                         .unwrap_or_else(|_| "ok".to_string()),
@@ -1192,7 +1190,7 @@ async fn execute_mcp_tool(
                     let data = format!("{prompt}\r").into_bytes();
                     match engine
                         .handle_request(wrap_envelope(ClientRequest::WriteTerminal {
-                            session_id: sess.id.clone(),
+                            pane_id: sess.id.clone(),
                             data,
                         }))
                         .await
@@ -1201,7 +1199,7 @@ async fn execute_mcp_tool(
                             serde_json::to_string_pretty(&json!({
                                 "ok": true,
                                 "mode": "pty",
-                                "session_id": sess.id,
+                                "pane_id": sess.id,
                                 "addr": sess.addr().to_string(),
                             }))
                             .unwrap_or_else(|_| "ok".to_string()),
@@ -1277,7 +1275,7 @@ async fn execute_mcp_tool(
                 .map(ToString::to_string);
 
             match engine
-                .handle_request(wrap_envelope(ClientRequest::CreateSession {
+                .handle_request(wrap_envelope(ClientRequest::CreatePane {
                     server_id,
                     working_dir,
                     workspace_name,
@@ -1294,13 +1292,13 @@ async fn execute_mcp_tool(
                 }))
                 .await
             {
-                ClientResponse::Session(sess) => {
+                ClientResponse::Pane(sess) => {
                     let mut cmd_sent = false;
                     let mut cmd_error: Option<String> = None;
                     if let Some(cmd) = initial_command {
                         match engine
                             .handle_request(wrap_envelope(ClientRequest::WriteTerminal {
-                                session_id: sess.id.clone(),
+                                pane_id: sess.id.clone(),
                                 data: format!("{cmd}\r").into_bytes(),
                             }))
                             .await
@@ -1315,7 +1313,7 @@ async fn execute_mcp_tool(
                     }
                     (
                         serde_json::to_string_pretty(&json!({
-                            "session_id": sess.id,
+                            "pane_id": sess.id,
                             "addr": sess.addr().to_string(),
                             "server_id": sess.server_id,
                             "workspace_id": sess.workspace_id,
@@ -1330,7 +1328,7 @@ async fn execute_mcp_tool(
                     )
                 }
                 ClientResponse::Error { message, .. } => (message, true),
-                _ => ("unexpected response creating session".to_string(), true),
+                _ => ("unexpected response creating pane".to_string(), true),
             }
         }
         "tmate_handoff_patch" => {
@@ -1350,10 +1348,10 @@ async fn execute_mcp_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let Some(workspace_id) = resolve_workspace_target(engine, explicit_ws, caller_session)
+            let Some(workspace_id) = resolve_workspace_target(engine, explicit_ws, caller_pane)
             else {
                 return (
-                    "source workspace not found (pass 'workspace' as workspace_id, server/wX addr, or session_id)"
+                    "source workspace not found (pass 'workspace' as workspace_id, server/wX addr, or pane_id)"
                         .to_string(),
                     true,
                 );
@@ -1431,13 +1429,13 @@ fn parse_mcp_runtime(raw: &str) -> Option<RuntimeKind> {
 fn resolve_workspace_target(
     engine: &TmatedEngine,
     explicit: Option<&str>,
-    caller_session: Option<&str>,
+    caller_pane: Option<&str>,
 ) -> Option<String> {
     if let Some(raw) = explicit {
         if let Ok(Some(ws)) = engine.store.get_workspace(raw) {
             return Some(ws.id);
         }
-        if let Some(sess) = resolve_session_target(engine, raw) {
+        if let Some(sess) = resolve_pane_target(engine, raw) {
             return Some(sess.workspace_id);
         }
         if let Ok(parsed) = raw.parse::<TargetAddr>()
@@ -1461,13 +1459,13 @@ fn resolve_workspace_target(
         return None;
     }
 
-    let caller = caller_session?.trim();
+    let caller = caller_pane?.trim();
     if caller.is_empty() {
         return None;
     }
     engine
         .store
-        .get_session(caller)
+        .get_pane(caller)
         .ok()
         .flatten()
         .map(|s| s.workspace_id)
@@ -1482,16 +1480,16 @@ fn wrap_envelope(request: ClientRequest) -> ClientEnvelope {
     }
 }
 
-fn resolve_session_target(engine: &TmatedEngine, target: &str) -> Option<SessionRecord> {
+fn resolve_pane_target(engine: &TmatedEngine, target: &str) -> Option<PaneRecord> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(Some(sess)) = engine.store.get_session(trimmed) {
+    if let Ok(Some(sess)) = engine.store.get_pane(trimmed) {
         return Some(sess);
     }
     let parsed = trimmed.parse::<TargetAddr>().ok()?;
-    let sessions = engine.store.list_sessions().ok()?;
+    let sessions = engine.store.list_panes().ok()?;
     let servers = engine.store.list_servers().unwrap_or_default();
     let local_slug = engine.local_server_slug();
     sessions.into_iter().find(|s| {

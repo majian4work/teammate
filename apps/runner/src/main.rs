@@ -4,20 +4,20 @@ use clap::Parser;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tmate_runner::{PtySessionHost, SpawnSpec, run_runner_ipc_server};
+use tmate_runner::{PtyPaneHost, SpawnSpec, run_runner_ipc_server};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "tmate-runner",
     version = tmate_domain::FULL_VERSION,
-    about = "Minimal detached PTY/ConPTY session host surviving tmated online upgrades"
+    about = "Minimal detached PTY/ConPTY pane host surviving tmated online upgrades"
 )]
 struct Args {
     #[arg(long)]
     runner_id: String,
     #[arg(long)]
-    session_id: String,
+    pane_id: String,
     #[arg(long)]
     endpoint: String,
     #[arg(long)]
@@ -43,9 +43,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let host = Arc::new(PtySessionHost::spawn(SpawnSpec {
+    let host = Arc::new(PtyPaneHost::spawn(SpawnSpec {
         runner_id: args.runner_id,
-        session_id: args.session_id,
+        pane_id: args.pane_id,
         program: args.program,
         args: args.args,
         working_dir: args.cwd,

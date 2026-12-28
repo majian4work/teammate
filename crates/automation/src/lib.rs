@@ -116,7 +116,7 @@ pub fn build_approval_for_bot_run(rule: &BotRule, run: &BotRun) -> Option<Approv
     }
     Some(ApprovalItem {
         id: new_id("apr"),
-        session_id: None,
+        pane_id: None,
         bot_run_id: Some(run.id.clone()),
         server_id: rule.target_server_id.clone(),
         kind: "bot_push_gate".to_string(),

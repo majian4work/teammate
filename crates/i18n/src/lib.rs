@@ -77,8 +77,8 @@ pub enum TextKey {
     TabEnv,
     TerminalDrawer,
     SwitchServer,
-    RenameSession,
-    RenameSessionPlaceholder,
+    RenamePane,
+    RenamePanePlaceholder,
     ResetWorkspaceAutoName,
     WorkspaceNameLockedTooltip,
     LeadTabTooltip,
@@ -200,7 +200,7 @@ pub enum TextKey {
     ActionReject,
     ActionDelete,
     ActionReprobe,
-    ActionStartSession,
+    ActionStartPane,
     ActionAddCustomCred,
     ActionLinkPr,
     ActionSyncPrs,
@@ -242,7 +242,7 @@ pub enum TextKey {
     ConfirmRemoveAction,
     ConfirmDeleteAction,
     MoreActionsTooltip,
-    EmptyNoSessions,
+    EmptyNoPanes,
     EmptyNoWorkspaces,
     EmptyNoFiles,
     FilesFilterPlaceholder,
@@ -282,9 +282,9 @@ pub enum TextKey {
     ActionPromoteActive,
     ResolveDivergenceTitle,
     ResolveDivergenceDesc,
-    ReusedSessionDetail,
+    ReusedPaneDetail,
     PromotedAsActive,
-    UnlinkedSession,
+    UnlinkedPane,
     NavTeams,
     TeamsSectionTitle,
     NewTeam,
@@ -471,11 +471,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::SwitchServer) => "Switch Server",
         (Locale::ZhCn, TextKey::SwitchServer) => "切换服务器",
 
-        (Locale::En, TextKey::RenameSession) => "Rename",
-        (Locale::ZhCn, TextKey::RenameSession) => "重命名",
+        (Locale::En, TextKey::RenamePane) => "Rename",
+        (Locale::ZhCn, TextKey::RenamePane) => "重命名",
 
-        (Locale::En, TextKey::RenameSessionPlaceholder) => "Workspace name",
-        (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "工作区名称",
+        (Locale::En, TextKey::RenamePanePlaceholder) => "Workspace name",
+        (Locale::ZhCn, TextKey::RenamePanePlaceholder) => "工作区名称",
 
         (Locale::En, TextKey::ResetWorkspaceAutoName) => "Reset to auto name",
         (Locale::ZhCn, TextKey::ResetWorkspaceAutoName) => "恢复自动命名",
@@ -865,8 +865,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionReprobe) => "Re-probe",
         (Locale::ZhCn, TextKey::ActionReprobe) => "重新探测",
 
-        (Locale::En, TextKey::ActionStartSession) => "Open workspace",
-        (Locale::ZhCn, TextKey::ActionStartSession) => "打开工作区",
+        (Locale::En, TextKey::ActionStartPane) => "Open workspace",
+        (Locale::ZhCn, TextKey::ActionStartPane) => "打开工作区",
 
         (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
         (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",
@@ -989,10 +989,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::MoreActionsTooltip) => "More actions",
         (Locale::ZhCn, TextKey::MoreActionsTooltip) => "更多操作",
 
-        (Locale::En, TextKey::EmptyNoSessions) => {
+        (Locale::En, TextKey::EmptyNoPanes) => {
             "No workspaces yet. Click New workspace to launch a persistent Login Shell or live-probed Agent."
         }
-        (Locale::ZhCn, TextKey::EmptyNoSessions) => {
+        (Locale::ZhCn, TextKey::EmptyNoPanes) => {
             "暂无工作区。点击「新建工作区」启动持久化 Login Shell 或已探测到的 Agent。"
         }
 
@@ -1114,14 +1114,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "该待命工作区在另一台主写端工作期间产生了本地操作，请选择处理方式："
         }
 
-        (Locale::En, TextKey::ReusedSessionDetail) => "reused workspace",
-        (Locale::ZhCn, TextKey::ReusedSessionDetail) => "复用已有工作区",
+        (Locale::En, TextKey::ReusedPaneDetail) => "reused workspace",
+        (Locale::ZhCn, TextKey::ReusedPaneDetail) => "复用已有工作区",
 
         (Locale::En, TextKey::PromotedAsActive) => "Promoted as Active",
         (Locale::ZhCn, TextKey::PromotedAsActive) => "已设为主写端",
 
-        (Locale::En, TextKey::UnlinkedSession) => "Unlinked from Team",
-        (Locale::ZhCn, TextKey::UnlinkedSession) => "已移出团队",
+        (Locale::En, TextKey::UnlinkedPane) => "Unlinked from Team",
+        (Locale::ZhCn, TextKey::UnlinkedPane) => "已移出团队",
 
         (Locale::En, TextKey::NavTeams) => "Teams",
         (Locale::ZhCn, TextKey::NavTeams) => "团队",
