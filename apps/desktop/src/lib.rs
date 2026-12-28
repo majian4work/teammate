@@ -7341,62 +7341,47 @@ impl TmateApp {
                     })),
             );
         } else {
-            card = card.child(
-                Button::new("mismatch-update-desktop-btn")
-                    .primary()
-                    .mt_2()
-                    .loading(mismatch.busy)
-                    .disabled(mismatch.busy)
-                    .label(t(loc, TextKey::ProtocolMismatchUpdateDesktop))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
-                            m.busy = true;
-                            m.error = None;
-                        }
-                        cx.notify();
-                        let client = Arc::clone(&this.client);
-                        let rt = Arc::clone(&this.runtime);
-                        cx.spawn(async move |weak, cx| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    rt.block_on(async move {
-                                        client
-                                            .upgrade_node(
-                                                "local".into(),
-                                                tmate_protocol::UpdateSource::GithubRelease,
-                                                None,
-                                                None,
-                                            )
-                                            .await
-                                    })
-                                })
-                                .await;
-                            let _ = weak.update(cx, |this, cx| {
-                                match res {
-                                    Ok(out) if out.succeeded => {
-                                        this.local_protocol_mismatch = None;
-                                        this.refresh_async(cx);
-                                    }
-                                    Ok(out) => {
-                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
-                                            m.busy = false;
-                                            m.error = Some(out.message);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
-                                            m.busy = false;
-                                            m.error = Some(e.to_string());
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    })),
-            );
+            // F4: Desktop is older than the local daemon — NEVER touch or downgrade `tmated`.
+            // Open the GitHub Releases page for the matching version and show the URL.
+            let target_tag = mismatch
+                .daemon_version
+                .split_whitespace()
+                .next()
+                .filter(|v| !v.is_empty() && *v != "unknown")
+                .map(tmate_domain::normalize_release_tag);
+            let release_url = match target_tag.as_deref() {
+                Some(tag) if tag != "latest" => format!(
+                    "https://github.com/{}/releases/tag/{tag}",
+                    tmate_domain::DEFAULT_GITHUB_REPO
+                ),
+                _ => format!(
+                    "https://github.com/{}/releases/latest",
+                    tmate_domain::DEFAULT_GITHUB_REPO
+                ),
+            };
+            let open_url = release_url.clone();
+            card = card
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(release_url),
+                )
+                .child(
+                    Button::new("mismatch-update-desktop-btn")
+                        .primary()
+                        .mt_2()
+                        .label(t(loc, TextKey::ProtocolMismatchUpdateDesktop))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            open_external_url(&open_url);
+                            cx.write_to_clipboard(ClipboardItem::new_string(open_url.clone()));
+                            if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                m.error = None;
+                            }
+                            cx.notify();
+                        })),
+                );
         }
 
         div()
