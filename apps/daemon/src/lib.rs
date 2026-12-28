@@ -4491,7 +4491,8 @@ impl TmatedEngine {
 
     fn read_upgrade_result(&self) -> Option<UpgradeResultRecord> {
         let bytes = std::fs::read(self.upgrade_result_path()).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        serde_json::from_slice(clean).ok()
     }
 
     fn resolve_peer_mesh_addr(&self, target: &str) -> Option<(String, String)> {
@@ -5282,27 +5283,34 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                        $psi.CreateNoWindow = $true\n\
                        return [System.Diagnostics.Process]::Start($psi)\n\
                      }}\n\
+                     function Write-JsonNoBom($path, $obj) {{\n\
+                       $json = $obj | ConvertTo-Json -Compress\n\
+                       [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))\n\
+                     }}\n\
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
-                     $proc = Start-TmatedDetached $bin $argLine\n\
+                     $proc = $null\n\
+                     try {{ $proc = Start-TmatedDetached $bin $argLine }} catch {{ $proc = $null }}\n\
                      $healthy = $false\n\
-                     for ($i = 0; $i -lt 75; $i++) {{\n\
-                       if ($proc.HasExited) {{ break }}\n\
-                       if (Test-Path -LiteralPath $ready) {{\n\
-                         try {{\n\
-                           $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
-                           if ($j.pid -eq $proc.Id) {{ $healthy = $true; break }}\n\
-                         }} catch {{}}\n\
+                     if ($proc) {{\n\
+                       for ($i = 0; $i -lt 75; $i++) {{\n\
+                         if ($proc.HasExited) {{ break }}\n\
+                         if (Test-Path -LiteralPath $ready) {{\n\
+                           try {{\n\
+                             $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
+                             if ($j.pid -eq $proc.Id) {{ $healthy = $true; break }}\n\
+                           }} catch {{}}\n\
+                         }}\n\
+                         Start-Sleep -Milliseconds 200\n\
                        }}\n\
-                       Start-Sleep -Milliseconds 200\n\
                      }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if ($healthy) {{\n\
-                       @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                        exit 0\n\
                      }}\n\
-                     if (-not $proc.HasExited) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
+                     if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
                      foreach ($f in $bins) {{\n\
                        $p = $f + '.prev'\n\
                        if (Test-Path -LiteralPath $p) {{\n\
@@ -5317,7 +5325,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
                      [void](Start-TmatedDetached $bin $argLine)\n\
-                     @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n",
+                     Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
                     arg_line = ps_arg_line,
@@ -5513,10 +5521,11 @@ fi
                      [void][System.Diagnostics.Process]::Start($psi)\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if (-not $err) {{\n\
-                       @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Rolled back binaries and recorded DB backup after clean shutdown'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                       $obj = @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Rolled back binaries and recorded DB backup after clean shutdown'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                      }} else {{\n\
-                       @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Rollback error: ' + $err); started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
-                     }}\n",
+                       $obj = @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Rollback error: ' + $err); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }}\n\
+                     [System.IO.File]::WriteAllText($result, ($obj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
                     arg_line = ps_arg_line,
