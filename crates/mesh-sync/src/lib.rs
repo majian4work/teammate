@@ -5,7 +5,7 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,6 +70,9 @@ pub struct MeshSyncEngine {
     forgotten_peers: Arc<Mutex<HashMap<String, Instant>>>,
     offline_backoff: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     incompatible_peers: Arc<Mutex<Vec<IncompatiblePeerInfo>>>,
+    /// Authenticated peer `node_id`s that have completed a compatible L0/L1 `Hello` handshake
+    /// during this process lifetime. Enforces per-identity `control_only` across all connections.
+    compatible_peers: Arc<Mutex<HashSet<String>>>,
     upgrade_candidates: Arc<Mutex<Vec<String>>>,
     gossip_cursor: Arc<AtomicUsize>,
     store: Store,
@@ -112,6 +115,7 @@ impl MeshSyncEngine {
             forgotten_peers: Arc::new(Mutex::new(HashMap::new())),
             offline_backoff: Arc::new(Mutex::new(HashMap::new())),
             incompatible_peers: Arc::new(Mutex::new(Vec::new())),
+            compatible_peers: Arc::new(Mutex::new(HashSet::new())),
             upgrade_candidates: Arc::new(Mutex::new(Vec::new())),
             gossip_cursor: Arc::new(AtomicUsize::new(0)),
             store,
@@ -150,6 +154,10 @@ impl MeshSyncEngine {
     }
 
     pub fn record_incompatible_peer(&self, info: IncompatiblePeerInfo) {
+        self.compatible_peers
+            .lock()
+            .expect("compatible_peers lock")
+            .remove(&info.node_id);
         let mut guard = self
             .incompatible_peers
             .lock()
@@ -159,6 +167,30 @@ impl MeshSyncEngine {
         } else {
             guard.push(info);
         }
+    }
+
+    /// Record that `node_id` completed a compatible `Hello` handshake in this process lifetime.
+    pub fn mark_peer_compatible(&self, node_id: &str) {
+        if node_id.is_empty() {
+            return;
+        }
+        self.forget_incompatible_peer(node_id);
+        self.compatible_peers
+            .lock()
+            .expect("compatible_peers lock")
+            .insert(node_id.to_string());
+    }
+
+    /// Returns `true` iff `auth_id` is NOT recorded as incompatible AND has completed a
+    /// compatible `Hello` handshake during this process lifetime.
+    pub fn is_peer_business_allowed(&self, auth_id: &str) -> bool {
+        if self.is_peer_incompatible("", Some(auth_id)) {
+            return false;
+        }
+        self.compatible_peers
+            .lock()
+            .expect("compatible_peers lock")
+            .contains(auth_id)
     }
 
     pub fn forget_incompatible_peer(&self, node_id: &str) -> bool {
@@ -455,7 +487,89 @@ impl MeshSyncEngine {
             .transport
             .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
             .await?;
+        if !frame.is_l0_control_frame()
+            && matches!(reply, MeshFrame::Unsupported { .. })
+            && self
+                .ensure_peer_hello(peer_addr, pin.as_deref())
+                .await
+                .unwrap_or(false)
+        {
+            let (retry_reply, _) = self
+                .transport
+                .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
+                .await?;
+            return Ok(retry_reply);
+        }
         Ok(reply)
+    }
+
+    async fn ensure_peer_hello(
+        &self,
+        peer_addr: &str,
+        peer_pin: Option<&str>,
+    ) -> Result<bool, MeshSyncError> {
+        let hello = MeshFrame::Hello {
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: self.local_node_id.clone(),
+            server_slug: Some(self.local_server_slug()),
+            server_slug_claimed: self.is_local_server_slug_claimed(),
+            daemon_version: self.daemon_version.clone(),
+            mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
+            control_capabilities: default_control_capabilities(),
+            join_token: None,
+        };
+        let (reply, verified_id) = self
+            .transport
+            .send_and_recv_pinned(peer_addr, peer_pin, &hello)
+            .await?;
+        match reply {
+            MeshFrame::HelloAck {
+                control_only: false,
+                node_id,
+                ..
+            } => {
+                self.mark_peer_compatible(&node_id);
+                Ok(true)
+            }
+            MeshFrame::HelloAck {
+                control_only: true,
+                node_id,
+                protocol_version,
+                min_supported_protocol,
+                app_version,
+                reason,
+                ..
+            } => {
+                let sid = self
+                    .resolve_peer_server_id(&node_id, peer_addr)
+                    .unwrap_or_else(|| verified_id.clone());
+                self.record_incompatible_peer(IncompatiblePeerInfo {
+                    server_id: sid.clone(),
+                    display_name: sid,
+                    node_id,
+                    mesh_addr: peer_addr.to_string(),
+                    protocol_version,
+                    min_supported_protocol,
+                    app_version,
+                    reason: reason.unwrap_or_else(|| "protocol mismatch (control-only)".into()),
+                    detected_at_ms: Utc::now().timestamp_millis(),
+                });
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn resolve_peer_server_id(&self, node_id: &str, peer_addr: &str) -> Option<String> {
+        self.store.list_servers().ok()?.into_iter().find_map(|s| {
+            if s.node_id.as_deref() == Some(node_id) || s.mesh_addr.as_deref() == Some(peer_addr) {
+                Some(s.id)
+            } else {
+                None
+            }
+        })
     }
 
     /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
@@ -612,6 +726,21 @@ impl MeshSyncEngine {
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
     ) -> Result<MeshFrame, MeshSyncError> {
+        // F7: Enforce pairing & per-identity `control_only` across ALL connections (new or pooled).
+        if let Some(auth_id) = authenticated_peer_node_id
+            && !frame.is_l0_control_frame()
+        {
+            if !self.is_paired_peer_node(auth_id) {
+                return Ok(MeshFrame::Reject {
+                    reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
+                });
+            }
+            if !self.is_peer_business_allowed(auth_id) {
+                return Ok(MeshFrame::Unsupported {
+                    message: "peer is in L0 control-only mode or has not completed a compatible Hello handshake; upgrade or reconnect required".into(),
+                });
+            }
+        }
         match frame {
             MeshFrame::Hello {
                 l0_supported,
@@ -799,6 +928,8 @@ impl MeshSyncEngine {
                     &serde_json::to_string(&peer).unwrap_or_default(),
                 );
 
+                self.mark_peer_compatible(&node_id);
+
                 Ok(MeshFrame::HelloAck {
                     l0_version: negotiated_l0.unwrap_or(L0_VERSION),
                     l0_supported: L0_SUPPORTED,
@@ -817,14 +948,22 @@ impl MeshSyncEngine {
                 capabilities,
                 ..
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id
-                    && auth_id != node_id
-                {
-                    return Ok(MeshFrame::Reject {
-                        reason: format!(
-                            "mTLS client certificate identity '{auth_id}' does not match ExchangeState node_id '{node_id}'"
-                        ),
-                    });
+                if let Some(auth_id) = authenticated_peer_node_id {
+                    if auth_id != node_id {
+                        return Ok(MeshFrame::Reject {
+                            reason: format!(
+                                "mTLS client certificate identity '{auth_id}' does not match ExchangeState node_id '{node_id}'"
+                            ),
+                        });
+                    }
+                    // F7: Gate ExchangeState on pairing so unpaired mTLS peers cannot pull mesh topology.
+                    if !self.is_paired_peer_node(auth_id) {
+                        return Ok(MeshFrame::Reject {
+                            reason: format!(
+                                "unpaired mTLS peer '{auth_id}' rejected for ExchangeState"
+                            ),
+                        });
+                    }
                 }
                 if let Ok(list) = self.store.list_servers()
                     && let Some(mut existing) = list
@@ -999,6 +1138,7 @@ impl MeshSyncEngine {
                     });
                     return Err(MeshSyncError::Rejected(msg));
                 }
+                self.mark_peer_compatible(&node_id);
                 (compat, assigned_server_slug)
             }
             MeshFrame::Reject { reason } => return Err(MeshSyncError::Rejected(reason)),
@@ -1213,16 +1353,37 @@ impl MeshSyncEngine {
         let peer_pin = peer.node_id.clone();
         summary.peers_checked = 1;
 
-        // 1. Gossip membership & heartbeat liveness probe (pinned mTLS, pooled keep-alive!)
-        let gossip_res = tokio::time::timeout(
+        // 1. Gossip membership & heartbeat liveness probe (pinned mTLS, pooled keep-alive!).
+        //    If the remote restarted and hasn't seen our Hello in this process lifetime, re-send
+        //    Hello once and retry GossipPeers.
+        let mut gossip_res = tokio::time::timeout(
             PEER_PROBE_TIMEOUT,
             self.transport.send_and_recv_pinned(
                 &peer_addr,
                 peer_pin.as_deref(),
-                &MeshFrame::GossipPeers { peers: exportable },
+                &MeshFrame::GossipPeers {
+                    peers: exportable.clone(),
+                },
             ),
         )
         .await;
+        if let Ok(Ok((MeshFrame::Unsupported { .. }, _))) = &gossip_res
+            && let Ok(Ok(true)) = tokio::time::timeout(
+                PEER_PROBE_TIMEOUT,
+                self.ensure_peer_hello(&peer_addr, peer_pin.as_deref()),
+            )
+            .await
+        {
+            gossip_res = tokio::time::timeout(
+                PEER_PROBE_TIMEOUT,
+                self.transport.send_and_recv_pinned(
+                    &peer_addr,
+                    peer_pin.as_deref(),
+                    &MeshFrame::GossipPeers { peers: exportable },
+                ),
+            )
+            .await;
+        }
 
         // Never resurrect a server that was removed while the network probe was in flight.
         if self.is_peer_forgotten(&peer) || self.store.get_server(&peer.id).ok().flatten().is_none()
@@ -2131,5 +2292,160 @@ mod tests {
         let forced = engine.sync_all_peers_force().await.unwrap();
         assert_eq!(forced.peers_checked, 1);
         assert_eq!(forced.peers_offline, 1);
+    }
+
+    #[tokio::test]
+    async fn incompatible_paired_peer_cannot_bypass_control_only_on_fresh_connection() {
+        let store_a = Store::open_in_memory().unwrap();
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let node_b_id = id_b.node_id.clone();
+
+        // Pre-pair peer-b in store_a (already paired before protocol version diverged).
+        store_a
+            .upsert_server(&ServerRecord {
+                id: "peer-b".into(),
+                node_id: Some(node_b_id.clone()),
+                server_slug: Some("peer-b".into()),
+                display_name: "peer-b".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine_a = MeshSyncEngine::new(
+            id_a.clone(),
+            "server-a".into(),
+            "0.4.0".into(),
+            store_a.clone(),
+        )
+        .unwrap();
+
+        let (listener_a, addr_a) = bind_tls_mesh_listener("127.0.0.1:0", &id_a).await.unwrap();
+        let addr_str = addr_a.to_string();
+        let eng_a_srv = engine_a.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, peer_node_id)) = listener_a.accept().await else {
+                    break;
+                };
+                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await
+                    && let Ok(reply) =
+                        eng_a_srv.handle_incoming_authenticated(frame, Some(&peer_node_id))
+                {
+                    let _ = write_frame(&mut sock, &reply).await;
+                }
+            }
+        });
+
+        // Use a fresh non-pooled TlsMeshTransport per call to guarantee brand-new TCP+mTLS connections.
+        let tok = engine_a.create_join_token_for(Some("peer-b".into()));
+        let t1 = TlsMeshTransport::new(id_b.clone()).unwrap();
+        let (hello_reply, _) = t1
+            .send_and_recv_pinned(
+                &addr_str,
+                None,
+                &MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: 99,
+                    min_supported_protocol: 99,
+                    node_id: node_b_id.clone(),
+                    server_slug: Some("peer-b".into()),
+                    server_slug_claimed: false,
+                    daemon_version: "9.9.9".into(),
+                    mesh_addr: "127.0.0.1:1".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            hello_reply,
+            MeshFrame::HelloAck {
+                control_only: true,
+                ..
+            }
+        ));
+
+        // Fresh connection #2: incompatible paired peer tries to bypass control_only with ExchangeState.
+        let t2 = TlsMeshTransport::new(id_b.clone()).unwrap();
+        let (ex_reply, _) = t2
+            .send_and_recv_pinned(
+                &addr_str,
+                None,
+                &MeshFrame::ExchangeState {
+                    node_id: node_b_id.clone(),
+                    capabilities: Box::default(),
+                    version_vector: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(ex_reply, MeshFrame::Unsupported { .. }),
+            "ExchangeState on fresh connection from incompatible peer must be rejected, got: {ex_reply:?}"
+        );
+
+        // Fresh connection #3: incompatible paired peer tries to bypass control_only with SyncRequest.
+        let t3 = TlsMeshTransport::new(id_b.clone()).unwrap();
+        let (sync_reply, _) = t3
+            .send_and_recv_pinned(
+                &addr_str,
+                None,
+                &MeshFrame::SyncRequest {
+                    version_vector: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(sync_reply, MeshFrame::Unsupported { .. }),
+            "SyncRequest on fresh connection from incompatible peer must be rejected, got: {sync_reply:?}"
+        );
+
+        // Fresh connection #4: L0 Heartbeat is still allowed in control-only mode.
+        let t4 = TlsMeshTransport::new(id_b.clone()).unwrap();
+        let (hb_reply, _) = t4
+            .send_and_recv_pinned(
+                &addr_str,
+                None,
+                &MeshFrame::Heartbeat {
+                    node_id: node_b_id.clone(),
+                    timestamp: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(hb_reply, MeshFrame::Heartbeat { .. }),
+            "L0 Heartbeat must remain allowed in control-only mode, got: {hb_reply:?}"
+        );
+
+        // Unpaired peer sending ExchangeState on a fresh connection is also rejected.
+        let id_unpaired = NodeIdentity::generate_ephemeral().unwrap();
+        let t5 = TlsMeshTransport::new(id_unpaired.clone()).unwrap();
+        let (unpaired_reply, _) = t5
+            .send_and_recv_pinned(
+                &addr_str,
+                None,
+                &MeshFrame::ExchangeState {
+                    node_id: id_unpaired.node_id.clone(),
+                    capabilities: Box::default(),
+                    version_vector: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                unpaired_reply,
+                MeshFrame::Unsupported { .. } | MeshFrame::Reject { .. }
+            ),
+            "Unpaired peer ExchangeState must be rejected, got: {unpaired_reply:?}"
+        );
+
+        server_task.abort();
     }
 }

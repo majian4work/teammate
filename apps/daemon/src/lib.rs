@@ -1771,6 +1771,21 @@ impl TmatedEngine {
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
     ) -> MeshFrame {
+        // F7: Enforce pairing & per-identity `control_only` across ALL connections (new or pooled).
+        if let Some(auth_id) = authenticated_peer_node_id
+            && !frame.is_l0_control_frame()
+        {
+            if !self.mesh.is_paired_peer_node(auth_id) {
+                return MeshFrame::Reject {
+                    reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
+                };
+            }
+            if !self.mesh.is_peer_business_allowed(auth_id) {
+                return MeshFrame::Unsupported {
+                    message: "peer is in L0 control-only mode or has not completed a compatible Hello handshake; upgrade or reconnect required".into(),
+                };
+            }
+        }
         match frame {
             MeshFrame::ForwardRequest {
                 origin_node_id,
