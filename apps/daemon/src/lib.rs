@@ -4820,6 +4820,20 @@ impl TmatedEngine {
         if installed.is_file() {
             return Ok(installed);
         }
+        if let Ok(exe) = std::env::current_exe() {
+            for dir in [
+                exe.parent().map(Path::to_path_buf),
+                exe.parent().and_then(Path::parent).map(Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let cand = dir.join(daemon_name);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
         Err(format!(
             "cannot locate `{daemon_name}` binary for detached self-restart"
         ))

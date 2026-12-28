@@ -848,3 +848,522 @@ async fn unpaired_peer_cannot_self_pair_or_execute_remote_upgrade_over_mtls() {
     client_v.shutdown_daemon().await.unwrap();
     task_v.await.unwrap().unwrap();
 }
+
+/// H5 + R4 E2E: Mesh L0 `ControlRestart`, `ControlUpgradeStatus`, `ControlRollback`, and
+/// `ControlDiagnostics` strictly require an authenticated + paired mTLS peer, and remain
+/// callable even when the paired peer is in `control_only` mode (L1 protocol mismatch).
+#[tokio::test]
+async fn mesh_l0_control_restart_and_lifecycle_frames_enforce_pairing_and_work_in_control_only() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let engine = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: cfg_dir,
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("target-node".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    let task = tokio::spawn(tmated::run_daemon(engine.clone()));
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc,
+        data_dir: Some(data_dir.clone()),
+        auto_spawn: false,
+        daemon_binary: None,
+        sandbox_mode: true,
+    });
+    let mut mesh_addr = String::new();
+    for _ in 0..50 {
+        if let Ok(st) = client.status().await
+            && let Some(addr) = st.mesh_listen_addr
+        {
+            mesh_addr = addr;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!mesh_addr.is_empty(), "target mesh did not bind");
+
+    // 1. Unpaired mTLS peer MUST be rejected for all L0 lifecycle frames.
+    let rogue_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let rogue = tmate_mesh_transport::TlsMeshTransport::new(rogue_id).unwrap();
+
+    let (r_restart, _) = rogue
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlRestart {
+                request_id: "rogue-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_restart,
+        tmate_protocol::MeshFrame::ControlRestartAck {
+            accepted: false,
+            ..
+        }
+    ));
+
+    let (r_status, _) = rogue
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlUpgradeStatus {
+                request_id: "rogue-2".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_status,
+        tmate_protocol::MeshFrame::ControlUpgradeStatusAck {
+            accepted: false,
+            ..
+        }
+    ));
+
+    let (r_rb, _) = rogue
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlRollback {
+                request_id: "rogue-3".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_rb,
+        tmate_protocol::MeshFrame::ControlRollbackAck {
+            accepted: false,
+            ..
+        }
+    ));
+
+    let (r_diag, _) = rogue
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlDiagnostics {
+                request_id: "rogue-4".into(),
+                tail_lines: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        r_diag,
+        tmate_protocol::MeshFrame::ControlDiagnosticsAck {
+            accepted: false,
+            ..
+        }
+    ));
+
+    // 2. Pair a legitimate peer and then reconnect it with a mismatched L1 protocol so it enters
+    //    `control_only: true` mode.
+    let (tok, _) = client.create_join_token().await.unwrap();
+    let peer_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let peer_node_id = peer_id.node_id.clone();
+    let peer = tmate_mesh_transport::TlsMeshTransport::new(peer_id).unwrap();
+
+    let (join_ack, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: peer_node_id.clone(),
+                server_slug: Some("paired-peer".into()),
+                server_slug_claimed: true,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                mesh_addr: "127.0.0.1:2".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: Some(tok),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        join_ack,
+        tmate_protocol::MeshFrame::HelloAck {
+            control_only: false,
+            ..
+        }
+    ));
+
+    // Reconnect with incompatible L1 protocol -> control_only = true.
+    let (incompat_ack, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: tmate_protocol::PROTOCOL_VERSION + 99,
+                min_supported_protocol: tmate_protocol::PROTOCOL_VERSION + 99,
+                node_id: peer_node_id.clone(),
+                server_slug: Some("paired-peer".into()),
+                server_slug_claimed: true,
+                daemon_version: "99.0.0".into(),
+                mesh_addr: "127.0.0.1:2".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        incompat_ack,
+        tmate_protocol::MeshFrame::HelloAck {
+            control_only: true,
+            ..
+        }
+    ));
+
+    // L1 ExchangeState MUST be rejected while in control_only mode.
+    let (l1_reply, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ExchangeState {
+                node_id: peer_node_id.clone(),
+                capabilities: Box::default(),
+                version_vector: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            l1_reply,
+            tmate_protocol::MeshFrame::Unsupported { .. }
+                | tmate_protocol::MeshFrame::Reject { .. }
+        ),
+        "expected Unsupported/Reject for L1 frame in control_only mode, got: {l1_reply:?}"
+    );
+
+    // L0 ControlRestart, ControlUpgradeStatus, and ControlDiagnostics MUST all succeed in control_only!
+    let (p_status, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlUpgradeStatus {
+                request_id: "peer-st".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        p_status,
+        tmate_protocol::MeshFrame::ControlUpgradeStatusAck {
+            accepted: true,
+            has_record: false,
+            ..
+        }
+    ));
+
+    let (p_diag, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlDiagnostics {
+                request_id: "peer-diag".into(),
+                tail_lines: Some(20),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        p_diag,
+        tmate_protocol::MeshFrame::ControlDiagnosticsAck {
+            accepted: true,
+            pid,
+            ..
+        } if pid > 0
+    ));
+
+    // Local IPC L0 UpgradeStatus & Diagnostics also work.
+    let local_st = client.control_upgrade_status(None).await.unwrap();
+    assert!(matches!(
+        local_st,
+        tmate_protocol::l0::L0Response::UpgradeStatus {
+            has_record: false,
+            ..
+        }
+    ));
+    let local_diag = client.control_diagnostics(None, Some(10)).await.unwrap();
+    assert!(matches!(
+        local_diag,
+        tmate_protocol::l0::L0Response::Diagnostics { pid, .. } if pid > 0
+    ));
+
+    // Place a stub daemon binary in the sandbox install dir so resolve_self_daemon_binary() finds it
+    // (schedule_detached_self_restart never spawns a real child inside a cargo test harness).
+    let bin_dir = data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let stub_name = if cfg!(windows) {
+        "tmated.exe"
+    } else {
+        "tmated"
+    };
+    std::fs::write(bin_dir.join(stub_name), b"stub").unwrap();
+
+    // Paired peer ControlRestart in control_only mode is accepted (and in test harness
+    // skips spawning a real child process while cleanly shutting down).
+    let (p_restart, _) = peer
+        .send_and_recv_pinned(
+            &mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlRestart {
+                request_id: "peer-restart".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            p_restart,
+            tmate_protocol::MeshFrame::ControlRestartAck { accepted: true, .. }
+        ),
+        "expected accepted ControlRestartAck, got: {p_restart:?}"
+    );
+
+    client.shutdown_daemon().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// R1 + R2 + R4 E2E: Local in-place upgrade refuses bad SHA256 without touching binaries,
+/// and on valid upgrade preserves `*.prev` (even on first-ever upgrade) + pre-upgrade DB backup,
+/// then `ControlRollback` restores `*.prev` and updates `ControlUpgradeStatus` to `rolled_back: true`.
+#[tokio::test]
+async fn l0_in_place_upgrade_bad_sha_refused_and_first_upgrade_rollback_restores_prev() {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    // Seed an existing "v0.4.0" install in the sandbox bin dir.
+    let bin_dir = data_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let daemon_name = if cfg!(windows) {
+        "tmated.exe"
+    } else {
+        "tmated"
+    };
+    let original_bytes = b"ORIGINAL_V040_TMATED_BINARY";
+    let upgraded_bytes = b"UPGRADED_V999_TMATED_BINARY";
+    std::fs::write(bin_dir.join(daemon_name), original_bytes).unwrap();
+
+    // Build a real archive (zip on Windows via PowerShell Compress-Archive, tar.gz on Unix)
+    // containing the upgraded binary.
+    let stage_dir = tmp.path().join("stage_pkg");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(stage_dir.join(daemon_name), upgraded_bytes).unwrap();
+    let archive_name = if cfg!(windows) {
+        "tmate-server-v9.9.9-windows-x86_64.zip"
+    } else {
+        "tmate-server-v9.9.9-linux-x86_64.tar.gz"
+    };
+    let archive_path = tmp.path().join(archive_name);
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+                    stage_dir.join(daemon_name).display(),
+                    archive_path.display()
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Compress-Archive failed");
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("tar")
+            .args([
+                "-czf",
+                archive_path.to_str().unwrap(),
+                "-C",
+                stage_dir.to_str().unwrap(),
+                daemon_name,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar -czf failed");
+    }
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let real_sha = format!("{:x}", Sha256::digest(&archive_bytes));
+
+    // Serve the archive over a tiny local HTTP server.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let served_bytes = std::sync::Arc::new(archive_bytes);
+    let http_bytes = std::sync::Arc::clone(&served_bytes);
+    let http_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let bytes = std::sync::Arc::clone(&http_bytes);
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        }
+    });
+
+    let engine = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: cfg_dir,
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("upg-node".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    let task = tokio::spawn(tmated::run_daemon(engine.clone()));
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc,
+        data_dir: Some(data_dir.clone()),
+        auto_spawn: false,
+        daemon_binary: None,
+        sandbox_mode: true,
+    });
+    for _ in 0..50 {
+        if client.status().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let url = format!("http://{http_addr}/{archive_name}");
+
+    // 1. Bad SHA256 MUST be refused and leave original binary untouched.
+    let bad_resp = client
+        .send_l0(tmate_protocol::l0::L0Request::ControlUpgrade {
+            server_id: None,
+            target_version: Some("v9.9.9".into()),
+            artifact_url: Some(url.clone()),
+            sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+            source: None,
+            local_bin_dir: None,
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            bad_resp,
+            tmate_protocol::l0::L0Response::UpgradeResult {
+                upgraded: false,
+                ..
+            } | tmate_protocol::l0::L0Response::Error { .. }
+        ),
+        "bad SHA256 must be refused, got: {bad_resp:?}"
+    );
+    assert_eq!(
+        std::fs::read(bin_dir.join(daemon_name)).unwrap(),
+        original_bytes,
+        "bad SHA256 must not modify installed binary"
+    );
+
+    // 2. Valid SHA256 installs in-place, preserves *.prev (first-ever upgrade!), and backs up DB.
+    let good_resp = client
+        .send_l0(tmate_protocol::l0::L0Request::ControlUpgrade {
+            server_id: None,
+            target_version: Some("v9.9.9".into()),
+            artifact_url: Some(url),
+            sha256: Some(real_sha),
+            source: None,
+            local_bin_dir: None,
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            good_resp,
+            tmate_protocol::l0::L0Response::UpgradeResult { upgraded: true, .. }
+        ),
+        "valid SHA256 upgrade must succeed, got: {good_resp:?}"
+    );
+    assert_eq!(
+        std::fs::read(bin_dir.join(daemon_name)).unwrap(),
+        upgraded_bytes,
+        "installed binary should be replaced in-place"
+    );
+    assert_eq!(
+        std::fs::read(bin_dir.join(format!("{daemon_name}.prev"))).unwrap(),
+        original_bytes,
+        "first-ever upgrade must preserve *.prev"
+    );
+    let backups: Vec<_> = std::fs::read_dir(data_dir.join("backups"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        !backups.is_empty(),
+        "pre-upgrade SQLite WAL backup must exist"
+    );
+
+    // 3. ControlRollback restores *.prev back to the live binary and records rolled_back=true.
+    let rb_resp = client.control_rollback(None).await.unwrap();
+    assert!(
+        matches!(
+            rb_resp,
+            tmate_protocol::l0::L0Response::RollbackResult {
+                rolled_back: true,
+                ..
+            }
+        ),
+        "rollback must succeed, got: {rb_resp:?}"
+    );
+    assert_eq!(
+        std::fs::read(bin_dir.join(daemon_name)).unwrap(),
+        original_bytes,
+        "rollback must restore original binary from *.prev"
+    );
+    let status_after = client.control_upgrade_status(None).await.unwrap();
+    assert!(
+        matches!(
+            status_after,
+            tmate_protocol::l0::L0Response::UpgradeStatus {
+                has_record: true,
+                rolled_back: true,
+                ..
+            }
+        ),
+        "UpgradeStatus must report rolled_back=true, got: {status_after:?}"
+    );
+
+    http_task.abort();
+    client.shutdown_daemon().await.unwrap();
+    task.await.unwrap().unwrap();
+}
