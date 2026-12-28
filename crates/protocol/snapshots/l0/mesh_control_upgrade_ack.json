@@ -1,6 +1,6 @@
 {
   "type": "control_upgrade_ack",
   "accepted": true,
-  "strategy": "supervisor_release",
+  "strategy": "in_place_release",
   "message": "Dry-run accepted"
 }

@@ -140,7 +140,7 @@ fn l0_local_ipc_golden_snapshots_match() {
             mode: "graceful".to_string(),
             pid: Some(4343),
             app_version: Some("0.4.0".to_string()),
-            message: "restarted via supervisor".to_string(),
+            message: "restarted tmated".to_string(),
         },
     );
     assert_golden(
@@ -170,7 +170,7 @@ fn l0_local_ipc_golden_snapshots_match() {
         &L0Response::UpgradeResult {
             target: "gpu-box".to_string(),
             upgraded: false,
-            strategy: "supervisor_release".to_string(),
+            strategy: "in_place_release".to_string(),
             previous_version: Some("0.4.0".to_string()),
             new_version: Some("v0.4.0".to_string()),
             dry_run: true,
@@ -348,7 +348,7 @@ fn l0_mesh_golden_snapshots_match() {
         "mesh_control_upgrade_ack",
         &MeshFrame::ControlUpgradeAck {
             accepted: true,
-            strategy: "supervisor_release".to_string(),
+            strategy: "in_place_release".to_string(),
             message: "Dry-run accepted".to_string(),
         },
     );
@@ -363,10 +363,10 @@ fn l0_mesh_golden_snapshots_match() {
         &MeshFrame::ControlRestartAck {
             request_id: "req-mesh-restart-1".to_string(),
             accepted: true,
-            strategy: "supervisor_restart".to_string(),
+            strategy: "self_restart".to_string(),
             pid: Some(4242),
             app_version: Some("0.4.0".to_string()),
-            message: "scheduled supervisor restart".to_string(),
+            message: "scheduled self-restart".to_string(),
         },
     );
     assert_golden(
@@ -565,4 +565,27 @@ fn l0_unknown_variants_deserialize_gracefully() {
     let rresp: RunnerResponse = serde_json::from_str(r#"{"kind":"future_runner_ack","extra":1}"#)
         .expect("RunnerResponse unknown");
     assert!(matches!(rresp, RunnerResponse::Unknown));
+}
+
+#[test]
+fn l0_module_and_snapshots_contain_no_retired_lifecycle_binary_names() {
+    let forbidden = ["super", "visor"].concat();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let l0_src = std::fs::read_to_string(manifest_dir.join("src/l0.rs")).expect("read l0.rs");
+    assert!(
+        !l0_src.to_ascii_lowercase().contains(&forbidden),
+        "crates/protocol/src/l0.rs must not reference retired lifecycle binary `{forbidden}`"
+    );
+    let snap_dir = snapshots_dir();
+    for entry in std::fs::read_dir(&snap_dir).expect("read snapshots/l0") {
+        let path = entry.expect("snapshot dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let content = std::fs::read_to_string(&path).expect("read snapshot json");
+            assert!(
+                !content.to_ascii_lowercase().contains(&forbidden),
+                "L0 snapshot {} must not contain `{forbidden}`",
+                path.display()
+            );
+        }
+    }
 }

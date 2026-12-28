@@ -216,13 +216,11 @@ fn is_allowed_upgrade_binary(name: &str) -> bool {
             | "tmate"
             | "tmate-ctl"
             | "tmate-desktop"
-            | "tmate-supervisor"
             | "tmated.exe"
             | "tmate-runner.exe"
             | "tmate.exe"
             | "tmate-ctl.exe"
             | "tmate-desktop.exe"
-            | "tmate-supervisor.exe"
     )
 }
 
@@ -2644,7 +2642,7 @@ impl TmatedEngine {
                 };
                 // C5: For remote peers with a Mesh address (including incompatible peers in
                 // L0 control-only sessions), try L0 `MeshFrame::ControlUpgrade` first so the
-                // target's own `tmate-supervisor` downloads its native OS/arch artifact.
+                // target's own `tmated` downloads its native OS/arch artifact.
                 if target != "local"
                     && target != self.node_id
                     && matches!(
@@ -4309,14 +4307,9 @@ impl TmatedEngine {
         include_desktop: bool,
     ) -> Result<(PathBuf, Vec<(String, PathBuf)>), String> {
         let mut names: Vec<&str> = if cfg!(windows) {
-            vec![
-                "tmated.exe",
-                "tmate-runner.exe",
-                "tmate.exe",
-                "tmate-supervisor.exe",
-            ]
+            vec!["tmated.exe", "tmate-runner.exe", "tmate.exe"]
         } else {
-            vec!["tmated", "tmate-runner", "tmate", "tmate-supervisor"]
+            vec!["tmated", "tmate-runner", "tmate"]
         };
         if include_desktop {
             names.push(if cfg!(windows) {
@@ -6003,7 +5996,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                     message,
                     ..
                 }) => {
-                    // Give supervisor time to cycle the daemon, then probe L0 Heartbeat briefly
+                    // Give the detached self-restart helper time to cycle the daemon, then probe L0 Heartbeat briefly
                     // so we confirm the peer is responsive again when possible.
                     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -6066,7 +6059,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
             }
         }
 
-        // Fallback: SSH restart when Mesh is unreachable/offline or supervisor was unavailable.
+        // Fallback: SSH restart when Mesh is unreachable/offline or remote self-restart was unavailable.
         if let Some(ssh) = ssh_endpoint {
             let ssh_target = ssh_alias.clone();
             let res = tokio::task::spawn_blocking(move || {

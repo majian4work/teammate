@@ -6,5 +6,5 @@
   "mode": "graceful",
   "pid": 4343,
   "app_version": "0.4.0",
-  "message": "restarted via supervisor"
+  "message": "restarted tmated"
 }

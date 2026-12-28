@@ -33,7 +33,7 @@ pub const L0_CAP_SHUTDOWN: &str = "shutdown";
 pub const L0_CAP_UPGRADE: &str = "upgrade";
 pub const L0_CAP_LIST_INCOMPATIBLE: &str = "list_incompatible";
 pub const L0_CAP_MESH_CONTROL_ONLY: &str = "mesh_control_only";
-pub const L0_CAP_SUPERVISOR_UPGRADE: &str = "supervisor_upgrade";
+pub const L0_CAP_SELF_UPGRADE: &str = "self_upgrade";
 pub const L0_CAP_MESH_RESTART: &str = "mesh_restart";
 pub const L0_CAP_UPGRADE_STATUS: &str = "upgrade_status";
 pub const L0_CAP_ROLLBACK: &str = "rollback";
@@ -47,7 +47,7 @@ pub fn default_control_capabilities() -> Vec<String> {
         L0_CAP_UPGRADE.to_string(),
         L0_CAP_LIST_INCOMPATIBLE.to_string(),
         L0_CAP_MESH_CONTROL_ONLY.to_string(),
-        L0_CAP_SUPERVISOR_UPGRADE.to_string(),
+        L0_CAP_SELF_UPGRADE.to_string(),
         L0_CAP_MESH_RESTART.to_string(),
         L0_CAP_UPGRADE_STATUS.to_string(),
         L0_CAP_ROLLBACK.to_string(),
@@ -180,7 +180,7 @@ pub enum L0Request {
         /// Target release tag / version (e.g. `"v0.4.0"`).
         #[serde(default)]
         target_version: Option<String>,
-        /// Optional explicit release artifact URL for supervisor self-download.
+        /// Optional explicit release artifact URL for target `tmated` self-download.
         #[serde(default)]
         artifact_url: Option<String>,
         /// Optional expected SHA-256 hex digest of the artifact.

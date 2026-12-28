@@ -2,8 +2,8 @@
   "type": "control_restart_ack",
   "request_id": "req-mesh-restart-1",
   "accepted": true,
-  "strategy": "supervisor_restart",
+  "strategy": "self_restart",
   "pid": 4242,
   "app_version": "0.4.0",
-  "message": "scheduled supervisor restart"
+  "message": "scheduled self-restart"
 }

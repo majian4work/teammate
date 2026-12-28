@@ -1147,8 +1147,8 @@ pub enum MeshFrame {
         #[serde(default)]
         error: Option<String>,
     },
-    /// **L0 Mesh Upgrade Trigger**: asks the target peer's supervisor to download the
-    /// matching os/arch release artifact, verify SHA256SUMS, swap `current.json`, and restart.
+    /// **L0 Mesh Upgrade Trigger**: asks the target `tmated` to download the
+    /// matching os/arch release artifact, verify SHA256SUMS, install in-place with `*.prev` + DB backup, and restart.
     ControlUpgrade {
         #[serde(default)]
         target_version: Option<String>,
@@ -1167,8 +1167,8 @@ pub enum MeshFrame {
         #[serde(default)]
         message: String,
     },
-    /// **L0 Mesh Restart Trigger**: asks the target peer's supervisor to cleanly restart
-    /// `tmated` while keeping detached `tmate-runner` panes alive for zero-loss re-attach.
+    /// **L0 Mesh Restart Trigger**: asks the target `tmated` to cleanly restart
+    /// itself while keeping detached `tmate-runner` panes alive for zero-loss re-attach.
     /// Permitted in `control_only` sessions; accepted ONLY from authenticated + paired peers.
     ControlRestart {
         #[serde(default)]
