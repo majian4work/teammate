@@ -315,6 +315,9 @@ pub enum TextKey {
     TeamDeleteEmpty,
     TeamEmptyBadge,
     TeamEmptyBannerHint,
+    TeamChatEmptyNoMembers,
+    TeamChatEmptyNoMessages,
+    TeamChainApproval,
     TeamConfirmDelete,
     TeamChainApprovalTooltip,
     TeamNoMoreWorkspaces,
@@ -1232,6 +1235,16 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "No members left in this team. Chat history is preserved."
         }
         (Locale::ZhCn, TextKey::TeamEmptyBannerHint) => "该团队当前没有成员，历史聊天记录仍保留。",
+        (Locale::En, TextKey::TeamChatEmptyNoMembers) => {
+            "No members yet. Right-click the team or click + to add panes."
+        }
+        (Locale::ZhCn, TextKey::TeamChatEmptyNoMembers) => {
+            "暂无成员。右键点击团队或点击 + 添加窗格。"
+        }
+        (Locale::En, TextKey::TeamChatEmptyNoMessages) => "@mention a member to start.",
+        (Locale::ZhCn, TextKey::TeamChatEmptyNoMessages) => "输入 @ 提及成员开始协作。",
+        (Locale::En, TextKey::TeamChainApproval) => "Chain approval",
+        (Locale::ZhCn, TextKey::TeamChainApproval) => "链式审批",
 
         (Locale::En, TextKey::TeamConfirmDelete) => "Confirm delete",
         (Locale::ZhCn, TextKey::TeamConfirmDelete) => "确认删除",

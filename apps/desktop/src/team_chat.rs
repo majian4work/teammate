@@ -1991,11 +1991,6 @@ impl TmateApp {
                 let is_active = active_id == Some(team.id.as_str());
                 let effective_kind = self.effective_team_kind(team);
                 let is_agent_team = effective_kind == Some(TeamKind::Agent);
-                let live_count = team
-                    .members
-                    .iter()
-                    .filter(|m| self.member_live_pane(m, team.kind).is_some())
-                    .count();
 
                 // Distinct per-team kind badge (always expresses Agent vs Shell, never Link2)
                 let kind_badge = match effective_kind {
@@ -2049,10 +2044,6 @@ impl TmateApp {
 
                 let ctx_team_id = team_id.clone();
                 let add_team_id = team_id.clone();
-                let chain_team_id = team_id.clone();
-                let chain_enabled = team.require_chain_approval;
-                let chain_sw_id =
-                    gpui::SharedString::from(format!("teams-sidebar-chain-approval-{}", team.id));
                 let add_btn_id =
                     gpui::SharedString::from(format!("teams-sidebar-add-member-{}", team.id));
                 let mut item_col = v_flex().gap_0p5().child(
@@ -2117,38 +2108,18 @@ impl TmateApp {
                                 .items_center()
                                 .gap_1()
                                 .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_xs()
-                                        .bg(cx.theme().background)
-                                        .text_color(if live_count > 0 && is_agent_team {
-                                            cx.theme().primary
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(if team.members.is_empty() {
-                                            t(loc, TextKey::TeamEmptyBadge).to_string()
-                                        } else {
-                                            format!("{}/{}", live_count, team.members.len())
-                                        }),
-                                )
-                                .child(
-                                    Switch::new(chain_sw_id)
-                                        .xsmall()
-                                        .checked(chain_enabled)
-                                        .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
-                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_team_chain_approval(
-                                                chain_team_id.clone(),
-                                                *next,
-                                                cx,
-                                            );
-                                        })),
-                                )
+                                .when(team.members.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .text_xs()
+                                            .bg(cx.theme().background)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::TeamEmptyBadge)),
+                                    )
+                                })
                                 .child(
                                     Button::new(add_btn_id)
                                         .ghost()
@@ -2516,8 +2487,42 @@ impl TmateApp {
             .overflow_y_scroll()
             .track_scroll(&self.team_chat_scroll_handle);
 
-        for msg in &self.team_messages {
-            stream = stream.child(self.render_team_message_card(msg, cx));
+        if self.team_messages.is_empty() {
+            let empty_hint = if team.members.is_empty() {
+                t(loc, TextKey::TeamChatEmptyNoMembers)
+            } else {
+                t(loc, TextKey::TeamChatEmptyNoMessages)
+            };
+            stream = stream.child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_8()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(empty_hint),
+                    )
+                    .when(team.members.is_empty(), |el| {
+                        el.child(
+                            Button::new("empty-chat-add-member-btn")
+                                .outline()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(t(loc, TextKey::TeamAddMember))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_add_team_member_modal(window, cx);
+                                })),
+                        )
+                    }),
+            );
+        } else {
+            for msg in &self.team_messages {
+                stream = stream.child(self.render_team_message_card(msg, cx));
+            }
         }
 
         // Build live inline `@` autocomplete popover when typing `@...`
@@ -2567,6 +2572,9 @@ impl TmateApp {
         };
 
         let effective_kind = self.effective_team_kind(&team);
+        let chain_team_id = team.id.clone();
+        let chain_enabled = team.require_chain_approval;
+        let can_send = !self.team_chat_input.read(cx).value().trim().is_empty();
 
         h_flex()
             .flex_1()
@@ -2618,56 +2626,95 @@ impl TmateApp {
                                             .truncate()
                                             .child(team.name.clone()),
                                     ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::TeamChainApproval)),
+                                    )
+                                    .child(
+                                        Switch::new("team-chat-chain-approval-switch")
+                                            .xsmall()
+                                            .checked(chain_enabled)
+                                            .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
+                                            .on_click(cx.listener(
+                                                move |this, next: &bool, _, cx| {
+                                                    this.toggle_team_chain_approval(
+                                                        chain_team_id.clone(),
+                                                        *next,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
                             ),
                     )
-                    // Empty-team guidance banner when all members have been removed
-                    .when(team.members.is_empty(), |el| {
-                        let del_tid = team.id.clone();
-                        el.child(
-                            h_flex()
-                                .px_4()
-                                .py_2p5()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .bg(cx.theme().secondary)
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::TeamEmptyBannerHint)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("empty-team-add-member-btn")
-                                                .primary()
-                                                .small()
-                                                .icon(IconName::Plus)
-                                                .label(t(loc, TextKey::TeamAddMember))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_add_team_member_modal(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("empty-team-delete-btn")
-                                                .danger()
-                                                .small()
-                                                .label(t(loc, TextKey::TeamDeleteEmpty))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_team_by_id(del_tid.clone(), cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
+                    // Empty-team guidance banner when members were removed but history exists
+                    .when(
+                        team.members.is_empty() && !self.team_messages.is_empty(),
+                        |el| {
+                            let del_tid = team.id.clone();
+                            el.child(
+                                h_flex()
+                                    .px_4()
+                                    .py_2p5()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(cx.theme().secondary)
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t(loc, TextKey::TeamEmptyBannerHint)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("empty-team-add-member-btn")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::Plus)
+                                                    .label(t(loc, TextKey::TeamAddMember))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_add_team_member_modal(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("empty-team-delete-btn")
+                                                    .danger()
+                                                    .small()
+                                                    .label(t(loc, TextKey::TeamDeleteEmpty))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.delete_team_by_id(
+                                                                del_tid.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        },
+                    )
                     // Message stream
                     .child(stream)
                     // Bottom composer
@@ -2694,6 +2741,7 @@ impl TmateApp {
                                         Button::new("team-chat-send-btn")
                                             .primary()
                                             .small()
+                                            .disabled(!can_send)
                                             .label(t(loc, TextKey::TeamSend))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.send_team_chat_message(window, cx);
