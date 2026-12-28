@@ -255,9 +255,10 @@ impl TmateClient {
         let mut graceful_sent = self.shutdown_daemon().await.is_ok();
 
         // 2. If L0 ControlShutdown failed (e.g. pre-L0 daemon), send legacy pre-L0
-        //    `ShutdownDaemon` envelope (protocol v2 then v1).
+        //    `ShutdownDaemon` envelope — try protocol v1 first (v0.3.x), then v2 (early v0.4).
+        //    Only a non-error reply or immediate connection close counts as graceful acceptance.
         if !graceful_sent {
-            for legacy_proto in [2u32, 1u32] {
+            for legacy_proto in [1u32, 2u32] {
                 if send_legacy_shutdown_frame(&self.options.ipc_endpoint, legacy_proto)
                     .await
                     .is_ok()
@@ -268,26 +269,28 @@ impl TmateClient {
             }
         }
 
-        // 3. Wait up to 3s for the old daemon's IPC endpoint to close.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while tokio::time::Instant::now() < deadline {
-            match self.control_hello().await {
-                Err(e) if Self::is_transport_unavailable(&e) => {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    return Ok(if graceful_sent {
-                        "tmated stopped".to_string()
-                    } else {
-                        "tmated stopped (terminated)".to_string()
-                    });
+        // 3. If a graceful shutdown was accepted, wait up to 3s for the old daemon's IPC endpoint to close.
+        if graceful_sent {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                match self.control_hello().await {
+                    Err(e) if Self::is_transport_unavailable(&e) => {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        return Ok("tmated stopped".to_string());
+                    }
+                    Ok(info) if old_pid.is_some_and(|p| info.pid != p) => {
+                        return Ok("tmated stopped".to_string());
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
-                Ok(info) if old_pid.is_some_and(|p| info.pid != p) => {
-                    return Ok("tmated stopped".to_string());
-                }
-                _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }
+        } else if let Err(e) = self.control_hello().await
+            && Self::is_transport_unavailable(&e)
+        {
+            return Ok("tmated stopped".to_string());
         }
 
-        // 4. Fallback: terminate the process owning the IPC endpoint directly.
+        // 4. Fallback: terminate the process owning the IPC endpoint directly (forced stop).
         if let Some(pid) = old_pid.filter(|&p| p > 0 && p != std::process::id())
             && terminate_process_by_pid(pid)
         {
@@ -1858,8 +1861,63 @@ fn libc_setsid() -> i32 {
     unsafe { setsid() }
 }
 
+async fn read_legacy_shutdown_reply<S>(stream: &mut S) -> Result<(), ClientError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let is_clean_close = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+        )
+    };
+
+    let mut resp_len = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut resp_len)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) if is_clean_close(&e) => return Ok(()),
+        Ok(Err(e)) => return Err(ClientError::Io(e)),
+        Err(_) => {
+            return Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for legacy shutdown reply",
+            )));
+        }
+    }
+
+    let n = u32::from_be_bytes(resp_len) as usize;
+    if n == 0 || n > 1_048_576 {
+        return Err(ClientError::UnexpectedResponse);
+    }
+    let mut resp_buf = vec![0u8; n];
+    match tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut resp_buf)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) if is_clean_close(&e) => return Ok(()),
+        Ok(Err(e)) => return Err(ClientError::Io(e)),
+        Err(_) => {
+            return Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out reading legacy shutdown reply body",
+            )));
+        }
+    }
+
+    let text = String::from_utf8_lossy(&resp_buf);
+    if text.contains(r#""type":"error""#) || text.contains(r#""type": "error""#) {
+        return Err(ClientError::Remote {
+            code: "legacy_shutdown_rejected".to_string(),
+            message: text.into_owned(),
+        });
+    }
+    Ok(())
+}
+
 async fn send_legacy_shutdown_frame(endpoint: &str, legacy_proto: u32) -> Result<(), ClientError> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let req_id = Uuid::new_v4().simple().to_string();
     let json = format!(
         r#"{{"protocol_version":{legacy_proto},"request_id":"{req_id}","idempotency_key":null,"request":{{"type":"shutdown_daemon"}}}}"#
@@ -1872,9 +1930,7 @@ async fn send_legacy_shutdown_frame(endpoint: &str, legacy_proto: u32) -> Result
         stream.write_all(&len).await?;
         stream.write_all(body).await?;
         stream.flush().await?;
-        let mut resp_len = [0u8; 4];
-        let _ = stream.read_exact(&mut resp_len).await;
-        Ok(())
+        read_legacy_shutdown_reply(&mut stream).await
     }
     #[cfg(windows)]
     {
@@ -1882,9 +1938,7 @@ async fn send_legacy_shutdown_frame(endpoint: &str, legacy_proto: u32) -> Result
         stream.write_all(&len).await?;
         stream.write_all(body).await?;
         stream.flush().await?;
-        let mut resp_len = [0u8; 4];
-        let _ = stream.read_exact(&mut resp_len).await;
-        Ok(())
+        read_legacy_shutdown_reply(&mut stream).await
     }
 }
 
@@ -2183,7 +2237,101 @@ mod tests {
         let proto = stopped_rx
             .await
             .expect("legacy server must receive shutdown");
-        assert!(proto == 2 || proto == 1);
+        assert_eq!(proto, 1, "legacy shutdown must try protocol v1 first");
         server_task.await.expect("mock legacy server task");
+    }
+
+    #[tokio::test]
+    async fn legacy_shutdown_reads_error_reply_and_falls_back_from_v1_to_v2() {
+        let unique = Uuid::new_v4().simple().to_string();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\tmated-test-legacy-v2-{unique}");
+        #[cfg(unix)]
+        let endpoint = std::env::temp_dir()
+            .join(format!("tmated-test-legacy-v2-{unique}.sock"))
+            .to_string_lossy()
+            .to_string();
+
+        let server_ep = endpoint.clone();
+        let (protos_tx, protos_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
+
+        let server_task = tokio::spawn(async move {
+            let mut seen_protos = Vec::new();
+            loop {
+                #[cfg(windows)]
+                let mut stream = {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let srv = ServerOptions::new()
+                        .create(&server_ep)
+                        .expect("create named pipe");
+                    srv.connect().await.expect("accept client");
+                    srv
+                };
+                #[cfg(unix)]
+                let mut stream = {
+                    let _ = std::fs::remove_file(&server_ep);
+                    let listener = tokio::net::UnixListener::bind(&server_ep).expect("bind unix");
+                    let (s, _) = listener.accept().await.expect("accept unix");
+                    s
+                };
+
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let frame_len = u32::from_be_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; frame_len];
+                if stream.read_exact(&mut buf).await.is_err() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains(r#""type":"shutdown_daemon""#) {
+                    if text.contains(r#""protocol_version":1"#) {
+                        seen_protos.push(1);
+                        let err_resp = r#"{"type":"error","code":"protocol_mismatch","message":"v1 rejected"}"#;
+                        let b = err_resp.as_bytes();
+                        let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
+                        let _ = stream.write_all(b).await;
+                        let _ = stream.flush().await;
+                        continue;
+                    }
+                    if text.contains(r#""protocol_version":2"#) {
+                        seen_protos.push(2);
+                        let ok_resp = r#"{"type":"ok","message":"shutting down"}"#;
+                        let b = ok_resp.as_bytes();
+                        let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
+                        let _ = stream.write_all(b).await;
+                        let _ = stream.flush().await;
+                        let _ = protos_tx.send(seen_protos);
+                        break;
+                    }
+                }
+                let err_resp = r#"{"type":"error","code":"bad_request","message":"unknown"}"#;
+                let b = err_resp.as_bytes();
+                let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
+                let _ = stream.write_all(b).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = TmateClient::new(ClientOptions {
+            ipc_endpoint: endpoint,
+            auto_spawn: false,
+            sandbox_mode: false,
+            data_dir: None,
+            daemon_binary: None,
+        });
+
+        let msg = client
+            .stop_local_daemon()
+            .await
+            .expect("v2 fallback must gracefully stop legacy daemon");
+        assert_eq!(msg, "tmated stopped");
+        let seen = protos_rx.await.expect("server must observe v1 then v2");
+        assert_eq!(seen, vec![1, 2]);
+        server_task.await.expect("mock legacy v2 server");
     }
 }
