@@ -22,13 +22,28 @@ use tmate_domain::{
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport, IncompatibleEntitiesReport,
-    MemoryConfigView, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView,
-    SelfEvolvePlanView, TerminalChunk, UpdateCheckReport, UpdateSource, WorkspaceFileContent,
-    WorkspaceFileEntry, read_frame, write_frame,
+    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, HandoffReport,
+    IncompatibleEntitiesReport, IncompatiblePeerInfo, IncompatibleRunnerInfo, L0_SUPPORTED,
+    L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MemoryConfigView,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
+    UpdateCheckReport, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry,
+    default_control_capabilities, is_compatible_version, negotiate_l0_version, read_frame,
+    write_frame,
 };
 use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlHelloInfo {
+    pub negotiated_l0: Option<u32>,
+    pub l0_supported: [u32; 2],
+    pub app_version: String,
+    pub protocol_version: u32,
+    pub min_compat_protocol: u32,
+    pub control_capabilities: Vec<String>,
+    pub pid: u32,
+    pub data_dir_kind: DataDirKind,
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -40,6 +55,17 @@ pub enum ClientError {
     Remote { code: String, message: String },
     #[error("could not connect to or auto-spawn local tmated at {endpoint}: {reason}")]
     DaemonUnavailable { endpoint: String, reason: String },
+    #[error(
+        "protocol mismatch with local tmated (daemon={daemon_version} protocol v{protocol_version}, client={} protocol v{PROTOCOL_VERSION}, pid={pid})",
+        tmate_domain::FULL_VERSION
+    )]
+    ProtocolMismatch {
+        daemon_version: String,
+        protocol_version: u32,
+        min_compat_version: u32,
+        l0_overlap: bool,
+        pid: u32,
+    },
     #[error("unexpected response from tmated")]
     UnexpectedResponse,
 }
@@ -135,10 +161,56 @@ impl TmateClient {
         &self.options.ipc_endpoint
     }
 
-    /// Ensure the local `tmated` is reachable, auto-spawning it detached if configured.
+    /// Probe the daemon via L0 `ControlHello` and classify transport failure vs. protocol mismatch.
+    async fn probe_l0_hello(&self) -> Result<ControlHelloInfo, ClientError> {
+        let info = match self.control_hello().await {
+            Ok(info) => info,
+            Err(ClientError::Protocol(tmate_protocol::ProtocolError::Serde(_)))
+            | Err(ClientError::Protocol(tmate_protocol::ProtocolError::Eof))
+            | Err(ClientError::UnexpectedResponse) => {
+                // Connected to a daemon that does not speak L0 ControlHello (e.g. < 0.4.0).
+                return Err(ClientError::ProtocolMismatch {
+                    daemon_version: "unknown (<0.4.0)".to_string(),
+                    protocol_version: 0,
+                    min_compat_version: 0,
+                    l0_overlap: false,
+                    pid: 0,
+                });
+            }
+            Err(other) => return Err(other),
+        };
+
+        let l0_overlap = info.negotiated_l0.is_some();
+        let business_compat = is_compatible_version(info.protocol_version)
+            && (info.min_compat_protocol == 0 || info.min_compat_protocol <= PROTOCOL_VERSION);
+
+        if !l0_overlap || !business_compat {
+            return Err(ClientError::ProtocolMismatch {
+                daemon_version: info.app_version,
+                protocol_version: info.protocol_version,
+                min_compat_version: info.min_compat_protocol,
+                l0_overlap,
+                pid: info.pid,
+            });
+        }
+
+        Ok(info)
+    }
+
+    fn is_transport_unavailable(err: &ClientError) -> bool {
+        matches!(
+            err,
+            ClientError::Io(_) | ClientError::Protocol(tmate_protocol::ProtocolError::Io(_))
+        )
+    }
+
+    /// Ensure the local `tmated` is reachable and protocol-compatible, auto-spawning it detached
+    /// ONLY on transport failure (pipe/socket not present / connect refused).
     pub async fn ensure_connected(&self) -> Result<(), ClientError> {
-        if self.ping().await.is_ok() {
-            return Ok(());
+        match self.probe_l0_hello().await {
+            Ok(_) => return Ok(()),
+            Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+            Err(_) => {}
         }
         if !self.options.auto_spawn {
             return Err(ClientError::DaemonUnavailable {
@@ -150,8 +222,10 @@ impl TmateClient {
         // Serialize concurrent startup callers (e.g. desktop initial refresh + event stream)
         // so only one `tmated` process is ever spawned.
         let _guard = spawn_lock().lock().await;
-        if self.ping().await.is_ok() {
-            return Ok(());
+        match self.probe_l0_hello().await {
+            Ok(_) => return Ok(()),
+            Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+            Err(_) => {}
         }
 
         let Some(bin) = self
@@ -172,8 +246,10 @@ impl TmateClient {
         })?;
 
         for _ in 0..120 {
-            if self.ping().await.is_ok() {
-                return Ok(());
+            match self.probe_l0_hello().await {
+                Ok(_) => return Ok(()),
+                Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+                Err(_) => {}
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -182,6 +258,58 @@ impl TmateClient {
             endpoint: self.options.ipc_endpoint.clone(),
             reason: "timed out waiting for auto-spawned tmated to accept IPC".into(),
         })
+    }
+
+    /// Send an L0 Bootstrap / Upgrade Plane request (works even when L1/L2 `PROTOCOL_VERSION` mismatches).
+    pub async fn send_l0(&self, request: L0Request) -> Result<L0Response, ClientError> {
+        let env = L0Envelope::new(Uuid::new_v4().simple().to_string(), request);
+        let resp = send_l0_ipc_frame(&self.options.ipc_endpoint, &env).await?;
+        match resp {
+            L0Response::Error { code, message } => Err(ClientError::Remote { code, message }),
+            other => Ok(other),
+        }
+    }
+
+    /// Execute an L0 `ControlHello` handshake without rejecting business protocol mismatches.
+    pub async fn control_hello(&self) -> Result<ControlHelloInfo, ClientError> {
+        let data_dir_kind = if self.options.sandbox_mode {
+            DataDirKind::Sandbox
+        } else {
+            DataDirKind::Prod
+        };
+        let resp = self
+            .send_l0(L0Request::ControlHello {
+                l0_supported: L0_SUPPORTED,
+                app_version: tmate_domain::FULL_VERSION.to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                control_capabilities: default_control_capabilities(),
+                pid: std::process::id(),
+                data_dir_kind,
+            })
+            .await?;
+        match resp {
+            L0Response::ControlHelloAck {
+                l0_supported,
+                app_version,
+                protocol_version,
+                min_compat_protocol,
+                control_capabilities,
+                pid,
+                data_dir_kind,
+                ..
+            } => Ok(ControlHelloInfo {
+                negotiated_l0: negotiate_l0_version(L0_SUPPORTED, l0_supported),
+                l0_supported,
+                app_version,
+                protocol_version,
+                min_compat_protocol,
+                control_capabilities,
+                pid,
+                data_dir_kind,
+            }),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
     }
 
     pub async fn send(&self, request: ClientRequest) -> Result<ClientResponse, ClientError> {
@@ -199,13 +327,8 @@ impl TmateClient {
     }
 
     pub async fn ping(&self) -> Result<(u32, String), ClientError> {
-        match self.send(ClientRequest::Ping).await? {
-            ClientResponse::Pong {
-                protocol_version,
-                daemon_version,
-            } => Ok((protocol_version, daemon_version)),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
+        let info = self.control_hello().await?;
+        Ok((info.protocol_version, info.app_version))
     }
 
     pub async fn status(&self) -> Result<DaemonStatus, ClientError> {
@@ -368,17 +491,42 @@ impl TmateClient {
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
     ) -> Result<NodeUpgradeOutcome, ClientError> {
-        self.ensure_connected().await?;
+        let source_str = match source {
+            UpdateSource::Auto => None,
+            UpdateSource::GithubRelease => Some("github_release".to_string()),
+            UpdateSource::LocalCopy => Some("local_copy".to_string()),
+        };
         match self
-            .send(ClientRequest::UpgradeNode {
-                server_id,
-                source,
+            .send_l0(L0Request::ControlUpgrade {
+                server_id: Some(server_id.clone()),
+                target_version: release_tag,
+                artifact_url: None,
+                sha256: None,
+                source: source_str,
                 local_bin_dir,
-                release_tag,
+                dry_run: false,
             })
             .await?
         {
-            ClientResponse::UpgradeNodeOutcome(o) => Ok(o),
+            L0Response::UpgradeResult {
+                target,
+                upgraded,
+                strategy,
+                previous_version,
+                new_version,
+                message,
+                ..
+            } => Ok(NodeUpgradeOutcome {
+                server_id: if target.is_empty() { server_id } else { target },
+                succeeded: upgraded,
+                method: strategy,
+                previous_version,
+                new_version,
+                restarted_daemon: upgraded,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message,
+            }),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1285,9 +1433,47 @@ impl TmateClient {
     pub async fn list_incompatible_entities(
         &self,
     ) -> Result<IncompatibleEntitiesReport, ClientError> {
-        self.ensure_connected().await?;
-        match self.send(ClientRequest::ListIncompatibleEntities).await? {
-            ClientResponse::IncompatibleEntities(report) => Ok(report),
+        match self.send_l0(L0Request::ControlListIncompatible).await? {
+            L0Response::IncompatibleList {
+                items,
+                runners,
+                ignore_incompatible,
+                local_protocol_version,
+                min_supported_protocol,
+                local_app_version,
+            } => Ok(IncompatibleEntitiesReport {
+                peers: items
+                    .into_iter()
+                    .map(|row| IncompatiblePeerInfo {
+                        node_id: row.node_id,
+                        server_id: row.server_slug.clone(),
+                        display_name: row.server_slug,
+                        mesh_addr: row.mesh_addr,
+                        protocol_version: row.protocol_version,
+                        min_supported_protocol: row.min_compat_protocol,
+                        app_version: row.app_version,
+                        reason: row.reason,
+                        detected_at_ms: row.detected_at_ms,
+                    })
+                    .collect(),
+                runners: runners
+                    .into_iter()
+                    .map(|row| IncompatibleRunnerInfo {
+                        runner_id: row.runner_id,
+                        pane_id: row.pane_id,
+                        pid: row.pid,
+                        endpoint: row.endpoint,
+                        protocol_version: row.protocol_version,
+                        app_version: row.app_version,
+                        reason: row.reason,
+                        detected_at_ms: row.detected_at_ms,
+                    })
+                    .collect(),
+                ignore_incompatible,
+                local_protocol_version,
+                min_supported_protocol,
+                local_app_version,
+            }),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1334,19 +1520,27 @@ impl TmateClient {
     }
 
     pub async fn shutdown_daemon(&self) -> Result<String, ClientError> {
-        match self.send(ClientRequest::ShutdownDaemon).await? {
-            ClientResponse::Ok { message } => Ok(message),
+        match self.send_l0(L0Request::ControlShutdown).await? {
+            L0Response::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn control_restart(&self) -> Result<String, ClientError> {
+        match self.send_l0(L0Request::ControlRestart).await? {
+            L0Response::Ok { message } => Ok(message),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     /// Gracefully shut down the currently running local `tmated` (leaving detached
     /// `tmate-runner` panes untouched) and immediately auto-spawn the latest binary.
+    /// Uses L0 `ControlRestart`, so it works even when L1/L2 `PROTOCOL_VERSION` mismatches.
     pub async fn restart_local_daemon(&self) -> Result<DaemonStatus, ClientError> {
-        if self.ping().await.is_ok() {
-            let _ = self.shutdown_daemon().await;
+        if self.control_hello().await.is_ok() {
+            let _ = self.control_restart().await;
             for _ in 0..60 {
-                if self.ping().await.is_err() {
+                if self.control_hello().await.is_err() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1445,6 +1639,23 @@ async fn send_ipc_frame(
     }
 }
 
+async fn send_l0_ipc_frame(endpoint: &str, env: &L0Envelope) -> Result<L0Response, ClientError> {
+    #[cfg(unix)]
+    {
+        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
+        write_frame(&mut stream, env).await?;
+        let resp: L0Response = read_frame(&mut stream).await?;
+        Ok(resp)
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = open_windows_named_pipe(endpoint).await?;
+        write_frame(&mut stream, env).await?;
+        let resp: L0Response = read_frame(&mut stream).await?;
+        Ok(resp)
+    }
+}
+
 fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(bin);
     if let Some(dir) = &options.data_dir {
@@ -1490,4 +1701,102 @@ fn libc_setsid() -> i32 {
         fn setsid() -> i32;
     }
     unsafe { setsid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ensure_connected_returns_protocol_mismatch_immediately_without_spawn_loop() {
+        let unique = Uuid::new_v4().simple().to_string();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\tmated-test-mismatch-{unique}");
+        #[cfg(unix)]
+        let endpoint = std::env::temp_dir()
+            .join(format!("tmated-test-mismatch-{unique}.sock"))
+            .to_string_lossy()
+            .to_string();
+
+        let server_ep = endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            let reply = L0Response::ControlHelloAck {
+                l0_version: 1,
+                l0_supported: L0_SUPPORTED,
+                app_version: "0.9.0".to_string(),
+                protocol_version: PROTOCOL_VERSION + 5,
+                min_compat_protocol: PROTOCOL_VERSION + 4,
+                control_capabilities: default_control_capabilities(),
+                pid: 4242,
+                data_dir_kind: DataDirKind::Sandbox,
+            };
+
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let mut pipe = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create(&server_ep)
+                    .expect("create mock named pipe");
+                pipe.connect().await.expect("accept mock client");
+                let _req: L0Envelope = read_frame(&mut pipe).await.expect("read ControlHello");
+                write_frame(&mut pipe, &reply)
+                    .await
+                    .expect("write ControlHelloAck");
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&server_ep);
+                let listener =
+                    tokio::net::UnixListener::bind(&server_ep).expect("bind mock unix socket");
+                let (mut stream, _) = listener.accept().await.expect("accept mock client");
+                let _req: L0Envelope = read_frame(&mut stream).await.expect("read ControlHello");
+                write_frame(&mut stream, &reply)
+                    .await
+                    .expect("write ControlHelloAck");
+                let _ = std::fs::remove_file(&server_ep);
+            }
+        });
+
+        // Give the mock server a moment to bind.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let client = TmateClient::new(ClientOptions {
+            ipc_endpoint: endpoint,
+            data_dir: None,
+            sandbox_mode: true,
+            auto_spawn: true,
+            daemon_binary: None,
+        });
+
+        let started = std::time::Instant::now();
+        let err = client
+            .ensure_connected()
+            .await
+            .expect_err("must fail with ProtocolMismatch");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "ProtocolMismatch must return in <500ms without auto-spawn loop, took {elapsed:?}"
+        );
+        match err {
+            ClientError::ProtocolMismatch {
+                daemon_version,
+                protocol_version,
+                min_compat_version,
+                l0_overlap,
+                pid,
+            } => {
+                assert_eq!(daemon_version, "0.9.0");
+                assert_eq!(protocol_version, PROTOCOL_VERSION + 5);
+                assert_eq!(min_compat_version, PROTOCOL_VERSION + 4);
+                assert!(l0_overlap);
+                assert_eq!(pid, 4242);
+            }
+            other => panic!("expected ClientError::ProtocolMismatch, got {other:?}"),
+        }
+
+        server_task.await.expect("mock server task");
+    }
 }

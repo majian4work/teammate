@@ -38,14 +38,16 @@ use tmate_mesh_sync::MeshSyncEngine;
 use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CompatibilityState,
-    CredentialCatalogView, DaemonEvent, DaemonStatus, DevContainerInfoView, HandoffReport,
-    IncompatibleEntitiesReport, IncompatibleRunnerInfo, MIN_COMPAT_PROTOCOL_VERSION,
-    MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame, MeshSyncReport, NodeUpgradeOutcome,
-    PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile,
-    RunnerDescriptor, RunnerRequest, RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView,
-    StagedBinaryDigest, TerminalChunk, UpdateCheckReport, UpdateSource, WorkspaceFileContent,
-    WorkspaceFileEntry, classify_compatibility, is_compatible_version, is_version_newer,
-    read_frame, send_runner_request, write_frame,
+    CredentialCatalogView, DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView,
+    HandoffReport, IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
+    IncompatibleRunnerRow, L0_PLANE_TAG, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request,
+    L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
+    SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateCheckReport,
+    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, classify_compatibility,
+    default_control_capabilities, is_compatible_version, is_version_newer, negotiate_l0_version,
+    read_frame, read_raw_frame, send_runner_request, write_frame,
 };
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
@@ -1996,7 +1998,7 @@ impl TmatedEngine {
                     .handle_upgrade_node(peer_id.clone(), UpdateSource::Auto, None, None)
                     .await;
                 match resp {
-                    ClientResponse::UpgradeNodeOutcome(outcome) => {
+                    Ok(outcome) => {
                         tracing::info!(
                             peer_id = %peer_id,
                             succeeded = outcome.succeeded,
@@ -2004,7 +2006,7 @@ impl TmatedEngine {
                             "automatic peer rolling upgrade completed"
                         );
                     }
-                    ClientResponse::Error { code, message } => {
+                    Err((code, message)) => {
                         tracing::warn!(
                             peer_id = %peer_id,
                             %code,
@@ -2012,7 +2014,6 @@ impl TmatedEngine {
                             "automatic peer rolling upgrade skipped/failed (will respect backoff)"
                         );
                     }
-                    _ => {}
                 }
             });
         }
@@ -2208,6 +2209,144 @@ impl TmatedEngine {
         }
     }
 
+    /// Handle an L0 Bootstrap / Upgrade Plane request.
+    /// MUST always answer regardless of the caller's L1/L2 `PROTOCOL_VERSION`.
+    pub async fn handle_l0_request(&self, env: L0Envelope) -> L0Response {
+        match env.request {
+            L0Request::ControlHello { l0_supported, .. } => {
+                let negotiated =
+                    negotiate_l0_version(L0_SUPPORTED, l0_supported).unwrap_or(L0_VERSION);
+                L0Response::ControlHelloAck {
+                    l0_version: negotiated,
+                    l0_supported: L0_SUPPORTED,
+                    app_version: DAEMON_VERSION.to_string(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    control_capabilities: default_control_capabilities(),
+                    pid: std::process::id(),
+                    data_dir_kind: if self.config.sandbox_mode {
+                        DataDirKind::Sandbox
+                    } else {
+                        DataDirKind::Prod
+                    },
+                }
+            }
+            L0Request::ControlRestart => {
+                if let Some(proxy) = &self.cred_proxy {
+                    proxy.shutdown();
+                }
+                if let Some(ctrl) = self.agent_control_server.get() {
+                    ctrl.shutdown();
+                }
+                let _ = self.shutdown_tx.send(true);
+                L0Response::Ok {
+                    message: "tmated restarting cleanly (detached runners remain alive)".into(),
+                }
+            }
+            L0Request::ControlShutdown => {
+                if let Some(proxy) = &self.cred_proxy {
+                    proxy.shutdown();
+                }
+                if let Some(ctrl) = self.agent_control_server.get() {
+                    ctrl.shutdown();
+                }
+                let _ = self.shutdown_tx.send(true);
+                L0Response::Ok {
+                    message: "tmated shutting down cleanly (detached runners remain alive)".into(),
+                }
+            }
+            L0Request::ControlUpgrade {
+                server_id,
+                target_version,
+                artifact_url: _,
+                sha256: _,
+                source,
+                local_bin_dir,
+                dry_run,
+            } => {
+                let target = server_id.unwrap_or_else(|| "local".to_string());
+                if dry_run {
+                    return L0Response::UpgradeResult {
+                        target,
+                        upgraded: false,
+                        strategy: "dry_run".to_string(),
+                        previous_version: Some(DAEMON_VERSION.to_string()),
+                        new_version: target_version,
+                        dry_run: true,
+                        message: "dry-run upgrade plan validated".to_string(),
+                    };
+                }
+                let parsed_source = match source.as_deref() {
+                    Some("github_release") => UpdateSource::GithubRelease,
+                    Some("local_copy") | Some("local_build") => UpdateSource::LocalCopy,
+                    _ => UpdateSource::Auto,
+                };
+                match self
+                    .handle_upgrade_node(target, parsed_source, local_bin_dir, target_version)
+                    .await
+                {
+                    Ok(outcome) => L0Response::UpgradeResult {
+                        target: outcome.server_id,
+                        upgraded: outcome.succeeded,
+                        strategy: outcome.method,
+                        previous_version: outcome.previous_version,
+                        new_version: outcome.new_version,
+                        dry_run: false,
+                        message: outcome.message,
+                    },
+                    Err((code, message)) => L0Response::Error { code, message },
+                }
+            }
+            L0Request::ControlListIncompatible => {
+                let report = self.incompatible_report();
+                let items = report
+                    .peers
+                    .into_iter()
+                    .map(|p| IncompatibleControlRow {
+                        server_slug: if !p.display_name.is_empty() {
+                            p.display_name
+                        } else {
+                            p.server_id
+                        },
+                        node_id: p.node_id,
+                        app_version: p.app_version,
+                        protocol_version: p.protocol_version,
+                        min_compat_protocol: p.min_supported_protocol,
+                        l0_supported: [0, 0],
+                        mesh_addr: p.mesh_addr,
+                        reason: p.reason,
+                        detected_at_ms: p.detected_at_ms,
+                    })
+                    .collect();
+                let runners = report
+                    .runners
+                    .into_iter()
+                    .map(|r| IncompatibleRunnerRow {
+                        runner_id: r.runner_id,
+                        pane_id: r.pane_id,
+                        pid: r.pid,
+                        endpoint: r.endpoint,
+                        app_version: r.app_version,
+                        protocol_version: r.protocol_version,
+                        reason: r.reason,
+                        detected_at_ms: r.detected_at_ms,
+                    })
+                    .collect();
+                L0Response::IncompatibleList {
+                    items,
+                    runners,
+                    ignore_incompatible: report.ignore_incompatible,
+                    local_protocol_version: report.local_protocol_version,
+                    min_supported_protocol: report.min_supported_protocol,
+                    local_app_version: report.local_app_version,
+                }
+            }
+            L0Request::Unknown => L0Response::Unsupported {
+                message: "unsupported L0 control request".into(),
+            },
+        }
+    }
+
     pub async fn handle_request(&self, env: ClientEnvelope) -> ClientResponse {
         self.handle_request_inner(env, false).await
     }
@@ -2222,17 +2361,13 @@ impl TmatedEngine {
                 return ClientResponse::Error {
                     code: "protocol_mismatch".into(),
                     message: format!(
-                        "Client protocol {} incompatible with daemon protocol {} (peer needs upgrade to 0.4)",
-                        env.protocol_version, PROTOCOL_VERSION
+                        "Client protocol {} incompatible with daemon protocol {} (peer needs upgrade to {})",
+                        env.protocol_version, PROTOCOL_VERSION, MIN_COMPAT_VERSION
                     ),
                 };
             }
 
             match env.request {
-                ClientRequest::Ping => ClientResponse::Pong {
-                    protocol_version: PROTOCOL_VERSION,
-                    daemon_version: DAEMON_VERSION.to_string(),
-                },
                 ClientRequest::GetStatus => self.handle_get_status(),
                 ClientRequest::ListServers => {
                     let _ = self.sync_ssh_config_servers();
@@ -2302,15 +2437,6 @@ impl TmatedEngine {
                 }
                 ClientRequest::PushLocalBootstrap { server_id } => {
                     self.handle_push_local_bootstrap(server_id).await
-                }
-                ClientRequest::UpgradeNode {
-                    server_id,
-                    source,
-                    local_bin_dir,
-                    release_tag,
-                } => {
-                    self.handle_upgrade_node(server_id, source, local_bin_dir, release_tag)
-                        .await
                 }
                 ClientRequest::CheckUpdates { force_refresh } => {
                     self.handle_check_updates(force_refresh).await
@@ -2963,9 +3089,6 @@ impl TmatedEngine {
                     self.handle_cancel_team_dispatch(dispatch_id, interrupt_and_send)
                         .await
                 }
-                ClientRequest::ListIncompatibleEntities => {
-                    ClientResponse::IncompatibleEntities(self.incompatible_report())
-                }
                 ClientRequest::SetIncompatiblePolicy {
                     ignore_incompatible,
                 } => {
@@ -3048,19 +3171,6 @@ impl TmatedEngine {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),
                 },
-                ClientRequest::ShutdownDaemon => {
-                    if let Some(proxy) = &self.cred_proxy {
-                        proxy.shutdown();
-                    }
-                    if let Some(ctrl) = self.agent_control_server.get() {
-                        ctrl.shutdown();
-                    }
-                    let _ = self.shutdown_tx.send(true);
-                    ClientResponse::Ok {
-                        message: "tmated shutting down cleanly (detached runners remain alive)"
-                            .into(),
-                    }
-                }
             }
         })
     }
@@ -4187,7 +4297,7 @@ impl TmatedEngine {
         source: UpdateSource,
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
-    ) -> ClientResponse {
+    ) -> Result<NodeUpgradeOutcome, (String, String)> {
         if server_id == "local" || server_id == self.node_id {
             return self
                 .handle_upgrade_local_node(source, local_bin_dir, release_tag)
@@ -4203,10 +4313,13 @@ impl TmatedEngine {
             {
                 Some(s) => s,
                 None => {
-                    return err_resp("server_not_found", format!("Unknown server '{server_id}'"));
+                    return Err((
+                        "server_not_found".into(),
+                        format!("Unknown server '{server_id}'"),
+                    ));
                 }
             },
-            Err(e) => return err_resp("storage", e),
+            Err(e) => return Err(("storage".into(), e.to_string())),
         };
         let prev_ver = srv.daemon_version.clone();
         let mut remote_os = srv.capabilities.os.clone();
@@ -4234,7 +4347,7 @@ impl TmatedEngine {
             UpdateSource::GithubRelease => true,
             UpdateSource::LocalCopy => {
                 if !same_platform {
-                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    return Ok(NodeUpgradeOutcome {
                         server_id,
                         succeeded: false,
                         method: "local_copy".to_string(),
@@ -4284,7 +4397,7 @@ impl TmatedEngine {
                         .ok()
                         .flatten()
                         .and_then(|s| s.daemon_version);
-                    ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    Ok(NodeUpgradeOutcome {
                         server_id,
                         succeeded: out.succeeded,
                         method: "github_release".to_string(),
@@ -4300,20 +4413,18 @@ impl TmatedEngine {
                         },
                     })
                 }
-                ClientResponse::Error { message, .. } => {
-                    ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
-                        server_id,
-                        succeeded: false,
-                        method: "github_release".to_string(),
-                        previous_version: prev_ver,
-                        new_version: None,
-                        restarted_daemon: false,
-                        desktop_updated: false,
-                        desktop_bin_path: None,
-                        message,
-                    })
-                }
-                _ => err_resp("upgrade", "unexpected bootstrap response"),
+                ClientResponse::Error { message, .. } => Ok(NodeUpgradeOutcome {
+                    server_id,
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message,
+                }),
+                _ => Err(("upgrade".into(), "unexpected bootstrap response".into())),
             };
         }
 
@@ -4321,7 +4432,7 @@ impl TmatedEngine {
             match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), false) {
                 Ok(v) => v,
                 Err(e) => {
-                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    return Ok(NodeUpgradeOutcome {
                         server_id,
                         succeeded: false,
                         method: "mesh_local_copy".to_string(),
@@ -4340,14 +4451,14 @@ impl TmatedEngine {
                 .upgrade_remote_via_mesh(&server_id, &peer_addr, &src_dir, &bins, prev_ver.clone())
                 .await
             {
-                Ok(outcome) => return ClientResponse::UpgradeNodeOutcome(outcome),
+                Ok(outcome) => return Ok(outcome),
                 Err(MeshOtaError::UnsupportedByPeer(reason)) => {
                     tracing::info!(
                         "remote node '{server_id}' does not support Mesh OTA yet ({reason}); falling back to SSH/SCP"
                     );
                 }
                 Err(MeshOtaError::Failed(msg)) => {
-                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    return Ok(NodeUpgradeOutcome {
                         server_id,
                         succeeded: false,
                         method: "mesh_local_copy".to_string(),
@@ -4405,7 +4516,7 @@ impl TmatedEngine {
                     .ok()
                     .flatten()
                     .and_then(|s| s.daemon_version);
-                ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                Ok(NodeUpgradeOutcome {
                     server_id,
                     succeeded: out.succeeded,
                     method: "ssh_local_fallback".to_string(),
@@ -4424,7 +4535,7 @@ impl TmatedEngine {
                     },
                 })
             }
-            Err(e) => err_resp("upgrade_join", e),
+            Err(e) => Err(("upgrade_join".into(), e.to_string())),
         }
     }
 
@@ -4579,7 +4690,7 @@ impl TmatedEngine {
         source: UpdateSource,
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
-    ) -> ClientResponse {
+    ) -> Result<NodeUpgradeOutcome, (String, String)> {
         let prev_ver = Some(DAEMON_VERSION.to_string());
         let install_dir = self.resolve_install_bin_dir();
 
@@ -4622,7 +4733,7 @@ impl TmatedEngine {
                 Ok(Ok(bins)) => bins,
                 Ok(Err(e)) => {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    return Ok(NodeUpgradeOutcome {
                         server_id: "local".to_string(),
                         succeeded: false,
                         method: "github_release".to_string(),
@@ -4636,7 +4747,7 @@ impl TmatedEngine {
                 }
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return err_resp("upgrade_join", e);
+                    return Err(("upgrade_join".into(), e.to_string()));
                 }
             };
             let res = self.install_local_binaries_atomic(
@@ -4647,14 +4758,14 @@ impl TmatedEngine {
                 &format!("GitHub Release ({tag})"),
             );
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return ClientResponse::UpgradeNodeOutcome(res);
+            return Ok(res);
         }
 
         let (src_dir, bins) =
             match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), true) {
                 Ok(v) => v,
                 Err(e) => {
-                    return ClientResponse::UpgradeNodeOutcome(NodeUpgradeOutcome {
+                    return Ok(NodeUpgradeOutcome {
                         server_id: "local".to_string(),
                         succeeded: false,
                         method: "local_atomic".to_string(),
@@ -4675,7 +4786,7 @@ impl TmatedEngine {
             "local_atomic",
             &src_dir.to_string_lossy(),
         );
-        ClientResponse::UpgradeNodeOutcome(outcome)
+        Ok(outcome)
     }
 
     fn install_local_binaries_atomic(
@@ -7673,15 +7784,50 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
     false
 }
 
-/// Serve one Client <-> `tmated` local IPC connection (supports request/response + event streaming).
+/// Serve one Client <-> `tmated` local IPC connection (supports L0 control plane,
+/// L1/L2 request/response, and live event streaming).
 pub async fn serve_client_stream<S>(engine: Arc<TmatedEngine>, mut stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    #[derive(serde::Deserialize)]
+    struct PlanePeek {
+        #[serde(default)]
+        plane: Option<String>,
+    }
+
     loop {
-        let env = match read_frame::<_, ClientEnvelope>(&mut stream).await {
-            Ok(env) => env,
+        let raw = match read_raw_frame(&mut stream).await {
+            Ok(raw) => raw,
             Err(_) => break,
+        };
+
+        // Route L0 Bootstrap / Upgrade plane frames BEFORE touching L1/L2 business types.
+        if let Ok(peek) = serde_json::from_slice::<PlanePeek>(&raw)
+            && peek.plane.as_deref() == Some(L0_PLANE_TAG)
+        {
+            let resp = match serde_json::from_slice::<L0Envelope>(&raw) {
+                Ok(l0_env) => engine.handle_l0_request(l0_env).await,
+                Err(e) => L0Response::Unsupported {
+                    message: format!("invalid L0 control frame: {e}"),
+                },
+            };
+            if write_frame(&mut stream, &resp).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let env = match serde_json::from_slice::<ClientEnvelope>(&raw) {
+            Ok(env) => env,
+            Err(e) => {
+                let resp = ClientResponse::Error {
+                    code: "protocol_mismatch".into(),
+                    message: format!("failed to decode L1/L2 request frame: {e}"),
+                };
+                let _ = write_frame(&mut stream, &resp).await;
+                break;
+            }
         };
 
         if let ClientRequest::SubscribeEvents { since_seq } = env.request {

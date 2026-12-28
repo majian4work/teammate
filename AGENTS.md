@@ -37,6 +37,16 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 
 ## 2. Protocol, Migration & Compatibility Sunset Discipline
 
+- **Three-Layer Protocol Architecture (`L0` / `L1` / `L2`)**:
+  - **L0 Bootstrap / Upgrade Plane (`crates/protocol/src/l0.rs`, Mesh `Hello` / control-only session, Runner `Hello` / re-attach)**:
+    - Owns an independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION`; both sides advertise `l0_supported: [min, max]` and negotiate the highest common version.
+    - **Long compatibility window**: every release MUST continue speaking all L0 versions shipped within the last **≥ 12 months / ≥ 2 minor app releases** (whichever is longer). Tag any L0 shims with `COMPAT(sunset: ..., scope: l0, ...)`.
+    - **Rules**: additive-only optional fields (`#[serde(default)]`); never rename/remove/retype; unknown fields ignored and unknown variants answered with `Unsupported`; negotiate new features via `control_capabilities: Vec<String>` before bumping `L0_VERSION`; carry **NO L1/L2 business structs** (`ServerCapabilities`, `ServerRecord`, `DaemonStatus`, `VersionVector`, etc.).
+    - **Outer transport is part of the L0 contract**: 4-byte BE length-prefixed UTF-8 JSON framing, JSON tagging, IPC endpoint naming, auth token/ACL, and Mesh mTLS + pairing cert format.
+    - If even L0 ranges have no overlap, UI must report "needs manual / SSH reinstall" and offer SSH bootstrap as the permanent fallback.
+    - **Mandatory change guard**: any modification to L0 MUST update the golden JSON snapshots in `crates/protocol` and pass the cross-version compatibility tests; a static test also enforces that `crates/protocol/src/l0.rs` never references L1/L2 types.
+  - **L1 Full Control Plane (`crates/protocol::control`, `ClientRequest`/`ClientResponse`)**: management RPCs (workspaces, tabs, panes, servers, teams, settings, status). Uses `PROTOCOL_VERSION` with normal Pre-1.0 / Post-1.0 policy.
+  - **L2 Data Plane (`crates/protocol::data`)**: PTY streams, events, Mesh sync, file/diff transfer. Uses `PROTOCOL_VERSION` + capability gating; runner I/O framing stays re-attachable across the L0 window.
 - **Distinguish Backward vs. Forward Compatibility**:
   - **Backward compatibility** (`N` reads `N-1`): new `tmated` / `tmate-desktop` reads older SQLite schemas, config files, and requests from older peers.
   - **Forward compatibility** (`N-1` tolerates `N`): older peers ignore unknown wire fields (`#[serde(default)]`, non-destructive schema expansion) so multi-machine Mesh rolling upgrades and crash rollbacks stay safe.
@@ -150,4 +160,8 @@ Every contributor and agent MUST check these concrete anti-patterns before marki
    - Never assume CI runners have a local SSH agent or desktop services when preserving persisted user toggles.
 7. **Always Add a Regression Guard**:
    - Whenever fixing a structural bug (UI-thread blocking, protocol compatibility, credential persistence), add an automated unit/static test (like `ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync`) so the same mistake cannot silently regress.
+8. **Never Pollute or Break the L0 Bootstrap/Upgrade Plane (`crates/protocol/src/l0.rs`)**:
+   - Never import or embed L1/L2 business types (`tmate_domain::*`, `DaemonStatus`, `ServerRecord`, `ServerCapabilities`, `VersionVector`, `ClientRequest`, etc.) in `protocol::l0`, and never rename/remove/retype L0 wire fields inside the ≥ 12-month / ≥ 2-minor compatibility window.
+   - Always treat L1/L2 `ProtocolMismatch` distinctly from transport errors: never auto-spawn retry loops when a daemon is already running on an incompatible version.
+   - Any L0 wire change MUST update golden JSON snapshots and pass cross-version tests.
 

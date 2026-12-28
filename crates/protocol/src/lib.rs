@@ -1,7 +1,30 @@
-//! Versioned wire protocols for Teammate:
-//! 1. Client (`apps/desktop`, `apps/tmate`) <-> Local `tmated`
-//! 2. Peer-to-peer `tmated` <-> `tmated` Mesh
-//! 3. `tmated` <-> `tmate-runner` (zero-loss online upgrade re-attach)
+//! Versioned wire protocols for Teammate (Three-Layer Architecture):
+//! - **L0 (`l0`)**: Bootstrap / Upgrade plane (long compatibility window: `>= 12 months` / `>= 2 minor releases`).
+//! - **L1 (`control`)**: Full management control plane (`ClientEnvelope` / `ClientRequest` / `ClientResponse`).
+//! - **L2 (`data`)**: Data plane (PTY streams, events, Mesh sync, file/diff transfer).
+
+pub mod l0;
+pub use l0::*;
+
+/// L1 Full Control Plane re-exports (management RPCs governed by `PROTOCOL_VERSION`).
+pub mod control {
+    pub use crate::{
+        AgentDiagnosticsSnapshot, AgentHookEvent, AgentHookEventKind, BootstrapPlanSummary,
+        ClientEnvelope, ClientRequest, ClientResponse, CompatibilityState, CredentialCatalogView,
+        DaemonStatus, DevContainerInfoView, HandoffReport, IncompatibleEntitiesReport,
+        IncompatiblePeerInfo, IncompatibleRunnerInfo, MemoryConfigView, MeshSyncReport,
+        NodeUpgradeOutcome, RemoteBootstrapOutcome, RemoteSshProbeResult, SelfEvolveLaunchView,
+        SelfEvolvePlanView, UpdateCheckReport, UpdateSource,
+    };
+}
+
+/// L2 Data Plane re-exports (PTY streams, live events, Mesh sync, file/diff transfer).
+pub mod data {
+    pub use crate::{
+        DaemonEvent, MeshFrame, RepoDiffFile, RunnerRequest, RunnerResponse, TerminalChunk,
+        WorkspaceFileContent, WorkspaceFileEntry,
+    };
+}
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -156,11 +179,10 @@ where
     Ok(())
 }
 
-/// Read a 4-byte big-endian length-prefixed JSON frame.
-pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+/// Read a raw 4-byte big-endian length-prefixed frame payload (outer L0/L1/L2 transport).
+pub async fn read_raw_frame<R>(reader: &mut R) -> Result<Vec<u8>, ProtocolError>
 where
     R: AsyncRead + Unpin,
-    T: DeserializeOwned,
 {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
@@ -174,6 +196,16 @@ where
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
+    Ok(payload)
+}
+
+/// Read a 4-byte big-endian length-prefixed JSON frame.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let payload = read_raw_frame(reader).await?;
     Ok(serde_json::from_slice(&payload)?)
 }
 
@@ -193,7 +225,6 @@ pub struct ClientEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
-    Ping,
     GetStatus,
     ListServers,
     AddCustomServer {
@@ -236,17 +267,6 @@ pub enum ClientRequest {
     /// start remote `tmated`, and join it to this Mesh (for dev/air-gapped workflows).
     PushLocalBootstrap {
         server_id: ServerId,
-    },
-    /// Upgrade local or remote node binaries (prefers Mesh mTLS copy for same OS/arch,
-    /// with automatic GitHub Release or SSH/SCP N-1 fallback).
-    UpgradeNode {
-        server_id: ServerId,
-        #[serde(default)]
-        source: UpdateSource,
-        #[serde(default)]
-        local_bin_dir: Option<String>,
-        #[serde(default)]
-        release_tag: Option<String>,
     },
     /// Check GitHub Releases latest version (cached unless `force_refresh` is true) and
     /// inspect whether a newer local developer build exists on this machine.
@@ -503,7 +523,6 @@ pub enum ClientRequest {
         #[serde(default)]
         interrupt_and_send: bool,
     },
-    ListIncompatibleEntities,
     SetIncompatiblePolicy {
         ignore_incompatible: bool,
     },
@@ -526,7 +545,6 @@ pub enum ClientRequest {
     },
     /// Fetch strictly local, sanitized Layer 1/2 Agent Hook & MCP observability diagnostics.
     GetAgentDiagnostics,
-    ShutdownDaemon,
 }
 
 /// Canonical Layer 1 lifecycle event emitted by any coding agent hook (Copilot, Claude, Codex, Gemini, OpenCode).
@@ -928,17 +946,12 @@ pub struct DaemonEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ClientResponse {
-    Pong {
-        protocol_version: u32,
-        daemon_version: String,
-    },
     Status(DaemonStatus),
     Servers(Vec<ServerRecord>),
     Server(Box<ServerRecord>),
     RemoteSshProbe(RemoteSshProbeResult),
     BootstrapPlan(BootstrapPlanSummary),
     BootstrapOutcome(RemoteBootstrapOutcome),
-    UpgradeNodeOutcome(NodeUpgradeOutcome),
     UpdateCheck(UpdateCheckReport),
     Workspaces(Vec<WorkspaceRecord>),
     Workspace(WorkspaceRecord),
@@ -1240,14 +1253,14 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             request_id: "req-1".into(),
             idempotency_key: Some("idem-1".into()),
-            request: ClientRequest::Ping,
+            request: ClientRequest::GetStatus,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &env).await.unwrap();
         let mut cursor = &buf[..];
         let decoded: ClientEnvelope = read_frame(&mut cursor).await.unwrap();
         assert_eq!(decoded.request_id, "req-1");
-        assert!(matches!(decoded.request, ClientRequest::Ping));
+        assert!(matches!(decoded.request, ClientRequest::GetStatus));
     }
 
     #[test]
