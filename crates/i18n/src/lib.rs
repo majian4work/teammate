@@ -79,6 +79,8 @@ pub enum TextKey {
     SwitchServer,
     RenameSession,
     RenameSessionPlaceholder,
+    ResetWorkspaceAutoName,
+    WorkspaceNameLockedTooltip,
     ActionUseCurrentFolder,
     CloseSession,
     RemoteVerify,
@@ -459,6 +461,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::RenameSessionPlaceholder) => "Workspace name",
         (Locale::ZhCn, TextKey::RenameSessionPlaceholder) => "工作区名称",
+
+        (Locale::En, TextKey::ResetWorkspaceAutoName) => "Reset to auto name",
+        (Locale::ZhCn, TextKey::ResetWorkspaceAutoName) => "恢复自动命名",
+
+        (Locale::En, TextKey::WorkspaceNameLockedTooltip) => "Custom name locked",
+        (Locale::ZhCn, TextKey::WorkspaceNameLockedTooltip) => "自定义名称已锁定",
 
         (Locale::En, TextKey::ActionUseCurrentFolder) => "Use current tab folder",
         (Locale::ZhCn, TextKey::ActionUseCurrentFolder) => "设为当前标签目录",

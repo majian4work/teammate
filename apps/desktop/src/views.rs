@@ -123,7 +123,9 @@ impl TmateApp {
         let menu = self.session_context_menu.clone()?;
         let loc = self.locale;
         let rename_gid = menu.group_id.clone();
+        let reset_gid = menu.group_id.clone();
         let close_gid = menu.group_id.clone();
+        let is_locked = self.is_workspace_name_locked(&menu.group_id);
 
         Some(
             div()
@@ -150,7 +152,7 @@ impl TmateApp {
                         .absolute()
                         .left(menu.position.x)
                         .top(menu.position.y)
-                        .w(px(184.0))
+                        .w(px(204.0))
                         .p_1()
                         .gap(px(2.0))
                         .bg(cx.theme().popover)
@@ -188,6 +190,33 @@ impl TmateApp {
                                     this.open_rename_session_modal(rename_gid.clone(), window, cx);
                                 })),
                         )
+                        .when(is_locked, |el| {
+                            el.child(
+                                Button::new("ctx-sess-reset-name")
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::RotateCcw)
+                                                    .size(px(13.0))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .child(t(loc, TextKey::ResetWorkspaceAutoName)),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reset_workspace_auto_name(reset_gid.clone(), cx);
+                                    })),
+                            )
+                        })
                         .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
                         .child(
                             Button::new("ctx-sess-close")
@@ -1059,6 +1088,11 @@ impl TmateApp {
                         cx.theme().muted_foreground
                     };
                     let session_name = self.session_group_display_name(first_tab);
+                    let is_name_locked = self.is_workspace_name_locked(first_tab.workspace_key());
+                    let ws_root_path =
+                        self.workspace_root_dir(first_tab.workspace_key(), first_tab);
+                    let ws_row_tooltip =
+                        format_workspace_row_tooltip(is_name_locked, &ws_root_path, loc);
                     let ws_num_label = first_tab.workspace_label();
                     let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
                         .iter()
@@ -1099,6 +1133,7 @@ impl TmateApp {
                                     .small()
                                     .w_full()
                                     .selected(selected)
+                                    .tooltip(ws_row_tooltip)
                                     .child(
                                         h_flex()
                                             .w_full()
@@ -1130,7 +1165,18 @@ impl TmateApp {
                                                             .text_xs()
                                                             .truncate()
                                                             .child(session_name),
-                                                    ),
+                                                    )
+                                                    .when(is_name_locked, |el| {
+                                                        el.child(
+                                                            Icon::new(
+                                                                gpui_kit::assets::IconName::Lock,
+                                                            )
+                                                            .size(px(10.0))
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            ),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 h_flex()
@@ -5160,6 +5206,26 @@ impl TmateApp {
         col = col.child(audit_card);
 
         col
+    }
+}
+
+pub(crate) fn format_workspace_row_tooltip(
+    is_name_locked: bool,
+    root_path: &str,
+    loc: tmate_i18n::Locale,
+) -> String {
+    let trimmed = root_path.trim();
+    if is_name_locked {
+        if trimmed.is_empty() {
+            t(loc, TextKey::WorkspaceNameLockedTooltip).to_string()
+        } else {
+            format!(
+                "{} · {trimmed}",
+                t(loc, TextKey::WorkspaceNameLockedTooltip)
+            )
+        }
+    } else {
+        trimmed.to_string()
     }
 }
 

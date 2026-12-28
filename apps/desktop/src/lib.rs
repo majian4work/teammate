@@ -2425,6 +2425,20 @@ impl TmateApp {
         cx.notify();
     }
 
+    pub(crate) fn is_workspace_name_locked(&self, group_id: &str) -> bool {
+        self.session_group_aliases
+            .get(group_id)
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    pub(crate) fn reset_workspace_auto_name(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.session_context_menu = None;
+        if self.session_group_aliases.remove(&group_id).is_some() {
+            self.persist_ui_prefs();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn confirm_rename_session(&mut self, cx: &mut Context<Self>) {
         let Some(ActiveModal::RenameSession { group_id }) = self.active_modal.clone() else {
             return;
@@ -8099,5 +8113,27 @@ mod tests {
             "DNS lookup failed"
         );
         assert!(super::views::format_release_summary(false, None, None, Locale::En).is_empty());
+    }
+
+    #[test]
+    fn workspace_row_tooltip_surfaces_lock_status_and_real_root_path() {
+        assert_eq!(
+            super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::En),
+            format!(
+                "{} · ~/teammate",
+                t(Locale::En, TextKey::WorkspaceNameLockedTooltip)
+            )
+        );
+        assert_eq!(
+            super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::ZhCn),
+            format!(
+                "{} · ~/teammate",
+                t(Locale::ZhCn, TextKey::WorkspaceNameLockedTooltip)
+            )
+        );
+        assert_eq!(
+            super::views::format_workspace_row_tooltip(false, "~/teammate", Locale::En),
+            "~/teammate"
+        );
     }
 }
