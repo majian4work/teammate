@@ -1,0 +1,7 @@
+{
+  "type": "control_upgrade",
+  "target_version": "v0.4.0",
+  "artifact_url": null,
+  "sha256": null,
+  "dry_run": true
+}

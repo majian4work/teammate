@@ -1,0 +1,6 @@
+{
+  "type": "control_upgrade_ack",
+  "accepted": true,
+  "strategy": "supervisor_release",
+  "message": "Dry-run accepted"
+}

@@ -1,0 +1,6 @@
+{
+  "kind": "error",
+  "data": {
+    "message": "PTY closed"
+  }
+}

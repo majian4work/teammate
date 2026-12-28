@@ -1,0 +1,404 @@
+//! Golden JSON snapshot & forward-compatibility guard for all L0 control-plane messages.
+//!
+//! Covers:
+//! 1. Local IPC L0 (`protocol::l0::{L0Envelope, L0Request, L0Response}`)
+//! 2. Mesh L0 (`MeshFrame::{Hello, HelloAck, Heartbeat, ControlUpgrade, ControlUpgradeAck, StageBinaryChunk, StageBinaryChunkAck, CommitBinaryUpgrade, CommitBinaryUpgradeAck, Unsupported}`)
+//! 3. Runner L0 (`RunnerRequest::*` and `RunnerResponse::*`)
+//!
+//! Any mismatch fails with `L0 变更需走兼容窗口流程`.
+
+use chrono::{TimeZone, Utc};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use tmate_domain::NodeId;
+use tmate_protocol::l0::{
+    DataDirKind, IncompatibleControlRow, IncompatibleRunnerRow, L0_SUPPORTED, L0_VERSION,
+    L0Envelope, L0Request, L0Response, default_control_capabilities,
+};
+use tmate_protocol::{
+    MIN_COMPAT_PROTOCOL_VERSION, MeshFrame, PROTOCOL_VERSION, RunnerRequest, RunnerResponse,
+    StagedBinaryDigest,
+};
+
+const COMPAT_PROCESS_HINT: &str = "L0 变更需走兼容窗口流程 (L0 change requires compat-window process: see AGENTS.md §2; only add optional #[serde(default)] fields, tag shims with COMPAT(sunset, scope: l0), update snapshots intentionally with UPDATE_L0_SNAPSHOTS=1, and pass cross-version tests)";
+
+fn snapshots_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("snapshots")
+        .join("l0")
+}
+
+fn assert_golden<T>(name: &str, value: &T)
+where
+    T: Serialize + DeserializeOwned,
+{
+    let dir = snapshots_dir();
+    let path = dir.join(format!("{name}.json"));
+    let actual = format!(
+        "{}\n",
+        serde_json::to_string_pretty(value)
+            .expect("serialize L0 value")
+            .replace("\r\n", "\n")
+    );
+
+    if std::env::var("UPDATE_L0_SNAPSHOTS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(&dir).expect("create snapshots/l0 dir");
+        std::fs::write(&path, actual.as_bytes()).expect("write L0 snapshot");
+    }
+
+    let expected_raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "Missing L0 golden snapshot `{}` ({e}). {COMPAT_PROCESS_HINT}",
+            path.display()
+        )
+    });
+    let expected = expected_raw.replace("\r\n", "\n");
+
+    // 1. Pinned golden JSON must deserialize cleanly into current HEAD type.
+    let _decoded: T = serde_json::from_str(&expected).unwrap_or_else(|e| {
+        panic!(
+            "Failed to deserialize pinned L0 golden snapshot `{name}.json`: {e}\n{COMPAT_PROCESS_HINT}"
+        )
+    });
+
+    // 2. Canonical serialization must match golden snapshot byte-for-byte.
+    assert_eq!(
+        actual, expected,
+        "L0 golden snapshot mismatch for `{name}.json`!\n{COMPAT_PROCESS_HINT}"
+    );
+
+    // 3. Forward-compatibility: injecting an unknown field at top-level must still deserialize.
+    let mut json_val: serde_json::Value =
+        serde_json::from_str(&expected).expect("parse golden JSON as Value");
+    if let Some(obj) = json_val.as_object_mut() {
+        obj.insert(
+            "future_l0_optional_field".to_string(),
+            serde_json::json!("compat-check"),
+        );
+        let with_extra = serde_json::to_string(&json_val).expect("serialize augmented Value");
+        let _decoded_extra: T = serde_json::from_str(&with_extra).unwrap_or_else(|e| {
+            panic!(
+                "L0 type `{name}` rejected unknown extra field (breaks forward-compat): {e}\n{COMPAT_PROCESS_HINT}"
+            )
+        });
+    }
+}
+
+#[test]
+fn l0_local_ipc_golden_snapshots_match() {
+    assert_golden(
+        "ipc_control_hello",
+        &L0Envelope::new(
+            "req-l0-hello-1",
+            L0Request::ControlHello {
+                l0_supported: L0_SUPPORTED,
+                app_version: "0.4.0".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                control_capabilities: default_control_capabilities(),
+                pid: 4242,
+                data_dir_kind: DataDirKind::Prod,
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_hello_ack",
+        &L0Response::ControlHelloAck {
+            l0_version: L0_VERSION,
+            l0_supported: L0_SUPPORTED,
+            app_version: "0.4.0".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            control_capabilities: default_control_capabilities(),
+            pid: 4242,
+            data_dir_kind: DataDirKind::Prod,
+        },
+    );
+    assert_golden(
+        "ipc_control_restart",
+        &L0Envelope::new("req-l0-restart-1", L0Request::ControlRestart),
+    );
+    assert_golden(
+        "ipc_control_shutdown",
+        &L0Envelope::new("req-l0-shutdown-1", L0Request::ControlShutdown),
+    );
+    assert_golden(
+        "ipc_control_upgrade",
+        &L0Envelope::new(
+            "req-l0-upgrade-1",
+            L0Request::ControlUpgrade {
+                server_id: Some("gpu-box".to_string()),
+                target_version: Some("v0.4.0".to_string()),
+                artifact_url: None,
+                sha256: None,
+                source: Some("github_release".to_string()),
+                local_bin_dir: None,
+                dry_run: true,
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_upgrade_result",
+        &L0Response::UpgradeResult {
+            target: "gpu-box".to_string(),
+            upgraded: false,
+            strategy: "supervisor_release".to_string(),
+            previous_version: Some("0.4.0".to_string()),
+            new_version: Some("v0.4.0".to_string()),
+            dry_run: true,
+            message: "Dry-run validated".to_string(),
+        },
+    );
+    assert_golden(
+        "ipc_control_list_incompatible",
+        &L0Envelope::new("req-l0-incompat-1", L0Request::ControlListIncompatible),
+    );
+    assert_golden(
+        "ipc_control_incompatible_list",
+        &L0Response::IncompatibleList {
+            items: vec![IncompatibleControlRow {
+                server_slug: "gpu-box".to_string(),
+                node_id: "node-gpu-1".to_string(),
+                app_version: "0.3.9".to_string(),
+                protocol_version: 1,
+                min_compat_protocol: 1,
+                l0_supported: [1, 1],
+                mesh_addr: "10.0.0.2:7777".to_string(),
+                reason: "Protocol v1 outside supported range".to_string(),
+                detected_at_ms: 1744000000000,
+            }],
+            runners: vec![IncompatibleRunnerRow {
+                runner_id: "runner-1".to_string(),
+                pane_id: "pane-1".to_string(),
+                pid: 9001,
+                endpoint: r"\\.\pipe\tmate-runner-1".to_string(),
+                app_version: "0.3.9".to_string(),
+                protocol_version: 1,
+                reason: "Runner protocol mismatch".to_string(),
+                detected_at_ms: 1744000000000,
+            }],
+            ignore_incompatible: false,
+            local_protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            local_app_version: "0.4.0".to_string(),
+        },
+    );
+    assert_golden(
+        "ipc_control_ok",
+        &L0Response::Ok {
+            message: "Restarting daemon".to_string(),
+        },
+    );
+    assert_golden(
+        "ipc_control_unsupported",
+        &L0Response::Unsupported {
+            message: "Unsupported L0 request".to_string(),
+        },
+    );
+    assert_golden(
+        "ipc_control_error",
+        &L0Response::Error {
+            code: "unauthorized".to_string(),
+            message: "ACL rejected".to_string(),
+        },
+    );
+}
+
+#[test]
+fn l0_mesh_golden_snapshots_match() {
+    let ts = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    assert_golden(
+        "mesh_hello",
+        &MeshFrame::Hello {
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: NodeId::from("node-alpha"),
+            server_slug: Some("alpha".to_string()),
+            server_slug_claimed: true,
+            daemon_version: "0.4.0".to_string(),
+            mesh_addr: "127.0.0.1:7777".to_string(),
+            control_capabilities: default_control_capabilities(),
+            join_token: None,
+        },
+    );
+    assert_golden(
+        "mesh_hello_ack",
+        &MeshFrame::HelloAck {
+            l0_version: L0_VERSION,
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            app_version: "0.4.0".to_string(),
+            node_id: NodeId::from("node-beta"),
+            control_capabilities: default_control_capabilities(),
+            assigned_server_slug: Some("beta".to_string()),
+            control_only: true,
+            reason: Some("L1 protocol mismatch; control-only mode active".to_string()),
+        },
+    );
+    assert_golden(
+        "mesh_heartbeat",
+        &MeshFrame::Heartbeat {
+            node_id: NodeId::from("node-alpha"),
+            timestamp: ts,
+        },
+    );
+    assert_golden(
+        "mesh_control_upgrade",
+        &MeshFrame::ControlUpgrade {
+            target_version: Some("v0.4.0".to_string()),
+            artifact_url: None,
+            sha256: None,
+            dry_run: true,
+        },
+    );
+    assert_golden(
+        "mesh_control_upgrade_ack",
+        &MeshFrame::ControlUpgradeAck {
+            accepted: true,
+            strategy: "supervisor_release".to_string(),
+            message: "Dry-run accepted".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_stage_binary_chunk",
+        &MeshFrame::StageBinaryChunk {
+            transfer_id: "tx-1".to_string(),
+            binary_name: "tmated".to_string(),
+            offset: 0,
+            total_size: 4,
+            data: vec![1, 2, 3, 4],
+        },
+    );
+    assert_golden(
+        "mesh_stage_binary_chunk_ack",
+        &MeshFrame::StageBinaryChunkAck {
+            transfer_id: "tx-1".to_string(),
+            bytes_written: 4,
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_commit_binary_upgrade",
+        &MeshFrame::CommitBinaryUpgrade {
+            transfer_id: "tx-1".to_string(),
+            files: vec![StagedBinaryDigest {
+                binary_name: "tmated".to_string(),
+                sha256: "deadbeef".to_string(),
+                total_size: 4,
+            }],
+            restart_daemon: true,
+        },
+    );
+    assert_golden(
+        "mesh_commit_binary_upgrade_ack",
+        &MeshFrame::CommitBinaryUpgradeAck {
+            succeeded: true,
+            installed_dir: "/usr/local/bin".to_string(),
+            new_version: Some("0.4.0".to_string()),
+            restarting: true,
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_unsupported",
+        &MeshFrame::Unsupported {
+            message: "Connection is in L0 control-only mode".to_string(),
+        },
+    );
+}
+
+#[test]
+fn l0_runner_golden_snapshots_match() {
+    assert_golden(
+        "runner_hello",
+        &RunnerRequest::Hello {
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            app_version: "0.4.0".to_string(),
+            control_capabilities: default_control_capabilities(),
+        },
+    );
+    assert_golden(
+        "runner_hello_ack",
+        &RunnerResponse::HelloAck {
+            l0_version: L0_VERSION,
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            app_version: "0.4.0".to_string(),
+            control_capabilities: default_control_capabilities(),
+            runner_id: "runner-1".to_string(),
+        },
+    );
+    assert_golden("runner_get_info", &RunnerRequest::GetInfo);
+    assert_golden(
+        "runner_read_output",
+        &RunnerRequest::ReadOutput {
+            since_offset: 128,
+            wait_ms: Some(250),
+        },
+    );
+    assert_golden(
+        "runner_write_input",
+        &RunnerRequest::WriteInput {
+            data: b"echo hi\n".to_vec(),
+        },
+    );
+    assert_golden(
+        "runner_resize",
+        &RunnerRequest::Resize {
+            cols: 120,
+            rows: 40,
+        },
+    );
+    assert_golden("runner_terminate", &RunnerRequest::Terminate);
+    assert_golden(
+        "runner_output",
+        &RunnerResponse::Output {
+            next_offset: 136,
+            data: b"hi\r\n".to_vec(),
+            exited: false,
+            exit_code: None,
+        },
+    );
+    assert_golden("runner_ok", &RunnerResponse::Ok);
+    assert_golden(
+        "runner_unsupported",
+        &RunnerResponse::Unsupported {
+            message: "Unknown runner request".to_string(),
+        },
+    );
+    assert_golden(
+        "runner_error",
+        &RunnerResponse::Error {
+            message: "PTY closed".to_string(),
+        },
+    );
+}
+
+#[test]
+fn l0_unknown_variants_deserialize_gracefully() {
+    let req: L0Request =
+        serde_json::from_str(r#"{"type":"future_l0_op","extra":true}"#).expect("L0Request unknown");
+    assert_eq!(req, L0Request::Unknown);
+
+    let resp: L0Response =
+        serde_json::from_str(r#"{"kind":"future_l0_ack","extra":1}"#).expect("L0Response unknown");
+    assert_eq!(resp, L0Response::Unknown);
+
+    let mesh: MeshFrame = serde_json::from_str(r#"{"type":"future_mesh_frame","extra":1}"#)
+        .expect("MeshFrame unknown");
+    assert!(matches!(mesh, MeshFrame::Unknown));
+
+    let rreq: RunnerRequest = serde_json::from_str(r#"{"type":"future_runner_op","extra":1}"#)
+        .expect("RunnerRequest unknown");
+    assert!(matches!(rreq, RunnerRequest::Unknown));
+
+    let rresp: RunnerResponse = serde_json::from_str(r#"{"kind":"future_runner_ack","extra":1}"#)
+        .expect("RunnerResponse unknown");
+    assert!(matches!(rresp, RunnerResponse::Unknown));
+}

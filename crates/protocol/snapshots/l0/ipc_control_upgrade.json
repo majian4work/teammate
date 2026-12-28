@@ -1,0 +1,15 @@
+{
+  "plane": "l0",
+  "l0_version": 1,
+  "request_id": "req-l0-upgrade-1",
+  "request": {
+    "type": "control_upgrade",
+    "server_id": "gpu-box",
+    "target_version": "v0.4.0",
+    "artifact_url": null,
+    "sha256": null,
+    "source": "github_release",
+    "local_bin_dir": null,
+    "dry_run": true
+  }
+}

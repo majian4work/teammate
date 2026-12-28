@@ -1,0 +1,24 @@
+{
+  "type": "hello",
+  "l0_supported": [
+    1,
+    1
+  ],
+  "protocol_version": 2,
+  "min_supported_protocol": 2,
+  "node_id": "node-alpha",
+  "server_slug": "alpha",
+  "server_slug_claimed": true,
+  "daemon_version": "0.4.0",
+  "mesh_addr": "127.0.0.1:7777",
+  "control_capabilities": [
+    "control_hello",
+    "restart",
+    "shutdown",
+    "upgrade",
+    "list_incompatible",
+    "mesh_control_only",
+    "supervisor_upgrade"
+  ],
+  "join_token": null
+}

@@ -1,0 +1,35 @@
+{
+  "kind": "incompatible_list",
+  "items": [
+    {
+      "server_slug": "gpu-box",
+      "node_id": "node-gpu-1",
+      "app_version": "0.3.9",
+      "protocol_version": 1,
+      "min_compat_protocol": 1,
+      "l0_supported": [
+        1,
+        1
+      ],
+      "mesh_addr": "10.0.0.2:7777",
+      "reason": "Protocol v1 outside supported range",
+      "detected_at_ms": 1744000000000
+    }
+  ],
+  "runners": [
+    {
+      "runner_id": "runner-1",
+      "pane_id": "pane-1",
+      "pid": 9001,
+      "endpoint": "\\\\.\\pipe\\tmate-runner-1",
+      "app_version": "0.3.9",
+      "protocol_version": 1,
+      "reason": "Runner protocol mismatch",
+      "detected_at_ms": 1744000000000
+    }
+  ],
+  "ignore_incompatible": false,
+  "local_protocol_version": 2,
+  "min_supported_protocol": 2,
+  "local_app_version": "0.4.0"
+}

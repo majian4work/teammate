@@ -1,0 +1,13 @@
+{
+  "type": "stage_binary_chunk",
+  "transfer_id": "tx-1",
+  "binary_name": "tmated",
+  "offset": 0,
+  "total_size": 4,
+  "data": [
+    1,
+    2,
+    3,
+    4
+  ]
+}

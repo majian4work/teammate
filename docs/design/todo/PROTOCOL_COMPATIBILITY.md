@@ -1,8 +1,28 @@
-# TODO: Protocol Compatibility Detection, Isolation & Auto-Upgrade
+# Protocol Compatibility: Three-Layer Architecture (`L0` / `L1` / `L2`), Isolation & Auto-Upgrade
 
-Status: **Implemented** (protocol handshake negotiation, strict isolation in `tmated`/`mesh-sync`/`team`, Desktop incompatibility modal & `Servers -> Updates -> Compatibility & Cleanup`, CLI `tmate compat ls`/`cleanup` + `tmate status` warning, and debounced rolling auto-upgrade for compatible older peers)
+Status: **Implemented** (Three-layer `L0`/`L1`/`L2` protocol separation, independent `L0_VERSION` range negotiation with `>= 12 months / >= 2 minor releases` compat window, fast Local IPC `ProtocolMismatch`, auth-first Mesh L0 handshake + control-only session mode, Runner L0 re-attach, Supervisor release-upgrade transport, golden JSON snapshots & cross-version CI)
 
-## 1. Problem & Goal
+## 1. Three-Layer Protocol Architecture
+
+Starting with `v0.4.0`, Teammate separates all wire protocols into three explicit layers (see `AGENTS.md §2`):
+
+| Layer | Responsibility | Versioning & Compat Policy | Code Location |
+|---|---|---|---|
+| **L0 Bootstrap / Upgrade Plane** | `ControlHello`, `ControlRestart`, `ControlShutdown`, `ControlUpgrade`, `ControlListIncompatible`, Mesh minimal `Hello`/`HelloAck`/`Heartbeat`/`ControlUpgrade`, Runner `Hello`/re-attach | Independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION`; both sides advertise `l0_supported: [min, max]` and negotiate highest common version. Compat window: **`>= 12 months` or `>= 2 minor releases`** (whichever is longer). Shims tagged `COMPAT(sunset: ..., scope: l0)`. Additive optional fields only; **zero L1/L2 business types**. | `crates/protocol/src/l0.rs`, `MeshFrame` L0 subset & `RunnerRequest`/`RunnerResponse` in `crates/protocol/src/lib.rs`, `crates/protocol/snapshots/l0/` |
+| **L1 Full Control Plane** | Management RPCs (workspaces, tabs, panes, servers, team, settings, status) | `PROTOCOL_VERSION` / `MIN_COMPAT_PROTOCOL_VERSION` (`N` / `N-1`) | `ClientRequest` / `ClientResponse` in `crates/protocol/src/lib.rs` |
+| **L2 Data Plane** | PTY output streams, live events, Mesh causal sync, file/diff transfer | `PROTOCOL_VERSION` + capability gating | `MeshFrame` business variants & event/PTY frames |
+
+### L0 Invariants & Fallback
+- **Fast Local IPC mismatch**: `tmate-client::ensure_connected` opens every connection with `L0Request::ControlHello` and distinguishes transport failure (auto-spawn/retry) from `ClientError::ProtocolMismatch` (immediate typed error, `< 500 ms`).
+- **Auth-first Mesh security**: `tmated` / `tmate-mesh-sync` verifies mTLS identity (`auth_id == node_id`) and pairing (`join_token` / paired cert) *before* classifying L1/L2 incompatibility or recording a peer in `IncompatibleRegistry`. Paired incompatible peers stay open in an authenticated **L0 control-only session** (heartbeat + `ControlUpgrade` allowed; all L1/L2 frames receive `MeshFrame::Unsupported`).
+- **Zero-loss Runner re-attach**: `tmate-runner` negotiates `l0_supported` on `RunnerRequest::Hello`, keeping live PTYs attached across `tmated` L1/L2 upgrades.
+- **Supervisor self-download upgrade**: `ControlUpgrade` delegates to `tmate-supervisor release-upgrade`, which downloads the target host's own OS/arch release artifact from GitHub Releases, verifies `SHA256SUMS.txt`, backs up SQLite WAL, swaps `current.json`, health-checks via L0 `ControlHello`, and auto-rolls back on failure.
+- **Permanent fallback**: If even `l0_supported` ranges have no overlap, Desktop/CLI instruct the user to run manual or SSH bootstrap reinstall.
+- **Automated guards**: Static test `l0_module_never_references_l1_or_l2_business_types`, golden JSON snapshots in `crates/protocol/snapshots/l0/` (`l0_golden_snapshots.rs`), pinned-fixture cross-version integration test (`apps/daemon/tests/l0_cross_version.rs`), and the `l0-cross-version` CI job in `.github/workflows/ci.yml`.
+
+---
+
+## 2. Original Problem & Goal (Historical Reference)
 
 During rapid iteration across multiple Windows/Linux machines, a running Desktop/CLI client or `tmated` node may encounter an older or incompatible `tmated` peer or `tmate-runner` process. Silent partial failures or garbled RPC frames degrade reliability.
 

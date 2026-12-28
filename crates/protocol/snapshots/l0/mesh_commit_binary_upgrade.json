@@ -1,0 +1,12 @@
+{
+  "type": "commit_binary_upgrade",
+  "transfer_id": "tx-1",
+  "files": [
+    {
+      "binary_name": "tmated",
+      "sha256": "deadbeef",
+      "total_size": 4
+    }
+  ],
+  "restart_daemon": true
+}

@@ -1,0 +1,26 @@
+{
+  "plane": "l0",
+  "l0_version": 1,
+  "request_id": "req-l0-hello-1",
+  "request": {
+    "type": "control_hello",
+    "l0_supported": [
+      1,
+      1
+    ],
+    "app_version": "0.4.0",
+    "protocol_version": 2,
+    "min_compat_protocol": 2,
+    "control_capabilities": [
+      "control_hello",
+      "restart",
+      "shutdown",
+      "upgrade",
+      "list_incompatible",
+      "mesh_control_only",
+      "supervisor_upgrade"
+    ],
+    "pid": 4242,
+    "data_dir_kind": "prod"
+  }
+}

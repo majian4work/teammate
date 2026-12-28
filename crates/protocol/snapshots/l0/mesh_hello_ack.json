@@ -1,0 +1,24 @@
+{
+  "type": "hello_ack",
+  "l0_version": 1,
+  "l0_supported": [
+    1,
+    1
+  ],
+  "protocol_version": 2,
+  "min_supported_protocol": 2,
+  "app_version": "0.4.0",
+  "node_id": "node-beta",
+  "control_capabilities": [
+    "control_hello",
+    "restart",
+    "shutdown",
+    "upgrade",
+    "list_incompatible",
+    "mesh_control_only",
+    "supervisor_upgrade"
+  ],
+  "assigned_server_slug": "beta",
+  "control_only": true,
+  "reason": "L1 protocol mismatch; control-only mode active"
+}

@@ -1,0 +1,5 @@
+{
+  "type": "read_output",
+  "since_offset": 128,
+  "wait_ms": 250
+}

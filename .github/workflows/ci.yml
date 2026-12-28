@@ -33,6 +33,28 @@ jobs:
       - name: Test headless crates & E2E Mesh workflows
         run: cargo test --workspace --exclude tmate-desktop
 
+  l0-cross-version:
+    name: L0 Control Plane Golden Snapshots & Cross-Version Compat
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Verify L0 isolation from L1/L2 business types
+        run: cargo test -p tmate-protocol l0_module_never_references_l1_or_l2_business_types
+      - name: Verify L0 golden JSON snapshots & forward-compat
+        run: cargo test -p tmate-protocol --test l0_golden_snapshots
+      - name: Verify fast Client ProtocolMismatch & Mesh auth-first security
+        run: |
+          cargo test -p tmate-client ensure_connected_returns_protocol_mismatch_immediately_without_spawn_loop
+          cargo test -p tmate-mesh-sync unauthenticated_mesh_peer_with_bad_version_is_not_recorded_as_incompatible
+      - name: Verify pinned-fixture L0 cross-version IPC & runner re-attach
+        run: |
+          cargo test -p tmated --test l0_cross_version
+          cargo test -p tmate-runner runner_hello_reattaches_across_future_business_protocol_within_l0_window
+
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)
     runs-on: ubuntu-latest

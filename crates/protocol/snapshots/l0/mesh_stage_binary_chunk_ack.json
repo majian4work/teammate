@@ -1,0 +1,6 @@
+{
+  "type": "stage_binary_chunk_ack",
+  "transfer_id": "tx-1",
+  "bytes_written": 4,
+  "error": null
+}

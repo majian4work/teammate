@@ -1,0 +1,10 @@
+{
+  "kind": "upgrade_result",
+  "target": "gpu-box",
+  "upgraded": false,
+  "strategy": "supervisor_release",
+  "previous_version": "0.4.0",
+  "new_version": "v0.4.0",
+  "dry_run": true,
+  "message": "Dry-run validated"
+}

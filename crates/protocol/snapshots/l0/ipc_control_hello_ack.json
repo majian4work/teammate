@@ -1,0 +1,22 @@
+{
+  "kind": "control_hello_ack",
+  "l0_version": 1,
+  "l0_supported": [
+    1,
+    1
+  ],
+  "app_version": "0.4.0",
+  "protocol_version": 2,
+  "min_compat_protocol": 2,
+  "control_capabilities": [
+    "control_hello",
+    "restart",
+    "shutdown",
+    "upgrade",
+    "list_incompatible",
+    "mesh_control_only",
+    "supervisor_upgrade"
+  ],
+  "pid": 4242,
+  "data_dir_kind": "prod"
+}

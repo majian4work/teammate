@@ -1074,6 +1074,35 @@ mod tests {
             other => panic!("expected HelloAck across business protocol bump, got {other:?}"),
         }
 
+        // 1b. Pinned golden JSON fixture (`runner_hello.json`) also re-attaches cleanly.
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("crates")
+            .join("protocol")
+            .join("snapshots")
+            .join("l0")
+            .join("runner_hello.json");
+        let fixture_raw = std::fs::read_to_string(&fixture_path)
+            .expect("read pinned runner_hello.json L0 fixture");
+        let mut pinned_hello: RunnerRequest =
+            serde_json::from_str(&fixture_raw).expect("deserialize pinned runner_hello.json");
+        if let RunnerRequest::Hello {
+            ref mut protocol_version,
+            ref mut min_supported_protocol,
+            ..
+        } = pinned_hello
+        {
+            *protocol_version = 999;
+            *min_supported_protocol = 999;
+        }
+        let (pinned_resp, pinned_exit) = host.handle_request(pinned_hello);
+        assert!(!pinned_exit);
+        assert!(
+            matches!(pinned_resp, RunnerResponse::HelloAck { .. }),
+            "expected HelloAck for pinned runner_hello.json fixture, got {pinned_resp:?}"
+        );
+
         // 2. GetInfo / Resize / ReadOutput all remain usable after re-attach.
         let (info_resp, _) = host.handle_request(RunnerRequest::GetInfo);
         assert!(matches!(info_resp, RunnerResponse::Info(_)));
