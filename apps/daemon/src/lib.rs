@@ -1901,6 +1901,58 @@ impl TmatedEngine {
                     },
                 }
             }
+            MeshFrame::ControlRestart { request_id } => {
+                // H1 security: L0 remote restart over Mesh is strictly limited to
+                // cryptographically verified mTLS + paired peers (allowed in control_only).
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ControlRestartAck {
+                        request_id,
+                        accepted: false,
+                        strategy: "rejected".to_string(),
+                        pid: None,
+                        app_version: None,
+                        message: "unauthenticated peer cannot trigger ControlRestart".to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ControlRestartAck {
+                        request_id,
+                        accepted: false,
+                        strategy: "rejected".to_string(),
+                        pid: None,
+                        app_version: None,
+                        message: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ControlRestart"
+                        ),
+                    };
+                }
+                match self.spawn_supervisor_restart() {
+                    Ok(msg) => {
+                        self.record_audit(
+                            auth_id,
+                            "daemon.control_restart_supervisor",
+                            "local",
+                            &msg,
+                        );
+                        MeshFrame::ControlRestartAck {
+                            request_id,
+                            accepted: true,
+                            strategy: "supervisor_restart".to_string(),
+                            pid: Some(std::process::id()),
+                            app_version: Some(DAEMON_VERSION.to_string()),
+                            message: msg,
+                        }
+                    }
+                    Err(sup_err) => MeshFrame::ControlRestartAck {
+                        request_id,
+                        accepted: false,
+                        strategy: "supervisor_unavailable".to_string(),
+                        pid: Some(std::process::id()),
+                        app_version: Some(DAEMON_VERSION.to_string()),
+                        message: sup_err,
+                    },
+                }
+            }
             MeshFrame::StageBinaryChunk {
                 transfer_id,
                 binary_name,
@@ -2312,7 +2364,17 @@ impl TmatedEngine {
                     },
                 }
             }
-            L0Request::ControlRestart => {
+            L0Request::ControlRestart { server_id } => {
+                let target = server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                if let Some(remote_target) = target {
+                    return L0Response::Error {
+                        code: "remote_restart_not_configured".to_string(),
+                        message: format!("remote restart for '{remote_target}' is not yet routed"),
+                    };
+                }
                 if let Some(proxy) = &self.cred_proxy {
                     proxy.shutdown();
                 }
@@ -2324,7 +2386,19 @@ impl TmatedEngine {
                     message: "tmated restarting cleanly (detached runners remain alive)".into(),
                 }
             }
-            L0Request::ControlShutdown => {
+            L0Request::ControlShutdown { server_id } => {
+                let target = server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                if let Some(remote_target) = target {
+                    return L0Response::Error {
+                        code: "unsupported_remote_shutdown".to_string(),
+                        message: format!(
+                            "remote shutdown for '{remote_target}' is disabled; use ControlRestart instead"
+                        ),
+                    };
+                }
                 if let Some(proxy) = &self.cred_proxy {
                     proxy.shutdown();
                 }
@@ -4908,6 +4982,105 @@ impl TmatedEngine {
             "Scheduled supervisor release-upgrade to {target_version} for {}/{} via {}",
             std::env::consts::OS,
             std::env::consts::ARCH,
+            sup_bin.display()
+        ))
+    }
+
+    fn spawn_supervisor_restart(&self) -> Result<String, String> {
+        let sup_name = if cfg!(windows) {
+            "tmate-supervisor.exe"
+        } else {
+            "tmate-supervisor"
+        };
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let install_dir = self.resolve_install_bin_dir();
+        let sup_bin = std::env::var_os("TMATE_SUPERVISOR_BIN")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join(sup_name)))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                let p = install_dir.join(sup_name);
+                p.is_file().then_some(p)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{sup_name} not found next to tmated or in {}",
+                    install_dir.display()
+                )
+            })?;
+        let daemon_bin = std::env::current_exe()
+            .ok()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
+                    && p.is_file()
+            })
+            .or_else(|| {
+                sup_bin
+                    .parent()
+                    .map(|d| d.join(daemon_name))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                let p = install_dir.join(daemon_name);
+                p.is_file().then_some(p)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{daemon_name} not found next to supervisor or in {}",
+                    install_dir.display()
+                )
+            })?;
+
+        let mesh_listen = self.mesh.mesh_addr();
+        let mut cmd = std::process::Command::new(&sup_bin);
+        cmd.arg("restart")
+            .arg("--daemon-bin")
+            .arg(&daemon_bin)
+            .arg("--data-dir")
+            .arg(&self.config.data_dir)
+            .arg("--ipc")
+            .arg(&self.config.ipc_endpoint);
+        if let Some(addr) = mesh_listen.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--mesh-listen").arg(addr);
+        }
+        if let Some(name) = self
+            .config
+            .node_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cmd.arg("--node-name").arg(name);
+        }
+        if self.config.sandbox_mode {
+            cmd.arg("--sandbox");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", sup_bin.display()))?;
+        Ok(format!(
+            "Scheduled supervisor restart of {} via {}",
+            daemon_bin.display(),
             sup_bin.display()
         ))
     }

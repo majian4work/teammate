@@ -117,11 +117,38 @@ fn l0_local_ipc_golden_snapshots_match() {
     );
     assert_golden(
         "ipc_control_restart",
-        &L0Envelope::new("req-l0-restart-1", L0Request::ControlRestart),
+        &L0Envelope::new(
+            "req-l0-restart-1",
+            L0Request::ControlRestart { server_id: None },
+        ),
+    );
+    assert_golden(
+        "ipc_control_restart_remote",
+        &L0Envelope::new(
+            "req-l0-restart-remote-1",
+            L0Request::ControlRestart {
+                server_id: Some("gpu-box".to_string()),
+            },
+        ),
+    );
+    assert_golden(
+        "ipc_control_restart_result",
+        &L0Response::RestartResult {
+            target: "gpu-box".to_string(),
+            restarted: true,
+            method: "mesh".to_string(),
+            mode: "graceful".to_string(),
+            pid: Some(4343),
+            app_version: Some("0.4.0".to_string()),
+            message: "restarted via supervisor".to_string(),
+        },
     );
     assert_golden(
         "ipc_control_shutdown",
-        &L0Envelope::new("req-l0-shutdown-1", L0Request::ControlShutdown),
+        &L0Envelope::new(
+            "req-l0-shutdown-1",
+            L0Request::ControlShutdown { server_id: None },
+        ),
     );
     assert_golden(
         "ipc_control_upgrade",
@@ -260,6 +287,23 @@ fn l0_mesh_golden_snapshots_match() {
             accepted: true,
             strategy: "supervisor_release".to_string(),
             message: "Dry-run accepted".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_restart",
+        &MeshFrame::ControlRestart {
+            request_id: "req-mesh-restart-1".to_string(),
+        },
+    );
+    assert_golden(
+        "mesh_control_restart_ack",
+        &MeshFrame::ControlRestartAck {
+            request_id: "req-mesh-restart-1".to_string(),
+            accepted: true,
+            strategy: "supervisor_restart".to_string(),
+            pid: Some(4242),
+            app_version: Some("0.4.0".to_string()),
+            message: "scheduled supervisor restart".to_string(),
         },
     );
     assert_golden(

@@ -16,7 +16,8 @@
     "upgrade",
     "list_incompatible",
     "mesh_control_only",
-    "supervisor_upgrade"
+    "supervisor_upgrade",
+    "mesh_restart"
   ],
   "assigned_server_slug": "beta",
   "control_only": true,

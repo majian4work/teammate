@@ -34,6 +34,7 @@ pub const L0_CAP_UPGRADE: &str = "upgrade";
 pub const L0_CAP_LIST_INCOMPATIBLE: &str = "list_incompatible";
 pub const L0_CAP_MESH_CONTROL_ONLY: &str = "mesh_control_only";
 pub const L0_CAP_SUPERVISOR_UPGRADE: &str = "supervisor_upgrade";
+pub const L0_CAP_MESH_RESTART: &str = "mesh_restart";
 
 pub fn default_control_capabilities() -> Vec<String> {
     vec![
@@ -44,6 +45,7 @@ pub fn default_control_capabilities() -> Vec<String> {
         L0_CAP_LIST_INCOMPATIBLE.to_string(),
         L0_CAP_MESH_CONTROL_ONLY.to_string(),
         L0_CAP_SUPERVISOR_UPGRADE.to_string(),
+        L0_CAP_MESH_RESTART.to_string(),
     ]
 }
 
@@ -153,8 +155,18 @@ pub enum L0Request {
         #[serde(default)]
         data_dir_kind: DataDirKind,
     },
-    ControlRestart,
-    ControlShutdown,
+    ControlRestart {
+        /// Optional remote server identifier (`None` or `"local"` restarts the local node).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+    },
+    ControlShutdown {
+        /// Optional remote server identifier (`None` or `"local"` shuts down the local node).
+        /// Remote shutdown is intentionally not exposed in Desktop UI (restart only) to avoid
+        /// stranding remote nodes without SSH/physical access.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+    },
     ControlUpgrade {
         /// Optional remote server identifier (`None` or `"local"` upgrades the local node).
         #[serde(default)]
@@ -206,6 +218,24 @@ pub enum L0Response {
         data_dir_kind: DataDirKind,
     },
     Ok {
+        #[serde(default)]
+        message: String,
+    },
+    RestartResult {
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        restarted: bool,
+        /// Transport/method used: `"local"`, `"mesh"`, `"ssh"`, or `"failed"`.
+        #[serde(default)]
+        method: String,
+        /// Shutdown mode: `"graceful"`, `"forced"`, or `"scheduled"`.
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        app_version: Option<String>,
         #[serde(default)]
         message: String,
     },

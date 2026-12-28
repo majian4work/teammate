@@ -16,7 +16,8 @@
       "upgrade",
       "list_incompatible",
       "mesh_control_only",
-      "supervisor_upgrade"
+      "supervisor_upgrade",
+      "mesh_restart"
     ],
     "runner_id": "runner-1"
   }

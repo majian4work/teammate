@@ -1159,6 +1159,27 @@ pub enum MeshFrame {
         #[serde(default)]
         message: String,
     },
+    /// **L0 Mesh Restart Trigger**: asks the target peer's supervisor to cleanly restart
+    /// `tmated` while keeping detached `tmate-runner` panes alive for zero-loss re-attach.
+    /// Permitted in `control_only` sessions; accepted ONLY from authenticated + paired peers.
+    ControlRestart {
+        #[serde(default)]
+        request_id: String,
+    },
+    ControlRestartAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        strategy: String,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        app_version: Option<String>,
+        #[serde(default)]
+        message: String,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,
@@ -1185,6 +1206,8 @@ impl MeshFrame {
                 | Self::Heartbeat { .. }
                 | Self::ControlUpgrade { .. }
                 | Self::ControlUpgradeAck { .. }
+                | Self::ControlRestart { .. }
+                | Self::ControlRestartAck { .. }
                 | Self::StageBinaryChunk { .. }
                 | Self::StageBinaryChunkAck { .. }
                 | Self::CommitBinaryUpgrade { .. }

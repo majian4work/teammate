@@ -1681,17 +1681,37 @@ impl TmateClient {
     }
 
     pub async fn shutdown_daemon(&self) -> Result<String, ClientError> {
-        match self.send_l0(L0Request::ControlShutdown).await? {
+        match self
+            .send_l0(L0Request::ControlShutdown { server_id: None })
+            .await?
+        {
             L0Response::Ok { message } => Ok(message),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
 
     pub async fn control_restart(&self) -> Result<String, ClientError> {
-        match self.send_l0(L0Request::ControlRestart).await? {
+        match self
+            .send_l0(L0Request::ControlRestart { server_id: None })
+            .await?
+        {
             L0Response::Ok { message } => Ok(message),
+            L0Response::RestartResult { message, .. } => Ok(message),
             _ => Err(ClientError::UnexpectedResponse),
         }
+    }
+
+    /// Restart a remote server's `tmated` via local daemon's L0 `ControlRestart`
+    /// (tries Mesh L0 `ControlRestart` first, including `control_only` peers, then falls back
+    /// to SSH restart when the remote daemon is unreachable).
+    pub async fn control_restart_server(
+        &self,
+        server_id: String,
+    ) -> Result<L0Response, ClientError> {
+        self.send_l0(L0Request::ControlRestart {
+            server_id: Some(server_id),
+        })
+        .await
     }
 
     /// Stream live Mesh/daemon events (`tmate events --json` & desktop live view updates).

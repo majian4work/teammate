@@ -95,6 +95,28 @@ enum Cmd {
         #[arg(long, default_value_t = false)]
         sandbox: bool,
     },
+    /// Cleanly restart `tmated` while preserving detached `tmate-runner` panes, respawn the
+    /// daemon binary, and verify L0 `ControlHello` IPC health with a new PID.
+    Restart {
+        #[arg(long)]
+        daemon_bin: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        ipc: String,
+        /// Optional mesh listen address to preserve across restart (e.g. sandbox ephemeral port).
+        #[arg(long)]
+        mesh_listen: Option<String>,
+        /// Optional node name to preserve across restart.
+        #[arg(long)]
+        node_name: Option<String>,
+        /// Maximum seconds to wait for restarted daemon IPC health check.
+        #[arg(long, default_value_t = 15)]
+        health_timeout_secs: u64,
+        /// Launch daemon in isolated `--sandbox` mode.
+        #[arg(long, default_value_t = false)]
+        sandbox: bool,
+    },
     /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
     /// probe IPC health (`status`, `servers`, `panes`), and capture crash stderr on failure.
     SandboxTrial {
@@ -212,6 +234,17 @@ fn spawn_daemon_process(
     ipc: &str,
     sandbox: bool,
 ) -> anyhow::Result<std::process::Child> {
+    spawn_daemon_process_with_opts(bin, data_dir, ipc, sandbox, None, None)
+}
+
+fn spawn_daemon_process_with_opts(
+    bin: &Path,
+    data_dir: &Path,
+    ipc: &str,
+    sandbox: bool,
+    mesh_listen: Option<&str>,
+    node_name: Option<&str>,
+) -> anyhow::Result<std::process::Child> {
     let mut cmd = Command::new(bin);
     cmd.arg("--data-dir")
         .arg(data_dir)
@@ -221,7 +254,15 @@ fn spawn_daemon_process(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if sandbox {
-        cmd.arg("--sandbox").arg("--mesh-listen").arg("127.0.0.1:0");
+        cmd.arg("--sandbox");
+    }
+    if let Some(addr) = mesh_listen.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--mesh-listen").arg(addr);
+    } else if sandbox {
+        cmd.arg("--mesh-listen").arg("127.0.0.1:0");
+    }
+    if let Some(name) = node_name.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("--node-name").arg(name);
     }
     #[cfg(windows)]
     {
@@ -232,6 +273,49 @@ fn spawn_daemon_process(
     }
     cmd.spawn()
         .with_context(|| format!("spawning daemon {}", bin.display()))
+}
+
+async fn run_restart(
+    daemon_bin: PathBuf,
+    data_dir: PathBuf,
+    ipc: String,
+    mesh_listen: Option<String>,
+    node_name: Option<String>,
+    health_timeout_secs: u64,
+    sandbox: bool,
+) -> anyhow::Result<String> {
+    if !daemon_bin.is_file() {
+        bail!("daemon binary not found: {}", daemon_bin.display());
+    }
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        auto_spawn: false,
+        sandbox_mode: sandbox,
+        data_dir: Some(data_dir.clone()),
+        daemon_binary: Some(daemon_bin.clone()),
+    });
+    let old_pid = client.control_hello().await.ok().map(|h| h.pid);
+    // Stop running daemon cleanly (detached `tmate-runner` panes remain alive for re-attach).
+    let _ = client.stop_local_daemon().await;
+    wait_for_old_daemon_exit(&client, old_pid, Duration::from_secs(5)).await;
+
+    let mut child = spawn_daemon_process_with_opts(
+        &daemon_bin,
+        &data_dir,
+        &ipc,
+        sandbox,
+        mesh_listen.as_deref(),
+        node_name.as_deref(),
+    )?;
+    let new_pid = child.id();
+    let timeout = Duration::from_secs(health_timeout_secs.max(3));
+    match wait_for_daemon_healthy(&client, timeout, Some(new_pid), Some(&mut child)).await {
+        Ok((ver, pid)) => Ok(format!("Daemon restarted: version={ver} pid={pid}")),
+        Err(reason) => {
+            let _ = child.kill();
+            bail!("restarted daemon failed health check: {reason}")
+        }
+    }
 }
 
 async fn wait_for_old_daemon_exit(client: &TmateClient, old_pid: Option<u32>, timeout: Duration) {
@@ -834,6 +918,28 @@ async fn main() -> anyhow::Result<()> {
                 artifact_url,
                 expected_sha256,
                 checksums_url,
+                health_timeout_secs,
+                sandbox,
+            )
+            .await?;
+            println!("{msg}");
+            Ok(())
+        }
+        Cmd::Restart {
+            daemon_bin,
+            data_dir,
+            ipc,
+            mesh_listen,
+            node_name,
+            health_timeout_secs,
+            sandbox,
+        } => {
+            let msg = run_restart(
+                daemon_bin,
+                data_dir,
+                ipc,
+                mesh_listen,
+                node_name,
                 health_timeout_secs,
                 sandbox,
             )

@@ -1038,6 +1038,8 @@ impl MeshSyncEngine {
             | MeshFrame::ApplyWorkspaceDeltaAck { .. }
             | MeshFrame::ControlUpgrade { .. }
             | MeshFrame::ControlUpgradeAck { .. }
+            | MeshFrame::ControlRestart { .. }
+            | MeshFrame::ControlRestartAck { .. }
             | MeshFrame::StageBinaryChunk { .. }
             | MeshFrame::StageBinaryChunkAck { .. }
             | MeshFrame::CommitBinaryUpgrade { .. }

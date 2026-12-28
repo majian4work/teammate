@@ -1,0 +1,10 @@
+{
+  "kind": "restart_result",
+  "target": "gpu-box",
+  "restarted": true,
+  "method": "mesh",
+  "mode": "graceful",
+  "pid": 4343,
+  "app_version": "0.4.0",
+  "message": "restarted via supervisor"
+}
