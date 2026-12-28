@@ -408,7 +408,9 @@ fn ui_prefs_path() -> Option<std::path::PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq)]
 struct UiPrefs {
+    locale: Locale,
     terminal_font_size: f32,
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
@@ -419,25 +421,42 @@ struct UiPrefs {
     labs_agent_diagnostics_enabled: bool,
 }
 
-fn load_ui_prefs() -> UiPrefs {
-    let mut prefs = UiPrefs {
-        terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
-        session_group_aliases: BTreeMap::new(),
-        workspace_root_paths: BTreeMap::new(),
-        workspace_lead_sessions: BTreeMap::new(),
-        labs_prs_enabled: false,
-        labs_memory_enabled: false,
-        labs_bots_enabled: false,
-        labs_agent_diagnostics_enabled: false,
-    };
-    let Some(path) = ui_prefs_path() else {
-        return prefs;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return prefs;
-    };
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            locale: Locale::En,
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            session_group_aliases: BTreeMap::new(),
+            workspace_root_paths: BTreeMap::new(),
+            workspace_lead_sessions: BTreeMap::new(),
+            labs_prs_enabled: false,
+            labs_memory_enabled: false,
+            labs_bots_enabled: false,
+            labs_agent_diagnostics_enabled: false,
+        }
+    }
+}
+
+fn locale_to_pref_str(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => "en",
+        Locale::ZhCn => "zh-CN",
+    }
+}
+
+fn parse_locale_pref(raw: &str) -> Locale {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh-cn" | "zh_cn" | "zh" => Locale::ZhCn,
+        _ => Locale::En,
+    }
+}
+
+fn parse_ui_prefs(raw: &str) -> UiPrefs {
+    let mut prefs = UiPrefs::default();
     for line in raw.lines() {
-        if let Some(v) = line.strip_prefix("terminal_font_size=") {
+        if let Some(v) = line.strip_prefix("locale=") {
+            prefs.locale = parse_locale_pref(v);
+        } else if let Some(v) = line.strip_prefix("terminal_font_size=") {
             if let Ok(parsed) = v.trim().parse::<f32>() {
                 prefs.terminal_font_size =
                     parsed.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
@@ -488,46 +507,57 @@ fn load_ui_prefs() -> UiPrefs {
     prefs
 }
 
-#[allow(clippy::too_many_arguments)]
-fn save_ui_prefs(
-    font_size: f32,
-    aliases: &BTreeMap<String, String>,
-    workspace_root_paths: &BTreeMap<String, String>,
-    workspace_lead_sessions: &BTreeMap<String, String>,
-    labs_prs_enabled: bool,
-    labs_memory_enabled: bool,
-    labs_bots_enabled: bool,
-    labs_agent_diagnostics_enabled: bool,
-) {
-    let Some(path) = ui_prefs_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+fn serialize_ui_prefs(prefs: &UiPrefs) -> String {
     let mut out = format!(
-        "terminal_font_size={font_size}\nlabs_prs_enabled={labs_prs_enabled}\nlabs_memory_enabled={labs_memory_enabled}\nlabs_bots_enabled={labs_bots_enabled}\nlabs_agent_diagnostics_enabled={labs_agent_diagnostics_enabled}\n"
+        "locale={}\nterminal_font_size={}\nlabs_prs_enabled={}\nlabs_memory_enabled={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
+        locale_to_pref_str(prefs.locale),
+        prefs.terminal_font_size,
+        prefs.labs_prs_enabled,
+        prefs.labs_memory_enabled,
+        prefs.labs_bots_enabled,
+        prefs.labs_agent_diagnostics_enabled,
     );
-    for (gid, name) in aliases {
+    for (gid, name) in &prefs.session_group_aliases {
         let clean = name.replace(['\r', '\n'], " ");
         let trimmed = clean.trim();
         if !gid.is_empty() && !trimmed.is_empty() {
             out.push_str(&format!("session_name.{gid}={trimmed}\n"));
         }
     }
-    for (gid, root) in workspace_root_paths {
+    for (gid, root) in &prefs.workspace_root_paths {
         let clean = root.replace(['\r', '\n'], " ");
         let trimmed = clean.trim();
         if !gid.is_empty() && !trimmed.is_empty() {
             out.push_str(&format!("workspace_root.{gid}={trimmed}\n"));
         }
     }
-    for (gid, sid) in workspace_lead_sessions {
+    for (gid, sid) in &prefs.workspace_lead_sessions {
         let trimmed = sid.trim();
         if !gid.is_empty() && !trimmed.is_empty() {
             out.push_str(&format!("workspace_lead.{gid}={trimmed}\n"));
         }
     }
+    out
+}
+
+fn load_ui_prefs() -> UiPrefs {
+    let Some(path) = ui_prefs_path() else {
+        return UiPrefs::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return UiPrefs::default();
+    };
+    parse_ui_prefs(&raw)
+}
+
+fn save_ui_prefs(prefs: &UiPrefs) {
+    let Some(path) = ui_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let out = serialize_ui_prefs(prefs);
     let _ = std::fs::write(path, out);
 }
 
@@ -1791,7 +1821,7 @@ impl TmateApp {
         let mut app = Self {
             client,
             runtime,
-            locale: Locale::En,
+            locale: ui_prefs.locale,
             local_protocol_mismatch: None,
             active_view: ActiveView::Sessions,
             right_tab: RightInspectorTab::Files,
@@ -3625,16 +3655,17 @@ impl TmateApp {
     }
 
     pub(crate) fn persist_ui_prefs(&self) {
-        save_ui_prefs(
-            self.terminal_font_size,
-            &self.session_group_aliases,
-            &self.workspace_root_paths,
-            &self.workspace_lead_sessions,
-            self.labs_prs_enabled,
-            self.labs_memory_enabled,
-            self.labs_bots_enabled,
-            self.labs_agent_diagnostics_enabled,
-        );
+        save_ui_prefs(&UiPrefs {
+            locale: self.locale,
+            terminal_font_size: self.terminal_font_size,
+            session_group_aliases: self.session_group_aliases.clone(),
+            workspace_root_paths: self.workspace_root_paths.clone(),
+            workspace_lead_sessions: self.workspace_lead_sessions.clone(),
+            labs_prs_enabled: self.labs_prs_enabled,
+            labs_memory_enabled: self.labs_memory_enabled,
+            labs_bots_enabled: self.labs_bots_enabled,
+            labs_agent_diagnostics_enabled: self.labs_agent_diagnostics_enabled,
+        });
     }
 
     /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics.
@@ -8584,6 +8615,31 @@ mod tests {
             super::QUICK_SWITCHER_VIEWPORT_HEIGHT % super::QUICK_SWITCHER_ROW_HEIGHT,
             0.0
         );
+    }
+
+    #[test]
+    fn ui_prefs_round_trips_locale_and_defaults_to_english_when_missing() {
+        let missing = super::parse_ui_prefs("terminal_font_size=14\nlabs_prs_enabled=true\n");
+        assert_eq!(missing.locale, Locale::En);
+        assert!(missing.labs_prs_enabled);
+
+        let zh = super::UiPrefs {
+            locale: Locale::ZhCn,
+            terminal_font_size: 15.0,
+            labs_memory_enabled: true,
+            ..super::UiPrefs::default()
+        };
+        let encoded = super::serialize_ui_prefs(&zh);
+        assert!(encoded.contains("locale=zh-CN\n"));
+        let decoded = super::parse_ui_prefs(&encoded);
+        assert_eq!(decoded, zh);
+
+        let en = super::UiPrefs {
+            locale: Locale::En,
+            ..super::UiPrefs::default()
+        };
+        let decoded_en = super::parse_ui_prefs(&super::serialize_ui_prefs(&en));
+        assert_eq!(decoded_en.locale, Locale::En);
     }
 
     #[test]

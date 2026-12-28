@@ -4340,6 +4340,7 @@ impl TmateApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.locale != Locale::En {
                             this.locale = Locale::En;
+                            this.persist_ui_prefs();
                             cx.notify();
                         }
                     })),
@@ -4355,6 +4356,7 @@ impl TmateApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.locale != Locale::ZhCn {
                             this.locale = Locale::ZhCn;
+                            this.persist_ui_prefs();
                             cx.notify();
                         }
                     })),
