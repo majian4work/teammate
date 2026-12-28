@@ -1353,7 +1353,7 @@ impl TmateApp {
             );
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
-        let stream_placeholder = "No workspace selected.\n\nClick '+ New workspace' under a server in the left rail to start a Login Shell.";
+        let stream_placeholder = t(loc, TextKey::WorkspaceNoneSelectedHint);
 
         // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
         // colors/cursor and real-time keyboard capture — no separate bordered input box or
@@ -2598,6 +2598,19 @@ impl TmateApp {
                             .into_any_element()
                     };
 
+                    let subtitle =
+                        if pr.branch.is_empty() || pr.branch.eq_ignore_ascii_case("detected") {
+                            pr.workspace_name
+                                .clone()
+                                .unwrap_or_else(|| t(loc, TextKey::PrAutoLinked).to_string())
+                        } else {
+                            format!(
+                                "{} · {}",
+                                pr.branch,
+                                pr.workspace_name.as_deref().unwrap_or("-")
+                            )
+                        };
+
                     rows.push(
                         h_flex()
                             .p_2p5()
@@ -2609,11 +2622,7 @@ impl TmateApp {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{} · {}",
-                                            pr.branch,
-                                            pr.workspace_name.as_deref().unwrap_or("-")
-                                        )),
+                                        .child(subtitle),
                                 ),
                             )
                             .child(badges)
@@ -4568,9 +4577,10 @@ impl TmateApp {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "Layer 1 Built-in SQLite FTS5 + HANDOFF.md: Active ({local_mem_count} local entries, secret-scrubbed)"
-                                )),
+                                .child(
+                                    t(loc, TextKey::MemoryLocalStatusActive)
+                                        .replace("{n}", &local_mem_count.to_string()),
+                                ),
                         )
                         .into_any_element(),
                     v_flex()
@@ -4605,9 +4615,19 @@ impl TmateApp {
                                         .child(Input::new(&self.hindsight_url_input).xsmall()),
                                 )
                                 .child(
-                                    div()
-                                        .w_32()
-                                        .child(Input::new(&self.hindsight_prefix_input).xsmall()),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t(loc, TextKey::HindsightPrefixLabel)),
+                                        )
+                                        .child(div().w_32().child(
+                                            Input::new(&self.hindsight_prefix_input).xsmall(),
+                                        )),
                                 )
                                 .child(
                                     Button::new("sync-hindsight-save")

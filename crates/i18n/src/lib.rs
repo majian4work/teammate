@@ -140,7 +140,16 @@ pub enum TextKey {
     AutoCheckpointOffNote,
     MemorySettingTitle,
     MemorySettingNote,
+    MemoryLocalStatusActive,
     HindsightSettingTitle,
+    HindsightUrlPlaceholder,
+    HindsightPrefixLabel,
+    HindsightPrefixPlaceholder,
+    EnvKeyPlaceholder,
+    EnvKeyShortPlaceholder,
+    EnvValuePlaceholder,
+    PrAutoLinked,
+    WorkspaceNoneSelectedHint,
     ActionRemember,
     ActionSave,
     ActionAdd,
@@ -692,14 +701,44 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::MemorySettingTitle) => "Agent 记忆与 Hindsight（可选）",
 
         (Locale::En, TextKey::MemorySettingNote) => {
-            "Layer 1 built-in SQLite FTS5 + HANDOFF.md works offline with zero dependencies. Enable Layer 2 Hindsight MCP only if you run a Hindsight server."
+            "Built-in local memory (SQLite search + HANDOFF.md) works offline with zero setup. Enable Hindsight MCP only if you run a Hindsight server."
         }
         (Locale::ZhCn, TextKey::MemorySettingNote) => {
-            "第一层内置 SQLite FTS5 与 HANDOFF.md 零依赖离线可用。仅在你自建或使用 Hindsight 服务时再启用第二层 Hindsight MCP。"
+            "内置本地记忆（SQLite 检索 + HANDOFF.md）零配置离线可用。仅在你运行 Hindsight 服务时再启用 Hindsight MCP。"
+        }
+        (Locale::En, TextKey::MemoryLocalStatusActive) => {
+            "Built-in local memory: Active ({n} entries, secrets redacted)"
+        }
+        (Locale::ZhCn, TextKey::MemoryLocalStatusActive) => {
+            "内置本地记忆：已启用（{n} 条记录，已脱敏）"
         }
 
-        (Locale::En, TextKey::HindsightSettingTitle) => "Enable Hindsight MCP Server Integration",
+        (Locale::En, TextKey::HindsightSettingTitle) => "Enable Hindsight MCP integration",
         (Locale::ZhCn, TextKey::HindsightSettingTitle) => "启用 Hindsight MCP 长期记忆集成",
+        (Locale::En, TextKey::HindsightUrlPlaceholder) => {
+            "Hindsight server URL (e.g. http://127.0.0.1:8888)"
+        }
+        (Locale::ZhCn, TextKey::HindsightUrlPlaceholder) => {
+            "Hindsight 服务地址（如 http://127.0.0.1:8888）"
+        }
+        (Locale::En, TextKey::HindsightPrefixLabel) => "Bank prefix",
+        (Locale::ZhCn, TextKey::HindsightPrefixLabel) => "记忆库前缀",
+        (Locale::En, TextKey::HindsightPrefixPlaceholder) => "e.g. tm-ws-",
+        (Locale::ZhCn, TextKey::HindsightPrefixPlaceholder) => "如 tm-ws-",
+        (Locale::En, TextKey::EnvKeyPlaceholder) => "Key (e.g. HTTP_PROXY)",
+        (Locale::ZhCn, TextKey::EnvKeyPlaceholder) => "变量名（如 HTTP_PROXY）",
+        (Locale::En, TextKey::EnvKeyShortPlaceholder) => "Key",
+        (Locale::ZhCn, TextKey::EnvKeyShortPlaceholder) => "变量名",
+        (Locale::En, TextKey::EnvValuePlaceholder) => "Value",
+        (Locale::ZhCn, TextKey::EnvValuePlaceholder) => "变量值",
+        (Locale::En, TextKey::PrAutoLinked) => "Auto-linked",
+        (Locale::ZhCn, TextKey::PrAutoLinked) => "自动关联",
+        (Locale::En, TextKey::WorkspaceNoneSelectedHint) => {
+            "No workspace selected.\n\nClick + next to a server in the sidebar to open a terminal."
+        }
+        (Locale::ZhCn, TextKey::WorkspaceNoneSelectedHint) => {
+            "未选择工作区。\n\n点击左侧栏服务器旁的 + 打开终端。"
+        }
 
         (Locale::En, TextKey::ActionRemember) => "Remember",
         (Locale::ZhCn, TextKey::ActionRemember) => "记录",
@@ -934,8 +973,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::HideDraftPrs) => "Hide Drafts",
         (Locale::ZhCn, TextKey::HideDraftPrs) => "隐藏草稿",
 
-        (Locale::En, TextKey::ActionAddBot) => "Add rule (Paused)",
-        (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则（默认暂停）",
+        (Locale::En, TextKey::ActionAddBot) => "Add rule",
+        (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则",
 
         (Locale::En, TextKey::ActionGeneratePlan) => "Plan Self-Evolve",
         (Locale::ZhCn, TextKey::ActionGeneratePlan) => "生成自我改进计划",
@@ -1044,10 +1083,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::MoreActionsTooltip) => "更多操作",
 
         (Locale::En, TextKey::EmptyNoPanes) => {
-            "No workspaces yet. Click New workspace to launch a persistent Login Shell or live-probed Agent."
+            "No workspaces yet. Click New workspace to open a persistent terminal or detected agent."
         }
         (Locale::ZhCn, TextKey::EmptyNoPanes) => {
-            "暂无工作区。点击「新建工作区」启动持久化 Login Shell 或已探测到的 Agent。"
+            "暂无工作区。点击「新建工作区」启动持久化终端或已探测到的 Agent。"
         }
 
         (Locale::En, TextKey::EmptyNoWorkspaces) => {

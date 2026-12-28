@@ -860,12 +860,18 @@ impl TmateApp {
                 .placeholder("e.g. Add a filter in the PR panel to hide Draft PRs")
         });
 
-        let env_key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("KEY (e.g. HTTP_PROXY)"));
-        let env_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
-        let server_env_key_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("KEY (e.g. HTTP_PROXY)"));
-        let server_env_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
+        let env_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvKeyPlaceholder))
+        });
+        let env_val_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvValuePlaceholder))
+        });
+        let server_env_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvKeyPlaceholder))
+        });
+        let server_env_val_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::EnvValuePlaceholder))
+        });
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let pr_number_input = cx.new(|cx| InputState::new(window, cx).placeholder("#"));
@@ -880,12 +886,12 @@ impl TmateApp {
 
         let hindsight_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("http://localhost:8888")
+                .placeholder(t(Locale::En, TextKey::HindsightUrlPlaceholder))
                 .default_value("http://localhost:8888")
         });
         let hindsight_prefix_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("tm-ws-")
+                .placeholder(t(Locale::En, TextKey::HindsightPrefixPlaceholder))
                 .default_value("tm-ws-")
         });
 
@@ -5822,7 +5828,7 @@ impl TmateApp {
         for (key, val) in vars {
             let key_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("KEY")
+                    .placeholder(t(self.locale, TextKey::EnvKeyShortPlaceholder))
                     .default_value(key.clone())
             });
             let val_input = cx.new(|cx| {
@@ -8165,7 +8171,8 @@ pub(crate) fn format_pr_display_title(number: u64, raw_title: &str) -> (String, 
     {
         let extracted = title[open_idx + 1..title.len() - 1].trim();
         if !extracted.is_empty() {
-            source_tooltip = Some(extracted.to_string());
+            let cleaned = extracted.replace("detected in Login Shell", "Detected in terminal");
+            source_tooltip = Some(cleaned);
         }
         title = title[..open_idx].trim();
     }
@@ -8732,7 +8739,7 @@ mod tests {
             super::format_pr_display_title(99, "PR #99 (detected in Login Shell • majian)"),
             (
                 "#99".to_string(),
-                Some("detected in Login Shell • majian".to_string()),
+                Some("Detected in terminal • majian".to_string()),
             )
         );
         assert_eq!(
