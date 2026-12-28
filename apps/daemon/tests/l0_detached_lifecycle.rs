@@ -57,6 +57,19 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(unix)]
     {
+        // Kill children, process group, and the PID itself so runner + child shell cannot leak.
+        let _ = Command::new("pkill")
+            .args(["-9", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = Command::new("kill")
             .args(["-9", &pid.to_string()])
             .stdin(Stdio::null())
@@ -64,6 +77,32 @@ fn kill_pid(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+fn collect_runner_pids_from_dir(runners_dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(runners_dir) else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            for key in ["pid", "runner_pid"] {
+                if let Some(p) = v.get(key).and_then(|x| x.as_u64())
+                    && p > 0
+                    && !pids.contains(&(p as u32))
+                {
+                    pids.push(p as u32);
+                }
+            }
+        }
+    }
+    pids
 }
 
 struct TestEnv {
@@ -203,13 +242,16 @@ impl TestEnv {
         }
     }
 
+    fn track_pid(&mut self, pid: u32) {
+        if pid != 0 && !self.tracked_pids.contains(&pid) {
+            self.tracked_pids.push(pid);
+        }
+    }
+
     async fn shutdown_cleanly(&mut self) {
         let client = self.client(false);
-        if let Ok(info) = client.control_hello().await
-            && info.pid != 0
-            && !self.tracked_pids.contains(&info.pid)
-        {
-            self.tracked_pids.push(info.pid);
+        if let Ok(info) = client.control_hello().await {
+            self.track_pid(info.pid);
         }
         let _ = client.shutdown_daemon().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -218,12 +260,15 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        // Also check daemon-ready.json in case a detached helper spawned a newer PID.
+        // Collect any newer daemon PID from daemon-ready.json and all runner PIDs from runners/*.json.
         if let Ok(raw) = std::fs::read_to_string(self.data_dir.join("daemon-ready.json"))
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(pid) = v.get("pid").and_then(|p| p.as_u64())
         {
-            kill_pid(pid as u32);
+            self.track_pid(pid as u32);
+        }
+        for rpid in collect_runner_pids_from_dir(&self.data_dir.join("runners")) {
+            self.track_pid(rpid);
         }
         for &pid in &self.tracked_pids {
             kill_pid(pid);
@@ -232,8 +277,13 @@ impl Drop for TestEnv {
             let _ = child.kill();
             let _ = child.wait();
         }
-        std::thread::sleep(Duration::from_millis(150));
-        let _ = std::fs::remove_dir_all(&self.root);
+        // Retry temp dir removal briefly while OS releases terminated exe file handles.
+        for _ in 0..20 {
+            if !self.root.exists() || std::fs::remove_dir_all(&self.root).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -326,6 +376,9 @@ async fn v4_a_control_restart_with_space_in_path_preserves_pane_via_runner() {
         .await
         .expect("create live shell pane");
     assert_eq!(pane.status, PaneStatus::Running);
+    if let Some(rpid) = pane.runner_pid {
+        env.track_pid(rpid);
+    }
 
     let msg = client.control_restart().await.expect("control_restart");
     assert!(!msg.is_empty());
@@ -340,6 +393,9 @@ async fn v4_a_control_restart_with_space_in_path_preserves_pane_via_runner() {
             && let Some(p) = panes.iter().find(|p| p.id == pane.id)
             && p.status == PaneStatus::Running
         {
+            if let Some(rpid) = p.runner_pid {
+                env.track_pid(rpid);
+            }
             survived = true;
             break;
         }
@@ -351,7 +407,10 @@ async fn v4_a_control_restart_with_space_in_path_preserves_pane_via_runner() {
         pane.id
     );
 
-    let _ = client.stop_pane(pane.id).await;
+    client
+        .stop_pane(pane.id)
+        .await
+        .expect("stop_pane must succeed after ControlRestart");
     env.shutdown_cleanly().await;
 }
 
@@ -736,6 +795,12 @@ async fn v8_e_manual_rollback_with_running_companion_restores_all_binaries_and_d
         .await
         .expect("create live pane to lock tmate-runner binary");
     assert_eq!(pane.status, PaneStatus::Running);
+    if let Some(rpid) = pane.runner_pid {
+        env.track_pid(rpid);
+    }
+    for rpid in collect_runner_pids_from_dir(&env.data_dir.join("runners")) {
+        env.track_pid(rpid);
+    }
 
     client
         .create_team(
@@ -799,6 +864,8 @@ async fn v8_e_manual_rollback_with_running_companion_restores_all_binaries_and_d
         "post-upgrade DB row must be reverted"
     );
 
+    // Note: pane was created AFTER the upgrade so the rolled-back DB no longer has its row;
+    // stop_pane is best-effort here and Drop explicitly kills the tracked runner PID tree.
     let _ = client.stop_pane(pane.id).await;
     env.shutdown_cleanly().await;
 }
