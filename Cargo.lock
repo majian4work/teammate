@@ -7123,6 +7123,7 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "tempfile",
  "tmate-client",
  "tmate-domain",
  "tmate-protocol",
@@ -7351,25 +7352,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tmate-domain",
-]
-
-[[package]]
-name = "tmate-supervisor"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tmate-client",
- "tmate-domain",
- "tmate-protocol",
- "tmate-storage",
- "tokio",
 ]
 
 [[package]]

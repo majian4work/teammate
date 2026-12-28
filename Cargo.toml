@@ -19,7 +19,6 @@ members = [
     "crates/client",
     "apps/daemon",
     "apps/runner",
-    "apps/supervisor",
     "apps/cli",
     "apps/desktop",
 ]

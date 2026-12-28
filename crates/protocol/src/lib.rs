@@ -545,6 +545,11 @@ pub enum ClientRequest {
     },
     /// Fetch strictly local, sanitized Layer 1/2 Agent Hook & MCP observability diagnostics.
     GetAgentDiagnostics,
+    /// Write a consistent SQLite WAL checkpoint backup of `tmated.db` to `destination`
+    /// (used by `tmate evolve sandbox-trial` without linking `tmate-storage` into CLI).
+    BackupDatabase {
+        destination: String,
+    },
 }
 
 /// Canonical Layer 1 lifecycle event emitted by any coding agent hook (Copilot, Claude, Codex, Gemini, OpenCode).
@@ -993,6 +998,9 @@ pub enum ClientResponse {
     TeamDispatch(Box<TeamDispatch>),
     IncompatibleEntities(IncompatibleEntitiesReport),
     AgentDiagnostics(AgentDiagnosticsSnapshot),
+    DatabaseBackedUp {
+        path: String,
+    },
     Event(DaemonEvent),
     Ok {
         message: String,

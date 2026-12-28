@@ -154,9 +154,12 @@ enum Commands {
         #[arg(long)]
         count: Option<usize>,
     },
-    /// Plan or launch an isolated Self-Evolve improvement worktree & pane.
+    /// Plan/launch a Self-Evolve worktree, or run isolated `trial` / `sandbox-trial` checks.
+    #[command(args_conflicts_with_subcommands = true)]
     Evolve {
-        idea: String,
+        #[command(subcommand)]
+        action: Option<EvolveCmd>,
+        idea: Option<String>,
         #[arg(long, default_value = "local")]
         server: String,
         #[arg(long, value_enum, default_value_t = RuntimeArg::Copilot)]
@@ -525,6 +528,28 @@ enum ApprovalCmd {
         approval_id: String,
         #[arg(long, default_value_t = 1)]
         version: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvolveCmd {
+    /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
+    /// probe IPC health (`status`, `servers`, `panes`), and capture crash stderr on failure.
+    SandboxTrial {
+        #[arg(long)]
+        candidate_daemon: PathBuf,
+        /// Optional live `data_dir` whose `tmated.db` will be snapshotted into the temp sandbox.
+        #[arg(long)]
+        source_data_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 15)]
+        health_timeout_secs: u64,
+    },
+    /// Launch a candidate binary for Self-Evolve trial and capture crash stderr on failure.
+    Trial {
+        #[arg(long)]
+        candidate_bin: PathBuf,
+        #[arg(long)]
+        arg: Vec<String>,
     },
 }
 
@@ -1306,21 +1331,59 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
         }
         Commands::Evolve {
+            action,
             idea,
             server,
             agent,
             launch,
-        } => {
-            if launch {
-                let launched = client
-                    .launch_self_evolve(idea, agent.into(), server)
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&launched)?);
-            } else {
-                let plan = client.plan_self_evolve(idea, agent.into(), server).await?;
-                println!("{}", serde_json::to_string_pretty(&plan)?);
+        } => match action {
+            Some(EvolveCmd::SandboxTrial {
+                candidate_daemon,
+                source_data_dir,
+                health_timeout_secs,
+            }) => {
+                let msg = run_evolve_sandbox_trial(
+                    candidate_daemon,
+                    source_data_dir,
+                    health_timeout_secs,
+                )
+                .await?;
+                println!("{msg}");
             }
-        }
+            Some(EvolveCmd::Trial { candidate_bin, arg }) => {
+                use anyhow::Context as _;
+                let output = std::process::Command::new(&candidate_bin)
+                    .args(&arg)
+                    .output()
+                    .with_context(|| format!("spawning {}", candidate_bin.display()))?;
+                if output.status.success() {
+                    print!("{}", String::from_utf8_lossy(&output.stdout));
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    anyhow::bail!(
+                        "trial build exited with {:?}; captured stderr for Self-Evolve feedback:\n{}",
+                        output.status.code(),
+                        stderr
+                    );
+                }
+            }
+            None => {
+                let idea = idea.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "provide an improvement idea (`tmate evolve \"<idea>\"`) or a subcommand (`trial` / `sandbox-trial`)"
+                    )
+                })?;
+                if launch {
+                    let launched = client
+                        .launch_self_evolve(idea, agent.into(), server)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&launched)?);
+                } else {
+                    let plan = client.plan_self_evolve(idea, agent.into(), server).await?;
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                }
+            }
+        },
         Commands::Memory { action } => match action {
             MemoryCmd::Add {
                 workspace,
@@ -2172,6 +2235,126 @@ async fn post_loopback_hook(
     let resp_str = String::from_utf8_lossy(&resp_bytes);
     let (_, resp_body) = resp_str.split_once("\r\n\r\n").unwrap_or(("", &resp_str));
     Ok(resp_body.to_string())
+}
+
+async fn run_evolve_sandbox_trial(
+    candidate_daemon: PathBuf,
+    source_data_dir: Option<PathBuf>,
+    health_timeout_secs: u64,
+) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir()?;
+    let sb_data = tmp.path().join("data");
+    let sb_cfg = tmp.path().join("config");
+    std::fs::create_dir_all(&sb_data)?;
+    std::fs::create_dir_all(&sb_cfg)?;
+
+    // Snapshot production DB into the isolated sandbox without linking `tmate-storage` into CLI:
+    // ask the running `tmated` over IPC for a consistent WAL checkpoint backup; if no daemon is
+    // running, copy `tmated.db` (+ `-wal`/`-shm` if present) as plain files.
+    if let Some(src_dir) = source_data_dir {
+        let src_db = src_dir.join("tmated.db");
+        if src_db.is_file() {
+            let dst_db = sb_data.join("tmated.db");
+            let src_client = TmateClient::new(ClientOptions {
+                ipc_endpoint: default_client_ipc_endpoint(&src_dir, false),
+                data_dir: Some(src_dir.clone()),
+                sandbox_mode: false,
+                auto_spawn: false,
+                daemon_binary: None,
+            });
+            if src_client.backup_database(&dst_db).await.is_err() {
+                std::fs::copy(&src_db, &dst_db)?;
+                for sidecar in ["tmated.db-wal", "tmated.db-shm"] {
+                    let s = src_dir.join(sidecar);
+                    if s.is_file() {
+                        let _ = std::fs::copy(&s, sb_data.join(sidecar));
+                    }
+                }
+            }
+        }
+    }
+
+    let sb_ipc = default_client_ipc_endpoint(&sb_data, true);
+    let mut child = std::process::Command::new(&candidate_daemon)
+        .arg("--sandbox")
+        .arg("--data-dir")
+        .arg(&sb_data)
+        .arg("--config-dir")
+        .arg(&sb_cfg)
+        .arg("--ipc")
+        .arg(&sb_ipc)
+        .arg("--mesh-listen")
+        .arg("127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning sandbox candidate {}", candidate_daemon.display()))?;
+
+    let sb_client = TmateClient::new(ClientOptions {
+        ipc_endpoint: sb_ipc,
+        data_dir: Some(sb_data),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(health_timeout_secs.max(1));
+    let mut healthy: Option<String> = None;
+    let mut fail_reason: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            fail_reason = Some(format!("candidate daemon exited early with {exit_status}"));
+            break;
+        }
+        if let Ok(info) = sb_client.control_hello().await
+            && info.pid == child.id()
+        {
+            healthy = Some(info.app_version);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    match healthy {
+        Some(app_version) => {
+            let st = sb_client.status().await.ok();
+            let servers = sb_client.list_servers().await.unwrap_or_default();
+            let panes = sb_client.list_panes().await.unwrap_or_default();
+            let _ = sb_client.shutdown_daemon().await;
+            let _ = child.wait();
+            Ok(format!(
+                "Sandbox trial PASSED: daemon={} protocol=v{} sandbox={} servers={} panes={}",
+                st.as_ref()
+                    .map(|s| s.daemon_version.as_str())
+                    .unwrap_or(&app_version),
+                st.as_ref().map(|s| s.protocol_version).unwrap_or(0),
+                st.as_ref().map(|s| s.sandbox_mode).unwrap_or(true),
+                servers.len(),
+                panes.len()
+            ))
+        }
+        None => {
+            let err = fail_reason.unwrap_or_else(|| {
+                format!(
+                    "timed out waiting {}s for sandbox daemon IPC health",
+                    health_timeout_secs.max(1)
+                )
+            });
+            let _ = child.kill();
+            let out = child.wait_with_output().ok();
+            let stderr = out
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                .unwrap_or_default();
+            anyhow::bail!(
+                "sandbox trial FAILED ({err}); captured stderr for Self-Evolve feedback:\n{stderr}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

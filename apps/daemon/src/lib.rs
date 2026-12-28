@@ -3616,6 +3616,21 @@ impl TmatedEngine {
                             .snapshot_diagnostics(&local_sessions, endpoint_active),
                     )
                 }
+                ClientRequest::BackupDatabase { destination } => {
+                    let dest_path = PathBuf::from(&destination);
+                    match self.store.checkpoint_and_backup(&dest_path) {
+                        Ok(written) => ClientResponse::DatabaseBackedUp {
+                            path: written.to_string_lossy().to_string(),
+                        },
+                        Err(e) => ClientResponse::Error {
+                            code: "backup_failed".into(),
+                            message: format!(
+                                "failed to checkpoint & back up database to {}: {e}",
+                                dest_path.display()
+                            ),
+                        },
+                    }
+                }
                 ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
                     code: "streaming_handled_by_transport".into(),
                     message: "SubscribeEvents must be handled at the stream loop".into(),

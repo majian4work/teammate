@@ -1714,6 +1714,23 @@ impl TmateClient {
         .await
     }
 
+    pub async fn backup_database(
+        &self,
+        destination: impl AsRef<std::path::Path>,
+    ) -> Result<PathBuf, ClientError> {
+        let dest_str = destination.as_ref().to_string_lossy().to_string();
+        match self
+            .send(ClientRequest::BackupDatabase {
+                destination: dest_str,
+            })
+            .await?
+        {
+            ClientResponse::DatabaseBackedUp { path } => Ok(PathBuf::from(path)),
+            ClientResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn control_upgrade_status(
         &self,
         server_id: Option<String>,
