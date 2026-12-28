@@ -420,7 +420,7 @@ fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
             }
             #[cfg(not(windows))]
             {
-                let msg = match curl_fail {
+                let msg = match _curl_fail {
                     Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
                     Err(e) => e.to_string(),
                 };
