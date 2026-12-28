@@ -32,7 +32,7 @@ Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ..
 Teammate automatically injects **OSC 7** directory reporting into launched Login Shells (PowerShell `pwsh`/`powershell` and `bash`) without breaking custom prompts (Starship, Oh-My-Posh, etc.).
 
 1. **Single-Tab Exploration (Auto-Follow)**:
-   - Each Workspace automatically elects a **Lead Tab/Pane** (starting with the first Tab/Pane). Running `cd` inside the Lead Tab/Pane automatically updates the Workspace's `root_path`, sidebar display name (folder basename, or `~` for your home directory), and right-hand `Files` / `Changes` panel via OSC 7, Windows OSC 9;9, or Linux `/proc/<pid>/cwd`.
+   - Each Workspace automatically elects a **Lead Tab/Pane** (starting with the first Tab/Pane), marked by a subtle muted dot on the Tab bar with a hover tooltip. Running `cd` inside the Lead Tab/Pane automatically updates the Workspace's `root_path`, sidebar display name (folder basename, or `~` for your home directory), and right-hand `Files` / `Changes` panel via OSC 7, Windows OSC 9;9, or Linux `/proc/<pid>/cwd`.
    - You can `cd` multiple times (e.g., `cd code` -> `ls` -> `cd teammate`) and the Workspace follows naturally.
 2. **Automatic Lead Succession**:
    - Closing the current Lead Pane promotes the next Pane inside the same Tab; closing that Tab promotes the first Pane of the next Tab (wrapping cleanly).
@@ -77,7 +77,7 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 ## 6. Keyboard & Ergonomics
 
-- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any local/remote Pane or Workspace (type `>` to switch into Command Palette mode; `↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
+- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any live local or remote Tab (`<workspace> · <tab>` / `wX/tY`; type `>` to switch into Command Palette mode; `↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
 - **`Ctrl+Shift+P` / `Cmd+Shift+P`**: Opens the global **Command Palette** with all Teammate commands and shortcut hints.
 - **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
 - **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard (sanitized Bracketed Paste), drag-and-drop file paths into the active shell, `Ctrl+Shift+T` (new tab), `Ctrl+Shift+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle workspace tabs), `Shift+PageUp/PageDown/Home/End` (scrollback), `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-`/`Ctrl+0` font scaling.

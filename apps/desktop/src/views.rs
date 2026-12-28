@@ -383,17 +383,13 @@ impl TmateApp {
                         None => cx.theme().muted_foreground,
                     },
                 };
-                let tab_icon = if tab_agent.is_some() {
+                let tab_agent_icon = tab_agent.is_some().then(|| {
                     Icon::new(IconName::Bot)
                         .size(px(13.0))
                         .text_color(tab_icon_color)
                         .into_any_element()
-                } else {
-                    Icon::new(gpui_kit::assets::IconName::Terminal)
-                        .size(px(12.0))
-                        .text_color(tab_icon_color)
-                        .into_any_element()
-                };
+                });
+                let is_lead_tab = self.is_workspace_lead_session(sess.workspace_key(), &sess.id);
                 let dir_label = self.session_display_title(sess);
 
                 let pref_tab_w = if tab_agent.is_some() {
@@ -508,8 +504,23 @@ impl TmateApp {
                 } else {
                     cx.theme().muted_foreground
                 };
+                let lead_tip = t(self.locale, TextKey::LeadTabTooltip).to_string();
                 tab = tab
-                    .child(tab_icon)
+                    .when(is_lead_tab, |el| {
+                        el.child(
+                            div()
+                                .id(("term-tab-lead-dot", idx))
+                                .flex_shrink_0()
+                                .size(px(5.0))
+                                .rounded_full()
+                                .bg(cx.theme().muted_foreground)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(lead_tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
+                    .when_some(tab_agent_icon, |el, icon| el.child(icon))
                     .child(render_addr_chip(
                         tab_num_label,
                         tab_chip_tint,

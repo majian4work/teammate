@@ -4173,14 +4173,6 @@ impl TmateApp {
                 })
                 .collect();
 
-            let mut ws_counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for sess in &active_sessions {
-                *ws_counts
-                    .entry(sess.workspace_key().to_string())
-                    .or_insert(0) += 1;
-            }
-
             let server_display = |server_id: &str| -> String {
                 if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
                     && !srv.display_name.trim().is_empty()
@@ -4213,33 +4205,21 @@ impl TmateApp {
             let has_query = !query.is_empty();
             let mut items = Vec::with_capacity(sessions.len());
             for sess in sessions {
-                let ws_key = sess.workspace_key().to_string();
                 let ws_name = self.session_group_display_name(sess);
                 let detected_agent = self.session_detected_agent(sess);
                 let tab_title = clean_terminal_tab_title(&sess.title);
-                let is_generic_shell_title = tab_title.is_empty()
-                    || tab_title.starts_with("Login Shell")
-                    || tab_title.eq_ignore_ascii_case(&ws_name);
-                let multi_tab = ws_counts.get(&ws_key).copied().unwrap_or(1) > 1;
-                let title = if let Some(agent) = detected_agent.as_deref() {
-                    format!("{ws_name} · {agent}")
-                } else if multi_tab && !is_generic_shell_title {
-                    format!("{ws_name} · {tab_title}")
-                } else if multi_tab {
-                    format!("{ws_name} · {}", sess.tab_label())
-                } else {
-                    ws_name.clone()
-                };
+                let (title, short_addr) = format_quick_switcher_session_labels(
+                    &ws_name,
+                    detected_agent.as_deref(),
+                    &tab_title,
+                    &sess.workspace_label(),
+                    &sess.tab_label(),
+                );
 
                 let srv_label = server_display(&sess.server_id);
                 let is_local = self.is_local_server_id(&sess.server_id);
                 let live_cwd = self.session_display_cwd(sess);
                 let short_dir = shorten_quick_switcher_path(&live_cwd, is_local);
-                let short_addr = if multi_tab {
-                    format!("{}/{}", sess.workspace_label(), sess.tab_label())
-                } else {
-                    sess.workspace_label()
-                };
                 let right_label = if has_query {
                     format!("{srv_label} · {short_addr}")
                 } else {
@@ -7367,6 +7347,29 @@ fn spawn_detached_desktop_restart(bin_path: &str) -> bool {
     }
 }
 
+/// Formats `(title, short_addr)` for a live session in the `Ctrl+K` Quick Switcher so both
+/// local and remote Workspaces consistently expand to Tab granularity (`wX/tY`).
+pub(crate) fn format_quick_switcher_session_labels(
+    ws_name: &str,
+    detected_agent: Option<&str>,
+    tab_title: &str,
+    ws_label: &str,
+    tab_label: &str,
+) -> (String, String) {
+    let is_generic_shell_title = tab_title.is_empty()
+        || tab_title.starts_with("Login Shell")
+        || tab_title.eq_ignore_ascii_case(ws_name);
+    let title = if let Some(agent) = detected_agent {
+        format!("{ws_name} · {agent}")
+    } else if !is_generic_shell_title {
+        format!("{ws_name} · {tab_title}")
+    } else {
+        format!("{ws_name} · {tab_label}")
+    };
+    let short_addr = format!("{ws_label}/{tab_label}");
+    (title, short_addr)
+}
+
 fn clean_terminal_tab_title(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -8134,6 +8137,34 @@ mod tests {
         assert_eq!(
             super::views::format_workspace_row_tooltip(false, "~/teammate", Locale::En),
             "~/teammate"
+        );
+    }
+
+    #[test]
+    fn quick_switcher_labels_expand_single_tab_remote_workspaces_to_tab_granularity() {
+        assert_eq!(
+            super::format_quick_switcher_session_labels(
+                "vllm-workspace1",
+                None,
+                "Login Shell · bmg-dev",
+                "w1",
+                "t2",
+            ),
+            ("vllm-workspace1 · t2".to_string(), "w1/t2".to_string())
+        );
+        assert_eq!(
+            super::format_quick_switcher_session_labels(
+                "teammate",
+                Some("copilot-cli"),
+                "copilot-cli",
+                "w2",
+                "t3",
+            ),
+            ("teammate · copilot-cli".to_string(), "w2/t3".to_string())
+        );
+        assert_eq!(
+            super::format_quick_switcher_session_labels("~", None, "pwsh", "w1", "t1",),
+            ("~ · pwsh".to_string(), "w1/t1".to_string())
         );
     }
 }

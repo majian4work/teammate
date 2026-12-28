@@ -81,6 +81,7 @@ pub enum TextKey {
     RenameSessionPlaceholder,
     ResetWorkspaceAutoName,
     WorkspaceNameLockedTooltip,
+    LeadTabTooltip,
     ActionUseCurrentFolder,
     CloseSession,
     RemoteVerify,
@@ -467,6 +468,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::WorkspaceNameLockedTooltip) => "Custom name locked",
         (Locale::ZhCn, TextKey::WorkspaceNameLockedTooltip) => "自定义名称已锁定",
+
+        (Locale::En, TextKey::LeadTabTooltip) => "Lead tab — its directory sets the Workspace root",
+        (Locale::ZhCn, TextKey::LeadTabTooltip) => "主标签 — 其目录决定工作区根目录",
 
         (Locale::En, TextKey::ActionUseCurrentFolder) => "Use current tab folder",
         (Locale::ZhCn, TextKey::ActionUseCurrentFolder) => "设为当前标签目录",
