@@ -928,9 +928,18 @@ impl TmatedEngine {
             .as_ref()
             .and_then(|s| s.custom_display_name.clone())
             .filter(|s| !s.trim().is_empty());
+        let local_slug = self
+            .config
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(tmate_domain::default_local_server_slug)
+            .unwrap_or_else(|| tmate_domain::default_local_server_slug(&effective_caps.hostname));
         let local_server = ServerRecord {
             id: "local".to_string(),
             node_id: Some(self.node_id.clone()),
+            server_slug: Some(local_slug),
             display_name: existing_custom_name
                 .clone()
                 .unwrap_or_else(|| format!("local ({})", effective_caps.hostname)),
@@ -1668,12 +1677,33 @@ impl TmatedEngine {
         }
     }
 
+    /// Look up a `ServerRecord` by stored `id` (SSH / `servers.toml` alias), canonical peer
+    /// `server_slug`, or internal `node_id`.
+    pub(crate) fn resolve_server(&self, server_ref: &str) -> Option<ServerRecord> {
+        if self.is_local_server_id(server_ref) {
+            return self.store.get_server("local").ok().flatten();
+        }
+        if let Some(exact) = self.store.get_server(server_ref).ok().flatten() {
+            return Some(exact);
+        }
+        let norm = tmate_domain::normalize_server_id(server_ref);
+        self.store.list_servers().ok()?.into_iter().find(|s| {
+            tmate_domain::normalize_server_id(&s.id) == norm
+                || s.server_slug
+                    .as_deref()
+                    .is_some_and(|slug| tmate_domain::normalize_server_id(slug) == norm)
+                || s.node_id
+                    .as_deref()
+                    .is_some_and(|nid| tmate_domain::normalize_server_id(nid) == norm)
+        })
+    }
+
     /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
     fn peer_mesh_addr(&self, server_id: &str) -> Option<String> {
         if self.is_local_server_id(server_id) {
             return None;
         }
-        let srv = self.store.get_server(server_id).ok().flatten()?;
+        let srv = self.resolve_server(server_id)?;
         if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
             return None;
         }
@@ -3076,18 +3106,22 @@ impl TmatedEngine {
         })
     }
 
-    /// Readable lowercase slug (`[a-z0-9._-]`) for this local server, derived from the local
-    /// machine's hostname (fallback `"local"`). `self.node_id` remains the internal Mesh identity.
+    /// Readable lowercase slug (`[a-z0-9._-]`) for this local server, derived from the configured
+    /// `node_name` override or the local machine's hostname (fallback `"local"`). `self.node_id`
+    /// remains the internal Mesh identity.
     pub(crate) fn local_server_slug(&self) -> String {
         let host = self
-            .store
-            .list_servers()
-            .ok()
-            .and_then(|servers| {
-                servers
-                    .into_iter()
-                    .find(|s| s.id == "local")
-                    .map(|s| s.capabilities.hostname)
+            .config
+            .node_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                self.store.list_servers().ok().and_then(|servers| {
+                    servers
+                        .into_iter()
+                        .find(|s| s.id == "local")
+                        .map(|s| s.capabilities.hostname)
+                })
             })
             .filter(|h| !h.trim().is_empty())
             .or_else(|| {
@@ -3155,6 +3189,7 @@ impl TmatedEngine {
         let rec = ServerRecord {
             id: entry.id.clone(),
             node_id: None,
+            server_slug: None,
             display_name: entry.display_name,
             custom_display_name: None,
             source: ServerSource::Custom,
@@ -3207,12 +3242,14 @@ impl TmatedEngine {
                 message: "the 'local' server cannot be removed".into(),
             };
         }
-        let Ok(Some(srv)) = self.store.get_server(&server_id) else {
+        let Some(srv) = self.resolve_server(&server_id) else {
+            let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("server {server_id} not found"),
+                message: format!("server {label} not found"),
             };
         };
+        let server_id = srv.id.clone();
 
         // Tombstone this peer immediately (before remote teardown) so any in-flight
         // `sync_all_peers()` or incoming `GossipPeers` during the remote daemon's 250ms exit
@@ -3423,12 +3460,14 @@ impl TmatedEngine {
         path_aliases: Vec<PathAlias>,
         local_venvs: Vec<LocalVenv>,
     ) -> ClientResponse {
-        let Ok(Some(mut srv)) = self.store.get_server(&server_id) else {
+        let Some(mut srv) = self.resolve_server(&server_id) else {
+            let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "not_found".into(),
-                message: format!("server {server_id} not found"),
+                message: format!("server {label} not found"),
             };
         };
+        let server_id = srv.id.clone();
         srv.path_aliases = path_aliases.clone();
         srv.local_venvs = local_venvs.clone();
         if let Err(e) = self.store.upsert_server(&srv) {
@@ -5255,19 +5294,14 @@ impl TmatedEngine {
             return remote_resp;
         }
 
-        let server_lookup_id = if self.is_local_server_id(&server_id) {
-            "local"
-        } else {
-            server_id.as_str()
-        };
-        let Ok(Some(srv)) = self.store.get_server(server_lookup_id) else {
+        let Some(srv) = self.resolve_server(&server_id) else {
             let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("server {label} not found"),
             };
         };
-        let server_id = self.canonical_server_id(&server_id);
+        let server_id = self.canonical_server_id(&srv.id);
         if srv.status != ServerStatus::Online {
             let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {

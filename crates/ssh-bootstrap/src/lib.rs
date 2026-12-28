@@ -49,6 +49,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Result<Vec<ServerRecord>, Bootstrap
         .map(|ssh| ServerRecord {
             id: tmate_domain::normalize_server_id(&ssh.host_alias),
             node_id: None,
+            server_slug: None,
             display_name: ssh.host_alias.clone(),
             custom_display_name: None,
             source: ServerSource::SshConfig,
@@ -218,6 +219,7 @@ impl CustomServerEntry {
         ServerRecord {
             id: tmate_domain::normalize_server_id(&self.id),
             node_id: None,
+            server_slug: None,
             display_name: self.display_name,
             custom_display_name: None,
             source: ServerSource::Custom,

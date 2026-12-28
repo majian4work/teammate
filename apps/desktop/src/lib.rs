@@ -1962,11 +1962,11 @@ impl TmateApp {
     }
 
     pub(crate) fn server_display_label(&self, server_id: &str) -> String {
-        let srv_rec = self
-            .snapshot
-            .servers
-            .iter()
-            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
+        let srv_rec = self.snapshot.servers.iter().find(|s| {
+            s.id == server_id
+                || s.server_slug.as_deref() == Some(server_id)
+                || s.node_id.as_deref() == Some(server_id)
+        });
         if let Some(custom) = srv_rec
             .and_then(|s| s.custom_display_name.as_ref())
             .filter(|s| !s.trim().is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
@@ -2012,11 +2012,11 @@ impl TmateApp {
     /// Server label for multi-client Team Chat views: avoid ambiguous `"Local"` by preferring
     /// the machine's actual hostname so multiple connected clients can distinguish hosts.
     pub(crate) fn team_server_label(&self, server_id: &str) -> String {
-        let srv_rec = self
-            .snapshot
-            .servers
-            .iter()
-            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
+        let srv_rec = self.snapshot.servers.iter().find(|s| {
+            s.id == server_id
+                || s.server_slug.as_deref() == Some(server_id)
+                || s.node_id.as_deref() == Some(server_id)
+        });
         let is_local = self.is_local_server_id(server_id)
             || srv_rec
                 .map(|s| s.id == "local" || s.is_local_alias)

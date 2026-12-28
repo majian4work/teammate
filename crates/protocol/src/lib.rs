@@ -1003,6 +1003,9 @@ pub enum MeshFrame {
         min_supported_protocol: u32,
         node_id: NodeId,
         display_name: String,
+        /// Canonical lowercase address slug declared by the peer itself (e.g. its hostname slug).
+        #[serde(default)]
+        server_slug: Option<String>,
         daemon_version: String,
         mesh_addr: String,
         capabilities: Box<ServerCapabilities>,

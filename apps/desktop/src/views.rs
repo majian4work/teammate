@@ -930,7 +930,9 @@ impl TmateApp {
 
             for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
                 let srv_rec = self.snapshot.servers.iter().find(|s| {
-                    s.id == server_id || s.node_id.as_deref() == Some(server_id.as_str())
+                    s.id == server_id
+                        || s.server_slug.as_deref() == Some(server_id.as_str())
+                        || s.node_id.as_deref() == Some(server_id.as_str())
                 });
                 let is_local = self.is_local_server_id(&server_id)
                     || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);

@@ -243,6 +243,12 @@ pub struct SshEndpoint {
 pub struct ServerRecord {
     pub id: ServerId,
     pub node_id: Option<NodeId>,
+    /// Canonical address slug declared by the peer itself during Mesh `Hello` / gossip
+    /// (e.g. its sanitized hostname slug), so `<slug>/wX/tY[/pZ]` addresses stay identical across
+    /// all perspectives while local `id` (SSH / `servers.toml` alias) continues to work as an
+    /// input alias.
+    #[serde(default)]
+    pub server_slug: Option<ServerId>,
     pub display_name: String,
     /// Optional user-defined display name that takes precedence over `display_name` / hostname,
     /// synced across the Mesh without modifying `~/.ssh/config`.
@@ -270,6 +276,7 @@ impl Default for ServerRecord {
         Self {
             id: String::new(),
             node_id: None,
+            server_slug: None,
             display_name: String::new(),
             custom_display_name: None,
             source: ServerSource::Custom,
@@ -441,10 +448,16 @@ pub fn server_id_matches_target(
     }
     servers.iter().any(|s| {
         let matches_rec = normalize_server_id(&s.id) == rec
+            || s.server_slug
+                .as_deref()
+                .is_some_and(|slug| normalize_server_id(slug) == rec)
             || s.node_id
                 .as_deref()
                 .is_some_and(|nid| normalize_server_id(nid) == rec);
         let matches_tgt = normalize_server_id(&s.id) == tgt
+            || s.server_slug
+                .as_deref()
+                .is_some_and(|slug| normalize_server_id(slug) == tgt)
             || s.node_id
                 .as_deref()
                 .is_some_and(|nid| normalize_server_id(nid) == tgt);
@@ -454,7 +467,8 @@ pub fn server_id_matches_target(
 
 /// Map a stored `server_id` (which may be `"local"` or an internal `node-…` Mesh ID)
 /// to its canonical readable slug for user-facing addresses, CLI output, and the status bar.
-/// Never returns an internal `node-…` identifier.
+/// Prefers a Mesh peer's declared `server_slug` when present so addresses stay consistent across
+/// all perspectives. Never returns an internal `node-…` identifier.
 pub fn format_display_server_id(
     server_id: &str,
     local_slug: &str,
@@ -472,10 +486,21 @@ pub fn format_display_server_id(
     let norm = normalize_server_id(server_id);
     if let Some(srv) = servers.iter().find(|s| {
         normalize_server_id(&s.id) == norm
+            || s.server_slug
+                .as_deref()
+                .is_some_and(|slug| normalize_server_id(slug) == norm)
             || s.node_id
                 .as_deref()
                 .is_some_and(|nid| normalize_server_id(nid) == norm)
     }) {
+        if let Some(peer_slug) = srv
+            .server_slug
+            .as_deref()
+            .map(sanitize_server_slug)
+            .filter(|s| !s.is_empty() && !s.starts_with("node-"))
+        {
+            return peer_slug;
+        }
         let id_slug = normalize_server_id(&srv.id);
         if !id_slug.is_empty() && !id_slug.starts_with("node-") {
             return id_slug;
@@ -511,6 +536,9 @@ pub fn format_display_server_name(
     let norm = normalize_server_id(server_id);
     let srv_rec = servers.iter().find(|s| {
         normalize_server_id(&s.id) == norm
+            || s.server_slug
+                .as_deref()
+                .is_some_and(|slug| normalize_server_id(slug) == norm)
             || s.node_id
                 .as_deref()
                 .is_some_and(|nid| normalize_server_id(nid) == norm)
@@ -1894,5 +1922,48 @@ EMPTY=
             ),
             "Lab A100"
         );
+
+        // Cross-perspective consistency: a peer linked to local SSH alias `bmg-dev` that declares
+        // canonical `server_slug = "jf-bmg-01"` renders as `jf-bmg-01` in addresses while
+        // accepting both `bmg-dev` (SSH alias) and `jf-bmg-01` (canonical slug) as inputs.
+        let cross_perspective = vec![
+            ServerRecord {
+                id: "local".to_string(),
+                node_id: Some("node-local".to_string()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "bmg-dev".to_string(),
+                node_id: Some("node-bmg".to_string()),
+                server_slug: Some("jf-bmg-01".to_string()),
+                display_name: "bmg-dev".to_string(),
+                custom_display_name: Some("BMG GPU".to_string()),
+                ..Default::default()
+            },
+        ];
+        for input in ["bmg-dev", "jf-bmg-01", "node-bmg"] {
+            assert_eq!(
+                format_display_server_id(input, "majian-pc", "node-local", &cross_perspective),
+                "jf-bmg-01"
+            );
+            assert_eq!(
+                format_display_server_name(input, "majian-pc", "node-local", &cross_perspective),
+                "BMG GPU"
+            );
+        }
+        assert!(server_id_matches_target(
+            "bmg-dev",
+            "jf-bmg-01",
+            "majian-pc",
+            "node-local",
+            &cross_perspective
+        ));
+        assert!(server_id_matches_target(
+            "jf-bmg-01",
+            "bmg-dev",
+            "majian-pc",
+            "node-local",
+            &cross_perspective
+        ));
     }
 }

@@ -60,6 +60,7 @@ pub struct MeshSyncEngine {
     identity: NodeIdentity,
     local_node_id: String,
     local_display_name: String,
+    local_server_slug: String,
     daemon_version: String,
     mesh_addr: Arc<Mutex<Option<String>>>,
     valid_tokens: Arc<Mutex<HashSet<String>>>,
@@ -81,11 +82,13 @@ impl MeshSyncEngine {
         store: Store,
     ) -> Result<Self, MeshSyncError> {
         let local_node_id = identity.node_id.clone();
+        let local_server_slug = tmate_domain::default_local_server_slug(&local_display_name);
         let transport = TlsMeshTransport::new(identity.clone())?;
         Ok(Self {
             identity,
             local_node_id,
             local_display_name,
+            local_server_slug,
             daemon_version,
             mesh_addr: Arc::new(Mutex::new(None)),
             valid_tokens: Arc::new(Mutex::new(HashSet::new())),
@@ -438,6 +441,9 @@ impl MeshSyncEngine {
             {
                 peer.display_name = prev.display_name.clone();
             }
+            if peer.server_slug.is_none() {
+                peer.server_slug = prev.server_slug.clone();
+            }
             if peer.ssh.is_none() {
                 peer.ssh = prev.ssh.clone();
             }
@@ -487,6 +493,7 @@ impl MeshSyncEngine {
                 min_supported_protocol,
                 node_id,
                 display_name,
+                server_slug,
                 daemon_version,
                 mesh_addr,
                 capabilities,
@@ -540,9 +547,18 @@ impl MeshSyncEngine {
                 if accepted_join_token {
                     self.unforget_peer(Some(&peer_id), Some(&node_id), Some(&mesh_addr));
                 }
+                let peer_slug = server_slug
+                    .as_deref()
+                    .map(tmate_domain::sanitize_server_slug)
+                    .filter(|s| !s.is_empty() && !s.starts_with("node-"))
+                    .or_else(|| {
+                        let s = tmate_domain::default_local_server_slug(&display_name);
+                        (!s.is_empty() && s != "local" && !s.starts_with("node-")).then_some(s)
+                    });
                 let peer = ServerRecord {
                     id: peer_id,
                     node_id: Some(node_id.clone()),
+                    server_slug: peer_slug,
                     display_name,
                     custom_display_name: None,
                     source: ServerSource::MeshPeer,
@@ -631,6 +647,7 @@ impl MeshSyncEngine {
                 ServerSource::Local => {
                     srv.id = self.local_display_name.clone();
                     srv.display_name = self.local_display_name.clone();
+                    srv.server_slug = Some(self.local_server_slug.clone());
                     srv.source = ServerSource::MeshPeer;
                     srv.mesh_addr = self.advertised_mesh_addr();
                     out.push(srv);
@@ -655,6 +672,7 @@ impl MeshSyncEngine {
             min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
             node_id: self.local_node_id.clone(),
             display_name: self.local_display_name.clone(),
+            server_slug: Some(self.local_server_slug.clone()),
             daemon_version: self.daemon_version.clone(),
             mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
             capabilities: Box::new(local_caps),
@@ -1264,8 +1282,70 @@ mod tests {
         server_task.await.unwrap();
 
         assert!(merged >= 1);
-        assert!(store_b.get_server("server-a").unwrap().is_some());
-        assert!(store_a.get_server("server-b").unwrap().is_some());
+        let peer_a_on_b = store_b.get_server("server-a").unwrap().unwrap();
+        let peer_b_on_a = store_a.get_server("server-b").unwrap().unwrap();
+        assert_eq!(peer_a_on_b.server_slug.as_deref(), Some("server-a"));
+        assert_eq!(peer_b_on_a.server_slug.as_deref(), Some("server-b"));
+    }
+
+    #[test]
+    fn hello_preserves_peer_canonical_server_slug_alongside_local_ssh_alias() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "majian-pc".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // Pre-seed a local SSH config alias `bmg-dev` pointing to 10.0.0.5.
+        store
+            .upsert_server(&ServerRecord {
+                id: "bmg-dev".into(),
+                display_name: "bmg-dev".into(),
+                source: ServerSource::SshConfig,
+                status: ServerStatus::NotInitialized,
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "bmg-dev".into(),
+                    hostname: "10.0.0.5".into(),
+                    user: Some("majian".into()),
+                    port: Some(22),
+                    identity_file: None,
+                    proxy_jump: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Remote peer connects via Mesh Hello declaring canonical `server_slug = "jf-bmg-01"`.
+        let reply = engine
+            .handle_incoming(MeshFrame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: "node-bmg-01".into(),
+                display_name: "jf-bmg-01".into(),
+                server_slug: Some("jf-bmg-01".into()),
+                daemon_version: "0.4.0".into(),
+                mesh_addr: "10.0.0.5:9876".into(),
+                capabilities: Box::default(),
+                join_token: None,
+            })
+            .unwrap();
+        assert!(matches!(reply, MeshFrame::Welcome { .. }));
+
+        // Storage keeps the linked SSH alias `id = "bmg-dev"` while recording canonical `server_slug = "jf-bmg-01"`.
+        let saved = store.get_server("bmg-dev").unwrap().unwrap();
+        assert_eq!(saved.server_slug.as_deref(), Some("jf-bmg-01"));
+        assert_eq!(saved.display_name, "bmg-dev");
+        let servers = store.list_servers().unwrap();
+        assert_eq!(
+            tmate_domain::format_display_server_id("bmg-dev", "majian-pc", "node-local", &servers),
+            "jf-bmg-01"
+        );
+        assert!(tmate_domain::server_id_matches_target(
+            "bmg-dev",
+            "jf-bmg-01",
+            "majian-pc",
+            "node-local",
+            &servers
+        ));
     }
 
     #[test]
