@@ -1991,14 +1991,16 @@ impl TmateApp {
             .overflow_y_scrollbar();
 
         if self.snapshot.teams.is_empty() {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_3()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("—"),
-            );
+            if self.snapshot.status.is_some() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("—"),
+                );
+            }
         } else {
             for team in &self.snapshot.teams {
                 let team_id = team.id.clone();
@@ -2466,6 +2468,16 @@ impl TmateApp {
         let sidebar = self.render_teams_sidebar(team.as_ref().map(|t| t.id.as_str()), cx);
 
         let Some(team) = team else {
+            if self.snapshot.status.is_none() {
+                return h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(sidebar)
+                    .child(v_flex().flex_1().h_full().bg(cx.theme().background))
+                    .into_any_element();
+            }
             return h_flex()
                 .flex_1()
                 .min_w_0()
