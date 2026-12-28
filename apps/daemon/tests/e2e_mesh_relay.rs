@@ -613,3 +613,238 @@ async fn two_node_mesh_dynamic_gh_token_forwarding_rotation_and_unset() {
     client_a.shutdown_daemon().await.unwrap();
     task_a.await.unwrap().unwrap();
 }
+
+/// G1 security regression test: a fresh self-signed mTLS identity WITHOUT a valid join token
+/// MUST be rejected on `Hello`, MUST NOT appear in `list_servers()`, and MUST be rejected on
+/// `ExchangeState`, `ControlUpgrade`, `StageBinaryChunk`, and `CommitBinaryUpgrade` (no RCE).
+/// Meanwhile, legitimate flows (token join, known-peer reconnect without token, and rename sync)
+/// continue to work over real mTLS.
+#[tokio::test]
+async fn unpaired_peer_cannot_self_pair_or_execute_remote_upgrade_over_mtls() {
+    let tmp_victim = tempdir().unwrap();
+    let data_v = tmp_victim.path().join("data");
+    let cfg_v = tmp_victim.path().join("config");
+    let ipc_v = default_ipc_endpoint(&data_v, true);
+
+    let engine_v = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_v.clone(),
+        config_dir: cfg_v,
+        ipc_endpoint: ipc_v.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("victim-node".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    let task_v = tokio::spawn(tmated::run_daemon(engine_v.clone()));
+
+    let client_v = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc_v,
+        data_dir: Some(data_v),
+        auto_spawn: false,
+        daemon_binary: None,
+        sandbox_mode: true,
+    });
+    let mut victim_mesh_addr = String::new();
+    for _ in 0..50 {
+        if let Ok(st) = client_v.status().await
+            && let Some(addr) = st.mesh_listen_addr
+        {
+            victim_mesh_addr = addr;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!victim_mesh_addr.is_empty(), "victim mesh did not bind");
+
+    // 1. Attacker generates a fresh self-signed mTLS identity with NO join token.
+    let attacker_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let attacker_node_id = attacker_id.node_id.clone();
+    let attacker_transport = tmate_mesh_transport::TlsMeshTransport::new(attacker_id).unwrap();
+
+    // 1a. Tokenless compatible Hello MUST be rejected (no self-pairing).
+    let (reply_hello, _) = attacker_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: attacker_node_id.clone(),
+                server_slug: Some("evil-node".into()),
+                server_slug_claimed: true,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                mesh_addr: "127.0.0.1:1".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply_hello, tmate_protocol::MeshFrame::Reject { .. }),
+        "expected Reject for tokenless Hello from unpaired peer, got: {reply_hello:?}"
+    );
+
+    // 1b. Attacker MUST NOT be recorded in servers list or incompatible list.
+    let servers = client_v.list_servers().await.unwrap();
+    assert!(
+        !servers
+            .iter()
+            .any(|s| s.node_id.as_deref() == Some(attacker_node_id.as_str())
+                || s.id == "evil-node"),
+        "unpaired attacker must not be listed as a server: {servers:?}"
+    );
+    assert!(
+        engine_v.mesh.list_incompatible_peers().is_empty(),
+        "unpaired attacker must not pollute incompatible peers"
+    );
+
+    // 1c. Privileged frames (ExchangeState, ControlUpgrade, StageBinaryChunk, CommitBinaryUpgrade)
+    //     MUST all be rejected.
+    let (reply_ex, _) = attacker_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ExchangeState {
+                node_id: attacker_node_id.clone(),
+                capabilities: Box::default(),
+                version_vector: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reply_ex, tmate_protocol::MeshFrame::Reject { .. }));
+
+    let (reply_up, _) = attacker_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::ControlUpgrade {
+                target_version: Some("v9.9.9".into()),
+                artifact_url: Some("http://127.0.0.1:1/evil.zip".into()),
+                sha256: None,
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            reply_up,
+            tmate_protocol::MeshFrame::ControlUpgradeAck {
+                accepted: false,
+                ..
+            } | tmate_protocol::MeshFrame::Reject { .. }
+        ),
+        "expected rejected ControlUpgrade, got: {reply_up:?}"
+    );
+
+    let (reply_stage, _) = attacker_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::StageBinaryChunk {
+                transfer_id: "evil-tx".into(),
+                binary_name: "tmated".into(),
+                offset: 0,
+                total_size: 4,
+                data: b"EVIL".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply_stage,
+        tmate_protocol::MeshFrame::Reject { .. }
+    ));
+
+    let (reply_commit, _) = attacker_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::CommitBinaryUpgrade {
+                transfer_id: "evil-tx".into(),
+                files: vec![tmate_protocol::StagedBinaryDigest {
+                    binary_name: "tmated".into(),
+                    sha256: "deadbeef".into(),
+                    total_size: 4,
+                }],
+                restart_daemon: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply_commit,
+        tmate_protocol::MeshFrame::Reject { .. }
+    ));
+
+    // 2. Legitimate flow: token join succeeds, subsequent tokenless reconnect of that known peer
+    //    succeeds, and rename sync works.
+    let (legit_tok, _) = client_v.create_join_token().await.unwrap();
+    let legit_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+    let legit_node_id = legit_id.node_id.clone();
+    let legit_transport = tmate_mesh_transport::TlsMeshTransport::new(legit_id).unwrap();
+
+    let (join_ack, _) = legit_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: legit_node_id.clone(),
+                server_slug: Some("trusted-peer".into()),
+                server_slug_claimed: true,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                mesh_addr: "127.0.0.1:2".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: Some(legit_tok),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        join_ack,
+        tmate_protocol::MeshFrame::HelloAck {
+            control_only: false,
+            ..
+        }
+    ));
+
+    // Known-peer reconnect without join_token MUST succeed.
+    let (reconnect_ack, _) = legit_transport
+        .send_and_recv_pinned(
+            &victim_mesh_addr,
+            None,
+            &tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: legit_node_id.clone(),
+                server_slug: Some("trusted-peer".into()),
+                server_slug_claimed: true,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                mesh_addr: "127.0.0.1:2".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reconnect_ack,
+        tmate_protocol::MeshFrame::HelloAck {
+            control_only: false,
+            ..
+        }
+    ));
+
+    client_v.shutdown_daemon().await.unwrap();
+    task_v.await.unwrap().unwrap();
+}

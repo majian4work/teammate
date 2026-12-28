@@ -1908,9 +1908,12 @@ impl TmatedEngine {
                 total_size,
                 data,
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id
-                    && !self.mesh.is_paired_peer_node(auth_id)
-                {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::Reject {
+                        reason: "unauthenticated peer rejected for binary stage".to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
                     return MeshFrame::Reject {
                         reason: format!("unpaired mTLS peer '{auth_id}' rejected for binary stage"),
                     };
@@ -1922,9 +1925,13 @@ impl TmatedEngine {
                 files,
                 restart_daemon,
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id
-                    && !self.mesh.is_paired_peer_node(auth_id)
-                {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::Reject {
+                        reason: "unauthenticated peer rejected for binary upgrade commit"
+                            .to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
                     return MeshFrame::Reject {
                         reason: format!(
                             "unpaired mTLS peer '{auth_id}' rejected for binary upgrade commit"

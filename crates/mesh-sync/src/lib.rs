@@ -766,16 +766,10 @@ impl MeshSyncEngine {
                     });
                 }
 
-                // 2. Verify pairing / join token BEFORE classifying compatibility so
-                //    unauthenticated or unpaired peers NEVER appear in the incompatible list.
-                let is_already_paired = self
-                    .store
-                    .list_servers()
-                    .map(|list| {
-                        list.iter()
-                            .any(|s| s.node_id.as_deref() == Some(node_id.as_str()))
-                    })
-                    .unwrap_or(false);
+                // 2. Verify pairing / join token BEFORE classifying compatibility or mutating
+                //    any state so unauthenticated or unpaired peers can NEVER self-pair, appear
+                //    in the incompatible list, or gain access to privileged Mesh handlers.
+                let is_already_paired = self.is_paired_peer_node(&node_id);
 
                 let (accepted_join_token, token_desired_slug) = if let Some(tok) = join_token {
                     let mut tokens = self.valid_tokens.lock().expect("tokens lock");
@@ -791,6 +785,12 @@ impl MeshSyncEngine {
 
                 let is_authenticated_and_paired = authenticated_peer_node_id.is_some()
                     && (accepted_join_token || is_already_paired);
+                if !is_authenticated_and_paired {
+                    return Ok(MeshFrame::Reject {
+                        reason: "unpaired peer: a valid join token is required to join this mesh"
+                            .to_string(),
+                    });
+                }
                 let peer_label = server_slug.clone().unwrap_or_else(|| node_id.clone());
 
                 // 3. Classify L0 overlap and L1/L2 business compatibility.
@@ -811,10 +811,6 @@ impl MeshSyncEngine {
                             "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
                         )
                     };
-                    if !is_authenticated_and_paired {
-                        // Unauthenticated / unpaired peer: reject without recording in incompatible list.
-                        return Ok(MeshFrame::Reject { reason });
-                    }
                     self.record_incompatible_peer(IncompatiblePeerInfo {
                         node_id: node_id.clone(),
                         server_id: tmate_domain::normalize_server_id(&peer_label),
@@ -1019,10 +1015,19 @@ impl MeshSyncEngine {
                     timestamp: Utc::now(),
                 })
             }
-            MeshFrame::Heartbeat { .. } => Ok(MeshFrame::Heartbeat {
-                node_id: self.local_node_id.clone(),
-                timestamp: Utc::now(),
-            }),
+            MeshFrame::Heartbeat { .. } => {
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && !self.is_paired_peer_node(auth_id)
+                {
+                    return Ok(MeshFrame::Reject {
+                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for Heartbeat"),
+                    });
+                }
+                Ok(MeshFrame::Heartbeat {
+                    node_id: self.local_node_id.clone(),
+                    timestamp: Utc::now(),
+                })
+            }
             MeshFrame::HelloAck { .. }
             | MeshFrame::Welcome { .. }
             | MeshFrame::Reject { .. }
@@ -1805,20 +1810,25 @@ mod tests {
             })
             .unwrap();
 
-        // Remote peer connects via Mesh Hello declaring claimed canonical `server_slug = "jf-bmg-01"`.
+        // Remote peer connects via Mesh Hello declaring claimed canonical `server_slug = "jf-bmg-01"`
+        // using a valid bootstrap/join token over authenticated mTLS.
+        let tok_bmg = engine.create_join_token();
         let reply = engine
-            .handle_incoming(MeshFrame::Hello {
-                l0_supported: L0_SUPPORTED,
-                protocol_version: PROTOCOL_VERSION,
-                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-                node_id: "node-bmg-01".into(),
-                server_slug: Some("jf-bmg-01".into()),
-                server_slug_claimed: true,
-                daemon_version: "0.4.0".into(),
-                mesh_addr: "10.0.0.5:9876".into(),
-                control_capabilities: default_control_capabilities(),
-                join_token: None,
-            })
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: "node-bmg-01".into(),
+                    server_slug: Some("jf-bmg-01".into()),
+                    server_slug_claimed: true,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.5:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_bmg),
+                },
+                Some("node-bmg-01"),
+            )
             .unwrap();
         assert!(matches!(
             reply,
@@ -1858,18 +1868,21 @@ mod tests {
         // Adder A issues a bootstrap token with desired canonical name `gpu-lab` for unclaimed peer B.
         let tok_b = engine_a.create_join_token_for(Some("gpu-lab".into()));
         let reply_b = engine_a
-            .handle_incoming(MeshFrame::Hello {
-                l0_supported: L0_SUPPORTED,
-                protocol_version: PROTOCOL_VERSION,
-                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-                node_id: "node-peer-b".into(),
-                server_slug: Some("ubuntu-raw-host".into()),
-                server_slug_claimed: false,
-                daemon_version: "0.4.0".into(),
-                mesh_addr: "10.0.0.10:9876".into(),
-                control_capabilities: default_control_capabilities(),
-                join_token: Some(tok_b),
-            })
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: "node-peer-b".into(),
+                    server_slug: Some("ubuntu-raw-host".into()),
+                    server_slug_claimed: false,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.10:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_b),
+                },
+                Some("node-peer-b"),
+            )
             .unwrap();
         let MeshFrame::HelloAck {
             assigned_server_slug,
@@ -1892,18 +1905,21 @@ mod tests {
             MeshSyncEngine::new(id_c, "laptop".into(), "0.4.0".into(), store_c.clone()).unwrap();
         let tok_c = engine_c.create_join_token_for(Some("my-gpu".into()));
         let reply_c = engine_c
-            .handle_incoming(MeshFrame::Hello {
-                l0_supported: L0_SUPPORTED,
-                protocol_version: PROTOCOL_VERSION,
-                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-                node_id: "node-peer-b".into(),
-                server_slug: Some("gpu-lab".into()),
-                server_slug_claimed: true,
-                daemon_version: "0.4.0".into(),
-                mesh_addr: "10.0.0.10:9876".into(),
-                control_capabilities: default_control_capabilities(),
-                join_token: Some(tok_c),
-            })
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: "node-peer-b".into(),
+                    server_slug: Some("gpu-lab".into()),
+                    server_slug_claimed: true,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.10:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_c),
+                },
+                Some("node-peer-b"),
+            )
             .unwrap();
         let MeshFrame::HelloAck {
             assigned_server_slug: assigned_c,
@@ -1921,18 +1937,21 @@ mod tests {
         // Collision: a different node D joins A also claiming `gpu-lab` -> auto-suffixed `gpu-lab-2`.
         let tok_d = engine_a.create_join_token();
         let reply_d = engine_a
-            .handle_incoming(MeshFrame::Hello {
-                l0_supported: L0_SUPPORTED,
-                protocol_version: PROTOCOL_VERSION,
-                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-                node_id: "node-peer-d".into(),
-                server_slug: Some("gpu-lab".into()),
-                server_slug_claimed: false,
-                daemon_version: "0.4.0".into(),
-                mesh_addr: "10.0.0.11:9876".into(),
-                control_capabilities: default_control_capabilities(),
-                join_token: Some(tok_d),
-            })
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: "node-peer-d".into(),
+                    server_slug: Some("gpu-lab".into()),
+                    server_slug_claimed: false,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.11:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_d),
+                },
+                Some("node-peer-d"),
+            )
             .unwrap();
         let MeshFrame::HelloAck {
             assigned_server_slug: assigned_d,
