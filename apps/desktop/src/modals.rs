@@ -1660,6 +1660,15 @@ impl TmateApp {
                     ),
             );
         }
+        if report.peers.is_empty() && report.runners.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::CompatModalDesc)),
+            );
+        }
 
         v_flex()
             .child(
@@ -1699,40 +1708,30 @@ impl TmateApp {
                     ),
             )
             .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::CompatModalDesc)),
-                    )
-                    .child(list)
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .pt_1()
-                            .child(
-                                Button::new("compat-modal-exit")
-                                    .outline()
-                                    .small()
-                                    .label(t(loc, TextKey::CompatActionExit))
-                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                        cx.quit();
-                                    })),
-                            )
-                            .child(
-                                Button::new("compat-modal-ignore")
-                                    .primary()
-                                    .small()
-                                    .label(t(loc, TextKey::CompatActionIgnoreContinue))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ignore_incompatible_and_continue(cx);
-                                    })),
-                            ),
-                    ),
+                v_flex().p_4().gap_3().child(list).child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("compat-modal-exit")
+                                .outline()
+                                .small()
+                                .label(t(loc, TextKey::CompatActionExit))
+                                .on_click(cx.listener(|_this, _, _, cx| {
+                                    cx.quit();
+                                })),
+                        )
+                        .child(
+                            Button::new("compat-modal-ignore")
+                                .primary()
+                                .small()
+                                .label(t(loc, TextKey::CompatActionIgnoreContinue))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ignore_incompatible_and_continue(cx);
+                                })),
+                        ),
+                ),
             )
     }
 
