@@ -530,7 +530,10 @@ enum ApprovalCmd {
 
 #[derive(Debug, Subcommand)]
 enum DaemonCmd {
+    /// Stop the local `tmated` daemon (supports both L0 and legacy pre-L0 daemons).
     Stop,
+    /// Restart the local `tmated` daemon (stops any older/legacy daemon and starts this build's `tmated`).
+    Restart,
 }
 
 fn build_client_options(cli: &Cli) -> ClientOptions {
@@ -657,21 +660,32 @@ async fn main() -> anyhow::Result<()> {
                     protocol_version,
                     min_compat_version,
                     l0_overlap,
+                    legacy_daemon,
                     pid,
                 }) => {
                     let cli_ver = env!("CARGO_PKG_VERSION");
                     let cli_proto = tmate_protocol::PROTOCOL_VERSION;
-                    if !l0_overlap {
+                    let pid_part = if pid > 0 {
+                        format!(" (pid {pid})")
+                    } else {
+                        String::new()
+                    };
+                    if legacy_daemon {
                         eprintln!(
-                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}) has no overlapping L0 control version with tmate v{cli_ver} — manual/SSH reinstall required"
+                            "Protocol mismatch: an older tmated (before {}){pid_part} is running (tmate v{cli_ver} protocol v{cli_proto}) — run 'tmate daemon restart'",
+                            tmate_protocol::MIN_COMPAT_VERSION
+                        );
+                    } else if !l0_overlap {
+                        eprintln!(
+                            "Protocol mismatch: local tmated v{daemon_version}{pid_part} (protocol v{protocol_version}) has no overlapping L0 control version with tmate v{cli_ver} — manual reinstall required"
                         );
                     } else if protocol_version < cli_proto {
                         eprintln!(
-                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}) is older than tmate v{cli_ver} (protocol v{cli_proto}) — run 'tmate daemon restart'"
+                            "Protocol mismatch: tmated v{daemon_version}{pid_part} (protocol v{protocol_version}) is older than tmate v{cli_ver} (protocol v{cli_proto}) — run 'tmate daemon restart'"
                         );
                     } else {
                         eprintln!(
-                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}, min v{min_compat_version}) is newer than tmate v{cli_ver} (protocol v{cli_proto}) — upgrade tmate CLI"
+                            "Protocol mismatch: tmated v{daemon_version}{pid_part} (protocol v{protocol_version}, min v{min_compat_version}) is newer than tmate v{cli_ver} (protocol v{cli_proto}) — upgrade tmate CLI"
                         );
                     }
                     std::process::exit(2);
@@ -1488,8 +1502,23 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Daemon { action } => match action {
             DaemonCmd::Stop => {
-                let msg = client.shutdown_daemon().await?;
+                let msg = client.stop_local_daemon().await?;
                 println!("{msg}");
+            }
+            DaemonCmd::Restart => {
+                let info = client.restart_local_daemon().await?;
+                println!(
+                    "tmated restarted: v{} (pid {}, protocol v{})",
+                    info.app_version, info.pid, info.protocol_version
+                );
+                if let Ok(incompat) = client.list_incompatible_entities().await
+                    && !incompat.runners.is_empty()
+                {
+                    eprintln!(
+                        "Note: {} incompatible runner(s) detected (run 'tmate compat ls' to inspect).",
+                        incompat.runners.len()
+                    );
+                }
             }
         },
         Commands::Team { action } => match action {

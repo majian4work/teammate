@@ -648,6 +648,7 @@ pub(crate) struct LocalProtocolMismatch {
     pub protocol_version: u32,
     pub min_compat_version: u32,
     pub l0_overlap: bool,
+    pub legacy_daemon: bool,
     pub pid: u32,
     pub busy: bool,
     pub error: Option<String>,
@@ -1893,6 +1894,7 @@ impl TmateApp {
                 protocol_version,
                 min_compat_version,
                 l0_overlap,
+                legacy_daemon,
                 pid,
             }) => {
                 app.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -1900,6 +1902,7 @@ impl TmateApp {
                     protocol_version,
                     min_compat_version,
                     l0_overlap,
+                    legacy_daemon,
                     pid,
                     busy: false,
                     error: None,
@@ -1933,6 +1936,7 @@ impl TmateApp {
                         protocol_version,
                         min_compat_version,
                         l0_overlap,
+                        legacy_daemon,
                         pid,
                     }) => {
                         this.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -1940,6 +1944,7 @@ impl TmateApp {
                             protocol_version,
                             min_compat_version,
                             l0_overlap,
+                            legacy_daemon,
                             pid,
                             busy: false,
                             error: None,
@@ -2286,6 +2291,7 @@ impl TmateApp {
                         protocol_version,
                         min_compat_version,
                         l0_overlap,
+                        legacy_daemon,
                         pid,
                     }) => {
                         this.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -2293,6 +2299,7 @@ impl TmateApp {
                             protocol_version,
                             min_compat_version,
                             l0_overlap,
+                            legacy_daemon,
                             pid,
                             busy: false,
                             error: None,
@@ -6115,7 +6122,7 @@ impl TmateApp {
                             this.snapshot = snap;
                             this.banner_message = Some(format!(
                                 "Local tmated restarted (v{}, pid {})",
-                                st.daemon_version, st.pid
+                                st.app_version, st.pid
                             ));
                         }
                         Ok(Err(err)) => {
@@ -7231,17 +7238,27 @@ impl TmateApp {
         let loc = self.locale;
         let desktop_ver = env!("CARGO_PKG_VERSION");
         let desktop_proto = tmate_protocol::PROTOCOL_VERSION;
-        let daemon_older = mismatch.protocol_version < desktop_proto;
+        let daemon_older = mismatch.legacy_daemon || mismatch.protocol_version < desktop_proto;
+        let pid_part = if mismatch.pid > 0 {
+            format!(" (pid {})", mismatch.pid)
+        } else {
+            String::new()
+        };
 
-        let detail = if !mismatch.l0_overlap {
+        let detail = if mismatch.legacy_daemon {
             format!(
-                "Desktop v{desktop_ver} (protocol v{desktop_proto}) · tmated v{} (pid {}, protocol v{})",
-                mismatch.daemon_version, mismatch.pid, mismatch.protocol_version
+                "an older tmated (before {}){pid_part} → Desktop v{desktop_ver} (protocol v{desktop_proto})",
+                tmate_protocol::MIN_COMPAT_VERSION
+            )
+        } else if !mismatch.l0_overlap {
+            format!(
+                "Desktop v{desktop_ver} (protocol v{desktop_proto}) · tmated v{}{pid_part} (protocol v{})",
+                mismatch.daemon_version, mismatch.protocol_version
             )
         } else if daemon_older {
             format!(
-                "tmated v{} (pid {}, protocol v{}) → Desktop v{desktop_ver} (protocol v{desktop_proto})",
-                mismatch.daemon_version, mismatch.pid, mismatch.protocol_version
+                "tmated v{}{pid_part} (protocol v{}) → Desktop v{desktop_ver} (protocol v{desktop_proto})",
+                mismatch.daemon_version, mismatch.protocol_version
             )
         } else {
             format!(
@@ -7284,16 +7301,7 @@ impl TmateApp {
             );
         }
 
-        if !mismatch.l0_overlap {
-            card = card.child(
-                div()
-                    .pt_2()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().warning)
-                    .child(t(loc, TextKey::ProtocolMismatchManualReinstall)),
-            );
-        } else if daemon_older {
+        if mismatch.legacy_daemon || (mismatch.l0_overlap && daemon_older) {
             card = card.child(
                 Button::new("mismatch-restart-daemon-btn")
                     .primary()
@@ -7314,8 +7322,7 @@ impl TmateApp {
                                 .background_executor()
                                 .spawn(async move {
                                     rt.block_on(async move {
-                                        let _ = client.control_restart().await;
-                                        tokio::time::sleep(Duration::from_millis(450)).await;
+                                        client.restart_local_daemon().await?;
                                         fetch_snapshot(client).await
                                     })
                                 })
@@ -7339,6 +7346,15 @@ impl TmateApp {
                         })
                         .detach();
                     })),
+            );
+        } else if !mismatch.l0_overlap {
+            card = card.child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().warning)
+                    .child(t(loc, TextKey::ProtocolMismatchManualReinstall)),
             );
         } else {
             // F4: Desktop is older than the local daemon — NEVER touch or downgrade `tmated`.

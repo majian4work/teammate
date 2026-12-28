@@ -863,8 +863,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ProtocolMismatchUpdateDesktop) => "Update Desktop",
         (Locale::ZhCn, TextKey::ProtocolMismatchUpdateDesktop) => "更新桌面端",
 
-        (Locale::En, TextKey::ProtocolMismatchManualReinstall) => "Manual / SSH reinstall required",
-        (Locale::ZhCn, TextKey::ProtocolMismatchManualReinstall) => "需要手动或通过 SSH 重装",
+        (Locale::En, TextKey::ProtocolMismatchManualReinstall) => "Manual reinstall required",
+        (Locale::ZhCn, TextKey::ProtocolMismatchManualReinstall) => "需要手动重装",
 
         (Locale::En, TextKey::ServerLocalAliasSuffix) => "(local)",
         (Locale::ZhCn, TextKey::ServerLocalAliasSuffix) => "（本机）",
