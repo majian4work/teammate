@@ -532,8 +532,11 @@ enum ApprovalCmd {
 enum DaemonCmd {
     /// Stop the local `tmated` daemon (supports both L0 and legacy pre-L0 daemons).
     Stop,
-    /// Restart the local `tmated` daemon (stops any older/legacy daemon and starts this build's `tmated`).
-    Restart,
+    /// Restart the local or a remote server's `tmated` daemon (existing terminal panes keep running).
+    Restart {
+        /// Optional target server slug/ID (omit or pass "local" for the local daemon).
+        server: Option<String>,
+    },
 }
 
 fn build_client_options(cli: &Cli) -> ClientOptions {
@@ -1505,19 +1508,79 @@ async fn main() -> anyhow::Result<()> {
                 let msg = client.stop_local_daemon().await?;
                 println!("{msg}");
             }
-            DaemonCmd::Restart => {
-                let info = client.restart_local_daemon().await?;
-                println!(
-                    "tmated restarted: v{} (pid {}, protocol v{})",
-                    info.app_version, info.pid, info.protocol_version
-                );
-                if let Ok(incompat) = client.list_incompatible_entities().await
-                    && !incompat.runners.is_empty()
-                {
-                    eprintln!(
-                        "Note: {} incompatible runner(s) detected (run 'tmate compat ls' to inspect).",
-                        incompat.runners.len()
-                    );
+            DaemonCmd::Restart { server } => {
+                let remote = server
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                if let Some(target) = remote {
+                    match client.control_restart_server(target.to_string()).await? {
+                        tmate_protocol::l0::L0Response::RestartResult {
+                            target,
+                            restarted,
+                            method,
+                            mode,
+                            pid,
+                            app_version,
+                            message,
+                        } => {
+                            if cli.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "target": target,
+                                        "restarted": restarted,
+                                        "method": method,
+                                        "mode": mode,
+                                        "pid": pid,
+                                        "app_version": app_version,
+                                        "message": message,
+                                    }))?
+                                );
+                            } else {
+                                println!(
+                                    "{target}: {} ({method}/{mode}) — {message}",
+                                    if restarted { "restarted" } else { "failed" }
+                                );
+                            }
+                            if !restarted {
+                                anyhow::bail!("failed to restart daemon on '{target}': {message}");
+                            }
+                        }
+                        tmate_protocol::l0::L0Response::Error { code, message } => {
+                            anyhow::bail!("daemon restart failed ({code}): {message}");
+                        }
+                        other => {
+                            anyhow::bail!("unexpected L0 response to ControlRestart: {other:?}");
+                        }
+                    }
+                } else {
+                    let info = client.restart_local_daemon().await?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "target": "local",
+                                "restarted": true,
+                                "app_version": info.app_version,
+                                "pid": info.pid,
+                                "protocol_version": info.protocol_version,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "tmated restarted: v{} (pid {}, protocol v{})",
+                            info.app_version, info.pid, info.protocol_version
+                        );
+                    }
+                    if let Ok(incompat) = client.list_incompatible_entities().await
+                        && !incompat.runners.is_empty()
+                    {
+                        eprintln!(
+                            "Note: {} incompatible runner(s) detected (run 'tmate compat ls' to inspect).",
+                            incompat.runners.len()
+                        );
+                    }
                 }
             }
         },
