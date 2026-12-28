@@ -13,7 +13,36 @@ icon_assets!(
     [House, Laptop, Lock, RotateCcw, Server, Terminal]
 );
 
+const TEAMMATE_APP_ID: &str = "dev.tmate.desktop";
 const TEAMMATE_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate-128.png");
+#[cfg(target_os = "macos")]
+const TEAMMATE_MACOS_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate.png");
+
+#[cfg(target_os = "linux")]
+fn load_linux_window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    image::load_from_memory_with_format(TEAMMATE_APP_ICON_PNG, image::ImageFormat::Png)
+        .ok()
+        .map(|img| std::sync::Arc::new(img.to_rgba8()))
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon(png_bytes: &[u8]) {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let data = NSData::with_bytes(png_bytes);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let app = NSApplication::sharedApplication(mtm);
+            // SAFETY: `image` is a valid retained `NSImage` decoded from embedded PNG bytes,
+            // and `MainThreadMarker` guarantees execution on the AppKit main thread.
+            unsafe {
+                app.setApplicationIconImage(Some(&image));
+            }
+        }
+    }
+}
 
 struct TmateAssets;
 
@@ -44,7 +73,9 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             tmate_desktop::theme::init_tmate_theme(cx);
-            cx.set_app_identity("dev.tmate.desktop", "Teammate");
+            cx.set_app_identity(TEAMMATE_APP_ID, "Teammate");
+            #[cfg(target_os = "macos")]
+            set_macos_dock_icon(TEAMMATE_MACOS_ICON_PNG);
             cx.activate(true);
 
             let (display_id, window_bounds) =
@@ -61,6 +92,7 @@ fn main() {
 
             let opts = WindowOptions {
                 display_id,
+                app_id: Some(TEAMMATE_APP_ID.to_string()),
                 window_bounds: Some(window_bounds),
                 window_min_size: Some(size(
                     px(tmate_desktop::window_state::MIN_WINDOW_WIDTH),
@@ -74,6 +106,8 @@ fn main() {
                 window_background: WindowBackgroundAppearance::Opaque,
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(linux_decorations),
+                #[cfg(target_os = "linux")]
+                icon: load_linux_window_icon(),
                 ..TitleBar::window_options()
             };
 

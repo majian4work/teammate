@@ -91,11 +91,39 @@ jobs:
             tmated tmate-runner tmate-supervisor tmate
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
-          # Desktop bundle (native GPUI desktop + local daemon/runner/CLI)
+          # Desktop bundle (native GPUI desktop + local daemon/runner/CLI + desktop icon/entry)
+          DESK_STAGE="desktop-stage"
+          rm -rf "${DESK_STAGE}"
+          mkdir -p "${DESK_STAGE}/share/applications" \
+            "${DESK_STAGE}/share/icons/hicolor/scalable/apps" \
+            "${DESK_STAGE}/share/icons/hicolor/512x512/apps" \
+            "${DESK_STAGE}/share/icons/hicolor/128x128/apps"
+          install -m 755 \
+            target/release/tmate-desktop \
+            target/release/tmated \
+            target/release/tmate-runner \
+            target/release/tmate-supervisor \
+            target/release/tmate \
+            "${DESK_STAGE}/"
+          install -m 644 assets/icons/teammate.svg "${DESK_STAGE}/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
+          install -m 644 assets/icons/teammate.png "${DESK_STAGE}/share/icons/hicolor/512x512/apps/dev.tmate.desktop.png"
+          install -m 644 assets/icons/teammate-128.png "${DESK_STAGE}/share/icons/hicolor/128x128/apps/dev.tmate.desktop.png"
+          cat > "${DESK_STAGE}/share/applications/dev.tmate.desktop.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Name=Teammate
+          Comment=Lightweight native multi-machine coding-agent workbench
+          Exec=tmate-desktop
+          Icon=dev.tmate.desktop
+          StartupWMClass=dev.tmate.desktop
+          Type=Application
+          Categories=Development;IDE;
+          Terminal=false
+          DESKTOP
+
           DESK_VER="tmate-desktop-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           DESK_LAT="tmate-desktop-latest-linux-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${DESK_VER}" -C target/release \
-            tmate-desktop tmated tmate-runner tmate-supervisor tmate
+          tar -czf "dist/${DESK_VER}" -C "${DESK_STAGE}" \
+            tmate-desktop tmated tmate-runner tmate-supervisor tmate share
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
           # Debian/Ubuntu .deb package (full desktop bundle)
@@ -109,7 +137,8 @@ jobs:
             "${DEB_ROOT}/usr/bin" \
             "${DEB_ROOT}/usr/share/applications" \
             "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps"
+            "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps"
           install -m 755 \
             target/release/tmate-desktop \
             target/release/tmated \
@@ -117,14 +146,15 @@ jobs:
             target/release/tmate-supervisor \
             target/release/tmate \
             "${DEB_ROOT}/usr/bin/"
-          install -m 644 assets/icons/teammate.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/tmate-desktop.svg"
-          install -m 644 assets/icons/teammate.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/tmate-desktop.png"
-          cat > "${DEB_ROOT}/usr/share/applications/tmate-desktop.desktop" <<'DESKTOP'
+          install -m 644 assets/icons/teammate.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
+          install -m 644 assets/icons/teammate.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/dev.tmate.desktop.png"
+          install -m 644 assets/icons/teammate-128.png "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps/dev.tmate.desktop.png"
+          cat > "${DEB_ROOT}/usr/share/applications/dev.tmate.desktop.desktop" <<'DESKTOP'
           [Desktop Entry]
           Name=Teammate
           Comment=Lightweight native multi-machine coding-agent workbench
           Exec=/usr/bin/tmate-desktop
-          Icon=tmate-desktop
+          Icon=dev.tmate.desktop
           StartupWMClass=dev.tmate.desktop
           Type=Application
           Categories=Development;IDE;
@@ -158,10 +188,64 @@ jobs:
             tmated tmate-runner tmate-supervisor tmate
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
+          # Build macOS Teammate.app bundle with AppIcon.icns and Info.plist
+          APP_VER="${TAG#v}"
+          APP_VER="${APP_VER%%-*}"
+          if ! [[ "$APP_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            APP_VER="0.1.0"
+          fi
+          ICONSET="Teammate.iconset"
+          rm -rf "${ICONSET}" macos-stage
+          mkdir -p "${ICONSET}" macos-stage/Teammate.app/Contents/MacOS macos-stage/Teammate.app/Contents/Resources
+          for sz in 16 32 128 256 512; do
+            sips -z "${sz}" "${sz}" assets/icons/teammate.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "${sz2}" "${sz2}" assets/icons/teammate.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o macos-stage/Teammate.app/Contents/Resources/AppIcon.icns
+          install -m 755 target/release/tmate-desktop macos-stage/Teammate.app/Contents/MacOS/tmate-desktop
+          cat > macos-stage/Teammate.app/Contents/Info.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>Teammate</string>
+            <key>CFBundleExecutable</key>
+            <string>tmate-desktop</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.tmate.desktop</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Teammate</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VER}</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          install -m 755 \
+            target/release/tmate-desktop \
+            target/release/tmated \
+            target/release/tmate-runner \
+            target/release/tmate-supervisor \
+            target/release/tmate \
+            macos-stage/
+
           DESK_VER="tmate-desktop-${TAG}-macos-${{ matrix.arch }}.tar.gz"
           DESK_LAT="tmate-desktop-latest-macos-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${DESK_VER}" -C target/release \
-            tmate-desktop tmated tmate-runner tmate-supervisor tmate
+          tar -czf "dist/${DESK_VER}" -C macos-stage \
+            tmate-desktop tmated tmate-runner tmate-supervisor tmate Teammate.app
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
       - name: Package Windows Server, Desktop & MSI bundles

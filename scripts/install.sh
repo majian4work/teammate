@@ -80,9 +80,47 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
   exit 1
 fi
 
-mkdir -p "$BIN_DIR"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$BIN_DIR"
-chmod +x "${BIN_DIR}"/tmate* 2>/dev/null || true
+mkdir -p "$BIN_DIR" "${TMP_DIR}/extract"
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}/extract"
+
+for bin in "${TMP_DIR}/extract"/tmate*; do
+  if [ -f "$bin" ]; then
+    install -m 755 "$bin" "$BIN_DIR/"
+  fi
+done
+
+if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -d "${TMP_DIR}/extract/share" ]; then
+  DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  mkdir -p "${DATA_DIR}/applications" \
+    "${DATA_DIR}/icons/hicolor/scalable/apps" \
+    "${DATA_DIR}/icons/hicolor/512x512/apps" \
+    "${DATA_DIR}/icons/hicolor/128x128/apps"
+  cp -f "${TMP_DIR}/extract/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg" \
+    "${DATA_DIR}/icons/hicolor/scalable/apps/" 2>/dev/null || true
+  cp -f "${TMP_DIR}/extract/share/icons/hicolor/512x512/apps/dev.tmate.desktop.png" \
+    "${DATA_DIR}/icons/hicolor/512x512/apps/" 2>/dev/null || true
+  cp -f "${TMP_DIR}/extract/share/icons/hicolor/128x128/apps/dev.tmate.desktop.png" \
+    "${DATA_DIR}/icons/hicolor/128x128/apps/" 2>/dev/null || true
+  if [ -f "${TMP_DIR}/extract/share/applications/dev.tmate.desktop.desktop" ]; then
+    sed "s|^Exec=.*|Exec=${BIN_DIR}/tmate-desktop|" \
+      "${TMP_DIR}/extract/share/applications/dev.tmate.desktop.desktop" \
+      > "${DATA_DIR}/applications/dev.tmate.desktop.desktop"
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DATA_DIR}/applications" >/dev/null 2>&1 || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${DATA_DIR}/icons/hicolor" >/dev/null 2>&1 || true
+  fi
+fi
+
+if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "macos" ] && [ -d "${TMP_DIR}/extract/Teammate.app" ]; then
+  APP_DIR="${HOME}/Applications"
+  mkdir -p "${APP_DIR}"
+  rm -rf "${APP_DIR}/Teammate.app"
+  cp -R "${TMP_DIR}/extract/Teammate.app" "${APP_DIR}/Teammate.app"
+  echo "Installed Teammate.app to ${APP_DIR}/Teammate.app."
+fi
 
 echo "Installed Teammate (${BUNDLE}) to ${BIN_DIR}."
 case ":${PATH}:" in
