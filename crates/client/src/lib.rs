@@ -1830,10 +1830,24 @@ fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Restricted Windows Job Objects without JOB_OBJECT_LIMIT_BREAKAWAY_OK reject
+                // CREATE_BREAKAWAY_FROM_JOB with ERROR_ACCESS_DENIED (os error 5); retry without it.
+                cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+                cmd.spawn()?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    cmd.spawn()?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
