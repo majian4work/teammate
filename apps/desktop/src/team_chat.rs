@@ -2143,7 +2143,11 @@ impl TmateApp {
                                         } else {
                                             cx.theme().muted_foreground
                                         })
-                                        .child(format!("{}/{}", live_count, team.members.len())),
+                                        .child(if team.members.is_empty() {
+                                            t(loc, TextKey::TeamEmptyBadge).to_string()
+                                        } else {
+                                            format!("{}/{}", live_count, team.members.len())
+                                        }),
                                 )
                                 .child(
                                     Switch::new(chain_sw_id)
@@ -2615,6 +2619,54 @@ impl TmateApp {
                                 ),
                             ),
                     )
+                    // Empty-team guidance banner when all members have been removed
+                    .when(team.members.is_empty(), |el| {
+                        let del_tid = team.id.clone();
+                        el.child(
+                            h_flex()
+                                .px_4()
+                                .py_2p5()
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .bg(cx.theme().secondary)
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::TeamEmptyBannerHint)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("empty-team-add-member-btn")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label(t(loc, TextKey::TeamAddMember))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_add_team_member_modal(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("empty-team-delete-btn")
+                                                .danger()
+                                                .small()
+                                                .label(t(loc, TextKey::TeamDeleteEmpty))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_team_by_id(del_tid.clone(), cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     // Message stream
                     .child(stream)
                     // Bottom composer

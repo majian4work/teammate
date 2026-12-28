@@ -283,6 +283,9 @@ pub enum TextKey {
     TeamRemoveMember,
     TeamRename,
     TeamDelete,
+    TeamDeleteEmpty,
+    TeamEmptyBadge,
+    TeamEmptyBannerHint,
     TeamConfirmDelete,
     TeamChainApproval,
     TeamChainApprovalTooltip,
@@ -1112,6 +1115,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamDelete) => "Delete Team",
         (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
+        (Locale::En, TextKey::TeamDeleteEmpty) => "Delete Empty Team",
+        (Locale::ZhCn, TextKey::TeamDeleteEmpty) => "删除空团队",
+        (Locale::En, TextKey::TeamEmptyBadge) => "Empty",
+        (Locale::ZhCn, TextKey::TeamEmptyBadge) => "空",
+        (Locale::En, TextKey::TeamEmptyBannerHint) => {
+            "No members left in this team. Chat history is preserved."
+        }
+        (Locale::ZhCn, TextKey::TeamEmptyBannerHint) => "该团队当前没有成员，历史聊天记录仍保留。",
 
         (Locale::En, TextKey::TeamConfirmDelete) => "Confirm Delete",
         (Locale::ZhCn, TextKey::TeamConfirmDelete) => "确认删除",
