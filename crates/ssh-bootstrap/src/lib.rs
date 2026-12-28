@@ -1205,6 +1205,79 @@ pub fn execute_remote_local_binary_bootstrap(
     }
 }
 
+/// Restart (or start if offline) `tmated` on a remote host over SSH without touching
+/// detached `tmate-runner` panes or `~/.ssh/config`.
+///
+/// Strategy order on the remote POSIX host:
+/// 1. `tmate daemon restart` (gracefully stops via L0/legacy and respawns `tmated`)
+/// 2. `systemctl --user restart tmated.service` (if a user unit is installed)
+/// 3. Stop `tmated` (`pkill -x tmated`) and relaunch `tmated` detached with `nohup`
+pub fn restart_remote_daemon_via_ssh(
+    server_id: &str,
+    ssh: &SshEndpoint,
+    timeout_secs: u64,
+) -> Result<(Option<u32>, String), String> {
+    let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
+    let remote_cmd = r#"set -e
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+if command -v tmate >/dev/null 2>&1; then
+  OUT="$(tmate daemon restart 2>&1 || true)"
+  PID="$(pgrep -n -x tmated 2>/dev/null || true)"
+  if [ -n "$PID" ]; then
+    echo "TM_RESTART_OK pid=$PID via=tmate_cli $OUT"
+    exit 0
+  fi
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files tmated.service 2>/dev/null | grep -q tmated.service; then
+  systemctl --user restart tmated.service
+  sleep 0.5
+  PID="$(pgrep -n -x tmated 2>/dev/null || true)"
+  echo "TM_RESTART_OK pid=${PID:-0} via=systemd"
+  exit 0
+fi
+TMATED_BIN="$(command -v tmated 2>/dev/null || true)"
+if [ -z "$TMATED_BIN" ] && [ -x "$HOME/.local/bin/tmated" ]; then
+  TMATED_BIN="$HOME/.local/bin/tmated"
+fi
+if [ -z "$TMATED_BIN" ]; then
+  echo "tmated binary not found on remote host" >&2
+  exit 127
+fi
+pkill -x tmated 2>/dev/null || true
+sleep 0.4
+nohup "$TMATED_BIN" >/dev/null 2>&1 </dev/null &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  PID="$(pgrep -n -x tmated 2>/dev/null || true)"
+  if [ -n "$PID" ]; then
+    echo "TM_RESTART_OK pid=$PID via=nohup"
+    exit 0
+  fi
+  sleep 0.3
+done
+echo "tmated did not come up after SSH restart" >&2
+exit 1"#;
+    args.push(remote_cmd.to_string());
+
+    match hidden_command("ssh").args(&args).output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let pid = stdout
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("pid="))
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&p| p > 0);
+            Ok((pid, stdout))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!("ssh restart exited {}: {}", out.status, detail))
+        }
+        Err(e) => Err(format!("failed to invoke ssh restart: {e}")),
+    }
+}
+
 /// Best-effort remote teardown when removing a server from Teammate:
 /// stops all remote Teammate daemon/runner processes and clears Teammate's
 /// workspace/pane/runner state on the remote host without touching user projects

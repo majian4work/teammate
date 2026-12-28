@@ -1902,7 +1902,7 @@ impl TmatedEngine {
                 }
             }
             MeshFrame::ControlRestart { request_id } => {
-                // H1 security: L0 remote restart over Mesh is strictly limited to
+                // R3 security: L0 remote restart over Mesh is strictly limited to
                 // cryptographically verified mTLS + paired peers (allowed in control_only).
                 let Some(auth_id) = authenticated_peer_node_id else {
                     return MeshFrame::ControlRestartAck {
@@ -1926,30 +1926,30 @@ impl TmatedEngine {
                         ),
                     };
                 }
-                match self.spawn_supervisor_restart() {
-                    Ok(msg) => {
-                        self.record_audit(
-                            auth_id,
-                            "daemon.control_restart_supervisor",
-                            "local",
-                            &msg,
+                match self.resolve_self_daemon_binary() {
+                    Ok(bin) => {
+                        let msg = format!(
+                            "Scheduled detached self-restart of {} (detached runners remain alive)",
+                            bin.display()
                         );
+                        self.record_audit(auth_id, "daemon.control_restart", "local", &msg);
+                        self.schedule_detached_self_restart(bin);
                         MeshFrame::ControlRestartAck {
                             request_id,
                             accepted: true,
-                            strategy: "supervisor_restart".to_string(),
+                            strategy: "self_restart".to_string(),
                             pid: Some(std::process::id()),
                             app_version: Some(DAEMON_VERSION.to_string()),
                             message: msg,
                         }
                     }
-                    Err(sup_err) => MeshFrame::ControlRestartAck {
+                    Err(err) => MeshFrame::ControlRestartAck {
                         request_id,
                         accepted: false,
-                        strategy: "supervisor_unavailable".to_string(),
+                        strategy: "restart_unavailable".to_string(),
                         pid: Some(std::process::id()),
                         app_version: Some(DAEMON_VERSION.to_string()),
-                        message: sup_err,
+                        message: err,
                     },
                 }
             }
@@ -2370,20 +2370,32 @@ impl TmatedEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
                 if let Some(remote_target) = target {
-                    return L0Response::Error {
-                        code: "remote_restart_not_configured".to_string(),
-                        message: format!("remote restart for '{remote_target}' is not yet routed"),
-                    };
+                    return self.handle_remote_control_restart(remote_target).await;
                 }
-                if let Some(proxy) = &self.cred_proxy {
-                    proxy.shutdown();
-                }
-                if let Some(ctrl) = self.agent_control_server.get() {
-                    ctrl.shutdown();
-                }
-                let _ = self.shutdown_tx.send(true);
-                L0Response::Ok {
-                    message: "tmated restarting cleanly (detached runners remain alive)".into(),
+                // R3: True self-restart via detached helper (not just exit).
+                if let Ok(bin) = self.resolve_self_daemon_binary() {
+                    self.schedule_detached_self_restart(bin);
+                    L0Response::RestartResult {
+                        target: "local".to_string(),
+                        restarted: true,
+                        method: "local".to_string(),
+                        mode: "graceful".to_string(),
+                        pid: Some(std::process::id()),
+                        app_version: Some(DAEMON_VERSION.to_string()),
+                        message: "tmated restarting cleanly (detached runners remain alive)".into(),
+                    }
+                } else {
+                    // Fallback for in-process test harnesses where `current_exe()` is not `tmated`.
+                    if let Some(proxy) = &self.cred_proxy {
+                        proxy.shutdown();
+                    }
+                    if let Some(ctrl) = self.agent_control_server.get() {
+                        ctrl.shutdown();
+                    }
+                    let _ = self.shutdown_tx.send(true);
+                    L0Response::Ok {
+                        message: "tmated restarting cleanly (detached runners remain alive)".into(),
+                    }
                 }
             }
             L0Request::ControlShutdown { server_id } => {
@@ -4163,12 +4175,108 @@ impl TmatedEngine {
         }
     }
 
+    fn resolve_self_daemon_binary(&self) -> Result<PathBuf, String> {
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        if let Ok(exe) = std::env::current_exe()
+            && exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
+            && exe.is_file()
+        {
+            return Ok(exe);
+        }
+        let installed = self.resolve_install_bin_dir().join(daemon_name);
+        if installed.is_file() {
+            return Ok(installed);
+        }
+        Err(format!(
+            "cannot locate `{daemon_name}` binary for detached self-restart"
+        ))
+    }
+
+    fn build_self_restart_args(&self) -> Vec<std::ffi::OsString> {
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let is_real_daemon = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+
+        let mut args: Vec<std::ffi::OsString> = if is_real_daemon {
+            std::env::args_os().skip(1).collect()
+        } else {
+            let mut v = vec![
+                std::ffi::OsString::from("--data-dir"),
+                self.config.data_dir.clone().into_os_string(),
+                std::ffi::OsString::from("--ipc"),
+                std::ffi::OsString::from(&self.config.ipc_endpoint),
+            ];
+            if self.config.sandbox_mode {
+                v.push(std::ffi::OsString::from("--sandbox"));
+            }
+            if let Some(name) = self
+                .config
+                .node_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                v.push(std::ffi::OsString::from("--node-name"));
+                v.push(std::ffi::OsString::from(name));
+            }
+            v
+        };
+
+        // Preserve the actual bound Mesh port across restarts (critical when launched with
+        // `--sandbox` or `--mesh-listen 127.0.0.1:0` so peers can reconnect to the same port).
+        if let Some(actual_mesh) = self.mesh.mesh_addr().filter(|s| !s.trim().is_empty()) {
+            let mut replaced = false;
+            let mut i = 0;
+            while i < args.len() {
+                let s = args[i].to_string_lossy();
+                if s == "--mesh-listen" && i + 1 < args.len() {
+                    args[i + 1] = std::ffi::OsString::from(&actual_mesh);
+                    replaced = true;
+                    break;
+                } else if s.starts_with("--mesh-listen=") {
+                    args[i] = std::ffi::OsString::from(format!("--mesh-listen={actual_mesh}"));
+                    replaced = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !replaced && self.config.sandbox_mode {
+                args.push(std::ffi::OsString::from("--mesh-listen"));
+                args.push(std::ffi::OsString::from(&actual_mesh));
+            }
+        }
+        args
+    }
+
     fn schedule_detached_self_restart(&self, new_tmated_bin: PathBuf) {
-        if self.config.sandbox_mode {
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let is_real_daemon = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+        // Never spawn a detached restart helper when running inside an in-process `cargo test`
+        // binary (where `current_exe()` is the test harness, not `tmated`).
+        if !is_real_daemon {
             return;
         }
         let shutdown_tx = self.shutdown_tx.clone();
-        let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let orig_args = self.build_self_restart_args();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let bin_str = new_tmated_bin.to_string_lossy().to_string();
@@ -4986,103 +5094,184 @@ impl TmatedEngine {
         ))
     }
 
-    fn spawn_supervisor_restart(&self) -> Result<String, String> {
-        let sup_name = if cfg!(windows) {
-            "tmate-supervisor.exe"
-        } else {
-            "tmate-supervisor"
-        };
-        let daemon_name = if cfg!(windows) {
-            "tmated.exe"
-        } else {
-            "tmated"
-        };
-        let install_dir = self.resolve_install_bin_dir();
-        let sup_bin = std::env::var_os("TMATE_SUPERVISOR_BIN")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join(sup_name)))
-                    .filter(|p| p.is_file())
+    async fn handle_remote_control_restart(&self, target: &str) -> L0Response {
+        // Resolve target against both incompatible Mesh peers (control_only) and stored servers
+        // (matching id, formal server_slug, ssh_alias, or node_id).
+        let incomp = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .find(|p| p.server_id == target || p.display_name == target || p.node_id == target);
+        let stored = self.store.list_servers().ok().and_then(|list| {
+            list.into_iter().find(|s| {
+                s.id == target
+                    || s.server_slug.as_deref() == Some(target)
+                    || s.display_name == target
+                    || s.node_id.as_deref() == Some(target)
             })
-            .or_else(|| {
-                let p = install_dir.join(sup_name);
-                p.is_file().then_some(p)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "{sup_name} not found next to tmated or in {}",
-                    install_dir.display()
-                )
-            })?;
-        let daemon_bin = std::env::current_exe()
-            .ok()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
-                    && p.is_file()
-            })
-            .or_else(|| {
-                sup_bin
-                    .parent()
-                    .map(|d| d.join(daemon_name))
-                    .filter(|p| p.is_file())
-            })
-            .or_else(|| {
-                let p = install_dir.join(daemon_name);
-                p.is_file().then_some(p)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "{daemon_name} not found next to supervisor or in {}",
-                    install_dir.display()
-                )
-            })?;
+        });
 
-        let mesh_listen = self.mesh.mesh_addr();
-        let mut cmd = std::process::Command::new(&sup_bin);
-        cmd.arg("restart")
-            .arg("--daemon-bin")
-            .arg(&daemon_bin)
-            .arg("--data-dir")
-            .arg(&self.config.data_dir)
-            .arg("--ipc")
-            .arg(&self.config.ipc_endpoint);
-        if let Some(addr) = mesh_listen.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.arg("--mesh-listen").arg(addr);
+        let canonical_target = stored
+            .as_ref()
+            .map(|s| {
+                s.server_slug
+                    .clone()
+                    .unwrap_or_else(|| s.display_name.clone())
+            })
+            .or_else(|| incomp.as_ref().map(|p| p.display_name.clone()))
+            .unwrap_or_else(|| target.to_string());
+        let mesh_addr = incomp
+            .as_ref()
+            .map(|p| p.mesh_addr.clone())
+            .or_else(|| stored.as_ref().and_then(|s| s.mesh_addr.clone()));
+        let prev_ver = incomp
+            .as_ref()
+            .map(|p| p.app_version.clone())
+            .or_else(|| stored.as_ref().and_then(|s| s.daemon_version.clone()));
+        let ssh_endpoint = stored.as_ref().and_then(|s| s.ssh.clone());
+        let ssh_alias = stored
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| target.to_string());
+
+        if mesh_addr.is_none() && ssh_endpoint.is_none() {
+            return L0Response::Error {
+                code: "server_not_found".to_string(),
+                message: format!("Server '{target}' has neither a Mesh address nor SSH endpoint"),
+            };
         }
-        if let Some(name) = self
-            .config
-            .node_name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            cmd.arg("--node-name").arg(name);
+
+        let mut mesh_err: Option<String> = None;
+        if let Some(addr) = mesh_addr.as_deref() {
+            let req_id = format!(
+                "restart-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            let frame = MeshFrame::ControlRestart { request_id: req_id };
+            match self.mesh.send_frame(addr, &frame).await {
+                Ok(MeshFrame::ControlRestartAck {
+                    accepted: true,
+                    strategy,
+                    pid: old_pid,
+                    app_version,
+                    message,
+                    ..
+                }) => {
+                    // Give supervisor time to cycle the daemon, then probe L0 Heartbeat briefly
+                    // so we confirm the peer is responsive again when possible.
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                    let mut back_online = false;
+                    while tokio::time::Instant::now() < deadline {
+                        let hb = MeshFrame::Heartbeat {
+                            node_id: self.node_id.clone(),
+                            timestamp: Utc::now(),
+                        };
+                        if matches!(
+                            self.mesh.send_frame(addr, &hb).await,
+                            Ok(MeshFrame::Heartbeat { .. })
+                        ) {
+                            back_online = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    self.record_audit(
+                        "local",
+                        "daemon.remote_control_restart",
+                        &canonical_target,
+                        &format!("via=mesh strategy={strategy} back_online={back_online}"),
+                    );
+                    let detail = if back_online {
+                        format!("{message}; peer reconnected over Mesh")
+                    } else {
+                        format!("{message}; peer restart scheduled")
+                    };
+                    return L0Response::RestartResult {
+                        target: canonical_target,
+                        restarted: true,
+                        method: "mesh".to_string(),
+                        mode: "graceful".to_string(),
+                        pid: old_pid,
+                        app_version: app_version.or(prev_ver),
+                        message: detail,
+                    };
+                }
+                Ok(MeshFrame::ControlRestartAck {
+                    accepted: false,
+                    strategy,
+                    message,
+                    ..
+                }) => {
+                    if strategy == "rejected" {
+                        return L0Response::Error {
+                            code: "remote_restart_rejected".to_string(),
+                            message,
+                        };
+                    }
+                    mesh_err = Some(format!("{strategy}: {message}"));
+                }
+                Ok(other) => {
+                    mesh_err = Some(format!("unexpected mesh reply: {other:?}"));
+                }
+                Err(e) => {
+                    mesh_err = Some(e.to_string());
+                }
+            }
         }
-        if self.config.sandbox_mode {
-            cmd.arg("--sandbox");
+
+        // Fallback: SSH restart when Mesh is unreachable/offline or supervisor was unavailable.
+        if let Some(ssh) = ssh_endpoint {
+            let ssh_target = ssh_alias.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                tmate_ssh_bootstrap::restart_remote_daemon_via_ssh(&ssh_target, &ssh, 20)
+            })
+            .await;
+            match res {
+                Ok(Ok((pid, detail))) => {
+                    self.record_audit(
+                        "local",
+                        "daemon.remote_control_restart",
+                        &canonical_target,
+                        &format!("via=ssh pid={pid:?}"),
+                    );
+                    return L0Response::RestartResult {
+                        target: canonical_target,
+                        restarted: true,
+                        method: "ssh".to_string(),
+                        mode: "graceful".to_string(),
+                        pid,
+                        app_version: prev_ver,
+                        message: detail,
+                    };
+                }
+                Ok(Err(ssh_err)) => {
+                    let combined = match mesh_err {
+                        Some(m) => {
+                            format!("Mesh restart failed ({m}); SSH fallback failed: {ssh_err}")
+                        }
+                        None => format!("SSH restart failed: {ssh_err}"),
+                    };
+                    return L0Response::Error {
+                        code: "remote_restart_failed".to_string(),
+                        message: combined,
+                    };
+                }
+                Err(join_err) => {
+                    return L0Response::Error {
+                        code: "remote_restart_failed".to_string(),
+                        message: format!("SSH restart task panicked: {join_err}"),
+                    };
+                }
+            }
         }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+
+        L0Response::Error {
+            code: "remote_restart_failed".to_string(),
+            message: mesh_err.unwrap_or_else(|| {
+                format!("Failed to restart '{canonical_target}': Mesh unreachable and no SSH endpoint configured")
+            }),
         }
-        cmd.spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", sup_bin.display()))?;
-        Ok(format!(
-            "Scheduled supervisor restart of {} via {}",
-            daemon_bin.display(),
-            sup_bin.display()
-        ))
     }
 
     async fn handle_upgrade_local_node(
