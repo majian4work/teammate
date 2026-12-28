@@ -168,79 +168,73 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .child(
-                            Button::new("ctx-pane-rename")
-                                .ghost()
-                                .small()
+                            h_flex()
+                                .id("ctx-pane-rename")
                                 .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::FileText)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(div().text_xs().child(t(loc, TextKey::RenamePane))),
-                                )
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .hover(|h| h.bg(cx.theme().list_hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_rename_pane_modal(rename_gid.clone(), window, cx);
-                                })),
+                                }))
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(t(loc, TextKey::RenamePane)),
                         )
                         .when(is_locked, |el| {
                             el.child(
-                                Button::new("ctx-pane-reset-name")
-                                    .ghost()
-                                    .small()
+                                h_flex()
+                                    .id("ctx-pane-reset-name")
                                     .w_full()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Icon::new(gpui_kit::assets::IconName::RotateCcw)
-                                                    .size(px(13.0))
-                                                    .text_color(cx.theme().muted_foreground),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .child(t(loc, TextKey::ResetWorkspaceAutoName)),
-                                            ),
-                                    )
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().list_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.reset_workspace_auto_name(reset_gid.clone(), cx);
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(gpui_kit::assets::IconName::RotateCcw)
+                                            .size(px(13.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(t(loc, TextKey::ResetWorkspaceAutoName)),
                             )
                         })
                         .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
                         .child(
-                            Button::new("ctx-pane-close")
-                                .ghost()
-                                .small()
+                            h_flex()
+                                .id("ctx-pane-close")
                                 .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Close)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().red),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().red)
-                                                .child(t(loc, TextKey::CloseWorkspace)),
-                                        ),
-                                )
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .hover(|h| h.bg(cx.theme().list_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_pane_group(close_gid.clone(), cx);
-                                })),
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(t(loc, TextKey::CloseWorkspace)),
                         ),
                 )
                 .into_any_element(),
@@ -4829,22 +4823,24 @@ impl TmateApp {
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    Button::new("evolve-overflow-stop")
-                                        .ghost()
-                                        .small()
+                                    h_flex()
+                                        .id("evolve-overflow-stop")
                                         .w_full()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .gap_2()
-                                                .text_color(cx.theme().red)
-                                                .child(if confirm_stop {
-                                                    t(loc, TextKey::ConfirmStopAction)
-                                                } else {
-                                                    t(loc, TextKey::ActionStop)
-                                                }),
-                                        )
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(if confirm_stop {
+                                            cx.theme().danger_foreground
+                                        } else {
+                                            cx.theme().danger
+                                        })
+                                        .when(confirm_stop, |s| s.bg(cx.theme().danger))
+                                        .when(!confirm_stop, |s| {
+                                            s.hover(|h| h.bg(cx.theme().list_hover))
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if this.self_improve_confirm_stop {
                                                 this.self_improve_menu_open = false;
@@ -4854,7 +4850,12 @@ impl TmateApp {
                                                 this.self_improve_confirm_stop = true;
                                                 cx.notify();
                                             }
-                                        })),
+                                        }))
+                                        .child(if confirm_stop {
+                                            t(loc, TextKey::ConfirmStopAction)
+                                        } else {
+                                            t(loc, TextKey::ActionStop)
+                                        }),
                                 ),
                         ),
                 )

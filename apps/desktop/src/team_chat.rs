@@ -2330,24 +2330,17 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .child(
-                            Button::new("ctx-team-add-ws")
-                                .ghost()
-                                .small()
+                            h_flex()
+                                .id("ctx-team-add-ws")
                                 .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Plus)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(
-                                            div().text_xs().child(t(loc, TextKey::TeamAddMember)),
-                                        ),
-                                )
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .hover(|h| h.bg(cx.theme().list_hover))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let is_same = this.effective_team_id().as_deref()
                                         == Some(add_tid.as_str());
@@ -2356,60 +2349,59 @@ impl TmateApp {
                                     }
                                     this.team_context_menu = None;
                                     this.open_add_team_member_modal(window, cx);
-                                })),
+                                }))
+                                .child(
+                                    Icon::new(IconName::Plus)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(t(loc, TextKey::TeamAddMember)),
                         )
                         .child(div().h(px(1.0)).my(px(2.0)).bg(cx.theme().border))
-                        .child(if confirming {
-                            Button::new("ctx-team-confirm-delete")
-                                .danger()
-                                .small()
+                        .child(
+                            h_flex()
+                                .id(if confirming {
+                                    "ctx-team-confirm-delete"
+                                } else {
+                                    "ctx-team-delete"
+                                })
                                 .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::new(IconName::Close).size(px(13.0)))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .child(t(loc, TextKey::TeamConfirmDelete)),
-                                        ),
-                                )
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(if confirming {
+                                    cx.theme().danger_foreground
+                                } else {
+                                    cx.theme().danger
+                                })
+                                .when(confirming, |s| s.bg(cx.theme().danger))
+                                .when(!confirming, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_team_by_id(del_tid.clone(), cx);
-                                }))
-                                .into_any_element()
-                        } else {
-                            Button::new("ctx-team-delete")
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Close)
-                                                .size(px(13.0))
-                                                .text_color(cx.theme().red),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().red)
-                                                .child(t(loc, TextKey::TeamDelete)),
-                                        ),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(m) = this.team_context_menu.as_mut() {
-                                        m.confirming_delete = true;
+                                    if confirming {
+                                        this.delete_team_by_id(del_tid.clone(), cx);
+                                    } else {
+                                        if let Some(m) = this.team_context_menu.as_mut() {
+                                            m.confirming_delete = true;
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
                                 }))
-                                .into_any_element()
-                        }),
+                                .child(Icon::new(IconName::Close).size(px(13.0)).text_color(
+                                    if confirming {
+                                        cx.theme().danger_foreground
+                                    } else {
+                                        cx.theme().danger
+                                    },
+                                ))
+                                .child(if confirming {
+                                    t(loc, TextKey::TeamConfirmDelete)
+                                } else {
+                                    t(loc, TextKey::TeamDelete)
+                                }),
+                        ),
                 )
                 .into_any_element(),
         )
