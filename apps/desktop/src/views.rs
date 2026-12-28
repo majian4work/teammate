@@ -2617,15 +2617,12 @@ impl TmateApp {
                     .is_none_or(|rel_v| tmate_protocol::is_version_older(rel_v, dev_v))
             });
 
-        let release_summary = if self.checking_updates {
-            t(loc, TextKey::UpdatesCheckingStatus).to_string()
-        } else if let Some(tag) = latest_release_tag.as_deref() {
-            format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
-        } else if let Some(err) = check_error {
-            err.to_string()
-        } else {
-            String::new()
-        };
+        let release_summary = format_release_summary(
+            self.checking_updates,
+            latest_release_tag.as_deref(),
+            check_error,
+            loc,
+        );
 
         let release_tag_for_all = latest_release_tag.clone();
         let tab_bar = h_flex()
@@ -2742,6 +2739,7 @@ impl TmateApp {
                                 .outline()
                                 .small()
                                 .h(px(24.0))
+                                .loading(self.checking_updates)
                                 .disabled(self.checking_updates)
                                 .label(if self.checking_updates {
                                     t(loc, TextKey::UpdatesCheckingStatus)
@@ -5162,5 +5160,22 @@ impl TmateApp {
         col = col.child(audit_card);
 
         col
+    }
+}
+
+pub(crate) fn format_release_summary(
+    checking_updates: bool,
+    latest_release_tag: Option<&str>,
+    check_error: Option<&str>,
+    loc: tmate_i18n::Locale,
+) -> String {
+    if checking_updates {
+        String::new()
+    } else if let Some(tag) = latest_release_tag {
+        format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
+    } else if let Some(err) = check_error {
+        err.to_string()
+    } else {
+        String::new()
     }
 }

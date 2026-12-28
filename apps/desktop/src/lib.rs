@@ -8068,4 +8068,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn release_summary_hides_status_text_while_checking_updates() {
+        assert!(
+            super::views::format_release_summary(true, Some("v0.3.2"), None, Locale::En).is_empty()
+        );
+        assert!(
+            super::views::format_release_summary(true, None, Some("timeout"), Locale::ZhCn)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn release_summary_formats_latest_tag_or_error_when_idle() {
+        assert_eq!(
+            super::views::format_release_summary(false, Some("v0.3.2"), None, Locale::En),
+            format!(
+                "{}: v0.3.2",
+                t(Locale::En, TextKey::UpdatesLatestReleaseLabel)
+            )
+        );
+        assert_eq!(
+            super::views::format_release_summary(
+                false,
+                None,
+                Some("DNS lookup failed"),
+                Locale::En
+            ),
+            "DNS lookup failed"
+        );
+        assert!(super::views::format_release_summary(false, None, None, Locale::En).is_empty());
+    }
 }
