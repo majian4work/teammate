@@ -834,7 +834,8 @@ impl TmateApp {
             .unwrap_or_else(|_| ".".to_string());
 
         let diff_comment_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Add inline review comment for the agent")
+            InputState::new(window, cx)
+                .placeholder(t(Locale::En, TextKey::ReviewCommentPlaceholder))
         });
 
         let ns_cwd_input = cx.new(|cx| {
@@ -844,11 +845,11 @@ impl TmateApp {
         });
         let ns_title_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional workspace title (auto-generated if empty)")
+                .placeholder(t(Locale::En, TextKey::WorkspaceTitlePlaceholder))
         });
 
         let add_srv_ssh_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("ssh -p 2222 user@10.0.0.24  or  user@gpu-lab")
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::SshInputPlaceholder))
         });
         let add_srv_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -857,7 +858,7 @@ impl TmateApp {
 
         let evolve_idea_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("e.g. Add a filter in the PR panel to hide Draft PRs")
+                .placeholder(t(Locale::En, TextKey::SelfImproveGoalPlaceholder))
         });
 
         let env_key_input = cx.new(|cx| {
@@ -875,13 +876,18 @@ impl TmateApp {
 
         let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
         let pr_number_input = cx.new(|cx| InputState::new(window, cx).placeholder("#"));
-        let pr_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
+        let pr_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::PrTitlePlaceholder))
+        });
 
-        let bot_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bot rule name"));
-        let bot_cron_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Optional cron (e.g. */5 * * * *)"));
+        let bot_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotNamePlaceholder))
+        });
+        let bot_cron_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotCronPlaceholder))
+        });
         let bot_precheck_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional Precheck command (exit 0 to run)")
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::BotPrecheckPlaceholder))
         });
 
         let hindsight_url_input = cx.new(|cx| {
@@ -896,7 +902,7 @@ impl TmateApp {
         });
 
         let mesh_peer_addr_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("e.g. 10.0.0.15:47890 or gpu.lan:47890")
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::MeshPeerAddrPlaceholder))
         });
         let mesh_peer_token_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("tmjoin-token"));
@@ -5833,7 +5839,7 @@ impl TmateApp {
             });
             let val_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("value")
+                    .placeholder(t(self.locale, TextKey::EnvValuePlaceholder))
                     .default_value(val.clone())
             });
             let key_sub = cx.subscribe_in(
@@ -8904,5 +8910,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn desktop_views_have_no_hardcoded_english_ui_literals() {
+        const ALLOWLIST: &[&str] = &[
+            "Teammate",
+            "px",
+            "Linux x86_64",
+            "Linux aarch64",
+            "Windows x86_64",
+            "tmate-desktop (UI)",
+            "tmjoin-token",
+            "owner/repo",
+        ];
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut violations = Vec::new();
+        for rel in [
+            "src/lib.rs",
+            "src/views.rs",
+            "src/modals.rs",
+            "src/team_chat.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for method in [".placeholder(\"", ".child(\"", ".label(\"", ".tooltip(\""] {
+                    let mut rest = trimmed;
+                    while let Some(pos) = rest.find(method) {
+                        let after = &rest[pos + method.len()..];
+                        if let Some(end) = after.find('"') {
+                            let literal = &after[..end];
+                            let starts_ascii_alpha = literal
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphabetic());
+                            if starts_ascii_alpha && !ALLOWLIST.contains(&literal) {
+                                violations.push(format!("{rel}:{}: {method}{literal}\")", idx + 1));
+                            }
+                            rest = &after[end + 1..];
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found hardcoded English UI literals in apps/desktop/src (move to crates/i18n with en + zh-CN):\n{}",
+            violations.join("\n")
+        );
     }
 }

@@ -1602,7 +1602,7 @@ impl TmateApp {
                                     Button::new("diff-comment-send")
                                         .primary()
                                         .xsmall()
-                                        .label("Send review note")
+                                        .label(t(loc, TextKey::SendReviewNote))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.send_diff_comment(
                                                 &repo_clone,
@@ -2812,7 +2812,7 @@ impl TmateApp {
                     .text_xs()
                     .font_semibold()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Recent Runs"),
+                    .child(t(loc, TextKey::RecentRunsTitle)),
             );
             let run_rows: Vec<AnyElement> = self
                 .snapshot
@@ -3328,7 +3328,7 @@ impl TmateApp {
                             .outline()
                             .small()
                             .h(px(NODE_CHIP_H))
-                            .label("Env")
+                            .label(t(loc, TextKey::EnvShortLabel))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_server_env_modal(
                                     sid_custom.clone(),
@@ -4908,13 +4908,13 @@ impl TmateApp {
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
-                                .child("Preparing isolated Self-Improve worktree…"),
+                                .child(t(loc, TextKey::SelfImprovePreparingWorktree)),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("Creating git worktree and starting agent session in the background."),
+                                .child(t(loc, TextKey::SelfImproveStartingAgentHint)),
                         ),
                 );
         }
@@ -4976,7 +4976,7 @@ impl TmateApp {
                             .text_xs()
                             .font_family(mono)
                             .text_color(cx.theme().muted_foreground)
-                            .child("Starting isolated Self-Improve agent terminal"),
+                            .child(t(loc, TextKey::SelfImproveStartingTerminal)),
                     ),
             };
 
@@ -5033,7 +5033,7 @@ impl TmateApp {
                     .primary()
                     .small()
                     .icon(IconName::Play)
-                    .label("Start Isolated Shell")
+                    .label(t(loc, TextKey::StartIsolatedShell))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.launch_interactive_self_evolve_with_agent(
                             "shell".to_string(),
@@ -5291,7 +5291,7 @@ impl TmateApp {
                         div()
                             .text_xs()
                             .text_color(cx.theme().yellow)
-                            .child("tmated: not connected"),
+                            .child(t(loc, TextKey::DaemonNotConnected)),
                     )
                     .child(
                         Button::new("debug-start-tmated")

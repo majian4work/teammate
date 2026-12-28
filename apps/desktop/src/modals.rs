@@ -270,7 +270,7 @@ impl TmateApp {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Workspace name (optional)"),
+                        .child(t(loc, TextKey::WorkspaceNameOptionalLabel)),
                 )
                 .child(Input::new(&self.ns_title_input).small()),
         );
@@ -281,7 +281,7 @@ impl TmateApp {
                     .outline()
                     .xsmall()
                     .selected(self.ns_use_devcontainer)
-                    .label("Isolate in Dev Container")
+                    .label(t(loc, TextKey::IsolateDevContainerLabel))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ns_use_devcontainer = !this.ns_use_devcontainer;
                         cx.notify();
@@ -321,7 +321,7 @@ impl TmateApp {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Server-local path aliases"),
+                            .child(t(loc, TextKey::ServerLocalPathAliasesLabel)),
                     )
                     .child(alias_row),
             );
@@ -357,7 +357,7 @@ impl TmateApp {
                                 } else {
                                     IconName::ChevronRight
                                 })
-                                .label("Advanced")
+                                .label(t(loc, TextKey::AdvancedLabel))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ns_advanced_expanded = !this.ns_advanced_expanded;
                                     cx.notify();
@@ -846,7 +846,7 @@ impl TmateApp {
                             .xsmall()
                             .disabled(self.bootstrap_busy.is_some())
                             .icon(IconName::RefreshCw)
-                            .label("Probe over SSH")
+                            .label(t(loc, TextKey::ProbeOverSshLabel))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.run_remote_ssh_probe(sid_probe.clone(), cx);
                             })),
@@ -1030,7 +1030,7 @@ impl TmateApp {
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .child("Fallback Option A — Download on Desktop & SCP"),
+                                        .child(t(loc, TextKey::BootstrapFallbackOptionA)),
                                 )
                                 .child(
                                     Button::new("copy-scp-fallback")
@@ -1075,7 +1075,7 @@ impl TmateApp {
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .child("Fallback Option B — Run Directly on Server"),
+                                        .child(t(loc, TextKey::BootstrapFallbackOptionB)),
                                 )
                                 .child(
                                     Button::new("copy-direct-fallback")

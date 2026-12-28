@@ -150,6 +150,30 @@ pub enum TextKey {
     EnvValuePlaceholder,
     PrAutoLinked,
     WorkspaceNoneSelectedHint,
+    ReviewCommentPlaceholder,
+    WorkspaceTitlePlaceholder,
+    SshInputPlaceholder,
+    SelfImproveGoalPlaceholder,
+    PrTitlePlaceholder,
+    BotNamePlaceholder,
+    BotCronPlaceholder,
+    BotPrecheckPlaceholder,
+    MeshPeerAddrPlaceholder,
+    WorkspaceNameOptionalLabel,
+    IsolateDevContainerLabel,
+    ServerLocalPathAliasesLabel,
+    AdvancedLabel,
+    ProbeOverSshLabel,
+    BootstrapFallbackOptionA,
+    BootstrapFallbackOptionB,
+    SendReviewNote,
+    RecentRunsTitle,
+    EnvShortLabel,
+    SelfImprovePreparingWorktree,
+    SelfImproveStartingAgentHint,
+    SelfImproveStartingTerminal,
+    StartIsolatedShell,
+    DaemonNotConnected,
     ActionRemember,
     ActionSave,
     ActionAdd,
@@ -318,8 +342,6 @@ pub enum TextKey {
     TeamFilterMembersPlaceholder,
     TeamSelectMembersLabel,
     TeamKindHintAny,
-    TeamRemoveMember,
-    TeamRename,
     TeamDelete,
     TeamDeleteEmpty,
     TeamEmptyBadge,
@@ -739,6 +761,82 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::WorkspaceNoneSelectedHint) => {
             "未选择工作区。\n\n点击左侧栏服务器旁的 + 打开终端。"
         }
+        (Locale::En, TextKey::ReviewCommentPlaceholder) => {
+            "Add inline review comment for the agent"
+        }
+        (Locale::ZhCn, TextKey::ReviewCommentPlaceholder) => "为 Agent 添加行内代码审查意见",
+        (Locale::En, TextKey::WorkspaceTitlePlaceholder) => {
+            "Optional workspace title (auto-generated if empty)"
+        }
+        (Locale::ZhCn, TextKey::WorkspaceTitlePlaceholder) => "可选工作区名称（留空则自动生成）",
+        (Locale::En, TextKey::SshInputPlaceholder) => {
+            "ssh -p 2222 user@10.0.0.24  or  user@gpu-lab"
+        }
+        (Locale::ZhCn, TextKey::SshInputPlaceholder) => {
+            "ssh -p 2222 user@10.0.0.24 或 user@gpu-lab"
+        }
+        (Locale::En, TextKey::SelfImproveGoalPlaceholder) => {
+            "e.g. Add a filter in the PR panel to hide Draft PRs"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveGoalPlaceholder) => {
+            "例如：在 PR 面板中新增隐藏草稿 PR 的筛选器"
+        }
+        (Locale::En, TextKey::PrTitlePlaceholder) => "PR title",
+        (Locale::ZhCn, TextKey::PrTitlePlaceholder) => "PR 标题",
+        (Locale::En, TextKey::BotNamePlaceholder) => "Bot rule name",
+        (Locale::ZhCn, TextKey::BotNamePlaceholder) => "自动化规则名称",
+        (Locale::En, TextKey::BotCronPlaceholder) => "Optional cron (e.g. */5 * * * *)",
+        (Locale::ZhCn, TextKey::BotCronPlaceholder) => "可选 Cron 表达式（如 */5 * * * *）",
+        (Locale::En, TextKey::BotPrecheckPlaceholder) => {
+            "Optional precheck command (exit 0 to run)"
+        }
+        (Locale::ZhCn, TextKey::BotPrecheckPlaceholder) => "可选预检命令（退出码为 0 时执行）",
+        (Locale::En, TextKey::MeshPeerAddrPlaceholder) => "e.g. 10.0.0.15:47890 or gpu.lan:47890",
+        (Locale::ZhCn, TextKey::MeshPeerAddrPlaceholder) => {
+            "例如：10.0.0.15:47890 或 gpu.lan:47890"
+        }
+        (Locale::En, TextKey::WorkspaceNameOptionalLabel) => "Workspace name (optional)",
+        (Locale::ZhCn, TextKey::WorkspaceNameOptionalLabel) => "工作区名称（可选）",
+        (Locale::En, TextKey::IsolateDevContainerLabel) => "Isolate in Dev Container",
+        (Locale::ZhCn, TextKey::IsolateDevContainerLabel) => "在 Dev Container 中隔离运行",
+        (Locale::En, TextKey::ServerLocalPathAliasesLabel) => "Server-local path aliases",
+        (Locale::ZhCn, TextKey::ServerLocalPathAliasesLabel) => "服务器本地路径别名",
+        (Locale::En, TextKey::AdvancedLabel) => "Advanced",
+        (Locale::ZhCn, TextKey::AdvancedLabel) => "高级选项",
+        (Locale::En, TextKey::ProbeOverSshLabel) => "Probe over SSH",
+        (Locale::ZhCn, TextKey::ProbeOverSshLabel) => "通过 SSH 探测",
+        (Locale::En, TextKey::BootstrapFallbackOptionA) => {
+            "Fallback option A — Download on desktop & SCP"
+        }
+        (Locale::ZhCn, TextKey::BootstrapFallbackOptionA) => "备选方案 A — 本机下载并 SCP 上传",
+        (Locale::En, TextKey::BootstrapFallbackOptionB) => {
+            "Fallback option B — Run directly on server"
+        }
+        (Locale::ZhCn, TextKey::BootstrapFallbackOptionB) => "备选方案 B — 在服务器上直接运行",
+        (Locale::En, TextKey::SendReviewNote) => "Send review note",
+        (Locale::ZhCn, TextKey::SendReviewNote) => "发送审查意见",
+        (Locale::En, TextKey::RecentRunsTitle) => "Recent runs",
+        (Locale::ZhCn, TextKey::RecentRunsTitle) => "最近运行记录",
+        (Locale::En, TextKey::EnvShortLabel) => "Env",
+        (Locale::ZhCn, TextKey::EnvShortLabel) => "环境变量",
+        (Locale::En, TextKey::SelfImprovePreparingWorktree) => {
+            "Preparing isolated Self-Improve worktree…"
+        }
+        (Locale::ZhCn, TextKey::SelfImprovePreparingWorktree) => "正在准备隔离的自我改进工作树…",
+        (Locale::En, TextKey::SelfImproveStartingAgentHint) => {
+            "Creating git worktree and starting agent in the background."
+        }
+        (Locale::ZhCn, TextKey::SelfImproveStartingAgentHint) => {
+            "正在后台创建 Git 工作树并启动 Agent。"
+        }
+        (Locale::En, TextKey::SelfImproveStartingTerminal) => {
+            "Starting isolated Self-Improve agent terminal"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveStartingTerminal) => "正在启动隔离的自我改进 Agent 终端",
+        (Locale::En, TextKey::StartIsolatedShell) => "Start isolated shell",
+        (Locale::ZhCn, TextKey::StartIsolatedShell) => "启动隔离终端",
+        (Locale::En, TextKey::DaemonNotConnected) => "tmated: not connected",
+        (Locale::ZhCn, TextKey::DaemonNotConnected) => "tmated：未连接",
 
         (Locale::En, TextKey::ActionRemember) => "Remember",
         (Locale::ZhCn, TextKey::ActionRemember) => "记录",
@@ -1257,12 +1355,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TeamSelectMembersLabel) => "选择成员",
         (Locale::En, TextKey::TeamKindHintAny) => "Select at least 2 panes",
         (Locale::ZhCn, TextKey::TeamKindHintAny) => "至少选择 2 个成员",
-
-        (Locale::En, TextKey::TeamRemoveMember) => "Remove",
-        (Locale::ZhCn, TextKey::TeamRemoveMember) => "移除",
-
-        (Locale::En, TextKey::TeamRename) => "Rename team",
-        (Locale::ZhCn, TextKey::TeamRename) => "重命名团队",
 
         (Locale::En, TextKey::TeamDelete) => "Delete team",
         (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
