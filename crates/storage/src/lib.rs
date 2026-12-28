@@ -755,12 +755,11 @@ impl Store {
     }
 
     /// Allocate the smallest free 1-based workspace number (`wX`) on `server_id`.
-    /// A number is considered occupied if it has at least one live (`Running`/`Starting`)
-    /// session on `server_id`, or belongs to a freshly created workspace with no sessions yet.
+    /// Every persisted (listed) workspace on `server_id` holds its `wX` slot until
+    /// the workspace itself is removed, even if all of its panes have completed.
     pub fn alloc_workspace_num(&self, server_id: &str) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut used = std::collections::HashSet::new();
-        let mut ws_with_any_pane = std::collections::HashSet::new();
 
         {
             let mut stmt = conn.prepare("SELECT payload_json FROM panes")?;
@@ -768,15 +767,10 @@ impl Store {
             for row in rows {
                 if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.server_id == server_id
+                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                    && sess.workspace_num > 0
                 {
-                    if !sess.workspace_id.is_empty() {
-                        ws_with_any_pane.insert(sess.workspace_id.clone());
-                    }
-                    if matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
-                        && sess.workspace_num > 0
-                    {
-                        used.insert(sess.workspace_num);
-                    }
+                    used.insert(sess.workspace_num);
                 }
             }
         }
@@ -787,9 +781,7 @@ impl Store {
                 if let Ok(ws) = serde_json::from_str::<WorkspaceRecord>(&row?)
                     && ws.primary_server_id == server_id
                     && ws.workspace_num > 0
-                    && !ws_with_any_pane.contains(&ws.id)
                 {
-                    // Freshly created or empty workspace still owns its wX slot.
                     used.insert(ws.workspace_num);
                 }
             }
@@ -1150,6 +1142,25 @@ impl Store {
             params![ws.id, json, ws.updated_at.to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    pub fn delete_workspace(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing_num = conn
+            .query_row(
+                "SELECT payload_json FROM workspaces WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<WorkspaceRecord>(&raw).ok())
+            .map(|ws| (ws.primary_server_id, ws.workspace_num));
+        let deleted = conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])? > 0;
+        drop(conn);
+        if deleted && let Some((srv, num)) = existing_num {
+            self.release_recent_alloc(&format!("w:{srv}"), num);
+        }
+        Ok(deleted)
     }
 
     pub fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>, StorageError> {
@@ -2012,15 +2023,30 @@ mod tests {
         store.upsert_pane(&s1).unwrap();
         assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 1);
 
-        // Close the remaining tab in w1 (while w2 stays alive) -> new workspace reuses w1!
+        // Close the remaining tab in w1 while w1 is still persisted -> w1 MUST keep its
+        // wX slot (no collision); a new workspace gets w3, and reopening /work/app-a reuses w1.
         s2.status = PaneStatus::Completed;
         store.upsert_pane(&s2).unwrap();
-        let w_reused = store
+        let w3 = store
             .create_workspace("gpu-1", "/work/app-c", None)
+            .unwrap();
+        assert_ne!(w3.id, w1.id);
+        assert_eq!(w3.workspace_num, 3);
+        assert_eq!(store.alloc_tab_num(&w3.id).unwrap(), 1);
+
+        let w1_reopened = store
+            .ensure_workspace("gpu-1", "/work/app-a", None)
+            .unwrap();
+        assert_eq!(w1_reopened.id, w1.id);
+        assert_eq!(w1_reopened.workspace_num, 1);
+
+        // Once w1 is explicitly removed from storage, w1 becomes free for reuse.
+        assert!(store.delete_workspace(&w1.id).unwrap());
+        let w_reused = store
+            .create_workspace("gpu-1", "/work/app-d", None)
             .unwrap();
         assert_ne!(w_reused.id, w1.id);
         assert_eq!(w_reused.workspace_num, 1);
-        assert_eq!(store.alloc_tab_num(&w_reused.id).unwrap(), 1);
     }
 
     #[test]

@@ -916,12 +916,21 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
+                    let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
                     for w in list {
+                        let display_srv = tmate_domain::format_display_server_id(
+                            &w.primary_server_id,
+                            &local_slug,
+                            &local_node_id,
+                            &servers,
+                        );
+                        let addr = format!("{display_srv}/w{}", w.workspace_num.max(1));
                         println!(
-                            "{}  {:<22} server={:<10} repos={} ownership={:?} auto_checkpoint={} path={}",
+                            "{:<20}  {}  {:<22} server={:<12} repos={} ownership={:?} auto_checkpoint={} path={}",
+                            addr,
                             w.id,
                             w.name,
-                            w.primary_server_id,
+                            display_srv,
                             w.repos.len(),
                             w.ownership,
                             w.auto_checkpoint_enabled,
@@ -1819,8 +1828,23 @@ fn resolve_target_from_list(
             true
         })
         .collect();
-    match matches.len() {
-        1 => Ok(matches[0].id.clone()),
+    let live_matches: Vec<_> = matches
+        .iter()
+        .copied()
+        .filter(|s| {
+            matches!(
+                s.status,
+                tmate_domain::PaneStatus::Running | tmate_domain::PaneStatus::Starting
+            )
+        })
+        .collect();
+    let effective = if !live_matches.is_empty() {
+        live_matches
+    } else {
+        matches
+    };
+    match effective.len() {
+        1 => Ok(effective[0].id.clone()),
         0 => anyhow::bail!("no pane matches target address '{target}'"),
         n => anyhow::bail!(
             "target address '{target}' is ambiguous ({n} panes matched); specify /tY/pZ"
@@ -2132,6 +2156,58 @@ mod tests {
             .expect(addr);
             assert_eq!(resolved, "pane-remote-1");
         }
+    }
+
+    #[test]
+    fn resolve_target_prefers_live_pane_over_completed_pane() {
+        let servers = vec![tmate_domain::ServerRecord {
+            id: "local".to_string(),
+            node_id: Some("node-2232e8d7d1ae".to_string()),
+            ..Default::default()
+        }];
+        let panes = vec![
+            tmate_domain::PaneRecord {
+                id: "pane-old-completed".to_string(),
+                server_id: "local".to_string(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: tmate_domain::PaneStatus::Completed,
+                ..Default::default()
+            },
+            tmate_domain::PaneRecord {
+                id: "pane-live".to_string(),
+                server_id: "local".to_string(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: tmate_domain::PaneStatus::Running,
+                ..Default::default()
+            },
+        ];
+
+        // Live pane wins over Completed pane sharing the same reused t1 address.
+        let resolved = resolve_target_from_list(
+            "majian-pc/w1/t1",
+            &panes,
+            "majian-pc",
+            "node-2232e8d7d1ae",
+            &servers,
+        )
+        .expect("live pane should resolve without ambiguity");
+        assert_eq!(resolved, "pane-live");
+
+        // When only a Completed pane exists at an address, it still resolves.
+        let completed_only = vec![panes[0].clone()];
+        let resolved_hist = resolve_target_from_list(
+            "majian-pc/w1/t1",
+            &completed_only,
+            "majian-pc",
+            "node-2232e8d7d1ae",
+            &servers,
+        )
+        .expect("single completed pane should still resolve");
+        assert_eq!(resolved_hist, "pane-old-completed");
     }
 
     #[test]

@@ -5199,7 +5199,7 @@ impl TmatedEngine {
                                 req_working_dir.as_str()
                             };
                             self.store
-                                .create_workspace(&server_id, dir, req_workspace_name)
+                                .ensure_workspace(&server_id, dir, req_workspace_name)
                                 .ok()
                         });
                     if let Some(ws) = ws {
@@ -5283,12 +5283,12 @@ impl TmatedEngine {
             .as_deref()
             .and_then(|vname| srv.local_venvs.iter().find(|v| v.name == vname).cloned());
 
-        let pane_id = new_id("sess");
+        let pane_id = new_id("pane");
 
         // Resolve the existing Workspace when `workspace_id` is explicitly provided (new Tab/Pane
-        // inside an existing Workspace), or always allocate a brand-new Workspace when `None`
-        // (Server `+` / New Workspace). Allocate monotonic tY / pZ numbers BEFORE spawning the
-        // PTY so TMATE_ADDR is immediately available inside the shell/agent.
+        // inside an existing Workspace) or when an existing Workspace already owns
+        // `(server_id, normalized root_path)` so reopening a directory preserves its `ws-*` ID
+        // and `wX` number instead of churning identity.
         let req_ws_id = workspace_id
             .as_deref()
             .map(str::trim)
@@ -5297,7 +5297,12 @@ impl TmatedEngine {
         let workspace = match req_ws_id
             .as_deref()
             .and_then(|id| self.store.get_workspace(id).ok().flatten())
-        {
+            .or_else(|| {
+                self.store
+                    .find_workspace_by_server_and_path(&server_id, &resolved_working_dir)
+                    .ok()
+                    .flatten()
+            }) {
             Some(existing) => existing,
             None => match self.store.create_workspace_with_id(
                 req_ws_id,

@@ -1492,33 +1492,43 @@ fn resolve_pane_target(engine: &TmatedEngine, target: &str) -> Option<PaneRecord
     let sessions = engine.store.list_panes().ok()?;
     let servers = engine.store.list_servers().unwrap_or_default();
     let local_slug = engine.local_server_slug();
-    sessions.into_iter().find(|s| {
-        if !tmate_domain::server_id_matches_target(
-            &s.server_id,
-            &parsed.server_id,
-            &local_slug,
-            &engine.node_id,
-            &servers,
-        ) {
-            return false;
-        }
-        if let Some(w) = parsed.workspace_num
-            && s.workspace_num != w
-        {
-            return false;
-        }
-        if let Some(t) = parsed.tab_num
-            && s.tab_num != t
-        {
-            return false;
-        }
-        if let Some(p) = parsed.pane_num
-            && s.pane_num != p
-        {
-            return false;
-        }
-        true
-    })
+    let matches: Vec<PaneRecord> = sessions
+        .into_iter()
+        .filter(|s| {
+            if !tmate_domain::server_id_matches_target(
+                &s.server_id,
+                &parsed.server_id,
+                &local_slug,
+                &engine.node_id,
+                &servers,
+            ) {
+                return false;
+            }
+            if let Some(w) = parsed.workspace_num
+                && s.workspace_num != w
+            {
+                return false;
+            }
+            if let Some(t) = parsed.tab_num
+                && s.tab_num != t
+            {
+                return false;
+            }
+            if let Some(p) = parsed.pane_num
+                && s.pane_num != p
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if let Some(live) = matches
+        .iter()
+        .find(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
+    {
+        return Some(live.clone());
+    }
+    matches.into_iter().next()
 }
 
 fn strip_ansi_sequences(input: &str) -> String {
