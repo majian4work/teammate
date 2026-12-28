@@ -78,6 +78,12 @@ pub enum SelfImproveSubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSubTab {
+    General,
+    Labs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairMeshTab {
     Invite,
     Join,
@@ -720,6 +726,9 @@ pub struct TmateApp {
 
     // Self-Improve & Debug panel state
     pub(crate) self_improve_tab: SelfImproveSubTab,
+    pub(crate) settings_sub_tab: SettingsSubTab,
+    pub(crate) self_improve_menu_open: bool,
+    pub(crate) self_improve_confirm_stop: bool,
     pub(crate) self_evolve_session_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
     pub(crate) self_evolve_launching: bool,
@@ -1648,6 +1657,11 @@ impl TmateApp {
                         this.confirm_remove_server_id = None;
                         cx.notify();
                         true
+                    } else if this.self_improve_menu_open {
+                        this.self_improve_menu_open = false;
+                        this.self_improve_confirm_stop = false;
+                        cx.notify();
+                        true
                     } else if this.notifications_open {
                         this.notifications_open = false;
                         cx.notify();
@@ -1764,6 +1778,9 @@ impl TmateApp {
             hindsight_url_input,
             hindsight_prefix_input,
             self_improve_tab: SelfImproveSubTab::SelfImprove,
+            settings_sub_tab: SettingsSubTab::General,
+            self_improve_menu_open: false,
+            self_improve_confirm_stop: false,
             self_evolve_session_id: None,
             self_evolve_agent_id: "copilot".to_string(),
             self_evolve_launching: false,
@@ -7639,6 +7656,77 @@ pub(crate) fn format_dropped_paths_for_shell(
         .join(" ")
 }
 
+/// Deduplicates a PR title against its number and extracts any trailing `(detected in ...)` source
+/// into an optional tooltip string so `#99 PR #99 (detected in Login Shell • majian)` renders cleanly.
+pub(crate) fn format_pr_display_title(number: u64, raw_title: &str) -> (String, Option<String>) {
+    let mut title = raw_title.trim();
+    let mut source_tooltip: Option<String> = None;
+
+    if let Some(open_idx) = title.rfind("(detected in ")
+        && title.ends_with(')')
+    {
+        let extracted = title[open_idx + 1..title.len() - 1].trim();
+        if !extracted.is_empty() {
+            source_tooltip = Some(extracted.to_string());
+        }
+        title = title[..open_idx].trim();
+    }
+
+    let hash_num = format!("#{number}");
+    let pr_hash_num = format!("PR #{number}");
+    for prefix in [pr_hash_num.as_str(), hash_num.as_str()] {
+        if let Some(rest) = title.strip_prefix(prefix) {
+            let trimmed_rest = rest
+                .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '-' || c == '—')
+                .trim();
+            title = trimmed_rest;
+            break;
+        }
+    }
+
+    let display = if title.is_empty() {
+        format!("#{number}")
+    } else {
+        format!("#{number} {title}")
+    };
+    (display, source_tooltip)
+}
+
+/// Formats localized PR state and review decision without raw Rust enum names.
+pub(crate) fn format_pr_status_label(
+    state: tmate_domain::PrState,
+    review: tmate_domain::ReviewDecision,
+    loc: Locale,
+) -> String {
+    let state_str = match state {
+        tmate_domain::PrState::Open => t(loc, TextKey::PrStateOpen),
+        tmate_domain::PrState::Draft => t(loc, TextKey::PrStateDraft),
+        tmate_domain::PrState::Merged => t(loc, TextKey::PrStateMerged),
+        tmate_domain::PrState::Closed => t(loc, TextKey::PrStateClosed),
+    };
+    let review_str = match review {
+        tmate_domain::ReviewDecision::Approved => Some(t(loc, TextKey::PrReviewApproved)),
+        tmate_domain::ReviewDecision::ChangesRequested => {
+            Some(t(loc, TextKey::PrReviewChangesRequested))
+        }
+        tmate_domain::ReviewDecision::ReviewRequired => Some(t(loc, TextKey::PrReviewRequired)),
+        tmate_domain::ReviewDecision::None => None,
+    };
+    match review_str {
+        Some(r) => format!("{state_str} · {r}"),
+        None => state_str.to_string(),
+    }
+}
+
+pub(crate) fn format_pr_ci_label(ci: tmate_domain::CiStatus, loc: Locale) -> &'static str {
+    match ci {
+        tmate_domain::CiStatus::Passing => t(loc, TextKey::PrCiPassing),
+        tmate_domain::CiStatus::Failing => t(loc, TextKey::PrCiFailing),
+        tmate_domain::CiStatus::Pending => t(loc, TextKey::PrCiPending),
+        tmate_domain::CiStatus::Unknown => t(loc, TextKey::PrCiUnknown),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -8138,6 +8226,90 @@ mod tests {
             super::views::format_workspace_row_tooltip(false, "~/teammate", Locale::En),
             "~/teammate"
         );
+    }
+
+    #[test]
+    fn format_pr_display_title_deduplicates_number_and_extracts_source_tooltip() {
+        assert_eq!(
+            super::format_pr_display_title(99, "PR #99 (detected in Login Shell • majian)"),
+            (
+                "#99".to_string(),
+                Some("detected in Login Shell • majian".to_string()),
+            )
+        );
+        assert_eq!(
+            super::format_pr_display_title(
+                42,
+                "#42: Fix reflow on resize (detected in Copilot • bmg-dev)"
+            ),
+            (
+                "#42 Fix reflow on resize".to_string(),
+                Some("detected in Copilot • bmg-dev".to_string()),
+            )
+        );
+        assert_eq!(
+            super::format_pr_display_title(7, "Add dark theme"),
+            ("#7 Add dark theme".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn format_pr_status_label_localizes_review_required_without_raw_enum() {
+        assert_eq!(
+            super::format_pr_status_label(
+                tmate_domain::PrState::Open,
+                tmate_domain::ReviewDecision::ReviewRequired,
+                Locale::En,
+            ),
+            "Open · Review required"
+        );
+        assert_eq!(
+            super::format_pr_status_label(
+                tmate_domain::PrState::Open,
+                tmate_domain::ReviewDecision::ReviewRequired,
+                Locale::ZhCn,
+            ),
+            "开放 · 待审查"
+        );
+        assert_eq!(
+            super::format_pr_status_label(
+                tmate_domain::PrState::Draft,
+                tmate_domain::ReviewDecision::None,
+                Locale::En,
+            ),
+            "Draft"
+        );
+    }
+
+    #[test]
+    fn full_page_views_do_not_render_text_base_title_outside_page_header() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let views_src = std::fs::read_to_string(manifest_dir.join("src/views.rs"))
+            .expect("failed to read src/views.rs");
+        let full_page_fns = [
+            "pub(crate) fn render_prs_view(",
+            "pub(crate) fn render_bots_view(",
+            "pub(crate) fn render_servers_view(",
+            "pub(crate) fn render_credentials_view(",
+            "pub(crate) fn render_settings_view(",
+            "pub(crate) fn render_memory_view(",
+            "pub(crate) fn render_self_improve_debug_view(",
+        ];
+        for sig in full_page_fns {
+            let start = views_src
+                .find(sig)
+                .unwrap_or_else(|| panic!("missing {sig} in src/views.rs"));
+            let rest = &views_src[start + sig.len()..];
+            let end = rest
+                .find("\n    pub(crate) fn ")
+                .or_else(|| rest.find("\n    fn "))
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                !body.contains(".text_base()"),
+                "{sig} must render its title via render_page_header rather than a .text_base() page title"
+            );
+        }
     }
 
     #[test]

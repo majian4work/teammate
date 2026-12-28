@@ -2293,16 +2293,18 @@ impl TmateApp {
             .min_w_64()
             .flex_shrink_0()
             .h_full()
-            .p_2()
-            .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .px_1()
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px_3()
                     .items_center()
                     .justify_between()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         div()
                             .text_xs()
@@ -2595,40 +2597,43 @@ impl TmateApp {
                     .min_h_0()
                     .h_full()
                     .bg(cx.theme().background)
-                    // Top bar
+                    // Top bar (38px aligned with sidebar header & title bar)
                     .child(
-                        v_flex()
+                        h_flex()
+                            .flex_shrink_0()
+                            .h(px(38.0))
                             .px_4()
-                            .py_3()
-                            .gap_2p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .bg(cx.theme().sidebar)
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
-                                h_flex().items_center().justify_between().gap_2().child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(match effective_kind {
-                                            Some(TeamKind::Agent) => Icon::new(IconName::Bot)
-                                                .size(px(16.0))
-                                                .text_color(cx.theme().primary),
-                                            Some(TeamKind::Shell) => {
-                                                Icon::new(gpui_kit::assets::IconName::Terminal)
-                                                    .size(px(16.0))
-                                                    .text_color(cx.theme().foreground)
-                                            }
-                                            None => Icon::new(gpui_kit::assets::IconName::Terminal)
-                                                .size(px(16.0))
-                                                .text_color(cx.theme().muted_foreground),
-                                        })
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_semibold()
-                                                .child(team.name.clone()),
-                                        ),
-                                ),
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(match effective_kind {
+                                        Some(TeamKind::Agent) => Icon::new(IconName::Bot)
+                                            .size(px(14.0))
+                                            .text_color(cx.theme().primary),
+                                        Some(TeamKind::Shell) => {
+                                            Icon::new(gpui_kit::assets::IconName::Terminal)
+                                                .size(px(14.0))
+                                                .text_color(cx.theme().foreground)
+                                        }
+                                        None => Icon::new(gpui_kit::assets::IconName::Terminal)
+                                            .size(px(14.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    })
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(team.name.clone()),
+                                    ),
                             ),
                     )
                     // Empty-team guidance banner when all members have been removed

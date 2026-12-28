@@ -1265,16 +1265,18 @@ impl TmateApp {
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
-            .p_2()
-            .gap_1()
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .px_1()
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px_3()
                     .justify_between()
                     .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         div()
                             .text_xs()
@@ -1293,56 +1295,68 @@ impl TmateApp {
                             })),
                     ),
             )
-            .when(attention_count > 0, |el| {
-                let pill_tint = if needs_approval_count > 0 {
-                    cx.theme().warning
-                } else {
-                    cx.theme().primary
-                };
-                el.child(
-                    Button::new("sidebar-needs-you-jump")
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .child(
-                            h_flex()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .gap_1()
+                    .when(attention_count > 0, |el| {
+                        let pill_tint = if needs_approval_count > 0 {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().primary
+                        };
+                        el.child(
+                            Button::new("sidebar-needs-you-jump")
+                                .ghost()
+                                .small()
                                 .w_full()
-                                .items_center()
-                                .justify_between()
-                                .px_1()
                                 .child(
                                     h_flex()
+                                        .w_full()
                                         .items_center()
-                                        .gap_1p5()
-                                        .child(div().size(px(6.0)).rounded_full().bg(pill_tint))
+                                        .justify_between()
+                                        .px_1()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(pill_tint),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(pill_tint)
+                                                        .child(t(loc, TextKey::NeedsYouJump)),
+                                                ),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .font_medium()
+                                                .font_family(cx.theme().mono_font_family.clone())
                                                 .text_color(pill_tint)
-                                                .child(t(loc, TextKey::NeedsYouJump)),
+                                                .child(format!("{attention_count}")),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(pill_tint)
-                                        .child(format!("{attention_count}")),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(sid) = crate::next_attention_session_id(
+                                        &this.snapshot.sessions,
+                                        this.selected_session_id.as_deref(),
+                                    ) {
+                                        this.select_session(sid, cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    }
+                                })),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(sid) = crate::next_attention_session_id(
-                                &this.snapshot.sessions,
-                                this.selected_session_id.as_deref(),
-                            ) {
-                                this.select_session(sid, cx);
-                                window.focus(&this.term_focus_handle, cx);
-                            }
-                        })),
-                )
-            })
-            .child(session_list);
+                    })
+                    .child(session_list),
+            );
 
         // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
         let stream_placeholder = "No workspace selected.\n\nClick '+ New workspace' under a server in the left rail to start a Login Shell.";
@@ -2306,6 +2320,69 @@ impl TmateApp {
                 .into_any_element(),
         )
     }
+}
+
+enum PageHeaderLeft {
+    Title(SharedString),
+    Tabs(Vec<AnyElement>),
+}
+
+impl TmateApp {
+    /// Unified Layout B 38px full-page top bar: left title or sub-tabs, right at most 2 actions.
+    fn render_page_header(
+        &self,
+        left: PageHeaderLeft,
+        actions: Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut bar = h_flex()
+            .flex_shrink_0()
+            .h(px(38.0))
+            .pr_3()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border);
+
+        bar = match left {
+            PageHeaderLeft::Title(title) => bar.child(
+                h_flex().h_full().px_4().items_center().child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child(title),
+                ),
+            ),
+            PageHeaderLeft::Tabs(tabs) => {
+                bar.child(h_flex().h_full().items_center().children(tabs))
+            }
+        };
+
+        if !actions.is_empty() {
+            bar = bar.child(h_flex().gap_2().items_center().children(actions));
+        }
+
+        bar
+    }
+
+    /// Single-level grouped card container with hairline dividers between rows (no nested cards).
+    fn section_group(rows: Vec<AnyElement>, cx: &Context<Self>) -> Div {
+        let mut card = v_flex()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius);
+        for (idx, row) in rows.into_iter().enumerate() {
+            let mut slot = div().w_full();
+            if idx > 0 {
+                slot = slot.border_t_1().border_color(cx.theme().border);
+            }
+            card = card.child(slot.child(row));
+        }
+        card
+    }
 
     pub(crate) fn render_prs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
@@ -2317,51 +2394,43 @@ impl TmateApp {
             grouped.entry(pr.repo.as_str()).or_default().push(pr);
         }
 
+        let header = self.render_page_header(
+            PageHeaderLeft::Title(t(loc, TextKey::NavPullRequests).into()),
+            vec![
+                Button::new("pr-hide-drafts")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .selected(self.hide_draft_prs)
+                    .label(t(loc, TextKey::HideDraftPrs))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hide_draft_prs = !this.hide_draft_prs;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                Button::new("pr-sync-gh")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .icon(IconName::RefreshCw)
+                    .label(t(loc, TextKey::ActionSyncPrs))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_github_prs(cx);
+                    }))
+                    .into_any_element(),
+            ],
+            cx,
+        );
+
         let mut col = v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
+            .pr_3()
             .gap_3()
             .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child(t(loc, TextKey::NavPullRequests)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("pr-hide-drafts")
-                                    .outline()
-                                    .xsmall()
-                                    .selected(self.hide_draft_prs)
-                                    .label(t(loc, TextKey::HideDraftPrs))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hide_draft_prs = !this.hide_draft_prs;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("pr-sync-gh")
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::RefreshCw)
-                                    .label(t(loc, TextKey::ActionSyncPrs))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sync_github_prs(cx);
-                                    })),
-                            ),
-                    ),
-            )
             .child(
                 h_flex()
                     .gap_2()
@@ -2405,26 +2474,28 @@ impl TmateApp {
             for (repo, list) in grouped {
                 col = col.child(
                     div()
-                        .pt_2()
-                        .text_sm()
+                        .pt_1()
+                        .text_xs()
                         .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
                         .child(format!("{repo} ({})", list.len())),
                 );
-                for pr in list {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(list.len());
+                for (pr_idx, pr) in list.into_iter().enumerate() {
                     let ci_color = match pr.ci_status {
                         CiStatus::Passing => cx.theme().green,
                         CiStatus::Failing => cx.theme().red,
                         CiStatus::Pending => cx.theme().yellow,
                         CiStatus::Unknown => cx.theme().muted_foreground,
                     };
-                    let mut badges = h_flex().gap_2().items_center();
+                    let mut badges = h_flex().gap_2().items_center().flex_shrink_0();
                     if pr.has_conflicts {
                         badges = badges.child(
                             div()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(cx.theme().red)
-                                .child("Conflicts"),
+                                .child(t(loc, TextKey::PrConflicts)),
                         );
                     }
                     badges = badges
@@ -2432,67 +2503,93 @@ impl TmateApp {
                             div()
                                 .text_xs()
                                 .text_color(ci_color)
-                                .child(format!("CI {:?}", pr.ci_status)),
+                                .child(crate::format_pr_ci_label(pr.ci_status, loc)),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!("{:?} · Review {:?}", pr.state, pr.review_decision)),
+                                .child(crate::format_pr_status_label(
+                                    pr.state,
+                                    pr.review_decision,
+                                    loc,
+                                )),
                         );
 
-                    col = col.child(
+                    let (display_title, source_tooltip) =
+                        crate::format_pr_display_title(pr.number, &pr.title);
+                    let title_el = if let Some(tip) = source_tooltip {
+                        div()
+                            .id(SharedString::from(format!("pr-title-{repo}-{pr_idx}")))
+                            .text_xs()
+                            .font_semibold()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .child(display_title)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(display_title)
+                            .into_any_element()
+                    };
+
+                    rows.push(
                         h_flex()
                             .p_2p5()
                             .justify_between()
                             .items_center()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(cx.theme().radius)
+                            .gap_3()
                             .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .child(format!("#{} {}", pr.number, pr.title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "branch: {} · Workspace: {}",
-                                                pr.branch,
-                                                pr.workspace_name.as_deref().unwrap_or("-")
-                                            )),
-                                    ),
+                                v_flex().min_w_0().gap_0p5().child(title_el).child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} · {}",
+                                            pr.branch,
+                                            pr.workspace_name.as_deref().unwrap_or("-")
+                                        )),
+                                ),
                             )
-                            .child(badges),
+                            .child(badges)
+                            .into_any_element(),
                     );
                 }
+                col = col.child(Self::section_group(rows, cx));
             }
         }
-        col
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(header)
+            .child(col)
     }
 
     pub(crate) fn render_bots_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let header = self.render_page_header(
+            PageHeaderLeft::Title(t(loc, TextKey::NavBots).into()),
+            Vec::new(),
+            cx,
+        );
         let mut col = v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
+            .pr_3()
             .gap_3()
             .overflow_y_scrollbar()
-            .child(
-                div()
-                    .text_base()
-                    .font_semibold()
-                    .child(t(loc, TextKey::NavBots)),
-            )
             .child(
                 h_flex()
                     .gap_2()
@@ -2537,6 +2634,7 @@ impl TmateApp {
                     .child(t(loc, TextKey::EmptyNoBots)),
             );
         } else {
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(self.snapshot.bot_rules.len());
             for (idx, rule) in self.snapshot.bot_rules.iter().enumerate() {
                 let rid = rule.id.clone();
                 let rid_del = rule.id.clone();
@@ -2549,14 +2647,11 @@ impl TmateApp {
                     }
                     tmate_domain::BotTrigger::Manual => "Manual".to_string(),
                 };
-                col = col.child(
+                rows.push(
                     h_flex()
                         .p_3()
                         .justify_between()
                         .items_center()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -2610,30 +2705,50 @@ impl TmateApp {
                                             this.delete_bot_rule_by_id(rid_del.clone(), cx);
                                         })),
                                 ),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
+            col = col.child(Self::section_group(rows, cx));
         }
 
         if !self.snapshot.bot_runs.is_empty() {
-            col = col.child(div().pt_2().text_sm().font_semibold().child("Recent Runs"));
-            for run in self.snapshot.bot_runs.iter().take(15) {
-                col = col.child(
+            col = col.child(
+                div()
+                    .pt_1()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Recent Runs"),
+            );
+            let run_rows: Vec<AnyElement> = self
+                .snapshot
+                .bot_runs
+                .iter()
+                .take(15)
+                .map(|run| {
                     div()
                         .p_2()
                         .text_xs()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
                         .child(format!(
                             "[{:?}] {} — {}",
                             run.status, run.rule_id, run.summary
-                        )),
-                );
-            }
+                        ))
+                        .into_any_element()
+                })
+                .collect();
+            col = col.child(Self::section_group(run_rows, cx));
         }
 
-        col
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(header)
+            .child(col)
     }
 
     pub(crate) fn render_servers_view(
@@ -3665,27 +3780,18 @@ impl TmateApp {
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(t(loc, TextKey::DotenvTitle)),
-                    )
-                    .child(
-                        Switch::new("dotenv-global-toggle")
-                            .checked(dotenv_enabled)
-                            .label(if dotenv_enabled {
-                                t(loc, TextKey::DotenvEnabledAll)
-                            } else {
-                                t(loc, TextKey::DotenvDisabledAll)
-                            })
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                this.toggle_dotenv_global(*checked, cx);
-                            })),
-                    ),
+                h_flex().justify_end().items_center().child(
+                    Switch::new("dotenv-global-toggle")
+                        .checked(dotenv_enabled)
+                        .label(if dotenv_enabled {
+                            t(loc, TextKey::DotenvEnabledAll)
+                        } else {
+                            t(loc, TextKey::DotenvDisabledAll)
+                        })
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            this.toggle_dotenv_global(*checked, cx);
+                        })),
+                ),
             )
             .child(env_body_wrapped);
 
@@ -3695,40 +3801,39 @@ impl TmateApp {
             .min_w_0()
             .min_h_0()
             .p_4()
+            .pr_3()
             .gap_3()
             .overflow_y_scrollbar()
             .child(dotenv_card);
 
         if let Some(catalog) = &self.snapshot.credentials {
-            let mut dyn_card = v_flex()
-                .p_3()
-                .gap_2p5()
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(cx.theme().radius)
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .child(t(loc, TextKey::DynamicCredentialsTitle)),
-                        )
-                        .child(
-                            Button::new("dyn-cred-reprobe")
-                                .outline()
-                                .xsmall()
-                                .icon(Icon::new(IconName::RefreshCw).xsmall())
-                                .label(t(loc, TextKey::ActionRefresh))
-                                .disabled(self.dynamic_creds_probing)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reprobe_dynamic_credentials(cx);
-                                })),
-                        ),
-                );
+            let mut dyn_rows: Vec<AnyElement> = Vec::with_capacity(catalog.dynamic.len() + 1);
+            dyn_rows.push(
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(t(loc, TextKey::DynamicCredentialsTitle)),
+                    )
+                    .child(
+                        Button::new("dyn-cred-reprobe")
+                            .outline()
+                            .small()
+                            .h(px(24.0))
+                            .icon(Icon::new(IconName::RefreshCw).xsmall())
+                            .label(t(loc, TextKey::ActionRefresh))
+                            .disabled(self.dynamic_creds_probing)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reprobe_dynamic_credentials(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
 
             for (idx, dyn_cred) in catalog.dynamic.iter().enumerate() {
                 let kind = dyn_cred.kind;
@@ -3748,15 +3853,11 @@ impl TmateApp {
                             .child(t(loc, TextKey::CredentialNotDetected)),
                     );
                 }
-                dyn_card = dyn_card.child(
+                dyn_rows.push(
                     h_flex()
                         .p_3()
                         .justify_between()
                         .items_center()
-                        .bg(cx.theme().secondary)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
                         .when(!detected, |this| this.opacity(0.55))
                         .child(left)
                         .child(
@@ -3768,11 +3869,12 @@ impl TmateApp {
                                         this.toggle_dynamic_cred(kind, *next, cx);
                                     }
                                 })),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
 
-            col = col.child(dyn_card);
+            col = col.child(Self::section_group(dyn_rows, cx));
         }
 
         col
@@ -3780,262 +3882,316 @@ impl TmateApp {
 
     pub(crate) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        v_flex()
+        let is_general = self.settings_sub_tab == crate::SettingsSubTab::General;
+        let is_labs = self.settings_sub_tab == crate::SettingsSubTab::Labs;
+
+        let general_tab = h_flex()
+            .id("settings-tab-general")
+            .h_full()
+            .px_4()
+            .items_center()
+            .text_xs()
+            .border_b_2()
+            .when(is_general, |el| {
+                el.bg(cx.theme().background)
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+                    .font_semibold()
+            })
+            .when(!is_general, |el| {
+                el.border_color(gpui::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings_sub_tab = crate::SettingsSubTab::General;
+                    cx.notify();
+                }),
+            )
+            .child(t(loc, TextKey::TabSettingsGeneral))
+            .into_any_element();
+
+        let labs_tab = h_flex()
+            .id("settings-tab-labs")
+            .h_full()
+            .px_4()
+            .items_center()
+            .text_xs()
+            .border_b_2()
+            .when(is_labs, |el| {
+                el.bg(cx.theme().background)
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+                    .font_semibold()
+            })
+            .when(!is_labs, |el| {
+                el.border_color(gpui::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings_sub_tab = crate::SettingsSubTab::Labs;
+                    cx.notify();
+                }),
+            )
+            .child(t(loc, TextKey::LabsSection))
+            .into_any_element();
+
+        let header = self.render_page_header(
+            PageHeaderLeft::Tabs(vec![general_tab, labs_tab]),
+            vec![],
+            cx,
+        );
+
+        let body_card = if is_general {
+            Self::section_group(
+                vec![
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::LanguageSetting)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "English-first default with instant EN / 简体中文 toggle.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-locale-btn")
+                                .outline()
+                                .small()
+                                .label(loc.display_name())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.locale = this.locale.toggle();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::TerminalFontSizeSetting)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} ({})",
+                                            t(loc, TextKey::TerminalFontSizeNote),
+                                            self.terminal_font.family
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .w(px(64.0))
+                                        .child(Input::new(&self.terminal_font_size_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("px"),
+                                ),
+                        )
+                        .into_any_element(),
+                ],
+                cx,
+            )
+        } else {
+            Self::section_group(
+                vec![
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::NavPullRequests)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::LabsPrsDesc)),
+                                ),
+                        )
+                        .child(
+                            Switch::new("labs-prs-sw")
+                                .small()
+                                .checked(self.labs_prs_enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.labs_prs_enabled = *checked;
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::NavBots)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::LabsBotsDesc)),
+                                ),
+                        )
+                        .child(
+                            Switch::new("labs-bots-sw")
+                                .small()
+                                .checked(self.labs_bots_enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.labs_bots_enabled = *checked;
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::NavSync)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::LabsSyncDesc)),
+                                ),
+                        )
+                        .child(
+                            Switch::new("labs-sync-sw")
+                                .small()
+                                .checked(self.labs_memory_enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.labs_memory_enabled = *checked;
+                                    if !*checked && this.active_view == ActiveView::Memory {
+                                        this.active_view = ActiveView::Settings;
+                                    }
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                    h_flex()
+                        .p_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::LabsAgentDiagnostics)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::LabsAgentDiagnosticsDesc)),
+                                ),
+                        )
+                        .child(
+                            Switch::new("labs-agent-diagnostics-sw")
+                                .small()
+                                .checked(self.labs_agent_diagnostics_enabled)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.labs_agent_diagnostics_enabled = *checked;
+                                    if !*checked {
+                                        this.agent_diagnostics = None;
+                                    }
+                                    this.persist_ui_prefs();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ],
+                cx,
+            )
+        };
+
+        let col = v_flex()
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
+            .pr_3()
             .gap_3()
             .overflow_y_scrollbar()
-            .child(
-                div()
-                    .text_base()
-                    .font_semibold()
-                    .child(t(loc, TextKey::NavSettings)),
-            )
-            .child(
-                h_flex()
-                    .p_3()
-                    .justify_between()
-                    .items_center()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(t(loc, TextKey::LanguageSetting)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        "English-first default with instant EN / 简体中文 toggle.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings-locale-btn")
-                            .outline()
-                            .small()
-                            .label(loc.display_name())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.locale = this.locale.toggle();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .p_3()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(t(loc, TextKey::TerminalFontSizeSetting)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} ({})",
-                                        t(loc, TextKey::TerminalFontSizeNote),
-                                        self.terminal_font.family
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .w(px(64.0))
-                                    .child(Input::new(&self.terminal_font_size_input).small()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("px"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .text_sm()
-                    .font_semibold()
-                    .child(t(loc, TextKey::LabsSection)),
-            )
-            .child(
-                v_flex()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(t(loc, TextKey::NavPullRequests)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::LabsPrsDesc)),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("labs-prs-sw")
-                                    .small()
-                                    .checked(self.labs_prs_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_prs_enabled = *checked;
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(t(loc, TextKey::NavBots)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::LabsBotsDesc)),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("labs-bots-sw")
-                                    .small()
-                                    .checked(self.labs_bots_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_bots_enabled = *checked;
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(t(loc, TextKey::NavSync)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::LabsSyncDesc)),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("labs-sync-sw")
-                                    .small()
-                                    .checked(self.labs_memory_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_memory_enabled = *checked;
-                                        if !*checked && this.active_view == ActiveView::Memory {
-                                            this.active_view = ActiveView::Settings;
-                                        }
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(t(loc, TextKey::LabsAgentDiagnostics)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::LabsAgentDiagnosticsDesc)),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("labs-agent-diagnostics-sw")
-                                    .small()
-                                    .checked(self.labs_agent_diagnostics_enabled)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.labs_agent_diagnostics_enabled = *checked;
-                                        if !*checked {
-                                            this.agent_diagnostics = None;
-                                        }
-                                        this.persist_ui_prefs();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
+            .child(body_card);
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(header)
+            .child(col)
     }
 
     pub(crate) fn render_memory_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4047,21 +4203,11 @@ impl TmateApp {
             .map(|c| (c.hindsight.enabled, c.local_entries_count))
             .unwrap_or((false, 0));
 
-        let header = h_flex()
-            .flex_shrink_0()
-            .h(px(38.0))
-            .px_4()
-            .items_center()
-            .bg(cx.theme().tab_bar)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
-                    .child(t(loc, TextKey::TabMemory)),
-            );
+        let header = self.render_page_header(
+            PageHeaderLeft::Title(t(loc, TextKey::TabMemory).into()),
+            vec![],
+            cx,
+        );
 
         let col = v_flex()
             .flex_1()
@@ -4069,79 +4215,79 @@ impl TmateApp {
             .min_w_0()
             .min_h_0()
             .p_4()
+            .pr_3()
             .gap_3()
             .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(t(loc, TextKey::MemorySettingTitle)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::MemorySettingNote)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "Layer 1 Built-in SQLite FTS5 + HANDOFF.md: Active ({local_mem_count} local entries, secret-scrubbed)"
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(t(loc, TextKey::HindsightSettingTitle)),
-                            )
-                            .child(
-                                Switch::new("sync-hindsight-sw")
-                                    .checked(hs_enabled)
-                                    .on_click(cx.listener(|this, next: &bool, _, cx| {
-                                        this.toggle_hindsight_enabled(*next, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.hindsight_url_input).xsmall()),
-                            )
-                            .child(
-                                div()
-                                    .w_32()
-                                    .child(Input::new(&self.hindsight_prefix_input).xsmall()),
-                            )
-                            .child(
-                                Button::new("sync-hindsight-save")
-                                    .primary()
-                                    .xsmall()
-                                    .label(t(loc, TextKey::ActionSave))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_hindsight_settings(cx);
-                                    })),
-                            ),
-                    ),
-            );
+            .child(Self::section_group(
+                vec![
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t(loc, TextKey::MemorySettingNote)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Layer 1 Built-in SQLite FTS5 + HANDOFF.md: Active ({local_mem_count} local entries, secret-scrubbed)"
+                                )),
+                        )
+                        .into_any_element(),
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .child(t(loc, TextKey::HindsightSettingTitle)),
+                                )
+                                .child(
+                                    Switch::new("sync-hindsight-sw")
+                                        .checked(hs_enabled)
+                                        .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                            this.toggle_hindsight_enabled(*next, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.hindsight_url_input).xsmall()),
+                                )
+                                .child(
+                                    div()
+                                        .w_32()
+                                        .child(Input::new(&self.hindsight_prefix_input).xsmall()),
+                                )
+                                .child(
+                                    Button::new("sync-hindsight-save")
+                                        .primary()
+                                        .xsmall()
+                                        .label(t(loc, TextKey::ActionSave))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_hindsight_settings(cx);
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                ],
+                cx,
+            ));
 
         v_flex()
             .flex_1()
@@ -4162,138 +4308,138 @@ impl TmateApp {
         let is_improve = self.self_improve_tab == SelfImproveSubTab::SelfImprove;
         let is_debug = self.self_improve_tab == SelfImproveSubTab::Debug;
 
-        let mut header_actions = h_flex().gap_2().items_center();
+        let mut actions: Vec<AnyElement> = Vec::new();
         if is_improve {
             if self.active_self_evolve_session().is_some() {
-                header_actions = header_actions
-                    .child(
-                        Button::new("evolve-new-worktree")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label(t(loc, TextKey::NewSelfImproveWorktree))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.launch_interactive_self_evolve(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("evolve-stop-session")
-                            .outline()
-                            .xsmall()
-                            .label(t(loc, TextKey::ActionStop))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.stop_self_evolve_session(cx);
-                            })),
-                    );
+                actions.push(
+                    Button::new("evolve-new-worktree")
+                        .outline()
+                        .small()
+                        .h(px(24.0))
+                        .icon(IconName::Plus)
+                        .label(t(loc, TextKey::NewSelfImproveWorktree))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.self_improve_menu_open = false;
+                            this.self_improve_confirm_stop = false;
+                            this.launch_interactive_self_evolve(window, cx);
+                        }))
+                        .into_any_element(),
+                );
+                actions.push(
+                    Button::new("evolve-overflow-btn")
+                        .outline()
+                        .small()
+                        .h(px(24.0))
+                        .label("…")
+                        .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.self_improve_menu_open = !this.self_improve_menu_open;
+                            this.self_improve_confirm_stop = false;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
             }
         } else {
-            header_actions = header_actions
-                .child(
-                    Button::new("debug-sync-mesh")
-                        .outline()
-                        .xsmall()
-                        .label(t(loc, TextKey::ActionSyncMesh))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync_mesh_now(cx);
-                        })),
-                )
-                .child(
-                    Button::new("debug-refresh")
-                        .outline()
-                        .xsmall()
-                        .icon(IconName::RefreshCw)
-                        .label(t(loc, TextKey::ActionRefresh))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_async(cx);
-                            this.refresh_agent_diagnostics(cx);
-                            cx.notify();
-                        })),
-                );
+            actions.push(
+                Button::new("debug-sync-mesh")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .label(t(loc, TextKey::ActionSyncMesh))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sync_mesh_now(cx);
+                    }))
+                    .into_any_element(),
+            );
+            actions.push(
+                Button::new("debug-refresh")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .icon(IconName::RefreshCw)
+                    .label(t(loc, TextKey::ActionRefresh))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_async(cx);
+                        this.refresh_agent_diagnostics(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
         }
 
-        let top_bar = h_flex()
-            .flex_shrink_0()
-            .h(px(38.0))
-            .pr_3()
-            .justify_between()
+        let improve_tab = h_flex()
+            .id("subtab-self-improve")
+            .h_full()
+            .px_4()
+            .gap_1p5()
             .items_center()
-            .gap_3()
-            .bg(cx.theme().tab_bar)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .h_full()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .id("subtab-self-improve")
-                            .h_full()
-                            .px_4()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_2()
-                            .when(is_improve, |el| {
-                                el.bg(cx.theme().background)
-                                    .border_color(cx.theme().primary)
-                                    .text_color(cx.theme().foreground)
-                                    .font_semibold()
-                            })
-                            .when(!is_improve, |el| {
-                                el.border_color(gpui::transparent_black())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
-                                    })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                                    this.maybe_auto_launch_self_evolve(window, cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(Icon::new(IconName::Bot).xsmall())
-                            .child(t(loc, TextKey::TabSelfImprove)),
-                    )
-                    .child(
-                        h_flex()
-                            .id("subtab-debug")
-                            .h_full()
-                            .px_4()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_2()
-                            .when(is_debug, |el| {
-                                el.bg(cx.theme().background)
-                                    .border_color(cx.theme().primary)
-                                    .text_color(cx.theme().foreground)
-                                    .font_semibold()
-                            })
-                            .when(!is_debug, |el| {
-                                el.border_color(gpui::transparent_black())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .hover(|s| {
-                                        s.bg(cx.theme().secondary).text_color(cx.theme().foreground)
-                                    })
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.self_improve_tab = SelfImproveSubTab::Debug;
-                                    this.refresh_async(cx);
-                                    this.refresh_agent_diagnostics(cx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(Icon::new(gpui_kit::assets::IconName::Cpu).xsmall())
-                            .child(t(loc, TextKey::TabDebug)),
-                    ),
+            .text_xs()
+            .border_b_2()
+            .when(is_improve, |el| {
+                el.bg(cx.theme().background)
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+                    .font_semibold()
+            })
+            .when(!is_improve, |el| {
+                el.border_color(gpui::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                    this.self_improve_menu_open = false;
+                    this.self_improve_confirm_stop = false;
+                    this.maybe_auto_launch_self_evolve(window, cx);
+                    cx.notify();
+                }),
             )
-            .child(header_actions);
+            .child(Icon::new(IconName::Bot).xsmall())
+            .child(t(loc, TextKey::TabSelfImprove))
+            .into_any_element();
+
+        let debug_tab = h_flex()
+            .id("subtab-debug")
+            .h_full()
+            .px_4()
+            .gap_1p5()
+            .items_center()
+            .text_xs()
+            .border_b_2()
+            .when(is_debug, |el| {
+                el.bg(cx.theme().background)
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+                    .font_semibold()
+            })
+            .when(!is_debug, |el| {
+                el.border_color(gpui::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.self_improve_tab = SelfImproveSubTab::Debug;
+                    this.self_improve_menu_open = false;
+                    this.self_improve_confirm_stop = false;
+                    this.refresh_async(cx);
+                    this.refresh_agent_diagnostics(cx);
+                    cx.notify();
+                }),
+            )
+            .child(Icon::new(gpui_kit::assets::IconName::Cpu).xsmall())
+            .child(t(loc, TextKey::TabDebug))
+            .into_any_element();
+
+        let top_bar = self.render_page_header(
+            PageHeaderLeft::Tabs(vec![improve_tab, debug_tab]),
+            actions,
+            cx,
+        );
 
         let body = if is_improve {
             self.render_self_improve_tab(cx).into_any_element()
@@ -4301,7 +4447,13 @@ impl TmateApp {
             self.render_debug_tab(cx).into_any_element()
         };
 
+        let show_overflow_menu = is_improve
+            && self.self_improve_menu_open
+            && self.active_self_evolve_session().is_some();
+        let confirm_stop = self.self_improve_confirm_stop;
+
         v_flex()
+            .relative()
             .flex_1()
             .size_full()
             .min_w_0()
@@ -4310,6 +4462,68 @@ impl TmateApp {
             .bg(cx.theme().background)
             .child(top_bar)
             .child(body)
+            .when(show_overflow_menu, |el| {
+                el.child(
+                    div()
+                        .id("evolve-overflow-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.self_improve_menu_open = false;
+                                this.self_improve_confirm_stop = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .id("evolve-overflow-popover")
+                                .absolute()
+                                .top(px(40.0))
+                                .right(px(12.0))
+                                .w(px(176.0))
+                                .p_1()
+                                .bg(cx.theme().popover)
+                                .text_color(cx.theme().popover_foreground)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded(cx.theme().radius)
+                                .shadow_md()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    Button::new("evolve-overflow-stop")
+                                        .ghost()
+                                        .small()
+                                        .w_full()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_color(cx.theme().red)
+                                                .child(if confirm_stop {
+                                                    t(loc, TextKey::ConfirmStopAction)
+                                                } else {
+                                                    t(loc, TextKey::ActionStop)
+                                                }),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.self_improve_confirm_stop {
+                                                this.self_improve_menu_open = false;
+                                                this.self_improve_confirm_stop = false;
+                                                this.stop_self_evolve_session(cx);
+                                            } else {
+                                                this.self_improve_confirm_stop = true;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn render_self_improve_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4366,12 +4580,12 @@ impl TmateApp {
 
             let status_strip = h_flex()
                 .flex_shrink_0()
-                .px_3()
+                .px_4()
                 .py_1()
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .bg(cx.theme().secondary)
+                .bg(cx.theme().sidebar)
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(
@@ -4382,8 +4596,7 @@ impl TmateApp {
                         .child(
                             div()
                                 .text_xs()
-                                .font_semibold()
-                                .text_color(cx.theme().green)
+                                .text_color(cx.theme().muted_foreground)
                                 .child(format!("Isolated: {branch_label}")),
                         )
                         .child(

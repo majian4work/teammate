@@ -60,6 +60,13 @@ Never dump every possible action into a panel header or toolbar. Classify every 
 
 ## 5. Layout, Density & Interaction Ergonomics
 
+- **Two canonical page layouts (38px header alignment)**:
+  - **Layout A — Sidebar + Main (`Workspaces`, `Teams`)**: Both the left sidebar header and the main canvas header are strictly `38px` high (`h(px(38.0))`) with matching bottom hairline dividers (`border_b_1`) aligned to the title bar.
+  - **Layout B — Full Page (`Pull Requests`, `Bots & Rules`, `Servers`, `Memory`, `Self-Improve & Debug`, `Settings`)**:
+    - Single `38px` top bar via `render_page_header(PageHeaderLeft::Title | Tabs, actions)` using `tab_bar` surface + `border_b_1`.
+    - Left side renders the page title, OR sub-tabs when the page has ≥2 sections (tabs replace the title — never duplicate a big `.text_base()` heading in the body).
+    - Right side holds at most 2 `.outline().small().h(px(24.0))` actions.
+    - Content area uses `p_4().pr_3()` and single-level grouped cards via `section_group(rows)` (no nested card-inside-card wrappers).
 - **Single list ownership**: Each entity collection has one authoritative list in its sidebar (never duplicate a sidebar list as a top strip).
 - **Predictable state coupling**: Switching tabs (`Files` ↔ `Changes`), switching workspaces, or collapsing an inspector MUST clear stale previews, filters, and context menus.
 - **Chat & text composers**: Start compact at **1 line**, soft-wrap long text, and auto-grow up to **6 lines** before scrolling internally. `Enter` submits (or confirms autocomplete); `Shift+Enter` inserts a newline; primary `Send` button aligns to the bottom (`items_end`).
