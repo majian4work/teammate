@@ -353,6 +353,55 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
     text.split_whitespace().last().map(|s| s.to_string())
 }
 
+/// Quote a single command-line argument according to Microsoft's `CommandLineToArgvW`
+/// rules so Windows `CreateProcessW` / `ProcessStartInfo.Arguments` preserves paths
+/// containing spaces, embedded quotes, and trailing backslashes verbatim.
+pub fn quote_windows_cmdline_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            // Double all preceding backslashes, then emit an escaped quote.
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    // Double any trailing backslashes so they don't escape the closing quote.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Join a slice of OS arguments into a single Windows command-line string safe for
+/// `ProcessStartInfo.Arguments` / `CreateProcessW`.
+pub fn join_windows_cmdline_args(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|a| quote_windows_cmdline_arg(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
     let curl_res = hidden_command("curl")
         .args([
@@ -4952,23 +5001,21 @@ impl TmatedEngine {
             {
                 // Wait deterministically for the current tmated PID to exit (releasing `tmated.lock`
                 // and the Named Pipe) before launching the upgraded binary invisibly.
-                // Note: `timeout /T` fails immediately in 0ms when stdin is redirected (`Stdio::null()`).
+                // Use ProcessStartInfo with CommandLineToArgvW-quoted Arguments so paths with
+                // spaces, quotes, or trailing backslashes are never split (PowerShell's
+                // `Start-Process -ArgumentList @(...)` joins without quoting).
                 let old_pid = std::process::id();
                 let ps_bin = bin_str.replace('\'', "''");
-                let ps_args = if orig_args.is_empty() {
-                    String::new()
-                } else {
-                    let list = orig_args
-                        .iter()
-                        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "''")))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(" -ArgumentList @({list})")
-                };
+                let ps_arg_line = join_windows_cmdline_args(&orig_args).replace('\'', "''");
                 let script = format!(
                     "Wait-Process -Id {old_pid} -ErrorAction SilentlyContinue; \
                      Start-Sleep -Milliseconds 150; \
-                     Start-Process -WindowStyle Hidden -FilePath '{ps_bin}'{ps_args}"
+                     $psi = New-Object System.Diagnostics.ProcessStartInfo; \
+                     $psi.FileName = '{ps_bin}'; \
+                     $psi.Arguments = '{ps_arg_line}'; \
+                     $psi.UseShellExecute = $false; \
+                     $psi.CreateNoWindow = $true; \
+                     [void][System.Diagnostics.Process]::Start($psi)"
                 );
                 let mut cmd = hidden_command("powershell");
                 cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
@@ -5128,16 +5175,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
             #[cfg(windows)]
             {
                 let ps_esc = |s: &str| s.replace('\'', "''");
-                let ps_args_array = orig_args
-                    .iter()
-                    .map(|a| format!("'{}'", ps_esc(&a.to_string_lossy())))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let ps_start_args = if ps_args_array.is_empty() {
-                    String::new()
-                } else {
-                    format!(" -ArgumentList @({ps_args_array})")
-                };
+                let ps_arg_line = ps_esc(&join_windows_cmdline_args(&orig_args));
                 let ps_bins_array = swapped_bins
                     .iter()
                     .map(|b| format!("'{}'", ps_esc(&install_dir.join(b).to_string_lossy())))
@@ -5150,6 +5188,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                 let script = format!(
                     "$oldPid = {old_pid}\n\
                      $bin = '{bin}'\n\
+                     $argLine = '{arg_line}'\n\
                      $ready = '{ready}'\n\
                      $result = '{result}'\n\
                      $db = '{db}'\n\
@@ -5158,10 +5197,18 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                      $tgtVer = '{tgt_ver}'\n\
                      $started = '{started}'\n\
                      $bins = @({bins})\n\
+                     function Start-TmatedDetached($exePath, $argsStr) {{\n\
+                       $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                       $psi.FileName = $exePath\n\
+                       $psi.Arguments = $argsStr\n\
+                       $psi.UseShellExecute = $false\n\
+                       $psi.CreateNoWindow = $true\n\
+                       return [System.Diagnostics.Process]::Start($psi)\n\
+                     }}\n\
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
-                     $proc = Start-Process -WindowStyle Hidden -PassThru -FilePath $bin{start_args}\n\
+                     $proc = Start-TmatedDetached $bin $argLine\n\
                      $healthy = $false\n\
                      for ($i = 0; $i -lt 75; $i++) {{\n\
                        if ($proc.HasExited) {{ break }}\n\
@@ -5192,10 +5239,11 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                        Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction SilentlyContinue\n\
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
-                     Start-Process -WindowStyle Hidden -FilePath $bin{start_args}\n\
+                     [void](Start-TmatedDetached $bin $argLine)\n\
                      @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
+                    arg_line = ps_arg_line,
                     ready = ps_esc(&ready_path.to_string_lossy()),
                     result = ps_esc(&result_path.to_string_lossy()),
                     db = ps_esc(&db_path.to_string_lossy()),
@@ -5204,7 +5252,6 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                     tgt_ver = ps_esc(&target_ver_s),
                     started = ps_esc(&started_at),
                     bins = ps_bins_array,
-                    start_args = ps_start_args,
                 );
                 let helper_ps1 = data_dir.join(format!(".upgrade-helper-{old_pid}.ps1"));
                 if let Err(e) = std::fs::write(&helper_ps1, &script) {
@@ -9753,5 +9800,43 @@ mod env_sync_tests {
         assert!(ps.contains("TMATE_ENV_GEN_FILE"));
         assert!(ps.contains("$req.Proxy = $null"));
         assert!(ps.contains("function global:prompt"));
+    }
+
+    #[test]
+    fn v2_windows_cmdline_quoting_handles_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(quote_windows_cmdline_arg("--data-dir"), "--data-dir");
+        assert_eq!(quote_windows_cmdline_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_cmdline_arg(r"C:\Users\John Doe\AppData\Local\tmate"),
+            r#""C:\Users\John Doe\AppData\Local\tmate""#
+        );
+        // Trailing backslash before closing quote must be doubled.
+        assert_eq!(
+            quote_windows_cmdline_arg(r"C:\Users\John Doe\dir\"),
+            r#""C:\Users\John Doe\dir\\""#
+        );
+        assert_eq!(
+            quote_windows_cmdline_arg(r"C:\Users\John Doe\dir\\"),
+            r#""C:\Users\John Doe\dir\\\\""#
+        );
+        // Embedded quotes and backslashes preceding quotes.
+        assert_eq!(quote_windows_cmdline_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_cmdline_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(
+            quote_windows_cmdline_arg("https://example.com/dl?a=1&b=hello world"),
+            r#""https://example.com/dl?a=1&b=hello world""#
+        );
+
+        let args: Vec<std::ffi::OsString> = vec![
+            "--data-dir".into(),
+            r"C:\Users\John Doe\tmate data\".into(),
+            "--name".into(),
+            r#"box "alpha""#.into(),
+            "--sandbox".into(),
+        ];
+        assert_eq!(
+            join_windows_cmdline_args(&args),
+            r#"--data-dir "C:\Users\John Doe\tmate data\\" --name "box \"alpha\"" --sandbox"#
+        );
     }
 }
