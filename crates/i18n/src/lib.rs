@@ -36,7 +36,7 @@ impl Locale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextKey {
     AppTitle,
-    NavSessions,
+    NavWorkspaces,
     NavNeedsYou,
     NavPullRequests,
     NavBots,
@@ -67,7 +67,7 @@ pub enum TextKey {
     DebugLegacyRunner,
     DebugVtSnapshotReady,
     DebugActionOpenTab,
-    NewSession,
+    NewWorkspace,
     NewTerminal,
     ToggleInspector,
     ByWorkspace,
@@ -83,10 +83,10 @@ pub enum TextKey {
     WorkspaceNameLockedTooltip,
     LeadTabTooltip,
     ActionUseCurrentFolder,
-    CloseSession,
+    CloseWorkspace,
     RemoteVerify,
     AddServer,
-    AddMachine,
+    ServerLabel,
     SidebarWorkspaces,
     AddWorkspace,
     SshCommandLabel,
@@ -288,7 +288,6 @@ pub enum TextKey {
     NavTeams,
     TeamsSectionTitle,
     NewTeam,
-    TeamChatTitle,
     TeamListEmpty,
     TeamNamePlaceholder,
     TeamChatPlaceholder,
@@ -296,7 +295,6 @@ pub enum TextKey {
     TeamAddMember,
     TeamKindAgent,
     TeamKindShell,
-    TeamCrossServerSync,
     TeamFilterMembersPlaceholder,
     TeamSelectMembersLabel,
     TeamKindHintAny,
@@ -307,7 +305,6 @@ pub enum TextKey {
     TeamEmptyBadge,
     TeamEmptyBannerHint,
     TeamConfirmDelete,
-    TeamChainApproval,
     TeamChainApprovalTooltip,
     TeamNoMoreWorkspaces,
     TeamAllLiveWorkspaces,
@@ -346,8 +343,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::AppTitle) => "Teammate",
         (Locale::ZhCn, TextKey::AppTitle) => "Teammate",
 
-        (Locale::En, TextKey::NavSessions) => "Workspaces",
-        (Locale::ZhCn, TextKey::NavSessions) => "工作区",
+        (Locale::En, TextKey::NavWorkspaces) => "Workspaces",
+        (Locale::ZhCn, TextKey::NavWorkspaces) => "工作区",
 
         (Locale::En, TextKey::NavNeedsYou) => "Needs You",
         (Locale::ZhCn, TextKey::NavNeedsYou) => "待你处理",
@@ -423,13 +420,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::DebugRefresh) => "刷新",
 
         (Locale::En, TextKey::DebugRunnersTitle) => "Live Runners & Tabs",
-        (Locale::ZhCn, TextKey::DebugRunnersTitle) => "运行中的 Runner 与 Tab",
+        (Locale::ZhCn, TextKey::DebugRunnersTitle) => "运行中的 Runner 与标签页",
 
         (Locale::En, TextKey::DebugRunnersSubtitle) => {
             "Each tab owns an independent tmate-runner process; legacy runners lack VT snapshots until reopened in a new tab."
         }
         (Locale::ZhCn, TextKey::DebugRunnersSubtitle) => {
-            "每个 Tab 对应独立 tmate-runner 进程；旧版 Runner 不支持 VT 屏幕快照，需新开 Tab 才会使用新版。"
+            "每个标签页对应独立 tmate-runner 进程；旧版 Runner 不支持 VT 屏幕快照，需新开标签页才会使用新版。"
         }
 
         (Locale::En, TextKey::DebugAuditTitle) => "Recent Events & Audit Log",
@@ -444,8 +441,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::DebugActionOpenTab) => "Open",
         (Locale::ZhCn, TextKey::DebugActionOpenTab) => "跳转",
 
-        (Locale::En, TextKey::NewSession) => "New workspace",
-        (Locale::ZhCn, TextKey::NewSession) => "新建工作区",
+        (Locale::En, TextKey::NewWorkspace) => "New workspace",
+        (Locale::ZhCn, TextKey::NewWorkspace) => "新建工作区",
 
         (Locale::En, TextKey::NewTerminal) => "New terminal",
         (Locale::ZhCn, TextKey::NewTerminal) => "新建终端",
@@ -487,22 +484,22 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::WorkspaceNameLockedTooltip) => "自定义名称已锁定",
 
         (Locale::En, TextKey::LeadTabTooltip) => "Lead tab — its directory sets the Workspace root",
-        (Locale::ZhCn, TextKey::LeadTabTooltip) => "主标签 — 其目录决定工作区根目录",
+        (Locale::ZhCn, TextKey::LeadTabTooltip) => "主标签页 — 其目录决定工作区根目录",
 
         (Locale::En, TextKey::ActionUseCurrentFolder) => "Use current tab folder",
-        (Locale::ZhCn, TextKey::ActionUseCurrentFolder) => "设为当前标签目录",
+        (Locale::ZhCn, TextKey::ActionUseCurrentFolder) => "设为当前标签页目录",
 
-        (Locale::En, TextKey::CloseSession) => "Close workspace",
-        (Locale::ZhCn, TextKey::CloseSession) => "关闭工作区",
+        (Locale::En, TextKey::CloseWorkspace) => "Close workspace",
+        (Locale::ZhCn, TextKey::CloseWorkspace) => "关闭工作区",
 
-        (Locale::En, TextKey::RemoteVerify) => "Remote Verify",
+        (Locale::En, TextKey::RemoteVerify) => "Remote verify",
         (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证",
 
-        (Locale::En, TextKey::AddServer) => "Add Server",
+        (Locale::En, TextKey::AddServer) => "Add server",
         (Locale::ZhCn, TextKey::AddServer) => "添加服务器",
 
-        (Locale::En, TextKey::AddMachine) => "Add Server",
-        (Locale::ZhCn, TextKey::AddMachine) => "添加服务器",
+        (Locale::En, TextKey::ServerLabel) => "Server",
+        (Locale::ZhCn, TextKey::ServerLabel) => "服务器",
 
         (Locale::En, TextKey::SidebarWorkspaces) => "Workspaces",
         (Locale::ZhCn, TextKey::SidebarWorkspaces) => "工作区",
@@ -525,11 +522,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::OfflineAndSshMachines) => "SSH Config",
         (Locale::ZhCn, TextKey::OfflineAndSshMachines) => "SSH 配置",
 
-        (Locale::En, TextKey::FilterSshConfigPlaceholder) => "Filter SSH config machines…",
-        (Locale::ZhCn, TextKey::FilterSshConfigPlaceholder) => "搜索 SSH 配置机器…",
+        (Locale::En, TextKey::FilterSshConfigPlaceholder) => "Filter SSH config servers…",
+        (Locale::ZhCn, TextKey::FilterSshConfigPlaceholder) => "搜索 SSH 配置服务器…",
 
-        (Locale::En, TextKey::NoMatchingSshServers) => "No matching machines.",
-        (Locale::ZhCn, TextKey::NoMatchingSshServers) => "没有匹配的机器。",
+        (Locale::En, TextKey::NoMatchingSshServers) => "No matching servers.",
+        (Locale::ZhCn, TextKey::NoMatchingSshServers) => "没有匹配的服务器。",
 
         (Locale::En, TextKey::SetupServer) => "Connect",
         (Locale::ZhCn, TextKey::SetupServer) => "连接",
@@ -604,8 +601,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::DotenvDisabledAll) => "Disabled (All)",
         (Locale::ZhCn, TextKey::DotenvDisabledAll) => "已全部关闭",
 
-        (Locale::En, TextKey::DotenvPerServerLabel) => "Machines:",
-        (Locale::ZhCn, TextKey::DotenvPerServerLabel) => "生效机器：",
+        (Locale::En, TextKey::DotenvPerServerLabel) => "Servers:",
+        (Locale::ZhCn, TextKey::DotenvPerServerLabel) => "生效服务器：",
 
         (Locale::En, TextKey::DotenvHookLabel) => "Env Hook",
         (Locale::ZhCn, TextKey::DotenvHookLabel) => "Env 注入",
@@ -638,10 +635,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::CustomCredentialsTitle) => "自定义转发凭据",
 
         (Locale::En, TextKey::CustomCredentialsNote) => {
-            "Add, edit, or delete custom secrets. Plaintext stays on trusted clients; metadata syncs across the Mesh."
+            "Add, edit, or delete custom secrets. Plaintext stays on trusted clients; metadata syncs across all servers."
         }
         (Locale::ZhCn, TextKey::CustomCredentialsNote) => {
-            "支持新增、编辑和删除自定义凭据。明文仅保存在客户端，元数据在 Mesh 内自动同步。"
+            "支持新增、编辑和删除自定义凭据。明文仅保存在客户端，元数据自动同步至所有服务器。"
         }
 
         (Locale::En, TextKey::AutoCheckpointSetting) => "Background Auto-Checkpointing",
@@ -733,10 +730,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::UpdatesTitle) => "组件更新",
 
         (Locale::En, TextKey::UpdatesNote) => {
-            "Same-platform nodes transfer binaries directly over mTLS Mesh; cross-platform nodes use GitHub Release."
+            "Same-platform servers transfer binaries directly over mTLS Mesh; cross-platform servers use GitHub Release."
         }
         (Locale::ZhCn, TextKey::UpdatesNote) => {
-            "同系统架构节点优先通过自身 mTLS Mesh 网络传输二进制，跨架构或按需走 GitHub Release。"
+            "同系统架构服务器优先通过自身 mTLS Mesh 网络传输二进制，跨架构或按需走 GitHub Release。"
         }
 
         (Locale::En, TextKey::UpdateAllAction) => "Update All",
@@ -769,7 +766,7 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::UpdatesDevSyncAction) => "Sync Build",
         (Locale::ZhCn, TextKey::UpdatesDevSyncAction) => "同步构建",
         (Locale::En, TextKey::UpdatesDevSyncAllAction) => "Sync All Compatible",
-        (Locale::ZhCn, TextKey::UpdatesDevSyncAllAction) => "同步同平台节点",
+        (Locale::ZhCn, TextKey::UpdatesDevSyncAllAction) => "同步同平台服务器",
         (Locale::En, TextKey::UpdatesCrossPlatformBadge) => "Cross-platform",
         (Locale::ZhCn, TextKey::UpdatesCrossPlatformBadge) => "跨平台",
         (Locale::En, TextKey::UpdatesAheadOfReleaseBadge) => "Dev build",
@@ -905,25 +902,25 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::ActionJoinPeer) => "加入",
 
         (Locale::En, TextKey::PairMeshTabInvite) => "Invite others",
-        (Locale::ZhCn, TextKey::PairMeshTabInvite) => "邀请其他机器",
+        (Locale::ZhCn, TextKey::PairMeshTabInvite) => "邀请其他服务器",
 
         (Locale::En, TextKey::PairMeshTabJoin) => "Join others",
-        (Locale::ZhCn, TextKey::PairMeshTabJoin) => "加入其他机器",
+        (Locale::ZhCn, TextKey::PairMeshTabJoin) => "加入其他服务器",
 
         (Locale::En, TextKey::PairMeshInviteHint) => {
-            "Generate a one-time token and run or paste it on the other machine."
+            "Generate a one-time token and run or paste it on the other server."
         }
         (Locale::ZhCn, TextKey::PairMeshInviteHint) => {
-            "生成一次性令牌，在另一台机器上运行或粘贴即可加入。"
+            "生成一次性令牌，在另一台服务器上运行或粘贴即可加入。"
         }
 
         (Locale::En, TextKey::PairMeshJoinHint) => {
-            "Enter the address and one-time token from the other machine."
+            "Enter the address and one-time token from the other server."
         }
-        (Locale::ZhCn, TextKey::PairMeshJoinHint) => "输入另一台机器的地址和一次性令牌。",
+        (Locale::ZhCn, TextKey::PairMeshJoinHint) => "输入另一台服务器的地址和一次性令牌。",
 
-        (Locale::En, TextKey::PairMeshPeerAddrLabel) => "Peer Mesh Address (host:port)",
-        (Locale::ZhCn, TextKey::PairMeshPeerAddrLabel) => "对端 Mesh 地址 (host:port)",
+        (Locale::En, TextKey::PairMeshPeerAddrLabel) => "Server address",
+        (Locale::ZhCn, TextKey::PairMeshPeerAddrLabel) => "服务器地址",
 
         (Locale::En, TextKey::PairMeshTokenLabel) => "One-time Join Token",
         (Locale::ZhCn, TextKey::PairMeshTokenLabel) => "一次性配对令牌",
@@ -935,14 +932,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Immutable record of credential toggles, Mesh zero-plaintext relays, and Needs You approval decisions (zero secret material logged)."
         }
         (Locale::ZhCn, TextKey::AuditLogNote) => {
-            "记录凭据开关、跨机器零明文代理转发及待你审批决策（绝不记录任何明文密钥）。"
+            "记录凭据开关、跨服务器零明文代理转发及待你审批决策（绝不记录任何明文密钥）。"
         }
 
         (Locale::En, TextKey::EmptyNoAuditLog) => "No matching audit entries recorded yet.",
         (Locale::ZhCn, TextKey::EmptyNoAuditLog) => "暂无匹配的审计日志记录。",
 
-        (Locale::En, TextKey::TabServerNodes) => "Nodes",
-        (Locale::ZhCn, TextKey::TabServerNodes) => "节点列表",
+        (Locale::En, TextKey::TabServerNodes) => "Servers",
+        (Locale::ZhCn, TextKey::TabServerNodes) => "服务器",
 
         (Locale::En, TextKey::TabServerUpdates) => "Version",
         (Locale::ZhCn, TextKey::TabServerUpdates) => "版本",
@@ -1028,34 +1025,34 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::CommandPaletteEmpty) => "No matching commands.",
         (Locale::ZhCn, TextKey::CommandPaletteEmpty) => "未找到匹配的命令。",
         (Locale::En, TextKey::QuickSwitcherKindPane) => "Pane",
-        (Locale::ZhCn, TextKey::QuickSwitcherKindPane) => "终端",
+        (Locale::ZhCn, TextKey::QuickSwitcherKindPane) => "窗格",
         (Locale::En, TextKey::QuickSwitcherKindWorkspace) => "Workspace",
         (Locale::ZhCn, TextKey::QuickSwitcherKindWorkspace) => "工作区",
         (Locale::En, TextKey::QuickSwitcherKindAction) => "Action",
         (Locale::ZhCn, TextKey::QuickSwitcherKindAction) => "命令",
-        (Locale::En, TextKey::QuickSwitcherActionNewTab) => "New Terminal Tab",
+        (Locale::En, TextKey::QuickSwitcherActionNewTab) => "New terminal tab",
         (Locale::ZhCn, TextKey::QuickSwitcherActionNewTab) => "新建终端标签页",
-        (Locale::En, TextKey::QuickSwitcherActionCloseTab) => "Close Active Terminal Tab",
+        (Locale::En, TextKey::QuickSwitcherActionCloseTab) => "Close active terminal tab",
         (Locale::ZhCn, TextKey::QuickSwitcherActionCloseTab) => "关闭当前终端标签页",
-        (Locale::En, TextKey::QuickSwitcherActionRenameWorkspace) => "Rename Workspace",
+        (Locale::En, TextKey::QuickSwitcherActionRenameWorkspace) => "Rename workspace",
         (Locale::ZhCn, TextKey::QuickSwitcherActionRenameWorkspace) => "重命名工作区",
-        (Locale::En, TextKey::QuickSwitcherActionSearchTerminal) => "Search Terminal Output",
+        (Locale::En, TextKey::QuickSwitcherActionSearchTerminal) => "Search terminal output",
         (Locale::ZhCn, TextKey::QuickSwitcherActionSearchTerminal) => "搜索终端输出",
-        (Locale::En, TextKey::QuickSwitcherActionZoomIn) => "Terminal: Increase Font Size",
+        (Locale::En, TextKey::QuickSwitcherActionZoomIn) => "Terminal: Increase font size",
         (Locale::ZhCn, TextKey::QuickSwitcherActionZoomIn) => "终端：放大字号",
-        (Locale::En, TextKey::QuickSwitcherActionZoomOut) => "Terminal: Decrease Font Size",
+        (Locale::En, TextKey::QuickSwitcherActionZoomOut) => "Terminal: Decrease font size",
         (Locale::ZhCn, TextKey::QuickSwitcherActionZoomOut) => "终端：缩小字号",
-        (Locale::En, TextKey::QuickSwitcherActionZoomReset) => "Terminal: Reset Font Size",
+        (Locale::En, TextKey::QuickSwitcherActionZoomReset) => "Terminal: Reset font size",
         (Locale::ZhCn, TextKey::QuickSwitcherActionZoomReset) => "终端：重置字号",
-        (Locale::En, TextKey::QuickSwitcherActionNextTab) => "Next Terminal Tab",
+        (Locale::En, TextKey::QuickSwitcherActionNextTab) => "Next terminal tab",
         (Locale::ZhCn, TextKey::QuickSwitcherActionNextTab) => "切换到下一个标签页",
-        (Locale::En, TextKey::QuickSwitcherActionPrevTab) => "Previous Terminal Tab",
+        (Locale::En, TextKey::QuickSwitcherActionPrevTab) => "Previous terminal tab",
         (Locale::ZhCn, TextKey::QuickSwitcherActionPrevTab) => "切换到上一个标签页",
-        (Locale::En, TextKey::QuickSwitcherActionSplitPane) => "Split Active Pane",
-        (Locale::ZhCn, TextKey::QuickSwitcherActionSplitPane) => "水平拆分当前终端",
-        (Locale::En, TextKey::QuickSwitcherActionToggleInspector) => "Toggle Right Inspector",
+        (Locale::En, TextKey::QuickSwitcherActionSplitPane) => "Split active pane",
+        (Locale::ZhCn, TextKey::QuickSwitcherActionSplitPane) => "水平拆分当前窗格",
+        (Locale::En, TextKey::QuickSwitcherActionToggleInspector) => "Toggle right inspector",
         (Locale::ZhCn, TextKey::QuickSwitcherActionToggleInspector) => "展开/收起右侧面板",
-        (Locale::En, TextKey::QuickSwitcherActionSwitchLanguage) => "Switch Language (EN / 中文)",
+        (Locale::En, TextKey::QuickSwitcherActionSwitchLanguage) => "Switch language (EN / 中文)",
         (Locale::ZhCn, TextKey::QuickSwitcherActionSwitchLanguage) => "切换界面语言（中文 / EN）",
 
         (Locale::En, TextKey::EmptyNoMatchingFiles) => "No matching files.",
@@ -1065,9 +1062,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::EmptyNoChanges) => "工作区下各仓库均无未提交变更。",
 
         (Locale::En, TextKey::EmptyNoApprovals) => {
-            "All clear — no pending approvals across the Mesh."
+            "All clear — no pending approvals across all servers."
         }
-        (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — Mesh 中暂无待你审批项。",
+        (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — 所有服务器均无待你审批项。",
 
         (Locale::En, TextKey::EmptyNoPrs) => {
             "No Pull Requests tracked yet. Agent PRs appear automatically grouped by GitHub Repo."
@@ -1132,45 +1129,38 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TeamsSectionTitle) => "Teams",
         (Locale::ZhCn, TextKey::TeamsSectionTitle) => "团队",
 
-        (Locale::En, TextKey::NewTeam) => "New Team",
+        (Locale::En, TextKey::NewTeam) => "New team",
         (Locale::ZhCn, TextKey::NewTeam) => "新建团队",
 
-        (Locale::En, TextKey::TeamChatTitle) => "Team Chat",
-        (Locale::ZhCn, TextKey::TeamChatTitle) => "团队群聊",
-
         (Locale::En, TextKey::TeamListEmpty) => {
-            "No teams yet. Create a team to coordinate workspaces across your Mesh."
+            "No teams yet. Create a team to coordinate panes across all servers."
         }
-        (Locale::ZhCn, TextKey::TeamListEmpty) => "暂无团队。创建一个团队来跨机器协同多个工作区。",
+        (Locale::ZhCn, TextKey::TeamListEmpty) => "暂无团队。创建一个团队来跨服务器协同多个窗格。",
 
         (Locale::En, TextKey::TeamNamePlaceholder) => "Team name (e.g. payments-v2)",
         (Locale::ZhCn, TextKey::TeamNamePlaceholder) => "团队名称（例如 payments-v2）",
 
         (Locale::En, TextKey::TeamChatPlaceholder) => {
-            "Type @all or @member to dispatch prompts to workspaces across your Mesh."
+            "Type @ to mention a member, @all for everyone"
         }
-        (Locale::ZhCn, TextKey::TeamChatPlaceholder) => {
-            "输入 @all 或 @成员名，即可跨机器向对应工作区派发指令。"
-        }
+        (Locale::ZhCn, TextKey::TeamChatPlaceholder) => "输入 @ 提及成员，@all 发送给所有人",
 
         (Locale::En, TextKey::TeamMembers) => "Members",
         (Locale::ZhCn, TextKey::TeamMembers) => "成员",
 
-        (Locale::En, TextKey::TeamAddMember) => "Add Member",
+        (Locale::En, TextKey::TeamAddMember) => "Add member",
         (Locale::ZhCn, TextKey::TeamAddMember) => "添加成员",
-        (Locale::En, TextKey::TeamKindAgent) => "Agent Team",
+        (Locale::En, TextKey::TeamKindAgent) => "Agent team",
         (Locale::ZhCn, TextKey::TeamKindAgent) => "Agent 团队",
-        (Locale::En, TextKey::TeamKindShell) => "Shell Team",
+        (Locale::En, TextKey::TeamKindShell) => "Shell team",
         (Locale::ZhCn, TextKey::TeamKindShell) => "Shell 团队",
-        (Locale::En, TextKey::TeamCrossServerSync) => "Synced",
-        (Locale::ZhCn, TextKey::TeamCrossServerSync) => "跨机同步",
         (Locale::En, TextKey::TeamFilterMembersPlaceholder) => {
-            "Filter panes by server, workspace, or agent..."
+            "Filter panes by server, workspace, or agent…"
         }
         (Locale::ZhCn, TextKey::TeamFilterMembersPlaceholder) => {
-            "按服务器、工作区或 Agent 搜索 Pane..."
+            "按服务器、工作区或 Agent 搜索窗格…"
         }
-        (Locale::En, TextKey::TeamSelectMembersLabel) => "Select Members",
+        (Locale::En, TextKey::TeamSelectMembersLabel) => "Select members",
         (Locale::ZhCn, TextKey::TeamSelectMembersLabel) => "选择成员",
         (Locale::En, TextKey::TeamKindHintAny) => "Select at least 2 panes",
         (Locale::ZhCn, TextKey::TeamKindHintAny) => "至少选择 2 个成员",
@@ -1178,12 +1168,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TeamRemoveMember) => "Remove",
         (Locale::ZhCn, TextKey::TeamRemoveMember) => "移除",
 
-        (Locale::En, TextKey::TeamRename) => "Rename Team",
+        (Locale::En, TextKey::TeamRename) => "Rename team",
         (Locale::ZhCn, TextKey::TeamRename) => "重命名团队",
 
-        (Locale::En, TextKey::TeamDelete) => "Delete Team",
+        (Locale::En, TextKey::TeamDelete) => "Delete team",
         (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
-        (Locale::En, TextKey::TeamDeleteEmpty) => "Delete Empty Team",
+        (Locale::En, TextKey::TeamDeleteEmpty) => "Delete empty team",
         (Locale::ZhCn, TextKey::TeamDeleteEmpty) => "删除空团队",
         (Locale::En, TextKey::TeamEmptyBadge) => "Empty",
         (Locale::ZhCn, TextKey::TeamEmptyBadge) => "空",
@@ -1192,11 +1182,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::TeamEmptyBannerHint) => "该团队当前没有成员，历史聊天记录仍保留。",
 
-        (Locale::En, TextKey::TeamConfirmDelete) => "Confirm Delete",
+        (Locale::En, TextKey::TeamConfirmDelete) => "Confirm delete",
         (Locale::ZhCn, TextKey::TeamConfirmDelete) => "确认删除",
-
-        (Locale::En, TextKey::TeamChainApproval) => "Chain Approval",
-        (Locale::ZhCn, TextKey::TeamChainApproval) => "链式审批",
 
         (Locale::En, TextKey::TeamChainApprovalTooltip) => {
             "Require Needs You approval before multi-hop agent-to-agent @mention dispatches run"
@@ -1206,10 +1193,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
 
         (Locale::En, TextKey::TeamNoMoreWorkspaces) => "No matching active panes available.",
-        (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的同类型活跃 Pane。",
+        (Locale::ZhCn, TextKey::TeamNoMoreWorkspaces) => "没有更多可添加的同类型活跃窗格。",
 
-        (Locale::En, TextKey::TeamAllLiveWorkspaces) => "All live workspaces",
-        (Locale::ZhCn, TextKey::TeamAllLiveWorkspaces) => "所有在线工作区",
+        (Locale::En, TextKey::TeamAllLiveWorkspaces) => "All live members",
+        (Locale::ZhCn, TextKey::TeamAllLiveWorkspaces) => "所有在线成员",
 
         (Locale::En, TextKey::TeamAuthorYou) => "You",
         (Locale::ZhCn, TextKey::TeamAuthorYou) => "我",
@@ -1241,8 +1228,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TeamDispatchCancelled) => "Cancelled",
         (Locale::ZhCn, TextKey::TeamDispatchCancelled) => "已取消",
 
-        (Locale::En, TextKey::TeamOpenPane) => "Open Pane",
-        (Locale::ZhCn, TextKey::TeamOpenPane) => "打开终端",
+        (Locale::En, TextKey::TeamOpenPane) => "Open pane",
+        (Locale::ZhCn, TextKey::TeamOpenPane) => "打开窗格",
 
         (Locale::En, TextKey::TeamCancelDispatch) => "Cancel",
         (Locale::ZhCn, TextKey::TeamCancelDispatch) => "取消",
@@ -1259,45 +1246,45 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ThisDeviceBadge) => "This device",
         (Locale::ZhCn, TextKey::ThisDeviceBadge) => "本机",
 
-        (Locale::En, TextKey::RenameServerAction) => "Rename Server",
+        (Locale::En, TextKey::RenameServerAction) => "Rename server",
         (Locale::ZhCn, TextKey::RenameServerAction) => "重命名服务器",
 
-        (Locale::En, TextKey::CompatModalTitle) => "Incompatible Nodes Detected",
-        (Locale::ZhCn, TextKey::CompatModalTitle) => "检测到不兼容节点",
+        (Locale::En, TextKey::CompatModalTitle) => "Incompatible servers",
+        (Locale::ZhCn, TextKey::CompatModalTitle) => "不兼容的服务器",
 
         (Locale::En, TextKey::CompatModalDesc) => {
-            "Some peers or local runners use an incompatible protocol version and have been isolated from main views."
+            "Some servers or local runners use an incompatible protocol version and have been isolated from main views."
         }
         (Locale::ZhCn, TextKey::CompatModalDesc) => {
-            "部分远端节点或本机 Runner 使用了不兼容的协议版本，已从主界面中严格隔离。"
+            "部分远端服务器或本机 Runner 使用了不兼容的协议版本，已从主界面中严格隔离。"
         }
 
         (Locale::En, TextKey::CompatActionExit) => "Exit",
         (Locale::ZhCn, TextKey::CompatActionExit) => "退出",
 
-        (Locale::En, TextKey::CompatActionIgnoreContinue) => "Ignore Incompatible & Continue",
-        (Locale::ZhCn, TextKey::CompatActionIgnoreContinue) => "忽略不兼容节点并继续",
+        (Locale::En, TextKey::CompatActionIgnoreContinue) => "Ignore incompatible & continue",
+        (Locale::ZhCn, TextKey::CompatActionIgnoreContinue) => "忽略不兼容服务器并继续",
 
         (Locale::En, TextKey::CompatSectionTitle) => "Compatibility & Cleanup",
         (Locale::ZhCn, TextKey::CompatSectionTitle) => "协议兼容性与清理",
 
         (Locale::En, TextKey::CompatAllClear) => {
-            "All detected peers and local runners match the supported protocol window."
+            "All detected servers and local runners match the supported protocol window."
         }
         (Locale::ZhCn, TextKey::CompatAllClear) => {
-            "所有已发现节点与本机 Runner 均在兼容协议窗口内。"
+            "所有已发现服务器与本机 Runner 均在兼容协议窗口内。"
         }
 
-        (Locale::En, TextKey::CompatPeersHeading) => "Isolated Incompatible Peers",
-        (Locale::ZhCn, TextKey::CompatPeersHeading) => "已隔离的不兼容远端节点",
+        (Locale::En, TextKey::CompatPeersHeading) => "Incompatible servers (isolated)",
+        (Locale::ZhCn, TextKey::CompatPeersHeading) => "已隔离的不兼容服务器",
 
-        (Locale::En, TextKey::CompatRunnersHeading) => "Isolated Incompatible Runners",
+        (Locale::En, TextKey::CompatRunnersHeading) => "Isolated incompatible runners",
         (Locale::ZhCn, TextKey::CompatRunnersHeading) => "已隔离的不兼容本机 Runner",
 
-        (Locale::En, TextKey::CompatForgetPeer) => "Forget Peer",
-        (Locale::ZhCn, TextKey::CompatForgetPeer) => "遗忘节点",
+        (Locale::En, TextKey::CompatForgetPeer) => "Forget server",
+        (Locale::ZhCn, TextKey::CompatForgetPeer) => "移除服务器",
 
-        (Locale::En, TextKey::CompatTerminateRunner) => "Terminate Runner",
+        (Locale::En, TextKey::CompatTerminateRunner) => "Terminate runner",
         (Locale::ZhCn, TextKey::CompatTerminateRunner) => "终止 Runner",
 
         (Locale::En, TextKey::CompatPolicyIgnored) => "Ignoring incompatible entities",
@@ -1313,7 +1300,61 @@ mod tests {
     fn default_locale_is_english_and_toggle_switches() {
         let locale = Locale::default();
         assert_eq!(locale, Locale::En);
-        assert_eq!(t(locale, TextKey::NavSessions), "Workspaces");
-        assert_eq!(t(locale.toggle(), TextKey::NavSessions), "工作区");
+        assert_eq!(t(locale, TextKey::NavWorkspaces), "Workspaces");
+        assert_eq!(t(locale.toggle(), TextKey::NavWorkspaces), "工作区");
+    }
+
+    #[test]
+    fn english_i18n_strings_enforce_canonical_server_glossary() {
+        const BANNED: &[&str] = &["node", "nodes", "machine", "machines", "peer", "peers"];
+        let src = include_str!("lib.rs");
+        // Extract the `match (locale, key)` body before `#[cfg(test)]`.
+        let body = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let mut violations = Vec::new();
+        let mut current_key: Option<String> = None;
+
+        for (line_no, raw_line) in body.lines().enumerate() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("(Locale::En, TextKey::") {
+                let key = rest.split(')').next().unwrap_or("").to_string();
+                current_key = Some(key);
+            } else if line.starts_with("(Locale::ZhCn,") {
+                current_key = None;
+                continue;
+            }
+            if let Some(ref key) = current_key {
+                // Inspect any quoted string literal on this line.
+                let mut rest = line;
+                while let Some(start) = rest.find('"') {
+                    let after = &rest[start + 1..];
+                    let Some(end) = after.find('"') else {
+                        break;
+                    };
+                    let literal = &after[..end];
+                    for word in literal
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                    {
+                        let lc = word.to_ascii_lowercase();
+                        if BANNED.contains(&lc.as_str()) {
+                            violations.push(format!(
+                                "line {} TextKey::{}: banned word {:?} in {:?}",
+                                line_no + 1,
+                                key,
+                                word,
+                                literal
+                            ));
+                        }
+                    }
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "English i18n strings must use canonical Server glossary (no Node/Machine/Peer):\n{}",
+            violations.join("\n")
+        );
     }
 }

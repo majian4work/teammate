@@ -195,7 +195,7 @@ impl TmateApp {
                 }
                 let weak_add = weak.clone();
                 menu = menu.separator().item(
-                    PopupMenuItem::new(format!("+ {}", t(loc, TextKey::AddMachine))).on_click(
+                    PopupMenuItem::new(format!("+ {}", t(loc, TextKey::AddServer))).on_click(
                         move |_, _, cx| {
                             _ = weak_add.update(cx, |this, cx| {
                                 this.open_add_machine_modal(cx);
@@ -338,7 +338,7 @@ impl TmateApp {
                             .text_xs()
                             .font_medium()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Machine"),
+                            .child(t(loc, TextKey::ServerLabel)),
                     )
                     .child(server_picker),
             )
@@ -369,7 +369,7 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(t(loc, TextKey::NewSession), cx))
+            .child(self.render_modal_header(t(loc, TextKey::NewWorkspace), cx))
             .child(content)
             .child(
                 h_flex()

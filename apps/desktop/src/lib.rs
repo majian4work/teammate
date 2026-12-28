@@ -4293,7 +4293,7 @@ impl TmateApp {
             ),
             (
                 "cmd-new-session",
-                t(loc, TextKey::NewSession),
+                t(loc, TextKey::NewWorkspace),
                 "",
                 "new workspace session create",
                 QuickSwitcherAction::OpenNewSessionModal,
@@ -6537,7 +6537,7 @@ impl TmateApp {
                 "nav-sessions",
                 ActiveView::Sessions,
                 IconName::SquareTerminal,
-                t(loc, TextKey::NavSessions),
+                t(loc, TextKey::NavWorkspaces),
             ),
             (
                 "nav-teams",
@@ -7961,8 +7961,8 @@ mod tests {
         assert_eq!(snap.servers.len(), 2);
         assert_eq!(snap.prs[0].repo, "majian4work/teammate");
         assert_eq!(snap.credentials.as_ref().unwrap().dynamic.len(), 1);
-        assert_eq!(t(Locale::En, TextKey::NavSessions), "Workspaces");
-        assert_eq!(t(Locale::ZhCn, TextKey::NavSessions), "工作区");
+        assert_eq!(t(Locale::En, TextKey::NavWorkspaces), "Workspaces");
+        assert_eq!(t(Locale::ZhCn, TextKey::NavWorkspaces), "工作区");
     }
 
     #[test]

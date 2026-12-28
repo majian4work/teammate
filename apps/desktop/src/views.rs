@@ -237,7 +237,7 @@ impl TmateApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(cx.theme().red)
-                                                .child(t(loc, TextKey::CloseSession)),
+                                                .child(t(loc, TextKey::CloseWorkspace)),
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1004,7 +1004,7 @@ impl TmateApp {
                                         .icon(IconName::Plus)
                                         .tooltip(format!(
                                             "{} ({srv_label})",
-                                            t(loc, TextKey::NewSession)
+                                            t(loc, TextKey::NewWorkspace)
                                         ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.create_new_session_on_server(
@@ -3423,7 +3423,7 @@ impl TmateApp {
                             .outline()
                             .small()
                             .icon(IconName::Plus)
-                            .label(t(loc, TextKey::AddMachine))
+                            .label(t(loc, TextKey::AddServer))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_machine_modal(cx);
                             })),

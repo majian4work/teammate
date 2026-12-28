@@ -227,7 +227,7 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum TeamCmd {
-    /// List all Teams and their member workspaces.
+    /// List all Teams and their member panes.
     Ls,
     /// Create a new Team.
     Create {
@@ -237,7 +237,7 @@ enum TeamCmd {
     },
     /// Delete a Team by ID.
     Delete { team_id: String },
-    /// Add a workspace member to a Team (1:N membership; detaches from any prior Team).
+    /// Add a pane member to a Team (1:N membership; detaches from any prior Team).
     AddMember {
         team_id: String,
         workspace_id: String,
@@ -248,7 +248,7 @@ enum TeamCmd {
         #[arg(long, default_value = "")]
         role: String,
     },
-    /// Remove a workspace member from a Team.
+    /// Remove a pane member from a Team.
     RemoveMember {
         team_id: String,
         workspace_id: String,

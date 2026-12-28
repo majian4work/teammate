@@ -41,8 +41,19 @@ Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; 
 - **No ALL-CAPS section headers**: Always use clean Title Case or Sentence case (`Workspaces`, `Teams`, `Add workspace`), never `TEAMS` or `SERVERS`.
 - **Minimal metadata**: Avoid chaining decorative middle-dot strings (`A · B · C`) when a single clear label or badge suffices.
 - **Concise modal headers**: Title + close (`×`) button only — no explanatory subtitle paragraphs.
-- **Active, user-facing verbs**: Name controls by what the user does (`Add workspace`, `Connect`, `Send`), not internal architecture.
+- **Active, user-facing verbs**: Name controls by what the user does (`Add workspace`, `Connect`, `Send`), not internal architecture. Use sentence case for labels and buttons (`Add server`, `New terminal tab`).
 - **Bilingual parity**: Every user-facing string MUST live in `crates/i18n` with both `en` (default) and `zh-CN` entries.
+- **Canonical glossary** (enforced by static regression test in `crates/i18n`):
+
+| Concept | EN | zh-CN | Banned in user-facing text |
+| :--- | :--- | :--- | :--- |
+| Machine running `tmated` | Server | 服务器 | Node, Machine, Peer, Host, 节点, 机器, 对端 |
+| This machine | Local (display) + readable `server_id` slug in addresses | 本机 | raw `node-xxxx` in UI/CLI/address |
+| Working directory | Workspace | 工作区 | — |
+| View | Tab | 标签页 | English "Tab" inside zh strings |
+| PTY / agent process | Pane | 窗格 | Session/会话 (user-facing), English "Pane" in zh strings |
+| Cross-machine group | Team / Member (member = one Pane) | 团队 / 成员 | calling members "workspaces" |
+| Network | "Mesh" only in pairing/compat advanced contexts; otherwise "all servers / 所有服务器" | — | — |
 
 ---
 
@@ -53,8 +64,8 @@ Never dump every possible action into a panel header or toolbar. Classify every 
 | Tier | Criteria | Placement | Examples |
 | :--- | :--- | :--- | :--- |
 | **Tier 1: Frequent / Primary** | Used repeatedly in the core loop | Visible inline, minimal footprint | Sidebar `+` (New / Add), `Send`, `Chain Approval` toggle, `@mention` chips |
-| **Tier 2: Secondary / Management** | Used occasionally to configure or organize an item | **Right-click context menu** (desktop) or `…` overflow menu (touch/web) | `Add Workspace` (to a Team), `Rename`, `Switch Server`, `Use current tab folder` |
-| **Tier 3: Destructive / Rare** | Irreversible or high-impact | **Bottom of context/overflow menu**, separated by a hairline divider, colored `red`, with **in-place two-step confirmation** (`Delete Team` → `Confirm Delete`) | `Delete Team`, `Close workspace`, `Forget peer` |
+| **Tier 2: Secondary / Management** | Used occasionally to configure or organize an item | **Right-click context menu** (desktop) or `…` overflow menu (touch/web) | `Add member` (to a Team), `Rename`, `Switch server`, `Use current tab folder` |
+| **Tier 3: Destructive / Rare** | Irreversible or high-impact | **Bottom of context/overflow menu**, separated by a hairline divider, colored `red`, with **in-place two-step confirmation** (`Delete team` → `Confirm delete`) | `Delete team`, `Close workspace`, `Forget server`, `Remove`, `Stop` |
 
 ---
 
