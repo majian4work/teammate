@@ -13,8 +13,9 @@ use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use tmate_domain::NodeId;
 use tmate_protocol::l0::{
-    DataDirKind, IncompatibleControlRow, IncompatibleRunnerRow, L0_SUPPORTED, L0_VERSION,
-    L0Envelope, L0Request, L0Response, default_control_capabilities,
+    DataDirKind, IncompatibleControlRow, IncompatibleRunnerRow, L0_STRATEGY_IN_PLACE_RELEASE,
+    L0_STRATEGY_SELF_RESTART, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request, L0Response,
+    default_control_capabilities,
 };
 use tmate_protocol::{
     MIN_COMPAT_PROTOCOL_VERSION, MeshFrame, PROTOCOL_VERSION, RunnerRequest, RunnerResponse,
@@ -170,7 +171,7 @@ fn l0_local_ipc_golden_snapshots_match() {
         &L0Response::UpgradeResult {
             target: "gpu-box".to_string(),
             upgraded: false,
-            strategy: "in_place_release".to_string(),
+            strategy: L0_STRATEGY_IN_PLACE_RELEASE.to_string(),
             previous_version: Some("0.4.0".to_string()),
             new_version: Some("v0.4.0".to_string()),
             dry_run: true,
@@ -348,7 +349,7 @@ fn l0_mesh_golden_snapshots_match() {
         "mesh_control_upgrade_ack",
         &MeshFrame::ControlUpgradeAck {
             accepted: true,
-            strategy: "in_place_release".to_string(),
+            strategy: L0_STRATEGY_IN_PLACE_RELEASE.to_string(),
             message: "Dry-run accepted".to_string(),
         },
     );
@@ -363,7 +364,7 @@ fn l0_mesh_golden_snapshots_match() {
         &MeshFrame::ControlRestartAck {
             request_id: "req-mesh-restart-1".to_string(),
             accepted: true,
-            strategy: "self_restart".to_string(),
+            strategy: L0_STRATEGY_SELF_RESTART.to_string(),
             pid: Some(4242),
             app_version: Some("0.4.0".to_string()),
             message: "scheduled self-restart".to_string(),
@@ -588,4 +589,39 @@ fn l0_module_and_snapshots_contain_no_retired_lifecycle_binary_names() {
             );
         }
     }
+}
+
+#[test]
+fn daemon_src_uses_protocol_l0_strategy_constants() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let daemon_src = manifest_dir.join("../../apps/daemon/src");
+    let mut stack = vec![daemon_src];
+    let mut violations = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read apps/daemon/src") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("read daemon source");
+            for (idx, line) in src.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("strategy: \"") || trimmed.contains("strategy == \"") {
+                    violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "apps/daemon/src must use tmate_protocol::L0_STRATEGY_* constants instead of raw strategy string literals:\n{}",
+        violations.join("\n")
+    );
 }

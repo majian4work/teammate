@@ -38,6 +38,19 @@ pub const L0_CAP_UPGRADE_STATUS: &str = "upgrade_status";
 pub const L0_CAP_ROLLBACK: &str = "rollback";
 pub const L0_CAP_DIAGNOSTICS: &str = "diagnostics";
 
+/// L0 control-action `strategy` vocabulary shared by `L0Response::UpgradeResult`,
+/// `MeshFrame::ControlUpgradeAck`, and `MeshFrame::ControlRestartAck`.
+///
+/// Receivers MUST treat unknown `strategy` values as opaque strings (never fail deserialization
+/// or abort on an unrecognized value) so future releases can introduce new strategies within the
+/// L0 compatibility window.
+pub const L0_STRATEGY_IN_PLACE_RELEASE: &str = "in_place_release";
+pub const L0_STRATEGY_SELF_RESTART: &str = "self_restart";
+pub const L0_STRATEGY_DRY_RUN: &str = "dry_run";
+pub const L0_STRATEGY_REJECTED: &str = "rejected";
+pub const L0_STRATEGY_UPGRADE_FAILED: &str = "upgrade_failed";
+pub const L0_STRATEGY_RESTART_UNAVAILABLE: &str = "restart_unavailable";
+
 pub fn default_control_capabilities() -> Vec<String> {
     vec![
         L0_CAP_CONTROL_HELLO.to_string(),

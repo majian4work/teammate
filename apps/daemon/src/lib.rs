@@ -40,9 +40,11 @@ use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
     DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, HandoffReport,
     IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
-    IncompatibleRunnerRow, L0_PLANE_TAG, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request,
-    L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame,
-    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    IncompatibleRunnerRow, L0_PLANE_TAG, L0_STRATEGY_DRY_RUN, L0_STRATEGY_IN_PLACE_RELEASE,
+    L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE, L0_STRATEGY_SELF_RESTART,
+    L0_STRATEGY_UPGRADE_FAILED, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request, L0Response,
+    MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame, MeshSyncReport,
+    NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
     RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
     SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateCheckReport,
     UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities,
@@ -1958,14 +1960,14 @@ impl TmatedEngine {
                 let Some(auth_id) = authenticated_peer_node_id else {
                     return MeshFrame::ControlUpgradeAck {
                         accepted: false,
-                        strategy: "rejected".to_string(),
+                        strategy: L0_STRATEGY_REJECTED.to_string(),
                         message: "unauthenticated peer cannot trigger ControlUpgrade".to_string(),
                     };
                 };
                 if !self.mesh.is_paired_peer_node(auth_id) {
                     return MeshFrame::ControlUpgradeAck {
                         accepted: false,
-                        strategy: "rejected".to_string(),
+                        strategy: L0_STRATEGY_REJECTED.to_string(),
                         message: format!(
                             "unpaired mTLS peer '{auth_id}' rejected for ControlUpgrade"
                         ),
@@ -1979,7 +1981,7 @@ impl TmatedEngine {
                 if dry_run {
                     return MeshFrame::ControlUpgradeAck {
                         accepted: true,
-                        strategy: "dry_run".to_string(),
+                        strategy: L0_STRATEGY_DRY_RUN.to_string(),
                         message: format!(
                             "dry-run ControlUpgrade validated for {}/{} -> {ver}",
                             std::env::consts::OS,
@@ -1994,13 +1996,13 @@ impl TmatedEngine {
                     self.record_audit(auth_id, "daemon.control_upgrade", "local", &outcome.message);
                     MeshFrame::ControlUpgradeAck {
                         accepted: true,
-                        strategy: "in_place_self_upgrade".to_string(),
+                        strategy: L0_STRATEGY_IN_PLACE_RELEASE.to_string(),
                         message: outcome.message,
                     }
                 } else {
                     MeshFrame::ControlUpgradeAck {
                         accepted: false,
-                        strategy: "upgrade_failed".to_string(),
+                        strategy: L0_STRATEGY_UPGRADE_FAILED.to_string(),
                         message: outcome.message,
                     }
                 }
@@ -2012,7 +2014,7 @@ impl TmatedEngine {
                     return MeshFrame::ControlRestartAck {
                         request_id,
                         accepted: false,
-                        strategy: "rejected".to_string(),
+                        strategy: L0_STRATEGY_REJECTED.to_string(),
                         pid: None,
                         app_version: None,
                         message: "unauthenticated peer cannot trigger ControlRestart".to_string(),
@@ -2022,7 +2024,7 @@ impl TmatedEngine {
                     return MeshFrame::ControlRestartAck {
                         request_id,
                         accepted: false,
-                        strategy: "rejected".to_string(),
+                        strategy: L0_STRATEGY_REJECTED.to_string(),
                         pid: None,
                         app_version: None,
                         message: format!(
@@ -2041,7 +2043,7 @@ impl TmatedEngine {
                         MeshFrame::ControlRestartAck {
                             request_id,
                             accepted: true,
-                            strategy: "self_restart".to_string(),
+                            strategy: L0_STRATEGY_SELF_RESTART.to_string(),
                             pid: Some(std::process::id()),
                             app_version: Some(DAEMON_VERSION.to_string()),
                             message: msg,
@@ -2050,7 +2052,7 @@ impl TmatedEngine {
                     Err(err) => MeshFrame::ControlRestartAck {
                         request_id,
                         accepted: false,
-                        strategy: "restart_unavailable".to_string(),
+                        strategy: L0_STRATEGY_RESTART_UNAVAILABLE.to_string(),
                         pid: Some(std::process::id()),
                         app_version: Some(DAEMON_VERSION.to_string()),
                         message: err,
@@ -2683,7 +2685,7 @@ impl TmatedEngine {
                     return L0Response::UpgradeResult {
                         target,
                         upgraded: false,
-                        strategy: "dry_run".to_string(),
+                        strategy: L0_STRATEGY_DRY_RUN.to_string(),
                         previous_version: Some(DAEMON_VERSION.to_string()),
                         new_version: target_version,
                         dry_run: true,
@@ -2763,7 +2765,11 @@ impl TmatedEngine {
                     return L0Response::UpgradeResult {
                         target: outcome.server_id,
                         upgraded: outcome.succeeded,
-                        strategy: outcome.method,
+                        strategy: if outcome.succeeded {
+                            L0_STRATEGY_IN_PLACE_RELEASE.to_string()
+                        } else {
+                            L0_STRATEGY_UPGRADE_FAILED.to_string()
+                        },
                         previous_version: outcome.previous_version,
                         new_version: outcome.new_version,
                         dry_run: false,
@@ -6510,7 +6516,7 @@ fi
                     message,
                     ..
                 }) => {
-                    if strategy == "rejected" {
+                    if strategy == L0_STRATEGY_REJECTED {
                         return L0Response::Error {
                             code: "remote_restart_rejected".to_string(),
                             message,
