@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tmate_client::{ClientOptions, TmateClient};
 use tmate_domain::{PaneStatus, RuntimeKind};
 use tmate_protocol::{L0Response, UpdateSource};
+use tmate_storage::Store;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -236,13 +237,45 @@ impl Drop for TestEnv {
     }
 }
 
-fn make_marked_candidate_dir(root: &Path, src_tmated: &Path, dir_name: &str) -> (PathBuf, u64) {
+fn make_version_patched_candidate_dir(
+    root: &Path,
+    src_tmated: &Path,
+    src_runner: Option<&Path>,
+    dir_name: &str,
+) -> (PathBuf, String, u64, Option<u64>) {
     let cand_dir = root.join(dir_name);
     std::fs::create_dir_all(&cand_dir).expect("create candidate dir");
     let dst = cand_dir.join(exe_name("tmated"));
     let mut bytes = std::fs::read(src_tmated).expect("read original tmated");
-    // Harmless trailing marker bytes keep both Windows PE and Linux ELF executables valid
-    // while giving the candidate a distinct file size.
+
+    // Patch the embedded BUILD_VERSION string in-place (same exact byte length so PE/ELF
+    // layout and Rust &str slices stay valid without needing a second Cargo target dir).
+    let orig_ver = tmate_domain::BUILD_VERSION.as_bytes();
+    assert!(!orig_ver.is_empty(), "BUILD_VERSION must be non-empty");
+    let mut patched_ver = orig_ver.to_vec();
+    let last = patched_ver.last_mut().unwrap();
+    *last = if *last == b'9' { b'8' } else { b'9' };
+    let cand_ver = String::from_utf8(patched_ver.clone()).expect("valid UTF-8 version");
+    assert_ne!(cand_ver, tmate_domain::BUILD_VERSION);
+
+    let mut replacements = 0usize;
+    let mut i = 0usize;
+    while i + orig_ver.len() <= bytes.len() {
+        if &bytes[i..i + orig_ver.len()] == orig_ver {
+            bytes[i..i + orig_ver.len()].copy_from_slice(&patched_ver);
+            replacements += 1;
+            i += orig_ver.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        replacements > 0,
+        "expected embedded BUILD_VERSION '{}' in tmated binary",
+        tmate_domain::BUILD_VERSION
+    );
+
+    // Also append harmless trailing marker bytes for distinct size.
     bytes.extend_from_slice(b"\nTMATE_V4_CANDIDATE_MARKER_BYTES_0123456789ABCDEF0123456789ABCD\n");
     std::fs::write(&dst, &bytes).expect("write candidate tmated");
     #[cfg(unix)]
@@ -251,7 +284,22 @@ fn make_marked_candidate_dir(root: &Path, src_tmated: &Path, dir_name: &str) -> 
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
             .expect("chmod candidate tmated");
     }
-    (cand_dir, bytes.len() as u64)
+
+    let runner_cand_size = src_runner.map(|runner| {
+        let rdst = cand_dir.join(exe_name("tmate-runner"));
+        let mut rbytes = std::fs::read(runner).expect("read original tmate-runner");
+        rbytes.extend_from_slice(b"\nTMATE_V8_RUNNER_CANDIDATE_MARKER_0123456789ABCDEF\n");
+        std::fs::write(&rdst, &rbytes).expect("write candidate tmate-runner");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rdst, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod candidate tmate-runner");
+        }
+        rbytes.len() as u64
+    });
+
+    (cand_dir, cand_ver, bytes.len() as u64, runner_cand_size)
 }
 
 #[tokio::test]
@@ -313,13 +361,17 @@ async fn v4_b_in_place_upgrade_runs_new_binary_after_kill_and_auto_spawn() {
     let orig_size = std::fs::metadata(&env.tmated_path)
         .expect("orig metadata")
         .len();
-    let (cand_dir, cand_size) = make_marked_candidate_dir(&env.root, &env.tmated_path, "cand dir");
+    let (cand_dir, cand_ver, cand_size, _) =
+        make_version_patched_candidate_dir(&env.root, &env.tmated_path, None, "cand dir");
     assert_ne!(orig_size, cand_size);
 
     let _ = env.spawn_daemon();
     let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
 
     let client = env.client(false);
+    let hello1 = client.control_hello().await.expect("initial control_hello");
+    assert_eq!(hello1.app_version, tmate_domain::BUILD_VERSION);
+
     let outcome = client
         .upgrade_node(
             "local".to_string(),
@@ -344,13 +396,16 @@ async fn v4_b_in_place_upgrade_runs_new_binary_after_kill_and_auto_spawn() {
     assert_eq!(phase, "completed");
     assert!(!rolled_back);
 
-    let installed_size = std::fs::metadata(&env.tmated_path)
-        .expect("upgraded metadata")
-        .len();
+    // V8: assert the running process itself reports the NEW binary version via ControlHello.
+    let hello2 = client
+        .control_hello()
+        .await
+        .expect("post-upgrade control_hello");
     assert_eq!(
-        installed_size, cand_size,
-        "installed tmated must be the NEW candidate binary"
+        hello2.app_version, cand_ver,
+        "running daemon after upgrade must report the NEW candidate version via ControlHello"
     );
+
     let prev_path = PathBuf::from(format!("{}.prev", env.tmated_path.display()));
     assert_eq!(
         std::fs::metadata(&prev_path).expect("prev metadata").len(),
@@ -367,19 +422,15 @@ async fn v4_b_in_place_upgrade_runs_new_binary_after_kill_and_auto_spawn() {
         .status()
         .await
         .expect("auto-spawn after kill must succeed");
-    let pid3 = auto_client
+    let hello3 = auto_client
         .control_hello()
         .await
-        .expect("control_hello after auto-spawn")
-        .pid;
-    env.tracked_pids.push(pid3);
-    assert_ne!(pid3, pid2);
+        .expect("control_hello after auto-spawn");
+    env.tracked_pids.push(hello3.pid);
+    assert_ne!(hello3.pid, pid2);
     assert_eq!(
-        std::fs::metadata(&env.tmated_path)
-            .expect("post-respawn metadata")
-            .len(),
-        cand_size,
-        "auto-spawned daemon must still be the NEW in-place binary"
+        hello3.app_version, cand_ver,
+        "auto-spawned daemon must report the NEW binary version via ControlHello"
     );
 
     env.shutdown_cleanly().await;
@@ -450,12 +501,44 @@ async fn v4_c_failed_candidate_auto_rolls_back_binary_and_db_backup() {
         orig_size,
         "tmated binary must be restored to original size after failed candidate"
     );
-    let teams = client
+    // V8: assert the live DB content actually equals the recorded pre-upgrade backup.
+    let result_raw = std::fs::read_to_string(env.data_dir.join("upgrade-result.json"))
+        .expect("read upgrade-result.json");
+    let result_json: serde_json::Value =
+        serde_json::from_str(result_raw.trim_start_matches('\u{feff}'))
+            .expect("parse upgrade-result.json");
+    let backup_path = PathBuf::from(
+        result_json["db_backup_path"]
+            .as_str()
+            .expect("db_backup_path recorded in upgrade-result.json"),
+    );
+    assert!(
+        backup_path.is_file(),
+        "recorded db_backup_path must exist: {}",
+        backup_path.display()
+    );
+    let backup_store = Store::open(&backup_path).expect("open recorded DB backup");
+    let backup_teams: Vec<(String, String)> = backup_store
+        .list_teams()
+        .expect("list backup teams")
+        .into_iter()
+        .map(|t| (t.id, t.name))
+        .collect();
+    let live_teams: Vec<(String, String)> = client
         .list_teams()
         .await
-        .expect("list_teams after rollback");
+        .expect("list_teams after rollback")
+        .into_iter()
+        .map(|t| (t.id, t.name))
+        .collect();
+    assert_eq!(
+        live_teams, backup_teams,
+        "live DB teams after auto-rollback must exactly match recorded backup"
+    );
     assert!(
-        teams.iter().any(|t| t.name == "team-before-bad-upgrade"),
+        live_teams
+            .iter()
+            .any(|(_, name)| name == "team-before-bad-upgrade"),
         "baseline DB record must be intact after automatic rollback"
     );
 
@@ -468,7 +551,8 @@ async fn v4_d_first_upgrade_manual_control_rollback_restores_prev_and_recorded_d
     let orig_size = std::fs::metadata(&env.tmated_path)
         .expect("orig metadata")
         .len();
-    let (cand_dir, cand_size) = make_marked_candidate_dir(&env.root, &env.tmated_path, "cand dir");
+    let (cand_dir, _cand_ver, cand_size, _) =
+        make_version_patched_candidate_dir(&env.root, &env.tmated_path, None, "cand dir");
 
     let _ = env.spawn_daemon();
     let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
@@ -560,5 +644,161 @@ async fn v4_d_first_upgrade_manual_control_rollback_restores_prev_and_recorded_d
         "post-upgrade DB row must be reverted by restoring the recorded pre-upgrade DB backup"
     );
 
+    env.shutdown_cleanly().await;
+}
+
+#[tokio::test]
+async fn v8_e_manual_rollback_with_running_companion_restores_all_binaries_and_db() {
+    let mut env = TestEnv::new("e", true);
+    let runner_path = env
+        .tmated_path
+        .parent()
+        .expect("install_dir")
+        .join(exe_name("tmate-runner"));
+    let orig_tmated_size = std::fs::metadata(&env.tmated_path)
+        .expect("orig tmated metadata")
+        .len();
+    let orig_runner_size = std::fs::metadata(&runner_path)
+        .expect("orig runner metadata")
+        .len();
+
+    let (cand_dir, cand_ver, cand_tmated_size, cand_runner_size) =
+        make_version_patched_candidate_dir(
+            &env.root,
+            &env.tmated_path,
+            Some(&runner_path),
+            "cand dir",
+        );
+    let cand_runner_size = cand_runner_size.expect("candidate runner created");
+    assert_ne!(orig_runner_size, cand_runner_size);
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+
+    let client = env.client(false);
+    client
+        .create_team(
+            "team-before-companion-upgrade".to_string(),
+            "before".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create pre-upgrade team");
+
+    // Upgrade both tmated and tmate-runner in-place.
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(cand_dir.to_string_lossy().to_string()),
+            Some("0.4.99-v8e".to_string()),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(outcome.succeeded);
+
+    let pid2 = env.wait_for_ping(Some(pid1), Duration::from_secs(25)).await;
+    assert_ne!(pid1, pid2);
+    let (phase, _, _) = env
+        .wait_for_upgrade_phase("completed", Duration::from_secs(15))
+        .await;
+    assert_eq!(phase, "completed");
+    assert_eq!(
+        client.control_hello().await.unwrap().app_version,
+        cand_ver,
+        "upgraded daemon must report candidate version"
+    );
+    assert_eq!(
+        std::fs::metadata(&env.tmated_path).unwrap().len(),
+        cand_tmated_size
+    );
+    assert_eq!(
+        std::fs::metadata(&runner_path).unwrap().len(),
+        cand_runner_size
+    );
+
+    // Spawn a live pane using the upgraded tmate-runner from install_dir so tmate-runner.exe
+    // is actively running and locked on Windows when manual ControlRollback executes (V7/V8).
+    let ws_dir = env.root.join("work dir");
+    std::fs::create_dir_all(&ws_dir).expect("create ws_dir");
+    let pane = client
+        .create_pane(
+            "local".to_string(),
+            ws_dir.to_string_lossy().to_string(),
+            Some("v8-ws".to_string()),
+            Some("v8-running-companion".to_string()),
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .expect("create live pane to lock tmate-runner binary");
+    assert_eq!(pane.status, PaneStatus::Running);
+
+    client
+        .create_team(
+            "team-after-companion-upgrade".to_string(),
+            "after".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create post-upgrade team");
+
+    // Manual rollback while tmate-runner is actively running from install_dir.
+    let rb = client
+        .control_rollback(None)
+        .await
+        .expect("control_rollback with running companion");
+    match rb {
+        L0Response::RollbackResult { rolled_back, .. } => {
+            assert!(rolled_back, "ControlRollback should schedule rollback");
+        }
+        other => panic!("unexpected rollback response: {other:?}"),
+    }
+
+    let pid3 = env.wait_for_ping(Some(pid2), Duration::from_secs(25)).await;
+    assert_ne!(pid2, pid3);
+    let (phase, rolled_back, msg) = env
+        .wait_for_upgrade_phase("rolled_back", Duration::from_secs(15))
+        .await;
+    assert_eq!(phase, "rolled_back", "rollback message: {msg}");
+    assert!(rolled_back);
+
+    // Both binaries AND the DB must be cleanly restored despite tmate-runner running!
+    assert_eq!(
+        client.control_hello().await.unwrap().app_version,
+        tmate_domain::BUILD_VERSION,
+        "running tmated after rollback must report the original version"
+    );
+    assert_eq!(
+        std::fs::metadata(&env.tmated_path).unwrap().len(),
+        orig_tmated_size,
+        "tmated binary must be restored"
+    );
+    assert_eq!(
+        std::fs::metadata(&runner_path).unwrap().len(),
+        orig_runner_size,
+        "locked running tmate-runner binary must be restored via rename-aside"
+    );
+    let teams = client
+        .list_teams()
+        .await
+        .expect("list_teams after rollback");
+    assert!(
+        teams
+            .iter()
+            .any(|t| t.name == "team-before-companion-upgrade"),
+        "pre-upgrade DB row must be present"
+    );
+    assert!(
+        !teams
+            .iter()
+            .any(|t| t.name == "team-after-companion-upgrade"),
+        "post-upgrade DB row must be reverted"
+    );
+
+    let _ = client.stop_pane(pane.id).await;
     env.shutdown_cleanly().await;
 }
