@@ -79,6 +79,11 @@ pub enum TextKey {
     SwitchServer,
     RenamePane,
     RenamePanePlaceholder,
+    RenameServer,
+    RenameServerPlaceholder,
+    ServerNameRuleHint,
+    ServerNameInvalidError,
+    ServerNameTakenError,
     ResetWorkspaceAutoName,
     WorkspaceNameLockedTooltip,
     LeadTabTooltip,
@@ -476,6 +481,29 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::RenamePanePlaceholder) => "Workspace name",
         (Locale::ZhCn, TextKey::RenamePanePlaceholder) => "工作区名称",
+
+        (Locale::En, TextKey::RenameServer) => "Rename Server",
+        (Locale::ZhCn, TextKey::RenameServer) => "重命名服务器",
+
+        (Locale::En, TextKey::RenameServerPlaceholder) => "e.g. gpu-lab, prod-01",
+        (Locale::ZhCn, TextKey::RenameServerPlaceholder) => "例如 gpu-lab、prod-01",
+
+        (Locale::En, TextKey::ServerNameRuleHint) => {
+            "Lowercase letters, digits, ., _, - only (syncs across Mesh)."
+        }
+        (Locale::ZhCn, TextKey::ServerNameRuleHint) => {
+            "仅支持小写字母、数字、.、_、-（全网同步）。"
+        }
+
+        (Locale::En, TextKey::ServerNameInvalidError) => {
+            "Use [a-z0-9._-] only; cannot use reserved names like 'local' or w/t/p+digits."
+        }
+        (Locale::ZhCn, TextKey::ServerNameInvalidError) => {
+            "仅允许 [a-z0-9._-]，不能使用保留名（如 local 或 w/t/p+数字）。"
+        }
+
+        (Locale::En, TextKey::ServerNameTakenError) => "This server name is already in use.",
+        (Locale::ZhCn, TextKey::ServerNameTakenError) => "该服务器名称已被占用。",
 
         (Locale::En, TextKey::ResetWorkspaceAutoName) => "Reset to auto name",
         (Locale::ZhCn, TextKey::ResetWorkspaceAutoName) => "恢复自动命名",

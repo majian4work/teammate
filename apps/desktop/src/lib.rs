@@ -102,6 +102,9 @@ pub enum ActiveModal {
     RenamePane {
         group_id: String,
     },
+    RenameServer {
+        server_id: String,
+    },
     ServerEnv {
         server_id: String,
         display_name: String,
@@ -682,6 +685,7 @@ pub struct TmateApp {
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
+    pub(crate) rename_server_input: Entity<InputState>,
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) files_filter_input: Entity<InputState>,
@@ -1357,6 +1361,10 @@ impl TmateApp {
             InputState::new(window, cx).placeholder(t(Locale::En, TextKey::RenamePanePlaceholder))
         });
 
+        let rename_server_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(Locale::En, TextKey::RenameServerPlaceholder))
+        });
+
         let team_chat_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -1477,6 +1485,20 @@ impl TmateApp {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.confirm_rename_pane(cx);
                 }
+            },
+        );
+
+        let rename_server_sub = cx.subscribe_in(
+            &rename_server_input,
+            window,
+            |this, _entity, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_rename_server(cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
 
@@ -1743,6 +1765,7 @@ impl TmateApp {
             agent_diagnostics: None,
             dynamic_creds_probing: false,
             rename_session_input,
+            rename_server_input,
             poll_boost,
             current_files_dir: String::new(),
             files_filter_input,
@@ -1828,6 +1851,7 @@ impl TmateApp {
             _subscriptions: vec![
                 search_sub,
                 rename_sub,
+                rename_server_sub,
                 add_srv_search_sub,
                 team_chat_sub,
                 team_new_name_sub,
@@ -1967,12 +1991,6 @@ impl TmateApp {
                 || s.server_slug.as_deref() == Some(server_id)
                 || s.node_id.as_deref() == Some(server_id)
         });
-        if let Some(custom) = srv_rec
-            .and_then(|s| s.custom_display_name.as_ref())
-            .filter(|s| !s.trim().is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
-        {
-            return custom.clone();
-        }
         let local_slug = self.local_server_slug();
         let local_node_id = self
             .snapshot
@@ -1980,66 +1998,24 @@ impl TmateApp {
             .as_ref()
             .map(|st| st.node_id.as_str())
             .unwrap_or("");
-        let is_local = self.is_local_server_id(server_id)
-            || srv_rec
-                .map(|s| s.id == "local" || s.is_local_alias)
-                .unwrap_or(false);
-        if is_local {
-            if srv_rec.map(|s| s.is_local_alias).unwrap_or(false) {
-                let alias_name = tmate_domain::format_display_server_name(
-                    server_id,
-                    &local_slug,
-                    local_node_id,
-                    &self.snapshot.servers,
-                );
-                format!(
-                    "{alias_name} {}",
-                    t(self.locale, TextKey::ServerLocalAliasSuffix)
-                )
-            } else {
-                "Local".to_string()
-            }
-        } else {
-            tmate_domain::format_display_server_name(
-                server_id,
-                &local_slug,
-                local_node_id,
-                &self.snapshot.servers,
+        let canonical = tmate_domain::format_display_server_id(
+            server_id,
+            &local_slug,
+            local_node_id,
+            &self.snapshot.servers,
+        );
+        if srv_rec.is_some_and(|s| s.is_local_alias) {
+            format!(
+                "{canonical} {}",
+                t(self.locale, TextKey::ServerLocalAliasSuffix)
             )
+        } else {
+            canonical
         }
     }
 
-    /// Server label for multi-client Team Chat views: avoid ambiguous `"Local"` by preferring
-    /// the machine's actual hostname so multiple connected clients can distinguish hosts.
+    /// Server label for multi-client Team Chat views: single canonical server name across the Mesh.
     pub(crate) fn team_server_label(&self, server_id: &str) -> String {
-        let srv_rec = self.snapshot.servers.iter().find(|s| {
-            s.id == server_id
-                || s.server_slug.as_deref() == Some(server_id)
-                || s.node_id.as_deref() == Some(server_id)
-        });
-        let is_local = self.is_local_server_id(server_id)
-            || srv_rec
-                .map(|s| s.id == "local" || s.is_local_alias)
-                .unwrap_or(false);
-        if is_local {
-            if let Some(host) = srv_rec
-                .map(|s| s.capabilities.hostname.as_str())
-                .filter(|h| !h.trim().is_empty())
-            {
-                return host.to_string();
-            }
-            if let Some(host) = self
-                .snapshot
-                .servers
-                .iter()
-                .find(|s| s.id == "local")
-                .map(|s| s.capabilities.hostname.as_str())
-                .filter(|h| !h.trim().is_empty())
-            {
-                return host.to_string();
-            }
-            return self.local_server_slug();
-        }
         let local_slug = self.local_server_slug();
         let local_node_id = self
             .snapshot
@@ -2047,7 +2023,7 @@ impl TmateApp {
             .as_ref()
             .map(|st| st.node_id.as_str())
             .unwrap_or("");
-        tmate_domain::format_display_server_name(
+        tmate_domain::format_display_server_id(
             server_id,
             &local_slug,
             local_node_id,
@@ -2495,6 +2471,88 @@ impl TmateApp {
         }
         self.persist_ui_prefs();
         self.active_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_rename_server_modal(
+        &mut self,
+        server_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_name = self.server_display_label(&server_id);
+        self.rename_server_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+            input.focus(window, cx);
+        });
+        self.active_modal = Some(ActiveModal::RenameServer { server_id });
+        cx.notify();
+    }
+
+    /// Real-time validation for the Rename Server modal (`[a-z0-9._-]`, reserved words, uniqueness).
+    pub(crate) fn validate_rename_server_input(
+        &self,
+        server_id: &str,
+        raw: &str,
+    ) -> Result<String, TextKey> {
+        let valid =
+            tmate_domain::validate_server_name(raw).map_err(|_| TextKey::ServerNameInvalidError)?;
+        let target_node_id = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .and_then(|s| s.node_id.as_deref());
+        let taken = self.snapshot.servers.iter().any(|other| {
+            if other.id == server_id {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (other.node_id.as_deref(), target_node_id)
+                && a == b
+            {
+                return false;
+            }
+            other.server_slug.as_deref() == Some(valid.as_str())
+                || (other.id != "local" && !other.id.starts_with("node-") && other.id == valid)
+        });
+        if taken {
+            return Err(TextKey::ServerNameTakenError);
+        }
+        Ok(valid)
+    }
+
+    pub(crate) fn confirm_rename_server(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenameServer { server_id }) = self.active_modal.clone() else {
+            return;
+        };
+        let raw = self.rename_server_input.read(cx).value().to_string();
+        let Ok(valid) = self.validate_rename_server_input(&server_id, &raw) else {
+            return;
+        };
+        self.active_modal = None;
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = server_id.clone();
+        let new_name = valid.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.rename_server(sid, new_name)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.banner_message = None;
+                        this.refresh_async(cx);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Rename failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

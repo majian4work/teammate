@@ -769,17 +769,32 @@ impl TmatedEngine {
         store.set_meta("node_id", &identity.node_id)?;
 
         let caps = quick_local_capabilities();
-        let display_name = config
-            .node_name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| caps.hostname.clone());
+        let persisted_local = store.get_server("local").ok().flatten();
+        let (initial_slug, initial_claimed) = if let Some(ref loc) = persisted_local
+            && loc.server_slug_claimed
+            && let Some(ref slug) = loc.server_slug
+            && !slug.trim().is_empty()
+        {
+            (slug.clone(), true)
+        } else if let Some(ref node_name) = config.node_name
+            && !node_name.trim().is_empty()
+        {
+            (tmate_domain::default_local_server_slug(node_name), true)
+        } else {
+            (
+                tmate_domain::default_local_server_slug(&caps.hostname),
+                false,
+            )
+        };
         let mesh = MeshSyncEngine::new(
             identity.clone(),
-            display_name.clone(),
+            initial_slug.clone(),
             DAEMON_VERSION.to_string(),
             store.clone(),
         )?;
+        if initial_claimed {
+            mesh.set_local_server_slug(initial_slug, true);
+        }
 
         // Loopback HTTP server for live Login Shell `.env` hook refresh (`GET /_tmate/env.sh`).
         let initial_dotenv: tmate_domain::DotenvConfig = store
@@ -924,26 +939,42 @@ impl TmatedEngine {
             }
             _ => caps,
         };
-        let existing_custom_name = existing_local
-            .as_ref()
-            .and_then(|s| s.custom_display_name.clone())
-            .filter(|s| !s.trim().is_empty());
-        let local_slug = self
-            .config
-            .node_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(tmate_domain::default_local_server_slug)
-            .unwrap_or_else(|| tmate_domain::default_local_server_slug(&effective_caps.hostname));
+        let (local_slug, local_claimed, name_updated_at_ms) = if let Some(ref loc) = existing_local
+            && loc.server_slug_claimed
+            && let Some(ref slug) = loc.server_slug
+            && !slug.trim().is_empty()
+        {
+            (slug.clone(), true, loc.name_updated_at_ms)
+        } else if let Some(ref node_name) = self.config.node_name
+            && !node_name.trim().is_empty()
+        {
+            (
+                tmate_domain::default_local_server_slug(node_name),
+                true,
+                existing_local
+                    .as_ref()
+                    .map(|s| s.name_updated_at_ms)
+                    .unwrap_or(0),
+            )
+        } else {
+            (
+                tmate_domain::default_local_server_slug(&effective_caps.hostname),
+                false,
+                existing_local
+                    .as_ref()
+                    .map(|s| s.name_updated_at_ms)
+                    .unwrap_or(0),
+            )
+        };
+        self.mesh
+            .set_local_server_slug(local_slug.clone(), local_claimed);
         let local_server = ServerRecord {
             id: "local".to_string(),
             node_id: Some(self.node_id.clone()),
-            server_slug: Some(local_slug),
-            display_name: existing_custom_name
-                .clone()
-                .unwrap_or_else(|| format!("local ({})", effective_caps.hostname)),
-            custom_display_name: existing_custom_name,
+            server_slug: Some(local_slug.clone()),
+            server_slug_claimed: local_claimed,
+            name_updated_at_ms,
+            display_name: local_slug,
             source: ServerSource::Local,
             status: ServerStatus::Online,
             ssh: None,
@@ -3106,32 +3137,27 @@ impl TmatedEngine {
         })
     }
 
-    /// Readable lowercase slug (`[a-z0-9._-]`) for this local server, derived from the configured
-    /// `node_name` override or the local machine's hostname (fallback `"local"`). `self.node_id`
-    /// remains the internal Mesh identity.
+    /// Readable lowercase canonical slug (`[a-z0-9._-]`) for this local server.
+    /// Reflects persisted rename / adder-assigned canonical name, `config.node_name`,
+    /// or the local machine's hostname slug. `self.node_id` remains the internal Mesh identity.
     pub(crate) fn local_server_slug(&self) -> String {
-        let host = self
-            .config
-            .node_name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| {
-                self.store.list_servers().ok().and_then(|servers| {
-                    servers
-                        .into_iter()
-                        .find(|s| s.id == "local")
-                        .map(|s| s.capabilities.hostname)
-                })
-            })
-            .filter(|h| !h.trim().is_empty())
-            .or_else(|| {
-                std::env::var("COMPUTERNAME")
-                    .ok()
-                    .or_else(|| std::env::var("HOSTNAME").ok())
-                    .filter(|h| !h.trim().is_empty())
-            })
-            .unwrap_or_default();
-        tmate_domain::default_local_server_slug(&host)
+        self.mesh.local_server_slug()
+    }
+
+    /// Resolve the desired canonical slug to push to a remote server during Setup/Bootstrap.
+    fn desired_slug_for_server(&self, server_id: &str) -> Option<String> {
+        let srv = self.store.get_server(server_id).ok().flatten();
+        let candidate = srv
+            .as_ref()
+            .and_then(|s| s.server_slug.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(server_id);
+        let slug = tmate_domain::normalize_server_id(candidate);
+        if slug.is_empty() || tmate_domain::is_reserved_server_name(&slug) {
+            None
+        } else {
+            Some(slug)
+        }
     }
 
     /// Resolve the human-readable `server_slug` for any `server_id` (local `node-*` / `"local"`
@@ -3146,7 +3172,7 @@ impl TmatedEngine {
     fn handle_add_custom_server(
         &self,
         id: String,
-        display_name: String,
+        _display_name: String,
         hostname: String,
         user: Option<String>,
         port: Option<u16>,
@@ -3162,17 +3188,37 @@ impl TmatedEngine {
             };
         }
 
+        // Enforce uniqueness against all other known servers (auto-suffix `-2`, `-3`, ...).
+        let occupied: std::collections::HashSet<String> = self
+            .store
+            .list_servers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.id != clean_id)
+            .flat_map(|s| {
+                let mut names = Vec::new();
+                if let Some(slug) = s.server_slug.filter(|v| !v.is_empty()) {
+                    names.push(slug);
+                }
+                if s.id != "local" && !s.id.starts_with("node-") {
+                    names.push(s.id);
+                }
+                names
+            })
+            .chain(std::iter::once(self.local_server_slug()))
+            .collect();
+        let unique_id = tmate_domain::allocate_unique_server_name(
+            &clean_id,
+            occupied.iter().map(String::as_str),
+        );
+
         let servers_toml = self.config.config_dir.join("servers.toml");
         let mut file = load_custom_servers(&servers_toml).unwrap_or_default();
         file.servers
-            .retain(|s| tmate_domain::normalize_server_id(&s.id) != clean_id);
+            .retain(|s| tmate_domain::normalize_server_id(&s.id) != unique_id);
         let entry = CustomServerEntry {
-            id: clean_id.clone(),
-            display_name: if display_name.trim().is_empty() {
-                raw_id.clone()
-            } else {
-                display_name
-            },
+            id: unique_id.clone(),
+            display_name: unique_id.clone(),
             hostname: hostname.clone(),
             user: user.clone(),
             port,
@@ -3189,9 +3235,10 @@ impl TmatedEngine {
         let rec = ServerRecord {
             id: entry.id.clone(),
             node_id: None,
-            server_slug: None,
-            display_name: entry.display_name,
-            custom_display_name: None,
+            server_slug: Some(entry.id.clone()),
+            server_slug_claimed: false,
+            name_updated_at_ms: 0,
+            display_name: entry.id.clone(),
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: Some(SshEndpoint {
@@ -3578,7 +3625,9 @@ impl TmatedEngine {
             .ok()
             .flatten()
             .and_then(|s| s.ssh);
-        let token = self.mesh.create_join_token();
+        let token = self
+            .mesh
+            .create_join_token_for(self.desired_slug_for_server(&server_id));
         let peer_addr = self.advertise_mesh_addr();
         let plan = build_github_release_plan(
             &server_id,
@@ -4314,7 +4363,9 @@ impl TmatedEngine {
         }
 
         let ssh = srv.ssh.clone();
-        let token = self.mesh.create_join_token();
+        let token = self
+            .mesh
+            .create_join_token_for(self.desired_slug_for_server(&server_id));
         let peer_addr = self.advertise_mesh_addr();
         let plan = build_github_release_plan(
             &server_id,
@@ -4752,7 +4803,9 @@ impl TmatedEngine {
         let ssh = srv_record.as_ref().and_then(|s| s.ssh.clone());
         let prev_ver = srv_record.as_ref().and_then(|s| s.daemon_version.clone());
         let existing_mesh_peer = self.peer_mesh_addr(&server_id);
-        let token = self.mesh.create_join_token();
+        let token = self
+            .mesh
+            .create_join_token_for(self.desired_slug_for_server(&server_id));
         let peer_addr = self.advertise_mesh_addr();
         let explicit_version_pin = release_tag
             .as_deref()
@@ -5095,7 +5148,9 @@ impl TmatedEngine {
     ) -> ClientResponse {
         let srv = self.store.get_server(&server_id).ok().flatten();
         let ssh = srv.as_ref().and_then(|s| s.ssh.as_ref());
-        let token = self.mesh.create_join_token();
+        let token = self
+            .mesh
+            .create_join_token_for(self.desired_slug_for_server(&server_id));
         let peer_addr = self.advertise_mesh_addr();
         let tag = release_tag.unwrap_or_else(|| "latest".to_string());
         let plan = build_github_release_plan(

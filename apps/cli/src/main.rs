@@ -351,11 +351,8 @@ enum ServerCmd {
     /// Remove (forget) a server record — e.g. a stale self-identity Mesh peer ghost, or a
     /// no-longer-wanted custom/SSH-discovered entry. The `local` server cannot be removed.
     Rm { server_id: String },
-    /// Set a custom display name for a server (replicates over Mesh, never touches ~/.ssh/config).
-    Rename {
-        server_id: String,
-        display_name: String,
-    },
+    /// Rename a server's canonical Mesh name (`[a-z0-9._-]`, replicates across Mesh, never touches ~/.ssh/config).
+    Rename { server_id: String, new_name: String },
     /// Configure server-local Path Aliases (`name=path`) and Local Venvs (`name=path`) — never synced.
     Aliases {
         server_id: String,
@@ -794,13 +791,14 @@ async fn main() -> anyhow::Result<()> {
             }
             ServerCmd::Rename {
                 server_id,
-                display_name,
+                new_name,
             } => {
-                let srv = client.rename_server(server_id, display_name).await?;
+                let srv = client.rename_server(server_id.clone(), new_name).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&srv)?);
                 } else {
-                    println!("Renamed {} -> {}", srv.id, srv.display_name);
+                    let canonical = srv.server_slug.as_deref().unwrap_or(&srv.display_name);
+                    println!("Renamed {server_id} -> {canonical}");
                 }
             }
             ServerCmd::Aliases {

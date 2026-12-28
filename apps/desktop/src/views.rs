@@ -3139,11 +3139,8 @@ impl TmateApp {
                         let sid = srv.id.clone();
                         let sid_rm = srv.id.clone();
                         let sid_custom = srv.id.clone();
-                        let srv_label = if srv.id == "local" {
-                            "Local".to_string()
-                        } else {
-                            srv.display_name.clone()
-                        };
+                        let srv_label = self.server_display_label(&srv.id);
+                        let srv_label_env = srv_label.clone();
                         let env_hook_on = self.snapshot.dotenv_config.enabled
                             && !self
                                 .snapshot
@@ -3310,7 +3307,7 @@ impl TmateApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_server_env_modal(
                                     sid_custom.clone(),
-                                    srv_label.clone(),
+                                    srv_label_env.clone(),
                                     window,
                                     cx,
                                 );
@@ -3323,6 +3320,24 @@ impl TmateApp {
                             env_btn.text_color(cx.theme().muted_foreground)
                         };
                         right = right.child(env_btn);
+
+                        if !srv.is_local_alias {
+                            let sid_rename = srv.id.clone();
+                            right = right.child(
+                                Button::new(("srv-rename", idx))
+                                    .outline()
+                                    .small()
+                                    .h(px(NODE_CHIP_H))
+                                    .label(t(loc, TextKey::RenamePane))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_rename_server_modal(
+                                            sid_rename.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
 
                         if srv.id != "local" {
                             let sid_rm_btn = sid_rm.clone();
@@ -3385,19 +3400,12 @@ impl TmateApp {
                                     .child(
                                         v_flex()
                                             .gap_0p5()
-                                            .child(div().text_sm().font_semibold().child(
-                                                if srv.id == "local" {
-                                                    "Local".to_string()
-                                                } else if srv.is_local_alias {
-                                                    format!(
-                                                        "{} {}",
-                                                        srv.display_name,
-                                                        t(loc, TextKey::ServerLocalAliasSuffix)
-                                                    )
-                                                } else {
-                                                    srv.display_name.clone()
-                                                },
-                                            ))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child(srv_label.clone()),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -5120,7 +5128,7 @@ impl TmateApp {
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .child(format!("{} ({})", srv.display_name, srv.id)),
+                                .child(self.server_display_label(&srv.id)),
                         )
                         .child(
                             div()

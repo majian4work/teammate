@@ -243,17 +243,20 @@ pub struct SshEndpoint {
 pub struct ServerRecord {
     pub id: ServerId,
     pub node_id: Option<NodeId>,
-    /// Canonical address slug declared by the peer itself during Mesh `Hello` / gossip
-    /// (e.g. its sanitized hostname slug), so `<slug>/wX/tY[/pZ]` addresses stay identical across
-    /// all perspectives while local `id` (SSH / `servers.toml` alias) continues to work as an
-    /// input alias.
+    /// Single canonical lowercase server name (`[a-z0-9._-]`) shared across the entire Mesh
+    /// (first-come-first-served on initial add/join, updatable via `servers rename`).
+    /// Local SSH / `servers.toml` alias stays in `id` as an input/connection alias only.
     #[serde(default)]
     pub server_slug: Option<ServerId>,
-    pub display_name: String,
-    /// Optional user-defined display name that takes precedence over `display_name` / hostname,
-    /// synced across the Mesh without modifying `~/.ssh/config`.
+    /// True once `server_slug` has been established (pushed by the first adder, configured via
+    /// `node_name`, or explicitly renamed). False while still using an unclaimed hostname default.
     #[serde(default)]
-    pub custom_display_name: Option<String>,
+    pub server_slug_claimed: bool,
+    /// LWW timestamp (epoch ms) of the last explicit server rename, used to converge renames
+    /// across Mesh peers without stale `Hello`/gossip frames reverting them.
+    #[serde(default)]
+    pub name_updated_at_ms: i64,
+    pub display_name: String,
     pub source: ServerSource,
     pub status: ServerStatus,
     pub ssh: Option<SshEndpoint>,
@@ -277,8 +280,9 @@ impl Default for ServerRecord {
             id: String::new(),
             node_id: None,
             server_slug: None,
+            server_slug_claimed: false,
+            name_updated_at_ms: 0,
             display_name: String::new(),
-            custom_display_name: None,
             source: ServerSource::Custom,
             status: ServerStatus::NotInitialized,
             ssh: None,
@@ -465,10 +469,113 @@ pub fn server_id_matches_target(
     })
 }
 
+/// Returns `true` if `name` is reserved and cannot be used as a server name:
+/// - `"local"` (always refers to the current machine as an input alias)
+/// - `"node-*"` (internal mTLS node identifier prefix)
+/// - `^[wtp][0-9]+$` (hierarchical workspace/tab/pane address segments like `w1`, `t2`, `p3`)
+/// - `"."` or `".."`
+pub fn is_reserved_server_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "local" || lower == "." || lower == ".." || lower.starts_with("node-") {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[0], b'w' | b't' | b'p')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// Strict validation error codes for user-entered server names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerNameError {
+    Empty,
+    InvalidChars,
+    Reserved,
+}
+
+impl std::fmt::Display for ServerNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerNameError::Empty => write!(f, "Server name cannot be empty"),
+            ServerNameError::InvalidChars => write!(
+                f,
+                "Server name may only contain lowercase letters, digits, '.', '_', and '-'"
+            ),
+            ServerNameError::Reserved => write!(
+                f,
+                "Server name is reserved ('local', 'node-*', or 'w/t/p'+digits)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ServerNameError {}
+
+impl ServerNameError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "Server name cannot be empty",
+            Self::InvalidChars => {
+                "Server name may only contain lowercase letters, digits, '.', '_', and '-'"
+            }
+            Self::Reserved => {
+                "Server name cannot be 'local', start with 'node-', or match wN/tN/pN"
+            }
+        }
+    }
+}
+
+/// Validate an explicit user-chosen server name against `[a-z0-9._-]+` and reserved names.
+pub fn validate_server_name(raw: &str) -> Result<ServerId, ServerNameError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerNameError::Empty);
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ServerNameError::InvalidChars);
+    }
+    if is_reserved_server_name(trimmed) {
+        return Err(ServerNameError::Reserved);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Allocate a unique valid server name from `preferred` against `existing` known names.
+/// Sanitizes to `[a-z0-9._-]`, avoids reserved names (`local`, `node-*`, `wN`/`tN`/`pN`),
+/// and appends `-2`, `-3`, ... on collision.
+pub fn allocate_unique_server_name<'a, I>(preferred: &str, existing: I) -> ServerId
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let used: std::collections::HashSet<String> = existing
+        .into_iter()
+        .map(normalize_server_id)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sanitized = sanitize_server_slug(preferred);
+    let base = if sanitized.is_empty() || is_reserved_server_name(&sanitized) {
+        "server".to_string()
+    } else {
+        sanitized
+    };
+    if !used.contains(&base) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if !used.contains(&candidate) && !is_reserved_server_name(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("u32 suffix space exhausted")
+}
+
 /// Map a stored `server_id` (which may be `"local"` or an internal `node-…` Mesh ID)
-/// to its canonical readable slug for user-facing addresses, CLI output, and the status bar.
-/// Prefers a Mesh peer's declared `server_slug` when present so addresses stay consistent across
-/// all perspectives. Never returns an internal `node-…` identifier.
+/// to its single canonical readable name for addresses, lists, sidebars, events, and errors.
+/// Never returns an internal `node-…` identifier.
 pub fn format_display_server_id(
     server_id: &str,
     local_slug: &str,
@@ -476,8 +583,19 @@ pub fn format_display_server_id(
     servers: &[ServerRecord],
 ) -> ServerId {
     if is_local_server_ref(server_id, local_slug, local_node_id, servers) {
+        if let Some(local_rec) = servers
+            .iter()
+            .find(|s| s.id == "local" || s.source == ServerSource::Local)
+            && let Some(slug) = local_rec
+                .server_slug
+                .as_deref()
+                .map(sanitize_server_slug)
+                .filter(|s| !s.is_empty() && !is_reserved_server_name(s))
+        {
+            return slug;
+        }
         let slug = sanitize_server_slug(local_slug);
-        return if slug.is_empty() {
+        return if slug.is_empty() || slug.starts_with("node-") {
             "local".to_string()
         } else {
             slug
@@ -506,7 +624,6 @@ pub fn format_display_server_id(
             return id_slug;
         }
         for candidate in [
-            srv.custom_display_name.as_deref().unwrap_or(""),
             srv.display_name.as_str(),
             srv.capabilities.hostname.as_str(),
         ] {
@@ -524,41 +641,15 @@ pub fn format_display_server_id(
     }
 }
 
-/// Resolve a user-facing server display name for banners, modals, errors, and summaries:
-/// prefers `custom_display_name`, then `display_name` (for remote servers), then the canonical
-/// `server_slug` from [`format_display_server_id`]. Never returns an internal `node-…` ID.
+/// Single-representation server display name helper: always matches [`format_display_server_id`]
+/// so server lists, sidebars, address prefixes, events, teams, and error messages display the
+/// exact same canonical server name everywhere. Never returns an internal `node-…` ID.
 pub fn format_display_server_name(
     server_id: &str,
     local_slug: &str,
     local_node_id: &str,
     servers: &[ServerRecord],
 ) -> String {
-    let norm = normalize_server_id(server_id);
-    let srv_rec = servers.iter().find(|s| {
-        normalize_server_id(&s.id) == norm
-            || s.server_slug
-                .as_deref()
-                .is_some_and(|slug| normalize_server_id(slug) == norm)
-            || s.node_id
-                .as_deref()
-                .is_some_and(|nid| normalize_server_id(nid) == norm)
-    });
-    if let Some(custom) = srv_rec
-        .and_then(|s| s.custom_display_name.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
-    {
-        return custom.to_string();
-    }
-    if is_local_server_ref(server_id, local_slug, local_node_id, servers) {
-        return format_display_server_id(server_id, local_slug, local_node_id, servers);
-    }
-    if let Some(display) = srv_rec
-        .map(|s| s.display_name.trim())
-        .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("node-"))
-    {
-        return display.to_string();
-    }
     format_display_server_id(server_id, local_slug, local_node_id, servers)
 }
 
@@ -1890,7 +1981,7 @@ EMPTY=
             "remote"
         );
 
-        let servers_with_custom = vec![
+        let servers_with_slug = vec![
             ServerRecord {
                 id: "local".to_string(),
                 node_id: Some("node-2232e8d7d1ae".to_string()),
@@ -1898,8 +1989,9 @@ EMPTY=
             },
             ServerRecord {
                 id: "node-rawpeer123".to_string(),
-                display_name: "GPU Box".to_string(),
-                custom_display_name: Some("Lab A100".to_string()),
+                server_slug: Some("lab-a100".to_string()),
+                server_slug_claimed: true,
+                display_name: "lab-a100".to_string(),
                 node_id: Some("node-rawpeer123".to_string()),
                 ..Default::default()
             },
@@ -1909,7 +2001,7 @@ EMPTY=
                 "node-rawpeer123",
                 "majian-pc",
                 "node-2232e8d7d1ae",
-                &servers_with_custom
+                &servers_with_slug
             ),
             "lab-a100"
         );
@@ -1918,14 +2010,14 @@ EMPTY=
                 "node-rawpeer123",
                 "majian-pc",
                 "node-2232e8d7d1ae",
-                &servers_with_custom
+                &servers_with_slug
             ),
-            "Lab A100"
+            "lab-a100"
         );
 
-        // Cross-perspective consistency: a peer linked to local SSH alias `bmg-dev` that declares
-        // canonical `server_slug = "jf-bmg-01"` renders as `jf-bmg-01` in addresses while
-        // accepting both `bmg-dev` (SSH alias) and `jf-bmg-01` (canonical slug) as inputs.
+        // Single-representation consistency: a peer linked to local SSH alias `bmg-dev` whose
+        // canonical `server_slug` is `jf-bmg-01` renders as `jf-bmg-01` everywhere while
+        // accepting both `bmg-dev` (SSH alias) and `jf-bmg-01` (canonical name) as inputs.
         let cross_perspective = vec![
             ServerRecord {
                 id: "local".to_string(),
@@ -1936,8 +2028,8 @@ EMPTY=
                 id: "bmg-dev".to_string(),
                 node_id: Some("node-bmg".to_string()),
                 server_slug: Some("jf-bmg-01".to_string()),
-                display_name: "bmg-dev".to_string(),
-                custom_display_name: Some("BMG GPU".to_string()),
+                server_slug_claimed: true,
+                display_name: "jf-bmg-01".to_string(),
                 ..Default::default()
             },
         ];
@@ -1948,7 +2040,7 @@ EMPTY=
             );
             assert_eq!(
                 format_display_server_name(input, "majian-pc", "node-local", &cross_perspective),
-                "BMG GPU"
+                "jf-bmg-01"
             );
         }
         assert!(server_id_matches_target(
@@ -1965,5 +2057,40 @@ EMPTY=
             "node-local",
             &cross_perspective
         ));
+    }
+
+    #[test]
+    fn server_name_validation_rejects_reserved_and_invalid_and_allocates_unique_suffixes() {
+        for ok in ["gpu-01", "lab.a100_2", "bmg", "w1a", "t-1", "p_2"] {
+            assert_eq!(validate_server_name(ok), Ok(ok.to_string()));
+        }
+        assert_eq!(validate_server_name(""), Err(ServerNameError::Empty));
+        assert_eq!(validate_server_name("   "), Err(ServerNameError::Empty));
+        for bad_chars in ["GPU-01", "my box", "a/b", "lab@1", "主机"] {
+            assert_eq!(
+                validate_server_name(bad_chars),
+                Err(ServerNameError::InvalidChars),
+                "expected InvalidChars for {bad_chars}"
+            );
+        }
+        for reserved in [
+            "local", "w1", "w12", "t1", "t0", "p1", "p99", "node-abc", ".", "..",
+        ] {
+            assert_eq!(
+                validate_server_name(reserved),
+                Err(ServerNameError::Reserved),
+                "expected Reserved for {reserved}"
+            );
+        }
+
+        // Uniqueness allocation appends -2, -3, ... and avoids reserved names.
+        assert_eq!(allocate_unique_server_name("gpu", []), "gpu");
+        assert_eq!(allocate_unique_server_name("gpu", ["gpu"]), "gpu-2");
+        assert_eq!(
+            allocate_unique_server_name("gpu", ["gpu", "gpu-2"]),
+            "gpu-3"
+        );
+        assert_eq!(allocate_unique_server_name("local", []), "server");
+        assert_eq!(allocate_unique_server_name("w1", ["server"]), "server-2");
     }
 }

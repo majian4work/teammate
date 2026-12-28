@@ -35,7 +35,7 @@ impl TmateApp {
             | ActiveModal::AddTeamMember
             | ActiveModal::LinkPr
             | ActiveModal::AddBotRule => px(440.0),
-            ActiveModal::RenamePane { .. } => px(400.0),
+            ActiveModal::RenamePane { .. } | ActiveModal::RenameServer { .. } => px(420.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::QuickSwitcher { .. } => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
@@ -51,6 +51,9 @@ impl TmateApp {
                 .into_any_element(),
             ActiveModal::PairMesh => self.render_pair_mesh_modal(cx).into_any_element(),
             ActiveModal::RenamePane { .. } => self.render_rename_pane_modal(cx).into_any_element(),
+            ActiveModal::RenameServer { server_id } => self
+                .render_rename_server_modal(&server_id, cx)
+                .into_any_element(),
             ActiveModal::ServerEnv {
                 server_id,
                 display_name,
@@ -1526,6 +1529,67 @@ impl TmateApp {
                             .label(t(loc, TextKey::ActionSave))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_rename_pane(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_rename_server_modal(
+        &self,
+        server_id: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let current_input = self.rename_server_input.read(cx).value().to_string();
+        let validation = self.validate_rename_server_input(server_id, &current_input);
+        let (hint_text, is_err) = match &validation {
+            Ok(_) => (t(loc, TextKey::ServerNameRuleHint), false),
+            Err(key) => (t(loc, *key), true),
+        };
+        let hint_color = if is_err {
+            cx.theme().red
+        } else {
+            cx.theme().muted_foreground
+        };
+
+        v_flex()
+            .size_full()
+            .child(self.render_modal_header(t(loc, TextKey::RenameServer), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(Input::new(&self.rename_server_input).small())
+                    .child(div().text_xs().text_color(hint_color).child(hint_text)),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("rename-server-cancel")
+                            .outline()
+                            .small()
+                            .min_w(px(MODAL_ACTION_MIN_W))
+                            .label(t(loc, TextKey::ActionCancel))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-server-save")
+                            .primary()
+                            .small()
+                            .disabled(is_err)
+                            .min_w(px(MODAL_ACTION_MIN_W))
+                            .label(t(loc, TextKey::ActionSave))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_rename_server(cx);
                             })),
                     ),
             )

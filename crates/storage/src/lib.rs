@@ -180,11 +180,73 @@ impl Store {
         )?;
 
         Self::migrate_v03_sessions_to_v04_panes(&conn)?;
+        Self::migrate_custom_display_name_to_server_slug(&conn)?;
 
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        Ok(())
+    }
+
+    /// One-shot idempotent migration: promote legacy `custom_display_name` on `ServerRecord`
+    /// rows into the single canonical `server_slug` + `display_name` with `server_slug_claimed = true`,
+    /// then drop the legacy `custom_display_name` JSON field.
+    fn migrate_custom_display_name_to_server_slug(conn: &Connection) -> Result<(), StorageError> {
+        let mut stmt = conn.prepare("SELECT id, payload_json FROM servers")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (id, payload) in rows {
+            if !payload.contains("\"custom_display_name\"") {
+                continue;
+            }
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            let Some(obj) = val.as_object_mut() else {
+                continue;
+            };
+            let legacy = obj
+                .remove("custom_display_name")
+                .and_then(|v| v.as_str().map(str::to_string));
+            if let Some(custom) = legacy
+                .as_deref()
+                .map(tmate_domain::sanitize_server_slug)
+                .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+            {
+                obj.insert(
+                    "server_slug".to_string(),
+                    serde_json::Value::String(custom.clone()),
+                );
+                obj.insert(
+                    "display_name".to_string(),
+                    serde_json::Value::String(custom),
+                );
+                obj.insert(
+                    "server_slug_claimed".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+                let prev_ts = obj
+                    .get("name_updated_at_ms")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if prev_ts <= 0 {
+                    obj.insert(
+                        "name_updated_at_ms".to_string(),
+                        serde_json::Value::Number(Utc::now().timestamp_millis().into()),
+                    );
+                }
+            }
+            if let Ok(updated) = serde_json::to_string(&val) {
+                conn.execute(
+                    "UPDATE servers SET payload_json = ?1 WHERE id = ?2",
+                    params![updated, id],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -2071,6 +2133,45 @@ mod tests {
         assert_eq!(updated.addr().to_string(), "local/w1/t1/p1");
         // Next allocation on local must be w2.
         assert_eq!(store.alloc_workspace_num("local").unwrap(), 2);
+    }
+
+    #[test]
+    fn migrates_legacy_custom_display_name_to_server_slug() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_custom_name.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE servers (
+                    id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let legacy_json = serde_json::json!({
+                "id": "bmg-ssh",
+                "node_id": "node-bmg-99",
+                "server_slug": null,
+                "display_name": "Old Label",
+                "custom_display_name": "My GPU Box",
+                "source": "mesh_peer",
+                "status": "online"
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+                params!["bmg-ssh", legacy_json, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let srv = store.get_server("bmg-ssh").unwrap().unwrap();
+        assert_eq!(srv.server_slug.as_deref(), Some("my-gpu-box"));
+        assert_eq!(srv.display_name, "my-gpu-box");
+        assert!(srv.server_slug_claimed);
+        assert!(srv.name_updated_at_ms > 0);
     }
 
     #[test]

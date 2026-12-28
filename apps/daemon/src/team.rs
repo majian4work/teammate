@@ -36,52 +36,86 @@ pub(crate) struct TeamDispatchRuntime {
 }
 
 impl TmatedEngine {
-    /// Resolve `"local"` or the daemon's own `node_id` to a stored `ServerRecord`,
-    /// update its user-facing `custom_display_name`, and replicate over Mesh.
+    /// Resolve any server reference (`"local"`, canonical `server_slug`, local SSH alias,
+    /// or `node_id`), validate uniqueness and `[a-z0-9._-]` rules, update its single
+    /// canonical `server_slug`, and replicate across the entire Mesh.
     pub(crate) fn handle_rename_server(
         &self,
         server_id: String,
         display_name: String,
     ) -> ClientResponse {
-        let trimmed = display_name.trim().to_string();
-        if trimmed.is_empty() {
-            return ClientResponse::Error {
-                code: "invalid_display_name".into(),
-                message: "Server display name cannot be empty".into(),
-            };
-        }
-        let target_id = if server_id == self.node_id {
-            "local".to_string()
-        } else {
-            server_id
+        let valid = match tmate_domain::validate_server_name(&display_name) {
+            Ok(name) => name,
+            Err(e) => {
+                return ClientResponse::Error {
+                    code: "invalid_server_name".into(),
+                    message: e.to_string(),
+                };
+            }
         };
-        let Some(mut srv) = self.store.get_server(&target_id).ok().flatten() else {
+        let Some(mut srv) = self.resolve_server(&server_id) else {
+            let shown = self.display_server_slug(&server_id);
             return ClientResponse::Error {
                 code: "server_not_found".into(),
-                message: format!("Server '{target_id}' not found"),
+                message: format!("Server '{shown}' not found"),
             };
         };
-        srv.custom_display_name = Some(trimmed.clone());
-        srv.display_name = trimmed.clone();
+
+        // Check uniqueness against every other known server across the Mesh.
+        let all_servers = self.store.list_servers().unwrap_or_default();
+        let conflict = all_servers.iter().any(|other| {
+            if other.id == srv.id {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (other.node_id.as_deref(), srv.node_id.as_deref())
+                && a == b
+            {
+                return false;
+            }
+            other.server_slug.as_deref() == Some(valid.as_str())
+                || (other.id != "local" && !other.id.starts_with("node-") && other.id == valid)
+        });
+        if conflict {
+            return ClientResponse::Error {
+                code: "server_name_taken".into(),
+                message: format!("Server name '{valid}' is already in use by another server"),
+            };
+        }
+
+        let old_name = self.display_server_slug(&srv.id);
+        let now_ms = Utc::now()
+            .timestamp_millis()
+            .max(srv.name_updated_at_ms + 1);
+        srv.server_slug = Some(valid.clone());
+        srv.display_name = valid.clone();
+        srv.server_slug_claimed = true;
+        srv.name_updated_at_ms = now_ms;
         if let Err(e) = self.store.upsert_server(&srv) {
             return err_resp("rename_server", e);
+        }
+        if srv.id == "local" {
+            self.mesh.set_local_server_slug(valid.clone(), true);
         }
         if let Ok(json) = serde_json::to_string(&srv) {
             let _ = self
                 .store
                 .append_local_causal_event(&self.node_id, "server", &srv.id, &json);
         }
+        let mesh = self.mesh.clone();
+        tokio::spawn(async move {
+            let _ = mesh.sync_all_peers_force().await;
+        });
         self.record_audit(
             "client",
             "server.rename",
             &srv.id,
-            &format!("renamed to '{trimmed}'"),
+            &format!("renamed '{old_name}' -> '{valid}'"),
         );
         self.emit_event(
             "server.updated",
             &srv.id,
-            format!("Renamed server {} to {}", srv.id, trimmed),
-            serde_json::json!({ "server_id": srv.id, "display_name": trimmed }),
+            format!("Renamed server {old_name} to {valid}"),
+            serde_json::json!({ "server_id": srv.id, "server_slug": valid, "display_name": valid }),
         );
         ClientResponse::Server(Box::new(srv))
     }

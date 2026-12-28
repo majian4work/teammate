@@ -5,8 +5,8 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -59,11 +59,12 @@ const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
 pub struct MeshSyncEngine {
     identity: NodeIdentity,
     local_node_id: String,
-    local_display_name: String,
-    local_server_slug: String,
+    local_server_slug: Arc<Mutex<String>>,
+    local_server_slug_claimed: Arc<AtomicBool>,
     daemon_version: String,
     mesh_addr: Arc<Mutex<Option<String>>>,
-    valid_tokens: Arc<Mutex<HashSet<String>>>,
+    /// Active join tokens mapped to an optional desired canonical name pushed by the adder.
+    valid_tokens: Arc<Mutex<HashMap<String, Option<String>>>>,
     peer_vvs: Arc<Mutex<BTreeMap<String, VersionVector>>>,
     forgotten_peers: Arc<Mutex<HashMap<String, Instant>>>,
     offline_backoff: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
@@ -82,16 +83,30 @@ impl MeshSyncEngine {
         store: Store,
     ) -> Result<Self, MeshSyncError> {
         let local_node_id = identity.node_id.clone();
-        let local_server_slug = tmate_domain::default_local_server_slug(&local_display_name);
+        let existing_local = store.get_server("local").ok().flatten();
+        let (initial_slug, initial_claimed) = if let Some(ref local_srv) = existing_local
+            && let Some(slug) = local_srv
+                .server_slug
+                .as_deref()
+                .map(tmate_domain::sanitize_server_slug)
+                .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+        {
+            (slug, local_srv.server_slug_claimed)
+        } else {
+            (
+                tmate_domain::default_local_server_slug(&local_display_name),
+                false,
+            )
+        };
         let transport = TlsMeshTransport::new(identity.clone())?;
         Ok(Self {
             identity,
             local_node_id,
-            local_display_name,
-            local_server_slug,
+            local_server_slug: Arc::new(Mutex::new(initial_slug)),
+            local_server_slug_claimed: Arc::new(AtomicBool::new(initial_claimed)),
             daemon_version,
             mesh_addr: Arc::new(Mutex::new(None)),
-            valid_tokens: Arc::new(Mutex::new(HashSet::new())),
+            valid_tokens: Arc::new(Mutex::new(HashMap::new())),
             peer_vvs: Arc::new(Mutex::new(BTreeMap::new())),
             forgotten_peers: Arc::new(Mutex::new(HashMap::new())),
             offline_backoff: Arc::new(Mutex::new(HashMap::new())),
@@ -101,6 +116,29 @@ impl MeshSyncEngine {
             store,
             transport,
         })
+    }
+
+    pub fn local_server_slug(&self) -> String {
+        self.local_server_slug
+            .lock()
+            .expect("local_server_slug lock")
+            .clone()
+    }
+
+    pub fn is_local_server_slug_claimed(&self) -> bool {
+        self.local_server_slug_claimed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_local_server_slug(&self, slug: String, claimed: bool) {
+        let clean = tmate_domain::sanitize_server_slug(&slug);
+        if !clean.is_empty() && !tmate_domain::is_reserved_server_name(&clean) {
+            *self
+                .local_server_slug
+                .lock()
+                .expect("local_server_slug lock") = clean;
+            self.local_server_slug_claimed
+                .store(claimed, Ordering::Relaxed);
+        }
     }
 
     pub fn list_incompatible_peers(&self) -> Vec<IncompatiblePeerInfo> {
@@ -288,12 +326,96 @@ impl MeshSyncEngine {
     }
 
     pub fn create_join_token(&self) -> String {
+        self.create_join_token_for(None)
+    }
+
+    /// Issue a one-time Mesh join token optionally bound to the adder's chosen canonical name
+    /// (e.g. SSH alias or custom server ID) to push to an unclaimed joining peer.
+    pub fn create_join_token_for(&self, desired_server_slug: Option<String>) -> String {
         let token = format!("tmjoin-{}", Uuid::new_v4().simple());
+        let cleaned = desired_server_slug
+            .as_deref()
+            .map(tmate_domain::sanitize_server_slug)
+            .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s));
         self.valid_tokens
             .lock()
             .expect("tokens lock")
-            .insert(token.clone());
+            .insert(token.clone(), cleaned);
         token
+    }
+
+    /// Collect all canonical names currently occupied by servers other than `exclude_node_id` /
+    /// `exclude_server_id` so new or joining servers never collide.
+    fn occupied_server_names(
+        &self,
+        exclude_node_id: Option<&str>,
+        exclude_server_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut used = Vec::new();
+        let local_slug = self.local_server_slug();
+        if exclude_node_id != Some(self.local_node_id.as_str())
+            && exclude_server_id != Some("local")
+            && !local_slug.is_empty()
+        {
+            used.push(local_slug);
+        }
+        if let Ok(servers) = self.store.list_servers() {
+            for s in servers {
+                let same_node = exclude_node_id.is_some_and(|nid| {
+                    s.node_id.as_deref() == Some(nid)
+                        || (s.id == "local" && nid == self.local_node_id)
+                });
+                let same_unlinked_id = s.node_id.is_none()
+                    && exclude_server_id.is_some_and(|sid| {
+                        tmate_domain::normalize_server_id(&s.id)
+                            == tmate_domain::normalize_server_id(sid)
+                    });
+                if same_node || same_unlinked_id {
+                    continue;
+                }
+                if let Some(slug) = s.server_slug.filter(|v| !v.trim().is_empty()) {
+                    used.push(slug);
+                } else if s.id != "local" && !s.id.starts_with("node-") {
+                    used.push(s.id);
+                }
+            }
+        }
+        used
+    }
+
+    /// Persist a canonical name onto our local `"local"` `ServerRecord` and update in-memory state.
+    fn apply_local_server_name(
+        &self,
+        new_slug: &str,
+        claimed: bool,
+        name_updated_at_ms: i64,
+    ) -> Result<(), MeshSyncError> {
+        let clean = tmate_domain::sanitize_server_slug(new_slug);
+        if clean.is_empty() || tmate_domain::is_reserved_server_name(&clean) {
+            return Ok(());
+        }
+        let mut local_srv = self
+            .store
+            .get_server("local")?
+            .unwrap_or_else(|| ServerRecord {
+                id: "local".to_string(),
+                node_id: Some(self.local_node_id.clone()),
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            });
+        if name_updated_at_ms > 0 && local_srv.name_updated_at_ms > name_updated_at_ms {
+            return Ok(());
+        }
+        local_srv.server_slug = Some(clean.clone());
+        local_srv.display_name = clean.clone();
+        local_srv.server_slug_claimed = claimed || local_srv.server_slug_claimed;
+        if name_updated_at_ms > local_srv.name_updated_at_ms {
+            local_srv.name_updated_at_ms = name_updated_at_ms;
+        }
+        self.store.upsert_server(&local_srv)?;
+        self.set_local_server_slug(clean, local_srv.server_slug_claimed);
+        Ok(())
     }
 
     fn known_peer_node_id(&self, peer_addr: &str) -> Option<String> {
@@ -425,37 +547,33 @@ impl MeshSyncEngine {
             });
 
         if let Some(prev) = matched {
-            let has_explicit_alias = prev.ssh.as_ref().is_some_and(|ep| {
-                !ep.host_alias.trim().is_empty()
-                    && (prev.source == ServerSource::SshConfig
-                        || !ep.host_alias.eq_ignore_ascii_case(&ep.hostname))
-            });
+            // Preserve local SSH / custom alias in `id` so SSH connections & input aliases work.
             peer.id = tmate_domain::normalize_server_id(&prev.id);
-            if has_explicit_alias {
-                if let Some(ep) = prev.ssh.as_ref() {
-                    peer.display_name = ep.host_alias.clone();
-                } else {
-                    peer.display_name = prev.display_name.clone();
-                }
-            } else if prev.source == ServerSource::MeshPeer && !prev.display_name.trim().is_empty()
-            {
-                peer.display_name = prev.display_name.clone();
-            }
-            if peer.server_slug.is_none() {
-                peer.server_slug = prev.server_slug.clone();
-            }
             if peer.ssh.is_none() {
                 peer.ssh = prev.ssh.clone();
             }
-            if peer.custom_display_name.is_none() && prev.custom_display_name.is_some() {
-                peer.custom_display_name = prev.custom_display_name.clone();
+            // Resolve canonical name with LWW rename timestamp, then first-come-first-served.
+            if prev.name_updated_at_ms > peer.name_updated_at_ms {
+                peer.server_slug = prev.server_slug.clone();
+                peer.server_slug_claimed = prev.server_slug_claimed;
+                peer.name_updated_at_ms = prev.name_updated_at_ms;
+            } else if peer.name_updated_at_ms > prev.name_updated_at_ms {
+                // Explicit newer rename wins.
+            } else if !peer.server_slug_claimed && prev.server_slug_claimed {
+                peer.server_slug = prev.server_slug.clone();
+                peer.server_slug_claimed = true;
+            } else if peer.server_slug.is_none() {
+                peer.server_slug = prev.server_slug.clone();
+                peer.server_slug_claimed = prev.server_slug_claimed;
             }
-            if let Some(custom) = peer
-                .custom_display_name
-                .as_ref()
-                .filter(|s| !s.trim().is_empty())
+            if let Some(canonical) = peer
+                .server_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("node-"))
             {
-                peer.display_name = custom.clone();
+                peer.display_name = canonical.to_string();
+            } else if !prev.display_name.trim().is_empty() {
+                peer.display_name = prev.display_name.clone();
             }
             if peer.default_workspace_root.is_none() {
                 peer.default_workspace_root = prev.default_workspace_root.clone();
@@ -466,6 +584,12 @@ impl MeshSyncEngine {
             if peer.local_venvs.is_empty() {
                 peer.local_venvs = prev.local_venvs.clone();
             }
+        } else if let Some(canonical) = peer
+            .server_slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.starts_with("node-"))
+        {
+            peer.display_name = canonical.to_string();
         }
 
         self.store.upsert_server(&peer)?;
@@ -494,6 +618,7 @@ impl MeshSyncEngine {
                 node_id,
                 display_name,
                 server_slug,
+                server_slug_claimed,
                 daemon_version,
                 mesh_addr,
                 capabilities,
@@ -531,36 +656,80 @@ impl MeshSyncEngine {
                         ),
                     });
                 }
-                let accepted_join_token = if let Some(tok) = join_token {
+                let (accepted_join_token, token_desired_slug) = if let Some(tok) = join_token {
                     let mut tokens = self.valid_tokens.lock().expect("tokens lock");
-                    if !tokens.remove(&tok) {
+                    let Some(desired) = tokens.remove(&tok) else {
                         return Ok(MeshFrame::Reject {
                             reason: "invalid or expired join token".to_string(),
                         });
-                    }
-                    true
+                    };
+                    (true, desired)
                 } else {
-                    false
+                    (false, None)
                 };
                 self.forget_incompatible_peer(&node_id);
-                let peer_id = tmate_domain::normalize_server_id(&display_name);
+                let peer_proposed_slug = server_slug
+                    .as_deref()
+                    .map(tmate_domain::sanitize_server_slug)
+                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+                    .or_else(|| {
+                        let s = tmate_domain::default_local_server_slug(&display_name);
+                        (!s.is_empty() && !tmate_domain::is_reserved_server_name(&s)).then_some(s)
+                    });
+                let peer_id = token_desired_slug
+                    .clone()
+                    .or_else(|| peer_proposed_slug.clone())
+                    .unwrap_or_else(|| tmate_domain::normalize_server_id(&display_name));
                 if accepted_join_token {
                     self.unforget_peer(Some(&peer_id), Some(&node_id), Some(&mesh_addr));
                 }
-                let peer_slug = server_slug
-                    .as_deref()
-                    .map(tmate_domain::sanitize_server_slug)
-                    .filter(|s| !s.is_empty() && !s.starts_with("node-"))
-                    .or_else(|| {
-                        let s = tmate_domain::default_local_server_slug(&display_name);
-                        (!s.is_empty() && s != "local" && !s.starts_with("node-")).then_some(s)
-                    });
+
+                // First-come-first-served canonical name resolution:
+                // - If the peer already has a claimed canonical name, preserve it (suffix only on
+                //   collision with a different server).
+                // - Otherwise, if the adder provided a desired name (SSH alias / custom server ID),
+                //   push that name to the peer via Welcome.assigned_server_slug.
+                // - Always ensure uniqueness across all known servers (-2, -3, ...).
+                let occupied = self.occupied_server_names(Some(&node_id), Some(&peer_id));
+                let occupied_refs: Vec<&str> = occupied.iter().map(String::as_str).collect();
+                let (final_slug, final_claimed, assigned_server_slug) =
+                    if server_slug_claimed && let Some(ref claimed_slug) = peer_proposed_slug {
+                        let unique = tmate_domain::allocate_unique_server_name(
+                            claimed_slug,
+                            occupied_refs.iter().copied(),
+                        );
+                        let pushed = (unique != *claimed_slug).then(|| unique.clone());
+                        (unique, true, pushed)
+                    } else if let Some(ref desired) = token_desired_slug {
+                        let unique = tmate_domain::allocate_unique_server_name(
+                            desired,
+                            occupied_refs.iter().copied(),
+                        );
+                        (unique.clone(), true, Some(unique))
+                    } else {
+                        let base = peer_proposed_slug.as_deref().unwrap_or(&display_name);
+                        let unique = tmate_domain::allocate_unique_server_name(
+                            base,
+                            occupied_refs.iter().copied(),
+                        );
+                        let pushed = (peer_proposed_slug.as_deref() != Some(unique.as_str())
+                            || accepted_join_token)
+                            .then(|| unique.clone());
+                        (unique, accepted_join_token || server_slug_claimed, pushed)
+                    };
+
+                let final_peer_id = if token_desired_slug.is_some() {
+                    peer_id
+                } else {
+                    final_slug.clone()
+                };
                 let peer = ServerRecord {
-                    id: peer_id,
+                    id: final_peer_id,
                     node_id: Some(node_id.clone()),
-                    server_slug: peer_slug,
-                    display_name,
-                    custom_display_name: None,
+                    server_slug: Some(final_slug.clone()),
+                    server_slug_claimed: final_claimed,
+                    name_updated_at_ms: 0,
+                    display_name: final_slug,
                     source: ServerSource::MeshPeer,
                     status: ServerStatus::Online,
                     ssh: None,
@@ -591,15 +760,24 @@ impl MeshSyncEngine {
                     min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                     app_version: self.daemon_version.clone(),
                     node_id: self.local_node_id.clone(),
+                    assigned_server_slug,
                     peers,
                     version_vector: vv,
                 })
             }
             MeshFrame::GossipPeers { peers } => {
                 for mut peer in peers {
-                    if peer.node_id.as_deref() == Some(self.local_node_id.as_str())
-                        || peer.id == "local"
-                    {
+                    if peer.node_id.as_deref() == Some(self.local_node_id.as_str()) {
+                        if peer.server_slug_claimed
+                            && let Some(slug) = peer.server_slug.as_deref()
+                            && !slug.trim().is_empty()
+                        {
+                            let _ =
+                                self.apply_local_server_name(slug, true, peer.name_updated_at_ms);
+                        }
+                        continue;
+                    }
+                    if peer.id == "local" {
                         continue;
                     }
                     peer.source = ServerSource::MeshPeer;
@@ -641,13 +819,16 @@ impl MeshSyncEngine {
     }
 
     fn exportable_mesh_peers(&self) -> Result<Vec<ServerRecord>, MeshSyncError> {
+        let local_slug = self.local_server_slug();
+        let local_claimed = self.is_local_server_slug_claimed();
         let mut out = Vec::new();
         for mut srv in self.store.list_servers()? {
             match srv.source {
                 ServerSource::Local => {
-                    srv.id = self.local_display_name.clone();
-                    srv.display_name = self.local_display_name.clone();
-                    srv.server_slug = Some(self.local_server_slug.clone());
+                    srv.id = local_slug.clone();
+                    srv.display_name = local_slug.clone();
+                    srv.server_slug = Some(local_slug.clone());
+                    srv.server_slug_claimed = local_claimed || srv.server_slug_claimed;
                     srv.source = ServerSource::MeshPeer;
                     srv.mesh_addr = self.advertised_mesh_addr();
                     out.push(srv);
@@ -667,12 +848,15 @@ impl MeshSyncEngine {
         token: &str,
         local_caps: ServerCapabilities,
     ) -> Result<usize, MeshSyncError> {
+        let local_slug = self.local_server_slug();
+        let local_claimed = self.is_local_server_slug_claimed();
         let hello = MeshFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
             min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
             node_id: self.local_node_id.clone(),
-            display_name: self.local_display_name.clone(),
-            server_slug: Some(self.local_server_slug.clone()),
+            display_name: local_slug.clone(),
+            server_slug: Some(local_slug),
+            server_slug_claimed: local_claimed,
             daemon_version: self.daemon_version.clone(),
             mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
             capabilities: Box::new(local_caps),
@@ -689,6 +873,7 @@ impl MeshSyncEngine {
                 min_supported_protocol,
                 app_version,
                 node_id,
+                assigned_server_slug,
                 peers,
                 ..
             } => {
@@ -722,6 +907,15 @@ impl MeshSyncEngine {
                 }
                 self.forget_incompatible_peer(&verified_peer_node_id);
                 self.unforget_peer(None, Some(&verified_peer_node_id), Some(peer_addr));
+                // Persist canonical name pushed by the welcoming peer (first-come-first-served or
+                // collision-suffixed uniqueness).
+                if let Some(assigned) = assigned_server_slug
+                    .as_deref()
+                    .map(tmate_domain::sanitize_server_slug)
+                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+                {
+                    let _ = self.apply_local_server_name(&assigned, true, 0);
+                }
                 let mut merged = 0usize;
                 let mut direct_peer_id: Option<String> = None;
                 for mut p in peers {
@@ -1052,13 +1246,30 @@ impl MeshSyncEngine {
                 match ev.entity_type.as_str() {
                     "server" => {
                         if let Ok(mut srv) = serde_json::from_str::<ServerRecord>(&ev.payload_json)
-                            && srv.id != "local"
-                            && srv.node_id.as_deref() != Some(self.local_node_id.as_str())
                         {
-                            if srv.source == ServerSource::Local {
-                                srv.source = ServerSource::MeshPeer;
+                            if srv.node_id.as_deref() == Some(self.local_node_id.as_str()) {
+                                // Remote peer renamed THIS node: apply newer LWW rename locally.
+                                if let Some(slug) =
+                                    srv.server_slug.as_deref().filter(|s| !s.trim().is_empty())
+                                {
+                                    let _ = self.apply_local_server_name(
+                                        slug,
+                                        true,
+                                        srv.name_updated_at_ms,
+                                    );
+                                }
+                            } else {
+                                if srv.id == "local" {
+                                    srv.id = srv
+                                        .server_slug
+                                        .clone()
+                                        .unwrap_or_else(|| ev.origin_node_id.clone());
+                                }
+                                if srv.source == ServerSource::Local {
+                                    srv.source = ServerSource::MeshPeer;
+                                }
+                                let _ = self.upsert_remote_peer(srv);
                             }
-                            let _ = self.upsert_remote_peer(srv);
                         }
                     }
                     "workspace" => {
@@ -1314,7 +1525,7 @@ mod tests {
             })
             .unwrap();
 
-        // Remote peer connects via Mesh Hello declaring canonical `server_slug = "jf-bmg-01"`.
+        // Remote peer connects via Mesh Hello declaring claimed canonical `server_slug = "jf-bmg-01"`.
         let reply = engine
             .handle_incoming(MeshFrame::Hello {
                 protocol_version: PROTOCOL_VERSION,
@@ -1322,6 +1533,7 @@ mod tests {
                 node_id: "node-bmg-01".into(),
                 display_name: "jf-bmg-01".into(),
                 server_slug: Some("jf-bmg-01".into()),
+                server_slug_claimed: true,
                 daemon_version: "0.4.0".into(),
                 mesh_addr: "10.0.0.5:9876".into(),
                 capabilities: Box::default(),
@@ -1330,10 +1542,11 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, MeshFrame::Welcome { .. }));
 
-        // Storage keeps the linked SSH alias `id = "bmg-dev"` while recording canonical `server_slug = "jf-bmg-01"`.
+        // Storage keeps the linked SSH alias `id = "bmg-dev"` for connection/input while
+        // displaying canonical `jf-bmg-01` everywhere (single representation).
         let saved = store.get_server("bmg-dev").unwrap().unwrap();
         assert_eq!(saved.server_slug.as_deref(), Some("jf-bmg-01"));
-        assert_eq!(saved.display_name, "bmg-dev");
+        assert_eq!(saved.display_name, "jf-bmg-01");
         let servers = store.list_servers().unwrap();
         assert_eq!(
             tmate_domain::format_display_server_id("bmg-dev", "majian-pc", "node-local", &servers),
@@ -1346,6 +1559,282 @@ mod tests {
             "node-local",
             &servers
         ));
+    }
+
+    #[test]
+    fn first_come_first_served_name_push_and_collision_suffix() {
+        let store_a = Store::open_in_memory().unwrap();
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let engine_a =
+            MeshSyncEngine::new(id_a, "workstation".into(), "0.4.0".into(), store_a.clone())
+                .unwrap();
+
+        // Adder A issues a bootstrap token with desired canonical name `gpu-lab` for unclaimed peer B.
+        let tok_b = engine_a.create_join_token_for(Some("gpu-lab".into()));
+        let reply_b = engine_a
+            .handle_incoming(MeshFrame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: "node-peer-b".into(),
+                display_name: "ubuntu-raw-host".into(),
+                server_slug: Some("ubuntu-raw-host".into()),
+                server_slug_claimed: false,
+                daemon_version: "0.4.0".into(),
+                mesh_addr: "10.0.0.10:9876".into(),
+                capabilities: Box::default(),
+                join_token: Some(tok_b),
+            })
+            .unwrap();
+        let MeshFrame::Welcome {
+            assigned_server_slug,
+            ..
+        } = reply_b
+        else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(assigned_server_slug.as_deref(), Some("gpu-lab"));
+        let saved_b = store_a.get_server("gpu-lab").unwrap().unwrap();
+        assert_eq!(saved_b.server_slug.as_deref(), Some("gpu-lab"));
+        assert!(saved_b.server_slug_claimed);
+
+        // Later, Adder C tries to add the already-claimed peer B with a different local alias `my-gpu`.
+        // First-come-first-served: peer B's claimed name `gpu-lab` wins!
+        let store_c = Store::open_in_memory().unwrap();
+        let id_c = NodeIdentity::generate_ephemeral().unwrap();
+        let engine_c =
+            MeshSyncEngine::new(id_c, "laptop".into(), "0.4.0".into(), store_c.clone()).unwrap();
+        let tok_c = engine_c.create_join_token_for(Some("my-gpu".into()));
+        let reply_c = engine_c
+            .handle_incoming(MeshFrame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: "node-peer-b".into(),
+                display_name: "gpu-lab".into(),
+                server_slug: Some("gpu-lab".into()),
+                server_slug_claimed: true,
+                daemon_version: "0.4.0".into(),
+                mesh_addr: "10.0.0.10:9876".into(),
+                capabilities: Box::default(),
+                join_token: Some(tok_c),
+            })
+            .unwrap();
+        let MeshFrame::Welcome {
+            assigned_server_slug: assigned_c,
+            ..
+        } = reply_c
+        else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(assigned_c, None);
+        let saved_on_c = store_c.get_server("my-gpu").unwrap().unwrap();
+        assert_eq!(saved_on_c.server_slug.as_deref(), Some("gpu-lab"));
+        assert_eq!(saved_on_c.display_name, "gpu-lab");
+
+        // Collision: a different node D joins A also claiming `gpu-lab` -> auto-suffixed `gpu-lab-2`.
+        let tok_d = engine_a.create_join_token();
+        let reply_d = engine_a
+            .handle_incoming(MeshFrame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: "node-peer-d".into(),
+                display_name: "gpu-lab".into(),
+                server_slug: Some("gpu-lab".into()),
+                server_slug_claimed: false,
+                daemon_version: "0.4.0".into(),
+                mesh_addr: "10.0.0.11:9876".into(),
+                capabilities: Box::default(),
+                join_token: Some(tok_d),
+            })
+            .unwrap();
+        let MeshFrame::Welcome {
+            assigned_server_slug: assigned_d,
+            ..
+        } = reply_d
+        else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(assigned_d.as_deref(), Some("gpu-lab-2"));
+    }
+
+    #[test]
+    fn causal_rename_propagates_to_target_node_local_slug() {
+        let store_b = Store::open_in_memory().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let node_b_id = id_b.node_id.clone();
+        store_b
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(node_b_id.clone()),
+                server_slug: Some("gpu-lab".into()),
+                server_slug_claimed: true,
+                name_updated_at_ms: 100,
+                display_name: "gpu-lab".into(),
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine_b =
+            MeshSyncEngine::new(id_b, "gpu-lab".into(), "0.4.0".into(), store_b.clone()).unwrap();
+
+        // Remote peer A renames B to `a100-prod` with a newer timestamp and sends a SyncBatch.
+        let renamed_b = ServerRecord {
+            id: "gpu-lab".into(),
+            node_id: Some(node_b_id.clone()),
+            server_slug: Some("a100-prod".into()),
+            server_slug_claimed: true,
+            name_updated_at_ms: 200,
+            display_name: "a100-prod".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        let ev = CausalEvent {
+            origin_node_id: "node-peer-a".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-peer-a"),
+            entity_type: "server".into(),
+            entity_id: "gpu-lab".into(),
+            payload_json: serde_json::to_string(&renamed_b).unwrap(),
+        };
+        engine_b
+            .handle_incoming(MeshFrame::SyncBatch { events: vec![ev] })
+            .unwrap();
+
+        assert_eq!(engine_b.local_server_slug(), "a100-prod");
+        let local = store_b.get_server("local").unwrap().unwrap();
+        assert_eq!(local.server_slug.as_deref(), Some("a100-prod"));
+        assert_eq!(local.display_name, "a100-prod");
+        assert_eq!(local.name_updated_at_ms, 200);
+    }
+
+    #[tokio::test]
+    async fn two_mesh_nodes_converge_on_single_canonical_name_and_rename_sync() {
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let node_a_id = id_a.node_id.clone();
+        let node_b_id = id_b.node_id.clone();
+
+        store_a
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(node_a_id.clone()),
+                server_slug: Some("workstation".into()),
+                server_slug_claimed: true,
+                name_updated_at_ms: 10,
+                display_name: "workstation".into(),
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        store_b
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(node_b_id.clone()),
+                server_slug: Some("ubuntu-raw".into()),
+                server_slug_claimed: false,
+                name_updated_at_ms: 0,
+                display_name: "ubuntu-raw".into(),
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine_a = MeshSyncEngine::new(
+            id_a.clone(),
+            "workstation".into(),
+            "0.4.0".into(),
+            store_a.clone(),
+        )
+        .unwrap();
+        engine_a.set_local_server_slug("workstation".into(), true);
+        let engine_b = MeshSyncEngine::new(
+            id_b.clone(),
+            "ubuntu-raw".into(),
+            "0.4.0".into(),
+            store_b.clone(),
+        )
+        .unwrap();
+
+        let (listener_a, addr_a) = bind_tls_mesh_listener("127.0.0.1:0", &id_a).await.unwrap();
+        engine_a.set_mesh_addr(addr_a.to_string());
+        let eng_a_srv = engine_a.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, peer_node_id)) = listener_a.accept().await else {
+                    break;
+                };
+                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await
+                    && let Ok(reply) =
+                        eng_a_srv.handle_incoming_authenticated(frame, Some(&peer_node_id))
+                {
+                    let _ = write_frame(&mut sock, &reply).await;
+                }
+            }
+        });
+
+        // Adder A creates a join token carrying desired canonical name `gpu-box`.
+        let tok = engine_a.create_join_token_for(Some("gpu-box".into()));
+        engine_b
+            .join_peer(&addr_a.to_string(), &tok, Default::default())
+            .await
+            .unwrap();
+
+        // Both nodes MUST now agree: node B is `gpu-box`, node A is `workstation`.
+        assert_eq!(engine_b.local_server_slug(), "gpu-box");
+        let b_local = store_b.get_server("local").unwrap().unwrap();
+        assert_eq!(b_local.server_slug.as_deref(), Some("gpu-box"));
+        assert!(b_local.server_slug_claimed);
+
+        let a_servers = store_a.list_servers().unwrap();
+        let b_servers = store_b.list_servers().unwrap();
+        assert_eq!(
+            tmate_domain::format_display_server_id(
+                &node_b_id,
+                "workstation",
+                &node_a_id,
+                &a_servers
+            ),
+            "gpu-box"
+        );
+        assert_eq!(
+            tmate_domain::format_display_server_id(&node_a_id, "gpu-box", &node_b_id, &b_servers),
+            "workstation"
+        );
+
+        // Node B renames itself to `a100-prod` and syncs over TLS to Node A.
+        let mut renamed = store_b.get_server("local").unwrap().unwrap();
+        renamed.server_slug = Some("a100-prod".into());
+        renamed.display_name = "a100-prod".into();
+        renamed.server_slug_claimed = true;
+        renamed.name_updated_at_ms = Utc::now().timestamp_millis() + 10_000;
+        store_b.upsert_server(&renamed).unwrap();
+        engine_b.set_local_server_slug("a100-prod".into(), true);
+        store_b
+            .append_local_causal_event(
+                &node_b_id,
+                "server",
+                "local",
+                &serde_json::to_string(&renamed).unwrap(),
+            )
+            .unwrap();
+        let _ = engine_b.sync_all_peers_force().await;
+        server_task.abort();
+
+        let a_servers_after = store_a.list_servers().unwrap();
+        assert_eq!(
+            tmate_domain::format_display_server_id(
+                &node_b_id,
+                "workstation",
+                &node_a_id,
+                &a_servers_after
+            ),
+            "a100-prod"
+        );
     }
 
     #[test]

@@ -1003,9 +1003,13 @@ pub enum MeshFrame {
         min_supported_protocol: u32,
         node_id: NodeId,
         display_name: String,
-        /// Canonical lowercase address slug declared by the peer itself (e.g. its hostname slug).
+        /// Canonical lowercase server name declared by the peer.
         #[serde(default)]
         server_slug: Option<String>,
+        /// True when `server_slug` is an established canonical name (first-come-first-served,
+        /// `node_name`, or renamed), false when it is still an unclaimed hostname default.
+        #[serde(default)]
+        server_slug_claimed: bool,
         daemon_version: String,
         mesh_addr: String,
         capabilities: Box<ServerCapabilities>,
@@ -1018,6 +1022,10 @@ pub enum MeshFrame {
         #[serde(default)]
         app_version: String,
         node_id: NodeId,
+        /// Canonical server name assigned by the welcoming peer when this node joined unclaimed
+        /// or when its name collided with an existing server in the Mesh.
+        #[serde(default)]
+        assigned_server_slug: Option<String>,
         peers: Vec<ServerRecord>,
         version_vector: VersionVector,
     },
