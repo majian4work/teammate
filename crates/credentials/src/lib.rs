@@ -78,6 +78,9 @@ pub fn detect_gh_cli_authenticated() -> bool {
     {
         return true;
     }
+    if resolve_gh_cli_binary().is_none() {
+        return false;
+    }
     let mut candidates = Vec::new();
     if let Some(dir) = std::env::var_os("GH_CONFIG_DIR") {
         candidates.push(PathBuf::from(dir).join("hosts.yml"));
@@ -269,6 +272,30 @@ impl CredentialProxyStore {
         }
         out
     }
+
+    /// Render a PowerShell (`pwsh` / Windows PowerShell) script that applies current dotenv
+    /// variables and removes any previously managed keys that were removed or disabled.
+    pub fn render_dotenv_pwsh_script(&self) -> String {
+        let mut out = String::new();
+        for key in &self.dotenv_known_keys {
+            if !self.dotenv_vars.contains_key(key) && tmate_domain::is_valid_env_key(key) {
+                out.push_str("Remove-Item -Path 'Env:");
+                out.push_str(key);
+                out.push_str("' -ErrorAction SilentlyContinue\n");
+            }
+        }
+        for (key, val) in &self.dotenv_vars {
+            if tmate_domain::is_valid_env_key(key) {
+                let escaped = val.replace('\'', "''");
+                out.push_str("$env:");
+                out.push_str(key);
+                out.push_str(" = '");
+                out.push_str(&escaped);
+                out.push_str("'\n");
+            }
+        }
+        out
+    }
 }
 
 /// Localhost-only HTTP server serving authenticated `GET /_tmate/env.sh` scripts for live
@@ -349,7 +376,9 @@ async fn handle_dotenv_connection(
         return Ok(());
     };
 
-    if !method_str.eq_ignore_ascii_case("GET") || raw_target != "/_tmate/env.sh" {
+    if !method_str.eq_ignore_ascii_case("GET")
+        || !matches!(raw_target, "/_tmate/env.sh" | "/_tmate/env.ps1")
+    {
         write_simple_http_error(&mut stream, 404, "Not Found").await?;
         return Ok(());
     }
@@ -365,7 +394,12 @@ async fn handle_dotenv_connection(
         let guard = state.read().expect("dotenv server state poisoned");
         let expected = format!("Bearer {}", guard.dotenv_token);
         if auth_hdr == Some(expected.as_str()) {
-            Some(guard.render_dotenv_shell_script())
+            let body = if raw_target == "/_tmate/env.ps1" {
+                guard.render_dotenv_pwsh_script()
+            } else {
+                guard.render_dotenv_shell_script()
+            };
+            Some(body)
         } else {
             None
         }
@@ -551,5 +585,40 @@ mod tests {
         let s3 = store.render_dotenv_shell_script();
         assert!(s3.contains("unset GH_TOKEN"));
         assert!(!s3.contains("export GH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn dotenv_proxy_serves_pwsh_script_with_quoting_and_unset() {
+        let state = Arc::new(RwLock::new(CredentialProxyStore::default()));
+        let token = {
+            let mut g = state.write().unwrap();
+            g.set_dotenv_vars(
+                BTreeMap::from([
+                    ("GH_TOKEN".into(), "gho_v1'quote".into()),
+                    ("OLD_KEY".into(), "legacy".into()),
+                ]),
+                1,
+            );
+            g.set_dotenv_vars(BTreeMap::from([("GH_TOKEN".into(), "gho_v2".into())]), 2);
+            g.dotenv_token.clone()
+        };
+
+        let proxy = CredentialForwardingProxy::start(Arc::clone(&state))
+            .await
+            .unwrap();
+        let (status, body) = http_get(proxy.addr, "/_tmate/env.ps1", Some(&token)).await;
+        proxy.shutdown();
+
+        assert_eq!(status, 200);
+        assert!(body.contains("$env:GH_TOKEN = 'gho_v2'"));
+        assert!(body.contains("Remove-Item -Path 'Env:OLD_KEY' -ErrorAction SilentlyContinue"));
+
+        // Verify single-quote escaping in PowerShell script rendering.
+        let mut s = CredentialProxyStore::default();
+        s.set_dotenv_vars(BTreeMap::from([("A".into(), "it's ok".into())]), 1);
+        assert!(
+            s.render_dotenv_pwsh_script()
+                .contains("$env:A = 'it''s ok'")
+        );
     }
 }

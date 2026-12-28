@@ -5494,17 +5494,24 @@ impl TmatedEngine {
                 gen_file.to_string_lossy().to_string(),
             );
             env_vars.insert("TMATE_ENV_GEN".to_string(), dotenv_gen.to_string());
-            env_vars.insert(
-                "TMATE_ENV_URL".to_string(),
-                format!("{}/_tmate/env.sh", proxy.proxy_url()),
-            );
             env_vars.insert("TMATE_ENV_TOKEN".to_string(), dotenv_token);
 
-            let prog_name = Path::new(&launch.program)
-                .file_name()
+            let prog_stem = Path::new(&launch.program)
+                .file_stem()
                 .and_then(|n| n.to_str())
-                .unwrap_or("");
-            if prog_name == "zsh" {
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_pwsh = matches!(prog_stem.as_str(), "pwsh" | "powershell");
+            env_vars.insert(
+                "TMATE_ENV_URL".to_string(),
+                format!(
+                    "{}/_tmate/{}",
+                    proxy.proxy_url(),
+                    if is_pwsh { "env.ps1" } else { "env.sh" }
+                ),
+            );
+
+            if prog_stem == "zsh" {
                 if let Ok(orig) = std::env::var("ZDOTDIR")
                     && !orig.is_empty()
                 {
@@ -5514,12 +5521,35 @@ impl TmatedEngine {
                     "ZDOTDIR".to_string(),
                     hooks.zsh_dir.to_string_lossy().to_string(),
                 );
-            } else if prog_name == "bash" && launch_args == vec!["-l".to_string()] {
+            } else if prog_stem == "bash" && launch_args == vec!["-l".to_string()] {
                 launch_args = vec![
                     "--rcfile".to_string(),
                     hooks.bash_init.to_string_lossy().to_string(),
                     "-i".to_string(),
                 ];
+            } else if is_pwsh {
+                let ps_init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
+                let dot_source = format!(". '{ps_init}'");
+                if let Some(cmd_pos) = launch_args
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case("-Command"))
+                    && cmd_pos + 1 < launch_args.len()
+                {
+                    launch_args[cmd_pos + 1].push_str("; ");
+                    launch_args[cmd_pos + 1].push_str(&dot_source);
+                } else {
+                    launch_args.push("-NoLogo".to_string());
+                    launch_args.push("-NoExit".to_string());
+                    launch_args.push("-Command".to_string());
+                    launch_args.push(dot_source);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let has_explicit_path = env_vars.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+            if !has_explicit_path && let Some(fresh_path) = rebuild_windows_registry_path() {
+                env_vars.insert("PATH".to_string(), fresh_path);
             }
         }
         let hs_cfg = self.load_hindsight_config();
@@ -6769,17 +6799,7 @@ impl TmatedEngine {
         }
 
         let parsed_vars = config.parsed_vars();
-        let local_enabled = config.is_enabled_for_server("local");
-        let local_vars = config.effective_vars_for("local");
-        {
-            let mut guard = self
-                .cred_proxy_state
-                .write()
-                .expect("cred proxy state lock");
-            guard.dotenv_enabled = local_enabled;
-            guard.set_dotenv_vars(local_vars, config.generation);
-        }
-        let _ = write_dotenv_gen_file(&self.config.data_dir, config.generation);
+        self.apply_local_env_to_proxy(&config);
 
         // Bump monotonic remote env generation and push merged (.env + ephemeral dynamic vars)
         // to all online Mesh peers (never persisted to remote disk).
@@ -6922,9 +6942,37 @@ impl TmatedEngine {
         }
     }
 
+    fn apply_local_env_to_proxy(&self, config: &tmate_domain::DotenvConfig) {
+        let dyn_vars = self
+            .forwarded_dynamic_vars
+            .read()
+            .expect("forwarded_dynamic_vars lock")
+            .clone();
+        let (local_enabled, local_vars) = merge_peer_env_vars(config, "local", &dyn_vars);
+        let next_gen = {
+            let mut guard = self
+                .cred_proxy_state
+                .write()
+                .expect("cred proxy state lock");
+            guard.dotenv_enabled = local_enabled;
+            let effective_gen = config
+                .generation
+                .max(guard.dotenv_generation.saturating_add(1));
+            let active_vars = if local_enabled {
+                local_vars
+            } else {
+                BTreeMap::new()
+            };
+            guard.set_dotenv_vars(active_vars, effective_gen);
+            effective_gen
+        };
+        let _ = write_dotenv_gen_file(&self.config.data_dir, next_gen);
+    }
+
     /// Re-read the local `gh auth token` strictly in memory when `GitHub CLI (gh)` is enabled
-    /// (or clear it when disabled / logged out), and push updates to online Mesh peers if the
-    /// token changed (e.g. scope refresh, expiring token rotation, logout) or `force_push` is set.
+    /// (or clear it when disabled / logged out), update the local loopback env proxy for local
+    /// shells, and push updates to online Mesh peers if the token changed (e.g. scope refresh,
+    /// expiring token rotation, logout) or `force_push` is set.
     pub async fn refresh_dynamic_gh_token_and_sync(&self, force_push: bool) {
         let mut next_vars = BTreeMap::new();
         if self.is_dynamic_gh_enabled()
@@ -6933,6 +6981,10 @@ impl TmatedEngine {
             next_vars.insert("GH_TOKEN".to_string(), tok);
         }
         let (changed, _) = self.set_forwarded_dynamic_vars(next_vars);
+        if changed || force_push {
+            let cfg = self.load_dotenv_config();
+            self.apply_local_env_to_proxy(&cfg);
+        }
         self.sync_peer_envs(changed || force_push).await;
     }
 
@@ -7150,6 +7202,7 @@ fn runner_ipc_endpoint(data_dir: &Path, runner_id: &str) -> String {
 struct ShellEnvHookPaths {
     zsh_dir: PathBuf,
     bash_init: PathBuf,
+    pwsh_init: PathBuf,
 }
 
 fn dotenv_gen_file_path(data_dir: &Path) -> PathBuf {
@@ -7164,17 +7217,122 @@ fn write_dotenv_gen_file(data_dir: &Path, generation: u64) -> std::io::Result<()
     std::fs::write(path, format!("{generation}\n"))
 }
 
-/// Materialize lightweight, non-destructive Zsh (`ZDOTDIR` proxy) and Bash (`--rcfile`) hooks
-/// under `<data_dir>/env-sync/`.
-/// - Hot path (no dotenv change): pure shell built-in `read` (< 0.05ms, zero fork).
-/// - Cold path (dotenv edited): single loopback `curl` to `/_tmate/env.sh` + `eval`.
-/// - Preserves every existing user hook (`precmd_functions` / `PROMPT_COMMAND`).
+/// Expand `%VAR%` references in a Windows registry PATH string using `lookup`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_windows_env_vars(raw: &str, lookup: &impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty()
+                && let Some(val) = lookup(var_name)
+            {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Merge HKLM system PATH, HKCU user PATH, and any extra entries from the current process PATH,
+/// expanding `%VAR%` placeholders and deduplicating case-insensitively while preserving order.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn merge_and_expand_windows_path(
+    hklm_path: &str,
+    hkcu_path: &str,
+    current_path: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut entries = Vec::<String>::new();
+    for source in [hklm_path, hkcu_path, current_path] {
+        let expanded = expand_windows_env_vars(source, &lookup);
+        for raw_entry in expanded.split(';') {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = trimmed.trim_end_matches('\\').to_ascii_lowercase();
+            if seen.insert(norm) {
+                entries.push(trimmed.to_string());
+            }
+        }
+    }
+    entries.join(";")
+}
+
+#[cfg(windows)]
+fn query_windows_registry_path(key: &str) -> Option<String> {
+    let out = hidden_command("reg")
+        .args(["query", key, "/v", "Path"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(pos) = trimmed.find("REG_EXPAND_SZ") {
+            return Some(trimmed[pos + "REG_EXPAND_SZ".len()..].trim().to_string());
+        }
+        if let Some(pos) = trimmed.find("REG_SZ") {
+            return Some(trimmed[pos + "REG_SZ".len()..].trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn rebuild_windows_registry_path() -> Option<String> {
+    let hklm = query_windows_registry_path(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    )
+    .unwrap_or_default();
+    let hkcu = query_windows_registry_path(r"HKCU\Environment").unwrap_or_default();
+    if hklm.is_empty() && hkcu.is_empty() {
+        return None;
+    }
+    let current = std::env::var("PATH").unwrap_or_default();
+    let merged = merge_and_expand_windows_path(&hklm, &hkcu, &current, |name| {
+        std::env::vars()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    });
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+/// Materialize lightweight, non-destructive Zsh (`ZDOTDIR` proxy), Bash (`--rcfile`), and
+/// PowerShell (`init.ps1`) hooks under `<data_dir>/env-sync/`.
+/// - Hot path (no dotenv change): pure shell/in-process file read (< 0.1ms, zero fork).
+/// - Cold path (dotenv edited): single loopback request to `/_tmate/env.sh` or `/_tmate/env.ps1`.
+/// - Preserves every existing user hook (`precmd_functions` / `PROMPT_COMMAND` / `prompt`).
 fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths> {
     let base = data_dir.join("env-sync");
     let zsh_dir = base.join("zsh");
     let bash_dir = base.join("bash");
+    let pwsh_dir = base.join("pwsh");
     std::fs::create_dir_all(&zsh_dir)?;
     std::fs::create_dir_all(&bash_dir)?;
+    std::fs::create_dir_all(&pwsh_dir)?;
 
     let sync_fn = r#"__tmate_env_sync() {
   local __g=""
@@ -7229,7 +7387,55 @@ fi\n"
         ),
     )?;
 
-    Ok(ShellEnvHookPaths { zsh_dir, bash_init })
+    let pwsh_init = pwsh_dir.join("init.ps1");
+    std::fs::write(
+        &pwsh_init,
+        r#"function global:__tmate_env_sync {
+    if (-not $env:TMATE_ENV_GEN_FILE -or -not (Test-Path -LiteralPath $env:TMATE_ENV_GEN_FILE)) { return }
+    try {
+        $g = [System.IO.File]::ReadAllText($env:TMATE_ENV_GEN_FILE).Trim()
+        if (-not $g -or $g -eq $env:TMATE_ENV_GEN) { return }
+        if (-not $env:TMATE_ENV_URL) { return }
+        $req = [System.Net.HttpWebRequest]::Create($env:TMATE_ENV_URL)
+        $req.Method = 'GET'
+        $req.Timeout = 500
+        $req.Proxy = $null
+        if ($env:TMATE_ENV_TOKEN) {
+            $req.Headers.Add('Authorization', "Bearer $($env:TMATE_ENV_TOKEN)")
+        }
+        $resp = $req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $script = $sr.ReadToEnd()
+            $sr.Close()
+        } finally {
+            $resp.Close()
+        }
+        if ($script) {
+            Invoke-Expression $script
+        }
+        $env:TMATE_ENV_GEN = $g
+    } catch {
+        # Best-effort live refresh; never disrupt the user's prompt.
+    }
+}
+$global:__tmate_env_prev_prompt = $function:prompt
+function global:prompt {
+    __tmate_env_sync
+    if ($global:__tmate_env_prev_prompt) {
+        & $global:__tmate_env_prev_prompt
+    } else {
+        "PS $($executionContext.SessionState.Path.CurrentLocation)> "
+    }
+}
+"#,
+    )?;
+
+    Ok(ShellEnvHookPaths {
+        zsh_dir,
+        bash_init,
+        pwsh_init,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7502,8 +7708,8 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
         let gh_engine = Arc::clone(&engine);
         let mut gh_shutdown = engine.subscribe_shutdown();
         tokio::spawn(async move {
-            // Initial startup sync (wait briefly for Mesh peers to connect, then refresh every 60s
-            // so expiring `gh` tokens or `gh auth refresh -s ...` scope updates propagate automatically).
+            // Initial startup sync (wait briefly for Mesh peers to connect, then refresh every 30s
+            // so expiring `gh` tokens or `gh auth refresh -s ...` scope updates propagate promptly).
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
                     gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
@@ -7514,7 +7720,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                     }
                 }
             }
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
@@ -7648,4 +7854,41 @@ async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerErr
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod env_sync_tests {
+    use super::*;
+
+    #[test]
+    fn merge_and_expand_windows_path_expands_vars_and_deduplicates_preserving_order() {
+        let lookup = |k: &str| match k.to_ascii_uppercase().as_str() {
+            "SYSTEMROOT" => Some(r"C:\Windows".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\majian".to_string()),
+            _ => None,
+        };
+        let hklm = r"%SystemRoot%\system32;C:\Program Files\GitHub CLI\";
+        let hkcu = r"%USERPROFILE%\.cargo\bin;c:\program files\github cli";
+        let current = r"C:\Windows\System32;C:\custom\venv\bin";
+
+        let merged = merge_and_expand_windows_path(hklm, hkcu, current, lookup);
+        assert_eq!(
+            merged,
+            r"C:\Windows\system32;C:\Program Files\GitHub CLI\;C:\Users\majian\.cargo\bin;C:\custom\venv\bin"
+        );
+    }
+
+    #[test]
+    fn ensure_shell_env_hooks_writes_zsh_bash_and_pwsh_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = ensure_shell_env_hooks(tmp.path()).unwrap();
+        assert!(hooks.zsh_dir.join(".zshrc").is_file());
+        assert!(hooks.bash_init.is_file());
+        assert!(hooks.pwsh_init.is_file());
+        let ps = std::fs::read_to_string(&hooks.pwsh_init).unwrap();
+        assert!(ps.contains("__tmate_env_sync"));
+        assert!(ps.contains("TMATE_ENV_GEN_FILE"));
+        assert!(ps.contains("$req.Proxy = $null"));
+        assert!(ps.contains("function global:prompt"));
+    }
 }
