@@ -684,7 +684,7 @@ impl TmatedEngine {
             .claim_first_turn_bootstrap(&event.pane_id)
         {
             let interop = format!(
-                "Teammate pane {} (workspace '{}'). When you need cross-machine state or peer panes, call MCP tmate_list_servers or tmate_list_panes on demand.",
+                "Teammate pane {} (workspace '{}'). When you need cross-server state or other panes, call MCP tmate_list_servers or tmate_list_panes on demand. Tab/pane numbers are reused after close, so resolve addresses right before acting and use pane_id (pane-...) for references kept across steps.",
                 sess.addr(),
                 sess.workspace_name
             );
@@ -859,7 +859,7 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "tmate_list_servers",
-            "description": "List live Teammate Mesh servers (local + remote peers) with their online status, OS/arch, and detected coding agents. Call on demand before cross-machine operations.",
+            "description": "List live Teammate Mesh servers (local + remote servers) with their online status, OS/arch, and detected coding agents. Call on demand before cross-server operations.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -867,13 +867,13 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_list_panes",
-            "description": "List live Teammate panes across local and Mesh peer servers with their hierarchical server/w/t/p addresses and status.",
+            "description": "List live Teammate panes across local and remote Mesh servers with their hierarchical server/w/t/p addresses and status. Tab/pane numbers are reused after close, so the process behind an address can change: resolve it (list panes/team) right before acting, and use the pane ID (pane-...) for references kept across steps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "server_id": {
                         "type": "string",
-                        "description": "Optional server_id filter (e.g. 'local' or a Mesh peer id)."
+                        "description": "Optional server_id filter (e.g. 'local' or a remote Mesh server id)."
                     }
                 }
             }
@@ -886,7 +886,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Pane hierarchical address (e.g. 'local/w1/t1/p1' or 'bmg-dev/w1/t2') or pane_id."
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1/p1' or 'bmg-dev/w1/t2') or pane_id. Tab/pane numbers are reused after close, so the process behind an address can change: resolve it (list panes/team) right before acting, and use the pane ID (pane-...) for references kept across steps."
                     },
                     "lines": {
                         "type": "integer",
@@ -917,7 +917,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Pane hierarchical address (e.g. 'local/w1/t1') or pane_id."
+                        "description": "Pane hierarchical address (e.g. 'local/w1/t1') or pane_id. Tab/pane numbers are reused after close, so the process behind an address can change: resolve it (list panes/team) right before acting, and use the pane ID (pane-...) for references kept across steps."
                     },
                     "prompt": {
                         "type": "string",
@@ -934,13 +934,13 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_open_pane",
-            "description": "Open a new terminal or coding-agent pane on the local server or a remote Mesh peer, optionally running an initial command in its PTY.",
+            "description": "Open a new terminal or coding-agent pane on the local server or a remote Mesh server, optionally running an initial command in its PTY.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "server_id": {
                         "type": "string",
-                        "description": "Target server_id ('local' or a remote Mesh peer id; defaults to 'local')."
+                        "description": "Target server_id ('local' or a remote Mesh server id; defaults to 'local')."
                     },
                     "working_dir": {
                         "type": "string",
@@ -986,7 +986,7 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "workspace": {
                         "type": "string",
-                        "description": "Optional source workspace_id, hierarchical address ('local/w1' or 'local/w1/t1/p1'), or pane_id. Omit to use the caller pane's workspace."
+                        "description": "Optional source workspace_id, hierarchical address ('local/w1' or 'local/w1/t1/p1'), or pane_id. Omit to use the caller pane's workspace. Tab/pane numbers are reused after close, so the process behind an address can change: resolve it (list panes/team) right before acting, and use the pane ID (pane-...) for references kept across steps."
                     },
                     "target_root_path": {
                         "type": "string",
@@ -1726,6 +1726,79 @@ mod tests {
         assert!(names.contains(&"tmate_handoff_patch"));
         assert!(names.contains(&"tmate_list_servers"));
         assert!(names.contains(&"tmate_dispatch_pane"));
+    }
+
+    #[test]
+    fn mcp_tool_descriptions_enforce_canonical_terminology_and_reuse_guidance() {
+        const BANNED: &[&str] = &[
+            "session", "sessions", "node", "nodes", "machine", "machines", "peer", "peers",
+        ];
+        fn collect_descriptions<'a>(val: &'a Value, path: &str, out: &mut Vec<(String, &'a str)>) {
+            match val {
+                Value::Object(map) => {
+                    if let Some(desc) = map.get("description").and_then(Value::as_str) {
+                        out.push((path.to_string(), desc));
+                    }
+                    for (k, v) in map {
+                        let next = if path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        collect_descriptions(v, &next, out);
+                    }
+                }
+                Value::Array(arr) => {
+                    for (idx, item) in arr.iter().enumerate() {
+                        let label = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| idx.to_string());
+                        collect_descriptions(item, &label, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let defs = mcp_tool_definitions();
+        let mut descs = Vec::new();
+        collect_descriptions(&defs, "", &mut descs);
+        assert!(!descs.is_empty());
+
+        let mut violations = Vec::new();
+        for (path, desc) in &descs {
+            for word in desc
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+            {
+                let lower = word.to_ascii_lowercase();
+                if BANNED.contains(&lower.as_str()) {
+                    violations.push(format!("{path}: banned word '{word}' in \"{desc}\""));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "MCP tool descriptions must use canonical Server/Pane terminology:\n{}",
+            violations.join("\n")
+        );
+
+        for tool_name in [
+            "tmate_read_pane",
+            "tmate_dispatch_pane",
+            "tmate_handoff_patch",
+        ] {
+            let has_guidance = descs.iter().any(|(path, desc)| {
+                path.starts_with(tool_name)
+                    && desc.contains("Tab/pane numbers are reused after close")
+            });
+            assert!(
+                has_guidance,
+                "{tool_name} must warn agents that tab/pane numbers are reused after close"
+            );
+        }
     }
 
     #[test]

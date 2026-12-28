@@ -1781,6 +1781,52 @@ mod tests {
         let resolved_rev = resolve_mention_targets(&mentions_rev, &team, &sessions);
         assert!(resolved_rev.is_empty());
 
+        // When a pane-pinned member's pane closes and a brand-new pane reuses its w/t/p
+        // number, @mention must NOT silently deliver to the new process.
+        let sessions_reused = vec![
+            PaneRecord {
+                id: "pane-agent-closed".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-a".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                runtime: tmate_domain::RuntimeKind::CopilotCli,
+                status: PaneStatus::Completed,
+                ..Default::default()
+            },
+            PaneRecord {
+                id: "pane-agent-new-occupant".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-a".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                runtime: tmate_domain::RuntimeKind::CopilotCli,
+                status: PaneStatus::Running,
+                ..Default::default()
+            },
+        ];
+        let pinned_team = Team {
+            id: "team-pinned".into(),
+            name: "Pinned".into(),
+            kind: Some(TeamKind::Agent),
+            members: vec![TeamMember {
+                id: "tm-pinned".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-a".into(),
+                pane_id: Some("pane-agent-closed".into()),
+                alias: "coder".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let m_alias =
+            parse_mentions_from_body("@coder run tests", &pinned_team, &sessions_reused, &[]);
+        assert!(resolve_mention_targets(&m_alias, &pinned_team, &sessions_reused).is_empty());
+        let m_all = parse_mentions_from_body("@all run tests", &pinned_team, &sessions_reused, &[]);
+        assert!(resolve_mention_targets(&m_all, &pinned_team, &sessions_reused).is_empty());
+
         // Symmetrically, in a Shell team, only the plain shell pane resolves.
         let shell_team = Team {
             kind: Some(TeamKind::Shell),
