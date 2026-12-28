@@ -189,6 +189,11 @@ pub enum TextKey {
     StatusNotInitialized,
     StatusOffline,
     StatusUpgrading,
+    StatusNeedsUpdate,
+    ProtocolMismatchTitle,
+    ProtocolMismatchRestartDaemon,
+    ProtocolMismatchUpdateDesktop,
+    ProtocolMismatchManualReinstall,
     ServerLocalAliasSuffix,
     ActionRemoveServer,
     ServerGroupOnline,
@@ -845,6 +850,21 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::StatusUpgrading) => "Upgrading",
         (Locale::ZhCn, TextKey::StatusUpgrading) => "升级中",
+
+        (Locale::En, TextKey::StatusNeedsUpdate) => "Needs update",
+        (Locale::ZhCn, TextKey::StatusNeedsUpdate) => "需要更新",
+
+        (Locale::En, TextKey::ProtocolMismatchTitle) => "Version Mismatch",
+        (Locale::ZhCn, TextKey::ProtocolMismatchTitle) => "版本不兼容",
+
+        (Locale::En, TextKey::ProtocolMismatchRestartDaemon) => "Restart daemon",
+        (Locale::ZhCn, TextKey::ProtocolMismatchRestartDaemon) => "重启守护进程",
+
+        (Locale::En, TextKey::ProtocolMismatchUpdateDesktop) => "Update Desktop",
+        (Locale::ZhCn, TextKey::ProtocolMismatchUpdateDesktop) => "更新桌面端",
+
+        (Locale::En, TextKey::ProtocolMismatchManualReinstall) => "Manual / SSH reinstall required",
+        (Locale::ZhCn, TextKey::ProtocolMismatchManualReinstall) => "需要手动或通过 SSH 重装",
 
         (Locale::En, TextKey::ServerLocalAliasSuffix) => "(local)",
         (Locale::ZhCn, TextKey::ServerLocalAliasSuffix) => "（本机）",

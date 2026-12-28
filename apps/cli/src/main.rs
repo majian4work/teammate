@@ -650,7 +650,34 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Status => {
-            let st = client.status().await?;
+            let st = match client.status().await {
+                Ok(st) => st,
+                Err(tmate_client::ClientError::ProtocolMismatch {
+                    daemon_version,
+                    protocol_version,
+                    min_compat_version,
+                    l0_overlap,
+                    pid,
+                }) => {
+                    let cli_ver = env!("CARGO_PKG_VERSION");
+                    let cli_proto = tmate_protocol::PROTOCOL_VERSION;
+                    if !l0_overlap {
+                        eprintln!(
+                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}) has no overlapping L0 control version with tmate v{cli_ver} — manual/SSH reinstall required"
+                        );
+                    } else if protocol_version < cli_proto {
+                        eprintln!(
+                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}) is older than tmate v{cli_ver} (protocol v{cli_proto}) — run 'tmate daemon restart'"
+                        );
+                    } else {
+                        eprintln!(
+                            "Protocol mismatch: tmated v{daemon_version} (pid {pid}, protocol v{protocol_version}, min v{min_compat_version}) is newer than tmate v{cli_ver} (protocol v{cli_proto}) — upgrade tmate CLI"
+                        );
+                    }
+                    std::process::exit(2);
+                }
+                Err(err) => return Err(err.into()),
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {

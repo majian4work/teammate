@@ -642,10 +642,22 @@ pub(crate) struct EnvRowInputs {
     pub(crate) _subs: Vec<Subscription>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LocalProtocolMismatch {
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub min_compat_version: u32,
+    pub l0_overlap: bool,
+    pub pid: u32,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 pub struct TmateApp {
     pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) locale: Locale,
+    pub(crate) local_protocol_mismatch: Option<LocalProtocolMismatch>,
     pub(crate) active_view: ActiveView,
     pub(crate) right_tab: RightInspectorTab,
     pub(crate) right_panel_open: bool,
@@ -1733,6 +1745,7 @@ impl TmateApp {
             client,
             runtime,
             locale: Locale::En,
+            local_protocol_mismatch: None,
             active_view: ActiveView::Sessions,
             right_tab: RightInspectorTab::Files,
             right_panel_open: false,
@@ -1871,8 +1884,26 @@ impl TmateApp {
         let core_client = Arc::clone(&app.client);
         match app.runtime.block_on(fetch_core_snapshot(core_client)) {
             Ok(snap) => {
+                app.local_protocol_mismatch = None;
                 app.sync_tabs_with_snapshot(&snap);
                 app.snapshot = snap;
+            }
+            Err(tmate_client::ClientError::ProtocolMismatch {
+                daemon_version,
+                protocol_version,
+                min_compat_version,
+                l0_overlap,
+                pid,
+            }) => {
+                app.local_protocol_mismatch = Some(LocalProtocolMismatch {
+                    daemon_version,
+                    protocol_version,
+                    min_compat_version,
+                    l0_overlap,
+                    pid,
+                    busy: false,
+                    error: None,
+                });
             }
             Err(err) => {
                 app.snapshot.last_error = Some(err.to_string());
@@ -1891,9 +1922,30 @@ impl TmateApp {
                 .spawn(async move { init_rt.block_on(fetch_snapshot(init_client)) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Ok(snap) = snap_res {
-                    this.sync_tabs_with_snapshot(&snap);
-                    this.snapshot = snap;
+                match snap_res {
+                    Ok(snap) => {
+                        this.local_protocol_mismatch = None;
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                    }
+                    Err(tmate_client::ClientError::ProtocolMismatch {
+                        daemon_version,
+                        protocol_version,
+                        min_compat_version,
+                        l0_overlap,
+                        pid,
+                    }) => {
+                        this.local_protocol_mismatch = Some(LocalProtocolMismatch {
+                            daemon_version,
+                            protocol_version,
+                            min_compat_version,
+                            l0_overlap,
+                            pid,
+                            busy: false,
+                            error: None,
+                        });
+                    }
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -2225,8 +2277,26 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(snap) => {
+                        this.local_protocol_mismatch = None;
                         this.sync_tabs_with_snapshot(&snap);
                         this.snapshot = snap;
+                    }
+                    Err(tmate_client::ClientError::ProtocolMismatch {
+                        daemon_version,
+                        protocol_version,
+                        min_compat_version,
+                        l0_overlap,
+                        pid,
+                    }) => {
+                        this.local_protocol_mismatch = Some(LocalProtocolMismatch {
+                            daemon_version,
+                            protocol_version,
+                            min_compat_version,
+                            l0_overlap,
+                            pid,
+                            busy: false,
+                            error: None,
+                        });
                     }
                     Err(err) => {
                         this.snapshot.last_error = Some(err.to_string());
@@ -7152,10 +7222,201 @@ impl TmateApp {
             .child(left_el)
             .child(right)
     }
+    fn render_local_protocol_mismatch_screen(
+        &self,
+        mismatch: LocalProtocolMismatch,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_kit::component::{Disableable as _, StyledExt as _};
+        let loc = self.locale;
+        let desktop_ver = env!("CARGO_PKG_VERSION");
+        let desktop_proto = tmate_protocol::PROTOCOL_VERSION;
+        let daemon_older = mismatch.protocol_version < desktop_proto;
+
+        let detail = if !mismatch.l0_overlap {
+            format!(
+                "Desktop v{desktop_ver} (protocol v{desktop_proto}) · tmated v{} (pid {}, protocol v{})",
+                mismatch.daemon_version, mismatch.pid, mismatch.protocol_version
+            )
+        } else if daemon_older {
+            format!(
+                "tmated v{} (pid {}, protocol v{}) → Desktop v{desktop_ver} (protocol v{desktop_proto})",
+                mismatch.daemon_version, mismatch.pid, mismatch.protocol_version
+            )
+        } else {
+            format!(
+                "Desktop v{desktop_ver} (protocol v{desktop_proto}) → tmated v{} (protocol v{}, min v{})",
+                mismatch.daemon_version, mismatch.protocol_version, mismatch.min_compat_version
+            )
+        };
+
+        let mut card = v_flex()
+            .max_w(px(420.0))
+            .w_full()
+            .p_6()
+            .gap_3()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child(t(loc, TextKey::ProtocolMismatchTitle)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail),
+            );
+
+        if let Some(err) = mismatch.error.as_deref() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(err.to_string()),
+            );
+        }
+
+        if !mismatch.l0_overlap {
+            card = card.child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().warning)
+                    .child(t(loc, TextKey::ProtocolMismatchManualReinstall)),
+            );
+        } else if daemon_older {
+            card = card.child(
+                Button::new("mismatch-restart-daemon-btn")
+                    .primary()
+                    .mt_2()
+                    .loading(mismatch.busy)
+                    .disabled(mismatch.busy)
+                    .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                            m.busy = true;
+                            m.error = None;
+                        }
+                        cx.notify();
+                        let client = Arc::clone(&this.client);
+                        let rt = Arc::clone(&this.runtime);
+                        cx.spawn(async move |weak, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    rt.block_on(async move {
+                                        let _ = client.control_restart().await;
+                                        tokio::time::sleep(Duration::from_millis(450)).await;
+                                        fetch_snapshot(client).await
+                                    })
+                                })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                match res {
+                                    Ok(snap) => {
+                                        this.local_protocol_mismatch = None;
+                                        this.sync_tabs_with_snapshot(&snap);
+                                        this.snapshot = snap;
+                                    }
+                                    Err(e) => {
+                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                            m.busy = false;
+                                            m.error = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            );
+        } else {
+            card = card.child(
+                Button::new("mismatch-update-desktop-btn")
+                    .primary()
+                    .mt_2()
+                    .loading(mismatch.busy)
+                    .disabled(mismatch.busy)
+                    .label(t(loc, TextKey::ProtocolMismatchUpdateDesktop))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                            m.busy = true;
+                            m.error = None;
+                        }
+                        cx.notify();
+                        let client = Arc::clone(&this.client);
+                        let rt = Arc::clone(&this.runtime);
+                        cx.spawn(async move |weak, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    rt.block_on(async move {
+                                        client
+                                            .upgrade_node(
+                                                "local".into(),
+                                                tmate_protocol::UpdateSource::GithubRelease,
+                                                None,
+                                                None,
+                                            )
+                                            .await
+                                    })
+                                })
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                match res {
+                                    Ok(out) if out.succeeded => {
+                                        this.local_protocol_mismatch = None;
+                                        this.refresh_async(cx);
+                                    }
+                                    Ok(out) => {
+                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                            m.busy = false;
+                                            m.error = Some(out.message);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                            m.busy = false;
+                                            m.error = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+            );
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(card)
+    }
 }
 
 impl Render for TmateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(mismatch) = self.local_protocol_mismatch.clone() {
+            return self
+                .render_local_protocol_mismatch_screen(mismatch, cx)
+                .into_any_element();
+        }
         if self.pending_clear_files_filter {
             self.pending_clear_files_filter = false;
             self.files_filter_input.update(cx, |inp, cx| {
@@ -7230,6 +7491,7 @@ impl Render for TmateApp {
             .children(team_ctx_menu)
             .children(server_ctx_menu)
             .children(modal)
+            .into_any_element()
     }
 }
 

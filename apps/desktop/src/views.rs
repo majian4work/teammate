@@ -3419,6 +3419,107 @@ impl TmateApp {
                     }
                 }
 
+                // Remote incompatible servers rendered inline in the Servers list with
+                // "Needs update" status + inline outline "Update" button (Tier 1).
+                for peer in &self.snapshot.incompatible.peers {
+                    let already_listed = self.snapshot.servers.iter().any(|s| {
+                        s.node_id.as_deref() == Some(peer.node_id.as_str())
+                            || s.id == peer.server_id
+                    });
+                    if already_listed {
+                        continue;
+                    }
+                    let peer_label = if !peer.display_name.is_empty()
+                        && !peer.display_name.starts_with("node-")
+                    {
+                        peer.display_name.clone()
+                    } else if !peer.server_id.is_empty() && !peer.server_id.starts_with("node-") {
+                        peer.server_id.clone()
+                    } else {
+                        "remote".to_string()
+                    };
+                    let peer_target = peer.server_id.clone();
+                    let is_updating = self.is_node_updating(&peer_target);
+                    let detail = format!(
+                        "v{} (protocol v{}) · {}",
+                        peer.app_version, peer.protocol_version, peer.mesh_addr
+                    );
+                    let rel_tag = latest_release_tag.clone();
+                    col = col.child(
+                        h_flex()
+                            .id(SharedString::from(format!(
+                                "srv-incompat-row-{}",
+                                peer.node_id
+                            )))
+                            .px_3()
+                            .py_2p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().size_2().rounded_full().bg(cx.theme().warning))
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div().text_sm().font_semibold().child(peer_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().warning)
+                                            .child(t(loc, TextKey::StatusNeedsUpdate)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "srv-incompat-upd-{}",
+                                            peer.node_id
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .h(px(24.0))
+                                        .loading(is_updating)
+                                        .disabled(is_updating)
+                                        .label(if is_updating {
+                                            t(loc, TextKey::UpdateStatusUpdating)
+                                        } else {
+                                            t(loc, TextKey::UpdateNodeAction)
+                                        })
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.trigger_upgrade_node(
+                                                    peer_target.clone(),
+                                                    tmate_protocol::UpdateSource::GithubRelease,
+                                                    None,
+                                                    rel_tag.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+                }
+
                 col = col.child(
                     h_flex().pt_2().child(
                         Button::new("srv-add-bottom")
