@@ -107,6 +107,17 @@ After implementing any user-facing feature or fix, **do not rely solely on unit 
   - **Resilience to incidental user input**: Do not abort automated UI testing on an occasional `interrupted` event caused by incidental mouse/keyboard movement. Re-read the UI state (`getAXState`), wait briefly, and retry several times (e.g. 3–4 attempts). Only if interruptions persist continuously across retries should you pause and inform the user that automated testing is in progress and ask them not to interact with the window until it completes.
   - **Process hygiene**: Only stop/restart Teammate-owned processes (`tmated`, `tmate-desktop`, `tmate-runner`) when rebuilding/restarting binaries.
 
+### Independent Audits
+
+Run audits in a **separate session** from the one that wrote the code. Auditors do not edit product code; they produce a
+prioritized backlog, hand user-approved items to a coding session (one commit per item, no push), and verify the results.
+
+- **`product-audit`** (`.agents/skills/product-audit/SKILL.md`): Consistency after each batch of user-facing changes,
+  Usability before each release, Subtraction before adding a major feature or when a surface grows.
+- **`stability-audit`** (`.agents/skills/stability-audit/SKILL.md`): before each release and after changes to the daemon,
+  runner, supervisor, protocol, storage, Mesh, or terminal rendering. Measured baselines, sandbox fault injection only.
+- Every finding that breaks an existing rule or regresses a baseline gets an automated regression guard.
+
 ## 5. Self-Evolve Safety Rules
 
 - Always work in an isolated worktree on branch `self-evolve/<slug>`.
