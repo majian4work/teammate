@@ -338,6 +338,12 @@ pub struct UpgradeResultRecord {
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// Exact pre-upgrade SQLite WAL backup path tied to this upgrade (never guessed via `.max()`).
+    #[serde(default)]
+    pub db_backup_path: Option<String>,
+    /// Exact list of binaries swapped during this upgrade.
+    #[serde(default)]
+    pub swapped_binaries: Vec<String>,
 }
 
 fn probe_binary_version(bin: &Path) -> Option<String> {
@@ -4540,8 +4546,97 @@ impl TmatedEngine {
             ));
         }
 
-        let mut restored = Vec::new();
-        let mut restored_tmated: Option<PathBuf> = None;
+        // Bind rollback strictly to the exact DB backup recorded for the last upgrade;
+        // never scan `backups/` with `.max()` and NEVER overwrite the live open WAL DB in-process.
+        let recorded_upgrade = self.read_upgrade_result();
+        let recorded_db_backup: Option<PathBuf> = match recorded_upgrade
+            .as_ref()
+            .and_then(|r| r.db_backup_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(bak_str) => {
+                let bak_path = PathBuf::from(bak_str);
+                if !bak_path.is_file() {
+                    return Err(format!(
+                        "Recorded pre-upgrade DB backup '{}' is missing; refusing rollback",
+                        bak_path.display()
+                    ));
+                }
+                if let Some(rec) = recorded_upgrade.as_ref()
+                    && let Ok(started) = chrono::DateTime::parse_from_rfc3339(&rec.started_at)
+                    && let Ok(meta) = std::fs::metadata(&bak_path)
+                    && let Ok(mtime) = meta.modified()
+                {
+                    let mtime_dt: chrono::DateTime<Utc> = mtime.into();
+                    let boundary = started.with_timezone(&Utc) - chrono::Duration::seconds(120);
+                    if mtime_dt < boundary {
+                        return Err(format!(
+                            "Recorded DB backup '{}' predates the last upgrade boundary ({}); refusing automatic DB rollback",
+                            bak_path.display(),
+                            rec.started_at
+                        ));
+                    }
+                }
+                Some(bak_path)
+            }
+            None => None,
+        };
+
+        let restored_names: Vec<String> = prev_files.iter().map(|(n, _, _)| n.clone()).collect();
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let is_real_daemon = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+
+        let now = Utc::now().to_rfc3339();
+        if is_real_daemon {
+            let tmated_bin = install_dir.join(daemon_name);
+            let msg = format!(
+                "Scheduled detached rollback for {} binary(ies) ({}){}",
+                restored_names.len(),
+                restored_names.join(", "),
+                if recorded_db_backup.is_some() {
+                    " + recorded DB backup"
+                } else {
+                    ""
+                }
+            );
+            self.write_upgrade_result(&UpgradeResultRecord {
+                target: "local".to_string(),
+                phase: "rolling_back".to_string(),
+                result: "pending".to_string(),
+                rolled_back: false,
+                previous_version: Some(DAEMON_VERSION.to_string()),
+                target_version: recorded_upgrade
+                    .as_ref()
+                    .and_then(|r| r.previous_version.clone()),
+                message: msg.clone(),
+                started_at: now,
+                completed_at: None,
+                db_backup_path: recorded_db_backup
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                swapped_binaries: restored_names.clone(),
+            });
+            self.schedule_detached_rollback(
+                tmated_bin,
+                install_dir,
+                restored_names.clone(),
+                recorded_db_backup,
+                recorded_upgrade
+                    .as_ref()
+                    .and_then(|r| r.previous_version.clone()),
+            );
+            return Ok((restored_names, msg));
+        }
+
+        // In-process test harness path (not a real `tmated` process): restore `*.prev` binaries
+        // without touching the live open SQLite WAL DB.
         for (orig_name, prev_path, dst_path) in prev_files {
             #[cfg(windows)]
             {
@@ -4557,38 +4652,12 @@ impl TmatedEngine {
             std::fs::rename(&prev_path, &dst_path)
                 .or_else(|_| std::fs::copy(&prev_path, &dst_path).map(|_| ()))
                 .map_err(|e| format!("failed to restore '{orig_name}' from .prev: {e}"))?;
-            if orig_name == "tmated" || orig_name == "tmated.exe" {
-                restored_tmated = Some(dst_path);
-            }
-            restored.push(orig_name);
         }
 
-        // Restore most recent pre-upgrade DB backup if present.
-        let backups_dir = self.config.data_dir.join("backups");
-        if let Ok(entries) = std::fs::read_dir(&backups_dir) {
-            let latest_backup = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("tmated-pre-upgrade-"))
-                })
-                .max();
-            if let Some(bak) = latest_backup {
-                let db_path = self.config.data_dir.join("tmated.db");
-                let _ = std::fs::remove_file(self.config.data_dir.join("tmated.db-wal"));
-                let _ = std::fs::remove_file(self.config.data_dir.join("tmated.db-shm"));
-                let _ = std::fs::copy(&bak, &db_path);
-            }
-        }
-
-        let now = Utc::now().to_rfc3339();
         let msg = format!(
             "Restored {} binary(ies) from *.prev ({}) and scheduled restart",
-            restored.len(),
-            restored.join(", ")
+            restored_names.len(),
+            restored_names.join(", ")
         );
         self.write_upgrade_result(&UpgradeResultRecord {
             target: "local".to_string(),
@@ -4596,15 +4665,18 @@ impl TmatedEngine {
             result: "rolled_back".to_string(),
             rolled_back: true,
             previous_version: Some(DAEMON_VERSION.to_string()),
-            target_version: None,
+            target_version: recorded_upgrade
+                .as_ref()
+                .and_then(|r| r.previous_version.clone()),
             message: msg.clone(),
             started_at: now.clone(),
             completed_at: Some(now),
+            db_backup_path: recorded_db_backup
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            swapped_binaries: restored_names.clone(),
         });
-        if let Some(bin) = restored_tmated.or_else(|| self.resolve_self_daemon_binary().ok()) {
-            self.schedule_detached_self_restart(bin);
-        }
-        Ok((restored, msg))
+        Ok((restored_names, msg))
     }
 
     fn collect_local_diagnostics(
@@ -5045,6 +5117,9 @@ impl TmatedEngine {
         target_ver: Option<String>,
     ) {
         let started_at = Utc::now().to_rfc3339();
+        let db_backup_str = db_backup_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
         self.write_upgrade_result(&UpgradeResultRecord {
             target: "local".to_string(),
             phase: "scheduled".to_string(),
@@ -5056,6 +5131,8 @@ impl TmatedEngine {
                 .to_string(),
             started_at: started_at.clone(),
             completed_at: None,
+            db_backup_path: db_backup_str.clone(),
+            swapped_binaries: swapped_bins.clone(),
         });
 
         let daemon_name = if cfg!(windows) {
@@ -5128,7 +5205,7 @@ while [ $j -lt 75 ]; do
 done
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ "$HEALTHY" = "1" ]; then
-  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s)","started_at":"%s","completed_at":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" > "$RESULT"
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
   exit 0
 fi
 kill "$NEW_PID" 2>/dev/null || true
@@ -5145,7 +5222,7 @@ if [ -n "$DB_BAK" ] && [ -f "$DB_BAK" ]; then
 fi
 rm -f "$READY"
 "$BIN" "$@" >/dev/null 2>&1 </dev/null &
-printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" > "$RESULT"
+printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
@@ -5222,7 +5299,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                      }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if ($healthy) {{\n\
-                       @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                       @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
                        exit 0\n\
                      }}\n\
                      if (-not $proc.HasExited) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
@@ -5240,7 +5317,7 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
                      [void](Start-TmatedDetached $bin $argLine)\n\
-                     @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n",
+                     @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
                     arg_line = ps_arg_line,
@@ -5273,6 +5350,205 @@ printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_
                 .stderr(Stdio::null());
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached upgrade helper: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    /// V1: Detached rollback helper — waits for the running `tmated` PID to exit (closing the
+    /// live SQLite WAL store) BEFORE restoring the exact recorded DB backup and swapping `*.prev`
+    /// binaries back in-place, then relaunches `tmated` and writes `upgrade-result.json`.
+    fn schedule_detached_rollback(
+        &self,
+        tmated_bin: PathBuf,
+        install_dir: PathBuf,
+        rollback_bins: Vec<String>,
+        db_backup_path: Option<PathBuf>,
+        target_ver: Option<String>,
+    ) {
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args = self.build_self_restart_args();
+        let data_dir = self.config.data_dir.clone();
+        let ready_path = data_dir.join("daemon-ready.json");
+        let result_path = self.upgrade_result_path();
+        let db_path = data_dir.join("tmated.db");
+        let started_at = Utc::now().to_rfc3339();
+        let prev_ver_s = DAEMON_VERSION.to_string();
+        let target_ver_s = target_ver.unwrap_or_default();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let old_pid = std::process::id();
+            let bin_str = tmated_bin.to_string_lossy().to_string();
+            let db_backup_s = db_backup_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            #[cfg(unix)]
+            {
+                let sh_escape = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let bins_list = rollback_bins
+                    .iter()
+                    .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let script = format!(
+                    r#"
+OLD_PID={old_pid}
+BIN={bin}
+READY={ready}
+RESULT={result}
+DB={db}
+DB_BAK={db_bak}
+PREV_VER={prev_ver}
+TGT_VER={tgt_ver}
+STARTED={started}
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+ERR=""
+if [ -n "$DB_BAK" ]; then
+  if [ -f "$DB_BAK" ]; then
+    rm -f "$DB-wal" "$DB-shm"
+    if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
+      ERR="failed to restore DB backup"
+    fi
+  else
+    ERR="recorded DB backup missing"
+  fi
+fi
+if [ -z "$ERR" ]; then
+  for f in {bins_list}; do
+    if [ -f "$f.prev" ]; then
+      if ! (mv -f "$f.prev" "$f" 2>/dev/null || cp -f "$f.prev" "$f" 2>/dev/null); then
+        ERR="failed to restore $f.prev"
+        break
+      fi
+    fi
+  done
+fi
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+if [ -z "$ERR" ]; then
+  printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Rolled back binaries and recorded DB backup after clean shutdown","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+else
+  printf '{{"target":"local","phase":"rollback_failed","result":"error","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Rollback error: %s","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$ERR" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+fi
+"#,
+                    old_pid = old_pid,
+                    bin = sh_escape(&bin_str),
+                    ready = sh_escape(&ready_path.to_string_lossy()),
+                    result = sh_escape(&result_path.to_string_lossy()),
+                    db = sh_escape(&db_path.to_string_lossy()),
+                    db_bak = sh_escape(&db_backup_s),
+                    prev_ver = sh_escape(&prev_ver_s),
+                    tgt_ver = sh_escape(&target_ver_s),
+                    started = sh_escape(&started_at),
+                    bins_list = bins_list,
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(&script).arg("tmated-rollback-helper");
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached rollback helper: {e}");
+                    return;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let ps_esc = |s: &str| s.replace('\'', "''");
+                let ps_arg_line = ps_esc(&join_windows_cmdline_args(&orig_args));
+                let ps_bins_array = rollback_bins
+                    .iter()
+                    .map(|b| format!("'{}'", ps_esc(&install_dir.join(b).to_string_lossy())))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let script = format!(
+                    "$oldPid = {old_pid}\n\
+                     $bin = '{bin}'\n\
+                     $argLine = '{arg_line}'\n\
+                     $ready = '{ready}'\n\
+                     $result = '{result}'\n\
+                     $db = '{db}'\n\
+                     $dbBak = '{db_bak}'\n\
+                     $prevVer = '{prev_ver}'\n\
+                     $tgtVer = '{tgt_ver}'\n\
+                     $started = '{started}'\n\
+                     $bins = @({bins})\n\
+                     Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
+                     Start-Sleep -Milliseconds 150\n\
+                     $err = $null\n\
+                     try {{\n\
+                       if ($dbBak) {{\n\
+                         if (-not (Test-Path -LiteralPath $dbBak)) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
+                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                         Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
+                       }}\n\
+                       foreach ($f in $bins) {{\n\
+                         $p = $f + '.prev'\n\
+                         if (Test-Path -LiteralPath $p) {{\n\
+                           if (Test-Path -LiteralPath $f) {{ Remove-Item -LiteralPath $f -Force -ErrorAction Stop }}\n\
+                           Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
+                         }}\n\
+                       }}\n\
+                     }} catch {{\n\
+                       $err = $_.Exception.Message\n\
+                     }}\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                     $psi.FileName = $bin\n\
+                     $psi.Arguments = $argLine\n\
+                     $psi.UseShellExecute = $false\n\
+                     $psi.CreateNoWindow = $true\n\
+                     [void][System.Diagnostics.Process]::Start($psi)\n\
+                     $now = (Get-Date).ToUniversalTime().ToString('o')\n\
+                     if (-not $err) {{\n\
+                       @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Rolled back binaries and recorded DB backup after clean shutdown'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                     }} else {{\n\
+                       @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Rollback error: ' + $err); started_at=$started; completed_at=$now; db_backup_path=$dbBak }} | ConvertTo-Json -Compress | Set-Content -LiteralPath $result -Encoding UTF8\n\
+                     }}\n",
+                    old_pid = old_pid,
+                    bin = ps_esc(&bin_str),
+                    arg_line = ps_arg_line,
+                    ready = ps_esc(&ready_path.to_string_lossy()),
+                    result = ps_esc(&result_path.to_string_lossy()),
+                    db = ps_esc(&db_path.to_string_lossy()),
+                    db_bak = ps_esc(&db_backup_s),
+                    prev_ver = ps_esc(&prev_ver_s),
+                    tgt_ver = ps_esc(&target_ver_s),
+                    started = ps_esc(&started_at),
+                    bins = ps_bins_array,
+                );
+                let helper_ps1 = data_dir.join(format!(".rollback-helper-{old_pid}.ps1"));
+                if let Err(e) = std::fs::write(&helper_ps1, &script) {
+                    tracing::error!("failed to write rollback helper script: {e}");
+                    return;
+                }
+                let mut cmd = hidden_command("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&helper_ps1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached rollback helper: {e}");
                     return;
                 }
             }

@@ -1332,6 +1332,18 @@ async fn l0_in_place_upgrade_bad_sha_refused_and_first_upgrade_rollback_restores
         !backups.is_empty(),
         "pre-upgrade SQLite WAL backup must exist"
     );
+    // V1: upgrade-result.json must record the exact DB backup path tied to this upgrade.
+    let rec_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data_dir.join("upgrade-result.json")).unwrap(),
+    )
+    .unwrap();
+    let recorded_bak = rec_json["db_backup_path"]
+        .as_str()
+        .expect("upgrade-result.json must record exact db_backup_path");
+    assert!(
+        std::path::Path::new(recorded_bak).is_file(),
+        "recorded db_backup_path must point to the created backup file"
+    );
 
     // 3. ControlRollback restores *.prev back to the live binary and records rolled_back=true.
     let rb_resp = client.control_rollback(None).await.unwrap();
