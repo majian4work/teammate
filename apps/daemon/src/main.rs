@@ -64,6 +64,17 @@ async fn main() -> anyhow::Result<()> {
         cfg.node_name = Some(name);
     }
 
+    let prod_data_dir = DaemonConfig::default_paths(false).data_dir;
+    if cfg.data_dir == prod_data_dir
+        && (args.sandbox || cfg.ipc_endpoint.contains("tmated-sandbox"))
+    {
+        anyhow::bail!(
+            "refusing to bind sandbox mode/IPC ({}) to the default production data_dir ({})",
+            cfg.ipc_endpoint,
+            cfg.data_dir.display()
+        );
+    }
+
     std::fs::create_dir_all(&cfg.data_dir)?;
     let lock_path = cfg.data_dir.join("tmated.lock");
     let lock_file = std::fs::OpenOptions::new()

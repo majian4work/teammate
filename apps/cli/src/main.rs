@@ -533,7 +533,7 @@ enum DaemonCmd {
     Stop,
 }
 
-fn build_client(cli: &Cli) -> TmateClient {
+fn build_client_options(cli: &Cli) -> ClientOptions {
     let mut opts = ClientOptions {
         sandbox_mode: cli.sandbox,
         ..Default::default()
@@ -552,8 +552,17 @@ fn build_client(cli: &Cli) -> TmateClient {
     }
     if let Some(ipc) = &cli.ipc {
         opts.ipc_endpoint = ipc.clone();
+        // Explicit `--ipc` without `--data-dir` targets an already-running daemon
+        // (e.g. a sandbox instance); never auto-spawn using the default production data_dir.
+        if cli.data_dir.is_none() {
+            opts.auto_spawn = false;
+        }
     }
-    TmateClient::new(opts)
+    opts
+}
+
+fn build_client(cli: &Cli) -> TmateClient {
+    TmateClient::new(build_client_options(cli))
 }
 
 #[tokio::main]
@@ -2411,5 +2420,38 @@ mod tests {
             ),
             "majian-pc/w1/t1/p2"
         );
+    }
+
+    #[test]
+    fn explicit_ipc_without_data_dir_disables_auto_spawn() {
+        let cli = Cli::try_parse_from([
+            "tmate",
+            "--ipc",
+            r"\\.\pipe\tmated-sandbox-deadbeef",
+            "status",
+        ])
+        .expect("parse cli");
+        let opts = build_client_options(&cli);
+        assert_eq!(opts.ipc_endpoint, r"\\.\pipe\tmated-sandbox-deadbeef");
+        assert!(
+            !opts.auto_spawn,
+            "explicit --ipc without --data-dir must not auto-spawn against production data_dir"
+        );
+
+        let sandbox_cli = Cli::try_parse_from(["tmate", "--sandbox", "status"]).expect("parse");
+        let sandbox_opts = build_client_options(&sandbox_cli);
+        assert!(sandbox_opts.sandbox_mode);
+        assert!(sandbox_opts.auto_spawn);
+        assert!(
+            sandbox_opts
+                .data_dir
+                .as_ref()
+                .is_some_and(|d| d.file_name().and_then(|n| n.to_str()) == Some("tmate-sandbox"))
+        );
+
+        let default_cli = Cli::try_parse_from(["tmate", "status"]).expect("parse");
+        let default_opts = build_client_options(&default_cli);
+        assert!(!default_opts.sandbox_mode);
+        assert!(default_opts.auto_spawn);
     }
 }
