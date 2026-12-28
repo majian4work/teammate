@@ -865,45 +865,57 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
     };
     let engine = TmatedEngine::initialize(cfg).await.unwrap();
 
-    // 1. Incoming Mesh Hello with an incompatible protocol version -> rejected & isolated!
-    let reject = engine
+    // 1. Incoming Mesh Hello from an authenticated & paired peer with an incompatible protocol
+    //    version -> recorded & isolated, kept open in L0 control-only mode!
+    let incompat_tok = engine.mesh.create_join_token_for(Some("legacy-gpu".into()));
+    let hello_ack = engine
         .mesh
-        .handle_incoming(tmate_protocol::MeshFrame::Hello {
-            protocol_version: 99,
-            min_supported_protocol: 99,
-            node_id: "node-incompat-peer".into(),
-            display_name: "legacy-gpu".into(),
-            server_slug: Some("legacy-gpu".into()),
-            server_slug_claimed: false,
-            daemon_version: "0.0.1".into(),
-            mesh_addr: "127.0.0.1:49999".into(),
-            capabilities: Box::default(),
-            join_token: None,
-        })
+        .handle_incoming_authenticated(
+            tmate_protocol::MeshFrame::Hello {
+                l0_supported: tmate_protocol::L0_SUPPORTED,
+                protocol_version: 99,
+                min_supported_protocol: 99,
+                node_id: "node-incompat-peer".into(),
+                server_slug: Some("legacy-gpu".into()),
+                server_slug_claimed: false,
+                daemon_version: "0.0.1".into(),
+                mesh_addr: "127.0.0.1:49999".into(),
+                control_capabilities: tmate_protocol::default_control_capabilities(),
+                join_token: Some(incompat_tok),
+            },
+            Some("node-incompat-peer"),
+        )
         .unwrap();
-    assert!(matches!(reject, tmate_protocol::MeshFrame::Reject { .. }));
+    assert!(matches!(
+        hello_ack,
+        tmate_protocol::MeshFrame::HelloAck {
+            control_only: true,
+            ..
+        }
+    ));
 
     // 2. Incoming Mesh Hello with compatible protocol but older app version -> accepted & queued for auto-upgrade!
-    let welcome = engine
+    let compat_ack = engine
         .mesh
         .handle_incoming(tmate_protocol::MeshFrame::Hello {
+            l0_supported: tmate_protocol::L0_SUPPORTED,
             protocol_version: tmate_protocol::PROTOCOL_VERSION,
             min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
             node_id: "node-older-compat".into(),
-            display_name: "older-box".into(),
             server_slug: Some("older-box".into()),
             server_slug_claimed: false,
             daemon_version: "0.1.0".into(),
             mesh_addr: "127.0.0.1:49998".into(),
-            capabilities: Box::default(),
+            control_capabilities: tmate_protocol::default_control_capabilities(),
             join_token: None,
         })
         .unwrap();
-    match welcome {
-        tmate_protocol::MeshFrame::Welcome {
+    match compat_ack {
+        tmate_protocol::MeshFrame::HelloAck {
             protocol_version,
             min_supported_protocol,
             app_version,
+            control_only: false,
             ..
         } => {
             assert_eq!(protocol_version, tmate_protocol::PROTOCOL_VERSION);
@@ -913,7 +925,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
             );
             assert!(!app_version.is_empty());
         }
-        other => panic!("expected Welcome, got {other:?}"),
+        other => panic!("expected HelloAck(control_only=false), got {other:?}"),
     }
     let upgrade_candidates = engine.mesh.take_upgrade_candidates();
     assert!(upgrade_candidates.iter().any(|id| id == "older-box"));

@@ -63,11 +63,11 @@ fn default_l0_plane() -> String {
     L0_PLANE_TAG.to_string()
 }
 
-fn default_l0_version() -> u32 {
+pub fn default_l0_version() -> u32 {
     L0_VERSION
 }
 
-fn default_l0_supported() -> [u32; 2] {
+pub fn default_l0_supported() -> [u32; 2] {
     L0_SUPPORTED
 }
 

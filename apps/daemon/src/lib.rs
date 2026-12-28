@@ -7902,6 +7902,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                                 let eng = Arc::clone(&mesh_daemon);
                                 let mut conn_shutdown = eng.subscribe_shutdown();
                                 tokio::spawn(async move {
+                                    let mut control_only = false;
                                     loop {
                                         let frame = tokio::select! {
                                             res = read_frame::<_, MeshFrame>(&mut sock) => {
@@ -7917,9 +7918,19 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                                                 continue;
                                             }
                                         };
-                                        let reply = eng
-                                            .handle_mesh_frame(frame, Some(&peer_node_id))
-                                            .await;
+                                        let reply = if control_only && !frame.is_l0_control_frame() {
+                                            MeshFrame::Unsupported {
+                                                message: "session is in L0 control-only mode due to protocol mismatch; upgrade required".into(),
+                                            }
+                                        } else {
+                                            let r = eng
+                                                .handle_mesh_frame(frame, Some(&peer_node_id))
+                                                .await;
+                                            if let MeshFrame::HelloAck { control_only: co, .. } = &r {
+                                                control_only = *co;
+                                            }
+                                            r
+                                        };
                                         if write_frame(&mut sock, &reply).await.is_err() {
                                             break;
                                         }

@@ -1010,12 +1010,16 @@ pub enum ClientResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MeshFrame {
+    /// **L0 Mesh Handshake** (long compatibility window — NO L1/L2 business structs).
+    /// Capabilities, peer lists, and version vectors are exchanged post-handshake via
+    /// [`MeshFrame::ExchangeState`] / [`MeshFrame::Welcome`].
     Hello {
+        #[serde(default = "l0::default_l0_supported")]
+        l0_supported: [u32; 2],
         protocol_version: u32,
         #[serde(default)]
         min_supported_protocol: u32,
         node_id: NodeId,
-        display_name: String,
         /// Canonical lowercase server name declared by the peer.
         #[serde(default)]
         server_slug: Option<String>,
@@ -1025,8 +1029,42 @@ pub enum MeshFrame {
         server_slug_claimed: bool,
         daemon_version: String,
         mesh_addr: String,
-        capabilities: Box<ServerCapabilities>,
+        #[serde(default)]
+        control_capabilities: Vec<String>,
+        #[serde(default)]
         join_token: Option<String>,
+    },
+    /// **L0 Mesh Handshake Acknowledgment** (long compatibility window — NO L1/L2 business structs).
+    /// Returned for both full sessions (`control_only: false`) and authenticated
+    /// connected-but-incompatible sessions (`control_only: true`).
+    HelloAck {
+        #[serde(default = "l0::default_l0_version")]
+        l0_version: u32,
+        #[serde(default = "l0::default_l0_supported")]
+        l0_supported: [u32; 2],
+        protocol_version: u32,
+        #[serde(default)]
+        min_supported_protocol: u32,
+        #[serde(default)]
+        app_version: String,
+        node_id: NodeId,
+        #[serde(default)]
+        control_capabilities: Vec<String>,
+        #[serde(default)]
+        assigned_server_slug: Option<String>,
+        /// True when mTLS identity & pairing succeeded, but L1/L2 `PROTOCOL_VERSION` is
+        /// incompatible: the connection stays open in L0 control-only mode (heartbeat + upgrade).
+        #[serde(default)]
+        control_only: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Post-handshake L1/L2 business state exchange (capabilities + version vector).
+    ExchangeState {
+        node_id: NodeId,
+        capabilities: Box<ServerCapabilities>,
+        #[serde(default)]
+        version_vector: VersionVector,
     },
     Welcome {
         protocol_version: u32,
@@ -1101,13 +1139,58 @@ pub enum MeshFrame {
         #[serde(default)]
         error: Option<String>,
     },
+    /// **L0 Mesh Upgrade Trigger**: asks the target peer's supervisor to download the
+    /// matching os/arch release artifact, verify SHA256SUMS, swap `current.json`, and restart.
+    ControlUpgrade {
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        artifact_url: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    ControlUpgradeAck {
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        strategy: String,
+        #[serde(default)]
+        message: String,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,
     },
+    Unsupported {
+        #[serde(default)]
+        message: String,
+    },
     Reject {
         reason: String,
     },
+    #[serde(other)]
+    Unknown,
+}
+
+impl MeshFrame {
+    /// Returns true if this frame belongs to the L0 control set permitted on an
+    /// authenticated control-only session (version-mismatched peer).
+    pub fn is_l0_control_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::Hello { .. }
+                | Self::HelloAck { .. }
+                | Self::Heartbeat { .. }
+                | Self::ControlUpgrade { .. }
+                | Self::ControlUpgradeAck { .. }
+                | Self::StageBinaryChunk { .. }
+                | Self::StageBinaryChunkAck { .. }
+                | Self::CommitBinaryUpgrade { .. }
+                | Self::CommitBinaryUpgradeAck { .. }
+        )
+    }
 }
 
 // ============================================================================

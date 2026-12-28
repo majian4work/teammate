@@ -16,8 +16,9 @@ use tmate_domain::{
 };
 use tmate_mesh_transport::{NodeIdentity, TlsMeshTransport};
 use tmate_protocol::{
-    CompatibilityState, IncompatiblePeerInfo, MIN_COMPAT_PROTOCOL_VERSION, MeshFrame,
-    PROTOCOL_VERSION, classify_compatibility,
+    CompatibilityState, IncompatiblePeerInfo, L0_SUPPORTED, L0_VERSION,
+    MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MeshFrame, PROTOCOL_VERSION,
+    classify_compatibility, default_control_capabilities, negotiate_l0_version,
 };
 use tmate_storage::{StorageError, Store};
 use uuid::Uuid;
@@ -613,40 +614,19 @@ impl MeshSyncEngine {
     ) -> Result<MeshFrame, MeshSyncError> {
         match frame {
             MeshFrame::Hello {
+                l0_supported,
                 protocol_version,
                 min_supported_protocol,
                 node_id,
-                display_name,
                 server_slug,
                 server_slug_claimed,
                 daemon_version,
                 mesh_addr,
-                capabilities,
+                control_capabilities: _,
                 join_token,
             } => {
-                let compat = classify_compatibility(
-                    protocol_version,
-                    (min_supported_protocol > 0).then_some(min_supported_protocol),
-                    &self.daemon_version,
-                    &daemon_version,
-                );
-                if compat == CompatibilityState::Incompatible {
-                    let reason = format!(
-                        "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to 0.4)"
-                    );
-                    self.record_incompatible_peer(IncompatiblePeerInfo {
-                        node_id: node_id.clone(),
-                        server_id: tmate_domain::normalize_server_id(&display_name),
-                        display_name: display_name.clone(),
-                        mesh_addr: mesh_addr.clone(),
-                        protocol_version,
-                        min_supported_protocol,
-                        app_version: daemon_version.clone(),
-                        reason: reason.clone(),
-                        detected_at_ms: Utc::now().timestamp_millis(),
-                    });
-                    return Ok(MeshFrame::Reject { reason });
-                }
+                // 1. Security order: ALWAYS verify mTLS identity FIRST before any state mutation
+                //    or incompatibility recording.
                 if let Some(auth_id) = authenticated_peer_node_id
                     && auth_id != node_id
                 {
@@ -656,6 +636,18 @@ impl MeshSyncEngine {
                         ),
                     });
                 }
+
+                // 2. Verify pairing / join token BEFORE classifying compatibility so
+                //    unauthenticated or unpaired peers NEVER appear in the incompatible list.
+                let is_already_paired = self
+                    .store
+                    .list_servers()
+                    .map(|list| {
+                        list.iter()
+                            .any(|s| s.node_id.as_deref() == Some(node_id.as_str()))
+                    })
+                    .unwrap_or(false);
+
                 let (accepted_join_token, token_desired_slug) = if let Some(tok) = join_token {
                     let mut tokens = self.valid_tokens.lock().expect("tokens lock");
                     let Some(desired) = tokens.remove(&tok) else {
@@ -667,29 +659,73 @@ impl MeshSyncEngine {
                 } else {
                     (false, None)
                 };
+
+                let is_authenticated_and_paired = authenticated_peer_node_id.is_some()
+                    && (accepted_join_token || is_already_paired);
+                let peer_label = server_slug.clone().unwrap_or_else(|| node_id.clone());
+
+                // 3. Classify L0 overlap and L1/L2 business compatibility.
+                let negotiated_l0 = negotiate_l0_version(L0_SUPPORTED, l0_supported);
+                let compat = classify_compatibility(
+                    protocol_version,
+                    (min_supported_protocol > 0).then_some(min_supported_protocol),
+                    &self.daemon_version,
+                    &daemon_version,
+                );
+                if negotiated_l0.is_none() || compat == CompatibilityState::Incompatible {
+                    let reason = if negotiated_l0.is_none() {
+                        format!(
+                            "no overlapping L0 control version (peer={l0_supported:?}, local={L0_SUPPORTED:?}; manual/SSH reinstall to {MIN_COMPAT_VERSION} required)"
+                        )
+                    } else {
+                        format!(
+                            "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
+                        )
+                    };
+                    if !is_authenticated_and_paired {
+                        // Unauthenticated / unpaired peer: reject without recording in incompatible list.
+                        return Ok(MeshFrame::Reject { reason });
+                    }
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        node_id: node_id.clone(),
+                        server_id: tmate_domain::normalize_server_id(&peer_label),
+                        display_name: peer_label,
+                        mesh_addr: mesh_addr.clone(),
+                        protocol_version,
+                        min_supported_protocol,
+                        app_version: daemon_version.clone(),
+                        reason: reason.clone(),
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                    });
+                    // Keep authenticated session open in L0 control-only mode (heartbeat + upgrade).
+                    return Ok(MeshFrame::HelloAck {
+                        l0_version: negotiated_l0.unwrap_or(L0_VERSION),
+                        l0_supported: L0_SUPPORTED,
+                        protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                        app_version: self.daemon_version.clone(),
+                        node_id: self.local_node_id.clone(),
+                        control_capabilities: default_control_capabilities(),
+                        assigned_server_slug: None,
+                        control_only: true,
+                        reason: Some(reason),
+                    });
+                }
+
                 self.forget_incompatible_peer(&node_id);
                 let peer_proposed_slug = server_slug
                     .as_deref()
                     .map(tmate_domain::sanitize_server_slug)
-                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
-                    .or_else(|| {
-                        let s = tmate_domain::default_local_server_slug(&display_name);
-                        (!s.is_empty() && !tmate_domain::is_reserved_server_name(&s)).then_some(s)
-                    });
+                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s));
                 let peer_id = token_desired_slug
                     .clone()
                     .or_else(|| peer_proposed_slug.clone())
-                    .unwrap_or_else(|| tmate_domain::normalize_server_id(&display_name));
+                    .unwrap_or_else(|| tmate_domain::normalize_server_id(&peer_label));
                 if accepted_join_token {
                     self.unforget_peer(Some(&peer_id), Some(&node_id), Some(&mesh_addr));
                 }
 
                 // First-come-first-served canonical name resolution:
-                // - If the peer already has a claimed canonical name, preserve it (suffix only on
-                //   collision with a different server).
-                // - Otherwise, if the adder provided a desired name (SSH alias / custom server ID),
-                //   push that name to the peer via Welcome.assigned_server_slug.
-                // - Always ensure uniqueness across all known servers (-2, -3, ...).
                 let occupied = self.occupied_server_names(Some(&node_id), Some(&peer_id));
                 let occupied_refs: Vec<&str> = occupied.iter().map(String::as_str).collect();
                 let (final_slug, final_claimed, assigned_server_slug) =
@@ -707,7 +743,7 @@ impl MeshSyncEngine {
                         );
                         (unique.clone(), true, Some(unique))
                     } else {
-                        let base = peer_proposed_slug.as_deref().unwrap_or(&display_name);
+                        let base = peer_proposed_slug.as_deref().unwrap_or(&peer_label);
                         let unique = tmate_domain::allocate_unique_server_name(
                             base,
                             occupied_refs.iter().copied(),
@@ -723,6 +759,16 @@ impl MeshSyncEngine {
                 } else {
                     final_slug.clone()
                 };
+                let existing_caps = self
+                    .store
+                    .list_servers()
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|s| s.node_id.as_deref() == Some(node_id.as_str()))
+                            .map(|s| s.capabilities)
+                    })
+                    .unwrap_or_default();
                 let peer = ServerRecord {
                     id: final_peer_id,
                     node_id: Some(node_id.clone()),
@@ -736,7 +782,7 @@ impl MeshSyncEngine {
                     mesh_addr: Some(mesh_addr),
                     daemon_version: Some(daemon_version),
                     default_workspace_root: None,
-                    capabilities: *capabilities,
+                    capabilities: existing_caps,
                     path_aliases: Vec::new(),
                     local_venvs: Vec::new(),
                     last_seen_at: Some(Utc::now()),
@@ -753,6 +799,42 @@ impl MeshSyncEngine {
                     &serde_json::to_string(&peer).unwrap_or_default(),
                 );
 
+                Ok(MeshFrame::HelloAck {
+                    l0_version: negotiated_l0.unwrap_or(L0_VERSION),
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    app_version: self.daemon_version.clone(),
+                    node_id: self.local_node_id.clone(),
+                    control_capabilities: default_control_capabilities(),
+                    assigned_server_slug,
+                    control_only: false,
+                    reason: None,
+                })
+            }
+            MeshFrame::ExchangeState {
+                node_id,
+                capabilities,
+                ..
+            } => {
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && auth_id != node_id
+                {
+                    return Ok(MeshFrame::Reject {
+                        reason: format!(
+                            "mTLS client certificate identity '{auth_id}' does not match ExchangeState node_id '{node_id}'"
+                        ),
+                    });
+                }
+                if let Ok(list) = self.store.list_servers()
+                    && let Some(mut existing) = list
+                        .into_iter()
+                        .find(|s| s.node_id.as_deref() == Some(node_id.as_str()))
+                {
+                    existing.capabilities = *capabilities;
+                    existing.last_seen_at = Some(Utc::now());
+                    let _ = self.store.upsert_server(&existing);
+                }
                 let peers = self.exportable_mesh_peers()?;
                 let vv = self.store.version_vector()?;
                 Ok(MeshFrame::Welcome {
@@ -760,7 +842,7 @@ impl MeshSyncEngine {
                     min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                     app_version: self.daemon_version.clone(),
                     node_id: self.local_node_id.clone(),
-                    assigned_server_slug,
+                    assigned_server_slug: None,
                     peers,
                     version_vector: vv,
                 })
@@ -802,18 +884,25 @@ impl MeshSyncEngine {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
             }),
-            MeshFrame::Welcome { .. }
+            MeshFrame::HelloAck { .. }
+            | MeshFrame::Welcome { .. }
             | MeshFrame::Reject { .. }
+            | MeshFrame::Unsupported { .. }
             | MeshFrame::ForwardRequest { .. }
             | MeshFrame::ForwardResponse { .. }
             | MeshFrame::ApplyWorkspaceDelta { .. }
             | MeshFrame::ApplyWorkspaceDeltaAck { .. }
+            | MeshFrame::ControlUpgrade { .. }
+            | MeshFrame::ControlUpgradeAck { .. }
             | MeshFrame::StageBinaryChunk { .. }
             | MeshFrame::StageBinaryChunkAck { .. }
             | MeshFrame::CommitBinaryUpgrade { .. }
             | MeshFrame::CommitBinaryUpgradeAck { .. } => Ok(MeshFrame::Heartbeat {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
+            }),
+            MeshFrame::Unknown => Ok(MeshFrame::Unsupported {
+                message: "unsupported mesh frame type".into(),
             }),
         }
     }
@@ -851,15 +940,15 @@ impl MeshSyncEngine {
         let local_slug = self.local_server_slug();
         let local_claimed = self.is_local_server_slug_claimed();
         let hello = MeshFrame::Hello {
+            l0_supported: L0_SUPPORTED,
             protocol_version: PROTOCOL_VERSION,
             min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
             node_id: self.local_node_id.clone(),
-            display_name: local_slug.clone(),
             server_slug: Some(local_slug),
             server_slug_claimed: local_claimed,
             daemon_version: self.daemon_version.clone(),
             mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
-            capabilities: Box::new(local_caps),
+            control_capabilities: default_control_capabilities(),
             join_token: Some(token.to_string()),
         };
 
@@ -867,31 +956,36 @@ impl MeshSyncEngine {
             .transport
             .send_and_recv_pinned(peer_addr, None, &hello)
             .await?;
-        match reply {
-            MeshFrame::Welcome {
+        let (compat, assigned_server_slug) = match reply {
+            MeshFrame::HelloAck {
+                l0_supported,
                 protocol_version,
                 min_supported_protocol,
                 app_version,
                 node_id,
                 assigned_server_slug,
-                peers,
+                control_only,
+                reason,
                 ..
             } => {
                 if node_id != verified_peer_node_id {
                     return Err(MeshSyncError::Rejected(format!(
-                        "mTLS server certificate identity '{verified_peer_node_id}' does not match Welcome node_id '{node_id}'"
+                        "mTLS server certificate identity '{verified_peer_node_id}' does not match HelloAck node_id '{node_id}'"
                     )));
                 }
+                let l0_ok = negotiate_l0_version(L0_SUPPORTED, l0_supported).is_some();
                 let compat = classify_compatibility(
                     protocol_version,
                     (min_supported_protocol > 0).then_some(min_supported_protocol),
                     &self.daemon_version,
                     &app_version,
                 );
-                if compat == CompatibilityState::Incompatible {
-                    let reason = format!(
-                        "incompatible peer protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION})"
-                    );
+                if control_only || !l0_ok || compat == CompatibilityState::Incompatible {
+                    let msg = reason.unwrap_or_else(|| {
+                        format!(
+                            "incompatible peer protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
+                        )
+                    });
                     self.record_incompatible_peer(IncompatiblePeerInfo {
                         node_id: verified_peer_node_id.clone(),
                         server_id: verified_peer_node_id.clone(),
@@ -900,22 +994,48 @@ impl MeshSyncEngine {
                         protocol_version,
                         min_supported_protocol,
                         app_version,
-                        reason: reason.clone(),
+                        reason: msg.clone(),
                         detected_at_ms: Utc::now().timestamp_millis(),
                     });
-                    return Err(MeshSyncError::Rejected(reason));
+                    return Err(MeshSyncError::Rejected(msg));
                 }
-                self.forget_incompatible_peer(&verified_peer_node_id);
-                self.unforget_peer(None, Some(&verified_peer_node_id), Some(peer_addr));
-                // Persist canonical name pushed by the welcoming peer (first-come-first-served or
-                // collision-suffixed uniqueness).
-                if let Some(assigned) = assigned_server_slug
-                    .as_deref()
-                    .map(tmate_domain::sanitize_server_slug)
-                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
-                {
-                    let _ = self.apply_local_server_name(&assigned, true, 0);
-                }
+                (compat, assigned_server_slug)
+            }
+            MeshFrame::Reject { reason } => return Err(MeshSyncError::Rejected(reason)),
+            other => {
+                return Err(MeshSyncError::Rejected(format!(
+                    "unexpected response to Hello: {other:?}"
+                )));
+            }
+        };
+
+        self.forget_incompatible_peer(&verified_peer_node_id);
+        self.unforget_peer(None, Some(&verified_peer_node_id), Some(peer_addr));
+        if let Some(assigned) = assigned_server_slug
+            .as_deref()
+            .map(tmate_domain::sanitize_server_slug)
+            .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+        {
+            let _ = self.apply_local_server_name(&assigned, true, 0);
+        }
+
+        // Post-handshake L1/L2 business state exchange (capabilities + peers + version vector).
+        let local_vv: VersionVector = self.store.version_vector()?;
+        let (welcome_reply, _) = self
+            .transport
+            .send_and_recv_pinned(
+                peer_addr,
+                Some(&verified_peer_node_id),
+                &MeshFrame::ExchangeState {
+                    node_id: self.local_node_id.clone(),
+                    capabilities: Box::new(local_caps),
+                    version_vector: local_vv.clone(),
+                },
+            )
+            .await?;
+
+        match welcome_reply {
+            MeshFrame::Welcome { peers, .. } => {
                 let mut merged = 0usize;
                 let mut direct_peer_id: Option<String> = None;
                 for mut p in peers {
@@ -953,7 +1073,6 @@ impl MeshSyncEngine {
                     self.queue_upgrade_candidate(pid);
                 }
                 // Pull missing causal events via Version Vector anti-entropy (now pinned!).
-                let local_vv: VersionVector = self.store.version_vector()?;
                 let (sync_reply, _) = self
                     .transport
                     .send_and_recv_pinned(
@@ -1476,7 +1595,7 @@ mod tests {
 
         let eng_srv = engine_a.clone();
         let server_task = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut sock, peer_node_id) = listener.accept().await.unwrap();
                 let frame: MeshFrame = read_frame(&mut sock).await.unwrap();
                 let reply = eng_srv
@@ -1528,19 +1647,25 @@ mod tests {
         // Remote peer connects via Mesh Hello declaring claimed canonical `server_slug = "jf-bmg-01"`.
         let reply = engine
             .handle_incoming(MeshFrame::Hello {
+                l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 node_id: "node-bmg-01".into(),
-                display_name: "jf-bmg-01".into(),
                 server_slug: Some("jf-bmg-01".into()),
                 server_slug_claimed: true,
                 daemon_version: "0.4.0".into(),
                 mesh_addr: "10.0.0.5:9876".into(),
-                capabilities: Box::default(),
+                control_capabilities: default_control_capabilities(),
                 join_token: None,
             })
             .unwrap();
-        assert!(matches!(reply, MeshFrame::Welcome { .. }));
+        assert!(matches!(
+            reply,
+            MeshFrame::HelloAck {
+                control_only: false,
+                ..
+            }
+        ));
 
         // Storage keeps the linked SSH alias `id = "bmg-dev"` for connection/input while
         // displaying canonical `jf-bmg-01` everywhere (single representation).
@@ -1573,24 +1698,25 @@ mod tests {
         let tok_b = engine_a.create_join_token_for(Some("gpu-lab".into()));
         let reply_b = engine_a
             .handle_incoming(MeshFrame::Hello {
+                l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 node_id: "node-peer-b".into(),
-                display_name: "ubuntu-raw-host".into(),
                 server_slug: Some("ubuntu-raw-host".into()),
                 server_slug_claimed: false,
                 daemon_version: "0.4.0".into(),
                 mesh_addr: "10.0.0.10:9876".into(),
-                capabilities: Box::default(),
+                control_capabilities: default_control_capabilities(),
                 join_token: Some(tok_b),
             })
             .unwrap();
-        let MeshFrame::Welcome {
+        let MeshFrame::HelloAck {
             assigned_server_slug,
+            control_only: false,
             ..
         } = reply_b
         else {
-            panic!("expected Welcome");
+            panic!("expected HelloAck");
         };
         assert_eq!(assigned_server_slug.as_deref(), Some("gpu-lab"));
         let saved_b = store_a.get_server("gpu-lab").unwrap().unwrap();
@@ -1606,24 +1732,25 @@ mod tests {
         let tok_c = engine_c.create_join_token_for(Some("my-gpu".into()));
         let reply_c = engine_c
             .handle_incoming(MeshFrame::Hello {
+                l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 node_id: "node-peer-b".into(),
-                display_name: "gpu-lab".into(),
                 server_slug: Some("gpu-lab".into()),
                 server_slug_claimed: true,
                 daemon_version: "0.4.0".into(),
                 mesh_addr: "10.0.0.10:9876".into(),
-                capabilities: Box::default(),
+                control_capabilities: default_control_capabilities(),
                 join_token: Some(tok_c),
             })
             .unwrap();
-        let MeshFrame::Welcome {
+        let MeshFrame::HelloAck {
             assigned_server_slug: assigned_c,
+            control_only: false,
             ..
         } = reply_c
         else {
-            panic!("expected Welcome");
+            panic!("expected HelloAck");
         };
         assert_eq!(assigned_c, None);
         let saved_on_c = store_c.get_server("my-gpu").unwrap().unwrap();
@@ -1634,26 +1761,109 @@ mod tests {
         let tok_d = engine_a.create_join_token();
         let reply_d = engine_a
             .handle_incoming(MeshFrame::Hello {
+                l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 node_id: "node-peer-d".into(),
-                display_name: "gpu-lab".into(),
                 server_slug: Some("gpu-lab".into()),
                 server_slug_claimed: false,
                 daemon_version: "0.4.0".into(),
                 mesh_addr: "10.0.0.11:9876".into(),
-                capabilities: Box::default(),
+                control_capabilities: default_control_capabilities(),
                 join_token: Some(tok_d),
             })
             .unwrap();
-        let MeshFrame::Welcome {
+        let MeshFrame::HelloAck {
             assigned_server_slug: assigned_d,
+            control_only: false,
             ..
         } = reply_d
         else {
-            panic!("expected Welcome");
+            panic!("expected HelloAck");
         };
         assert_eq!(assigned_d.as_deref(), Some("gpu-lab-2"));
+    }
+
+    #[test]
+    fn unauthenticated_mesh_peer_with_bad_version_is_not_recorded_as_incompatible() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "workstation".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // 1. Forged mTLS identity (auth_id != node_id) with bad protocol version -> Reject, NOT recorded.
+        let reply = engine
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: 99,
+                    min_supported_protocol: 99,
+                    node_id: "node-spoofed".into(),
+                    server_slug: Some("spoofed".into()),
+                    server_slug_claimed: false,
+                    daemon_version: "9.9.9".into(),
+                    mesh_addr: "10.0.0.99:9876".into(),
+                    control_capabilities: vec![],
+                    join_token: None,
+                },
+                Some("node-attacker-cert"),
+            )
+            .unwrap();
+        assert!(matches!(reply, MeshFrame::Reject { .. }));
+        assert!(engine.list_incompatible_peers().is_empty());
+
+        // 2. Unpaired peer with bad join token and bad version -> Reject, NOT recorded.
+        let reply = engine
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: 99,
+                    min_supported_protocol: 99,
+                    node_id: "node-unpaired".into(),
+                    server_slug: Some("unpaired".into()),
+                    server_slug_claimed: false,
+                    daemon_version: "9.9.9".into(),
+                    mesh_addr: "10.0.0.98:9876".into(),
+                    control_capabilities: vec![],
+                    join_token: Some("bogus-token".into()),
+                },
+                Some("node-unpaired"),
+            )
+            .unwrap();
+        assert!(matches!(reply, MeshFrame::Reject { .. }));
+        assert!(engine.list_incompatible_peers().is_empty());
+
+        // 3. Authenticated + paired peer with bad version -> recorded AND kept in control-only session.
+        let tok = engine.create_join_token_for(Some("paired-old".into()));
+        let reply = engine
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: 99,
+                    min_supported_protocol: 99,
+                    node_id: "node-paired-old".into(),
+                    server_slug: Some("paired-old".into()),
+                    server_slug_claimed: true,
+                    daemon_version: "0.9.0".into(),
+                    mesh_addr: "10.0.0.97:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok),
+                },
+                Some("node-paired-old"),
+            )
+            .unwrap();
+        assert!(matches!(
+            reply,
+            MeshFrame::HelloAck {
+                control_only: true,
+                ..
+            }
+        ));
+        assert_eq!(engine.list_incompatible_peers().len(), 1);
+        assert_eq!(
+            engine.list_incompatible_peers()[0].node_id,
+            "node-paired-old"
+        );
     }
 
     #[test]
