@@ -64,6 +64,31 @@ enum Cmd {
         #[arg(long, default_value_t = 15)]
         health_timeout_secs: u64,
     },
+    /// Download a GitHub release archive matching THIS host's OS/arch, verify `SHA256SUMS.txt`
+    /// (or `--expected-sha256`), extract `tmated`, and perform an atomic `OnlineUpgrade` with
+    /// SQLite WAL backup, `current.json` swap, health-check, and automatic rollback.
+    ReleaseUpgrade {
+        #[arg(long)]
+        install_root: PathBuf,
+        #[arg(long, default_value = "latest")]
+        target_version: String,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        ipc: String,
+        /// Optional explicit archive URL (defaults to GitHub Releases for this host's OS/arch).
+        #[arg(long)]
+        artifact_url: Option<String>,
+        /// Optional explicit SHA-256 hex digest (skips `SHA256SUMS.txt` lookup if provided).
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        /// Optional explicit `SHA256SUMS.txt` URL.
+        #[arg(long)]
+        checksums_url: Option<String>,
+        /// Maximum seconds to wait for candidate IPC health check before rolling back.
+        #[arg(long, default_value_t = 15)]
+        health_timeout_secs: u64,
+    },
     /// Launch a candidate `tmated` inside an isolated `--sandbox` temporary copy of the DB,
     /// probe IPC health (`status`, `servers`, `panes`), and capture crash stderr on failure.
     SandboxTrial {
@@ -178,12 +203,14 @@ fn bin_name(base: &str) -> String {
 async fn wait_for_daemon_healthy(
     client: &TmateClient,
     timeout: Duration,
-) -> Result<tmate_protocol::DaemonStatus, String> {
+) -> Result<(String, u32), String> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("timed out waiting for daemon health");
     while Instant::now() < deadline {
-        match client.status().await {
-            Ok(st) => return Ok(st),
+        // Use L0 ControlHello first so supervisor health checks remain resilient
+        // even across L1 business protocol bumps.
+        match client.control_hello().await {
+            Ok(info) => return Ok((info.app_version, info.pid)),
             Err(e) => {
                 last_err = e.to_string();
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -191,6 +218,192 @@ async fn wait_for_daemon_healthy(
         }
     }
     Err(last_err)
+}
+
+fn release_artifact_filename(os: &str, arch: &str) -> anyhow::Result<String> {
+    let (os_part, ext) = match os {
+        "linux" => ("linux", "tar.gz"),
+        "windows" => ("windows", "zip"),
+        "macos" => ("macos", "tar.gz"),
+        other => bail!("unsupported release OS '{other}'"),
+    };
+    let arch_part = match arch {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        other => bail!("unsupported release arch '{other}'"),
+    };
+    Ok(format!("tmate-server-{os_part}-{arch_part}.{ext}"))
+}
+
+fn build_release_urls(
+    target_version: &str,
+    os: &str,
+    arch: &str,
+) -> anyhow::Result<(String, String, String)> {
+    let filename = release_artifact_filename(os, arch)?;
+    let trimmed = target_version.trim();
+    let base = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
+        "https://github.com/majian4work/teammate/releases/latest/download".to_string()
+    } else {
+        let tag = if trimmed.starts_with('v') {
+            trimmed.to_string()
+        } else {
+            format!("v{trimmed}")
+        };
+        format!("https://github.com/majian4work/teammate/releases/download/{tag}")
+    };
+    Ok((
+        format!("{base}/{filename}"),
+        format!("{base}/SHA256SUMS.txt"),
+        filename,
+    ))
+}
+
+fn curl_download(url: &str, dest: &Path) -> anyhow::Result<()> {
+    let status = Command::new("curl")
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(dest)
+        .arg(url)
+        .status()
+        .with_context(|| format!("spawning curl to download {url}"))?;
+    if !status.success() {
+        bail!("curl download failed for {url} (exit {:?})", status.code());
+    }
+    Ok(())
+}
+
+fn extract_archive_binaries(archive: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let status = if name.ends_with(".zip") {
+        if cfg!(windows) {
+            Command::new("tar")
+                .args(["-xf"])
+                .arg(archive)
+                .arg("-C")
+                .arg(dest_dir)
+                .status()
+        } else {
+            Command::new("unzip")
+                .args(["-o"])
+                .arg(archive)
+                .arg("-d")
+                .arg(dest_dir)
+                .status()
+        }
+    } else {
+        Command::new("tar")
+            .args(["-xzf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(dest_dir)
+            .status()
+    }
+    .with_context(|| format!("extracting {}", archive.display()))?;
+    if !status.success() {
+        bail!("archive extraction failed for {}", archive.display());
+    }
+    Ok(())
+}
+
+fn find_extracted_binary(root: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = root.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(found) = find_extracted_binary(&path, filename)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_release_upgrade(
+    install_root: PathBuf,
+    target_version: String,
+    data_dir: PathBuf,
+    ipc: String,
+    artifact_url: Option<String>,
+    expected_sha256: Option<String>,
+    checksums_url: Option<String>,
+    health_timeout_secs: u64,
+) -> anyhow::Result<String> {
+    let (default_url, default_sums_url, default_name) = build_release_urls(
+        &target_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )?;
+    let url = artifact_url.unwrap_or(default_url);
+    let sums_url = checksums_url.unwrap_or(default_sums_url);
+    let archive_name = url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_name)
+        .to_string();
+
+    let tmp = tempfile::tempdir()?;
+    let archive_path = tmp.path().join(&archive_name);
+    curl_download(&url, &archive_path)?;
+
+    if let Some(expected) = expected_sha256.as_deref() {
+        let actual = sha256_file(&archive_path)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            bail!(
+                "downloaded archive SHA-256 mismatch: expected={}, actual={}",
+                expected.trim(),
+                actual
+            );
+        }
+    } else {
+        let manifest_path = tmp.path().join("SHA256SUMS.txt");
+        curl_download(&sums_url, &manifest_path)?;
+        verify_file_against_manifest(&manifest_path, &archive_path)?;
+    }
+
+    let extract_dir = tmp.path().join("extracted");
+    extract_archive_binaries(&archive_path, &extract_dir)?;
+
+    let tmated_name = bin_name("tmated");
+    let candidate_bin = find_extracted_binary(&extract_dir, &tmated_name)
+        .with_context(|| format!("extracted archive missing {tmated_name}"))?;
+
+    // Stage companion binaries (tmate-runner, tmate) into the version directory as well.
+    let version_dir = install_root.join("versions").join(&target_version);
+    std::fs::create_dir_all(&version_dir)?;
+    for companion in ["tmate-runner", "tmate"] {
+        let cname = bin_name(companion);
+        if let Some(src) = find_extracted_binary(&extract_dir, &cname) {
+            let dst = version_dir.join(&cname);
+            let _ = std::fs::copy(&src, &dst);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    run_online_upgrade(
+        install_root,
+        target_version,
+        candidate_bin,
+        data_dir,
+        ipc,
+        None,
+        None,
+        health_timeout_secs,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,17 +474,16 @@ async fn run_online_upgrade(
 
     let timeout = Duration::from_secs(health_timeout_secs.max(1));
     match wait_for_daemon_healthy(&new_client, timeout).await {
-        Ok(status) => {
+        Ok((app_version, pid)) => {
             let ptr = CurrentPointer {
                 active_version: version.clone(),
                 previous_version: prev,
             };
             write_current_pointer_atomic(&pointer_path, &ptr)?;
             Ok(format!(
-                "Online upgrade succeeded: version={} pid={} active_panes={} backup={}",
-                status.daemon_version,
-                status.pid,
-                status.active_panes,
+                "Online upgrade succeeded: version={} pid={} backup={}",
+                app_version,
+                pid,
                 backup_path
                     .as_ref()
                     .map(|p| p.display().to_string())
@@ -355,16 +567,19 @@ async fn run_sandbox_trial(
     let probe_res =
         wait_for_daemon_healthy(&client, Duration::from_secs(health_timeout_secs.max(1))).await;
     match probe_res {
-        Ok(st) => {
+        Ok((app_version, _pid)) => {
+            let st = client.status().await.ok();
             let servers = client.list_servers().await.unwrap_or_default();
             let panes = client.list_panes().await.unwrap_or_default();
             let _ = client.shutdown_daemon().await;
             let _ = child.wait();
             Ok(format!(
                 "Sandbox trial PASSED: daemon={} protocol=v{} sandbox={} servers={} panes={}",
-                st.daemon_version,
-                st.protocol_version,
-                st.sandbox_mode,
+                st.as_ref()
+                    .map(|s| s.daemon_version.as_str())
+                    .unwrap_or(&app_version),
+                st.as_ref().map(|s| s.protocol_version).unwrap_or(0),
+                st.as_ref().map(|s| s.sandbox_mode).unwrap_or(true),
                 servers.len(),
                 panes.len()
             ))
@@ -423,6 +638,30 @@ async fn main() -> anyhow::Result<()> {
                 ipc,
                 expected_sha256,
                 manifest,
+                health_timeout_secs,
+            )
+            .await?;
+            println!("{msg}");
+            Ok(())
+        }
+        Cmd::ReleaseUpgrade {
+            install_root,
+            target_version,
+            data_dir,
+            ipc,
+            artifact_url,
+            expected_sha256,
+            checksums_url,
+            health_timeout_secs,
+        } => {
+            let msg = run_release_upgrade(
+                install_root,
+                target_version,
+                data_dir,
+                ipc,
+                artifact_url,
+                expected_sha256,
+                checksums_url,
                 health_timeout_secs,
             )
             .await?;
@@ -509,6 +748,21 @@ mod tests {
         let read_back: CurrentPointer =
             serde_json::from_str(&std::fs::read_to_string(&ptr_path).unwrap()).unwrap();
         assert_eq!(read_back, ptr);
+    }
+
+    #[test]
+    fn release_urls_target_host_os_and_arch_accurately() {
+        let (url, sums, name) = build_release_urls("0.4.0", "linux", "x86_64").unwrap();
+        assert_eq!(name, "tmate-server-linux-x86_64.tar.gz");
+        assert!(url.ends_with("/download/v0.4.0/tmate-server-linux-x86_64.tar.gz"));
+        assert!(sums.ends_with("/download/v0.4.0/SHA256SUMS.txt"));
+
+        let (win_url, _, win_name) = build_release_urls("latest", "windows", "x86_64").unwrap();
+        assert_eq!(win_name, "tmate-server-windows-x86_64.zip");
+        assert!(win_url.ends_with("/latest/download/tmate-server-windows-x86_64.zip"));
+
+        let (arm_url, _, _) = build_release_urls("v0.5.0", "macos", "aarch64").unwrap();
+        assert!(arm_url.ends_with("/download/v0.5.0/tmate-server-macos-aarch64.tar.gz"));
     }
 
     #[cfg(unix)]

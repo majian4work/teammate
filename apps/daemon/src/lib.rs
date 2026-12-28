@@ -1821,6 +1821,71 @@ impl TmatedEngine {
                     read_only_slot,
                 )
             }
+            MeshFrame::ControlUpgrade {
+                target_version,
+                artifact_url,
+                sha256,
+                dry_run,
+            } => {
+                // C5 security: L0 control upgrade over Mesh is strictly limited to
+                // cryptographically verified mTLS + paired peers.
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ControlUpgradeAck {
+                        accepted: false,
+                        strategy: "rejected".to_string(),
+                        message: "unauthenticated peer cannot trigger ControlUpgrade".to_string(),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ControlUpgradeAck {
+                        accepted: false,
+                        strategy: "rejected".to_string(),
+                        message: format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ControlUpgrade"
+                        ),
+                    };
+                }
+                let ver = target_version
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("latest")
+                    .to_string();
+                if dry_run {
+                    return MeshFrame::ControlUpgradeAck {
+                        accepted: true,
+                        strategy: "dry_run".to_string(),
+                        message: format!(
+                            "dry-run ControlUpgrade validated for {}/{} -> {ver}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                    };
+                }
+                match self.spawn_supervisor_release_upgrade(
+                    &ver,
+                    artifact_url.as_deref(),
+                    sha256.as_deref(),
+                ) {
+                    Ok(msg) => {
+                        self.record_audit(
+                            auth_id,
+                            "daemon.control_upgrade_supervisor",
+                            "local",
+                            &msg,
+                        );
+                        MeshFrame::ControlUpgradeAck {
+                            accepted: true,
+                            strategy: "supervisor_release_upgrade".to_string(),
+                            message: msg,
+                        }
+                    }
+                    Err(sup_err) => MeshFrame::ControlUpgradeAck {
+                        accepted: false,
+                        strategy: "supervisor_unavailable".to_string(),
+                        message: sup_err,
+                    },
+                }
+            }
             MeshFrame::StageBinaryChunk {
                 transfer_id,
                 binary_name,
@@ -2252,8 +2317,8 @@ impl TmatedEngine {
             L0Request::ControlUpgrade {
                 server_id,
                 target_version,
-                artifact_url: _,
-                sha256: _,
+                artifact_url,
+                sha256,
                 source,
                 local_bin_dir,
                 dry_run,
@@ -2275,6 +2340,85 @@ impl TmatedEngine {
                     Some("local_copy") | Some("local_build") => UpdateSource::LocalCopy,
                     _ => UpdateSource::Auto,
                 };
+                // C5: For remote peers with a Mesh address (including incompatible peers in
+                // L0 control-only sessions), try L0 `MeshFrame::ControlUpgrade` first so the
+                // target's own `tmate-supervisor` downloads its native OS/arch artifact.
+                if target != "local"
+                    && target != self.node_id
+                    && matches!(
+                        parsed_source,
+                        UpdateSource::Auto | UpdateSource::GithubRelease
+                    )
+                {
+                    let peer_mesh_addr = self
+                        .mesh
+                        .list_incompatible_peers()
+                        .into_iter()
+                        .find(|p| {
+                            p.server_id == target || p.display_name == target || p.node_id == target
+                        })
+                        .map(|p| (p.mesh_addr, Some(p.app_version)))
+                        .or_else(|| {
+                            self.store.list_servers().ok().and_then(|list| {
+                                list.into_iter()
+                                    .find(|s| {
+                                        s.id == target
+                                            || s.server_slug.as_deref() == Some(target.as_str())
+                                            || s.node_id.as_deref() == Some(target.as_str())
+                                    })
+                                    .and_then(|s| s.mesh_addr.map(|a| (a, s.daemon_version)))
+                            })
+                        });
+                    if let Some((mesh_addr, prev_ver)) = peer_mesh_addr {
+                        let frame = MeshFrame::ControlUpgrade {
+                            target_version: target_version.clone(),
+                            artifact_url: artifact_url.clone(),
+                            sha256: sha256.clone(),
+                            dry_run: false,
+                        };
+                        if let Ok(MeshFrame::ControlUpgradeAck {
+                            accepted: true,
+                            strategy,
+                            message,
+                        }) = self.mesh.send_frame(&mesh_addr, &frame).await
+                        {
+                            return L0Response::UpgradeResult {
+                                target,
+                                upgraded: true,
+                                strategy,
+                                previous_version: prev_ver,
+                                new_version: target_version,
+                                dry_run: false,
+                                message,
+                            };
+                        }
+                    }
+                }
+                // C5: For local GitHub release upgrades, prefer `tmate-supervisor release-upgrade`
+                // so `tmated` never replaces itself when the supervisor binary is co-installed.
+                if (target == "local" || target == self.node_id)
+                    && parsed_source == UpdateSource::GithubRelease
+                {
+                    let ver = target_version
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("latest");
+                    if let Ok(msg) = self.spawn_supervisor_release_upgrade(
+                        ver,
+                        artifact_url.as_deref(),
+                        sha256.as_deref(),
+                    ) {
+                        return L0Response::UpgradeResult {
+                            target: "local".to_string(),
+                            upgraded: true,
+                            strategy: "supervisor_release_upgrade".to_string(),
+                            previous_version: Some(DAEMON_VERSION.to_string()),
+                            new_version: target_version,
+                            dry_run: false,
+                            message: msg,
+                        };
+                    }
+                }
                 match self
                     .handle_upgrade_node(target, parsed_source, local_bin_dir, target_version)
                     .await
@@ -4677,6 +4821,70 @@ impl TmatedEngine {
                 installed_dir
             ),
         })
+    }
+
+    fn spawn_supervisor_release_upgrade(
+        &self,
+        target_version: &str,
+        artifact_url: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<String, String> {
+        let sup_name = if cfg!(windows) {
+            "tmate-supervisor.exe"
+        } else {
+            "tmate-supervisor"
+        };
+        let install_dir = self.resolve_install_bin_dir();
+        let sup_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(sup_name)))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = install_dir.join(sup_name);
+                p.is_file().then_some(p)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{sup_name} not found next to tmated or in {}",
+                    install_dir.display()
+                )
+            })?;
+        let install_root = self.config.data_dir.join("supervisor");
+        let mut cmd = std::process::Command::new(&sup_bin);
+        cmd.arg("release-upgrade")
+            .arg("--install-root")
+            .arg(&install_root)
+            .arg("--target-version")
+            .arg(target_version)
+            .arg("--data-dir")
+            .arg(&self.config.data_dir)
+            .arg("--ipc")
+            .arg(&self.config.ipc_endpoint);
+        if let Some(url) = artifact_url.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--artifact-url").arg(url);
+        }
+        if let Some(digest) = sha256.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--expected-sha256").arg(digest);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", sup_bin.display()))?;
+        Ok(format!(
+            "Scheduled supervisor release-upgrade to {target_version} for {}/{} via {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            sup_bin.display()
+        ))
     }
 
     async fn handle_upgrade_local_node(
