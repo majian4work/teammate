@@ -37,17 +37,17 @@ use tmate_memory::{HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryPr
 use tmate_mesh_sync::MeshSyncEngine;
 use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use tmate_protocol::{
-    BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CompatibilityState,
-    CredentialCatalogView, DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView,
-    HandoffReport, IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
+    BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
+    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, HandoffReport,
+    IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
     IncompatibleRunnerRow, L0_PLANE_TAG, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request,
     L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame,
     MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
     RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
     SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateCheckReport,
-    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, classify_compatibility,
-    default_control_capabilities, is_compatible_version, is_version_newer, negotiate_l0_version,
-    read_frame, read_raw_frame, send_runner_request, write_frame,
+    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities,
+    is_compatible_version, is_version_newer, negotiate_l0_version, read_frame, read_raw_frame,
+    send_runner_request, write_frame,
 };
 use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
 use tmate_ssh_bootstrap::{
@@ -1216,32 +1216,28 @@ impl TmatedEngine {
                     continue;
                 };
 
-                // Protocol compatibility gate before re-attaching a live runner.
+                // L0 long-compat gate before re-attaching a live runner.
                 match send_runner_request(
                     &desc.endpoint,
                     &RunnerRequest::Hello {
+                        l0_supported: L0_SUPPORTED,
                         protocol_version: PROTOCOL_VERSION,
                         min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                         app_version: DAEMON_VERSION.to_string(),
+                        control_capabilities: default_control_capabilities(),
                     },
                 )
                 .await
                 {
                     Ok(RunnerResponse::HelloAck {
+                        l0_supported,
                         protocol_version,
-                        min_supported_protocol,
                         app_version,
                         ..
                     }) => {
-                        let compat = classify_compatibility(
-                            protocol_version,
-                            (min_supported_protocol > 0).then_some(min_supported_protocol),
-                            DAEMON_VERSION,
-                            &app_version,
-                        );
-                        if compat == CompatibilityState::Incompatible {
+                        if negotiate_l0_version(L0_SUPPORTED, l0_supported).is_none() {
                             let reason = format!(
-                                "incompatible runner protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
+                                "incompatible runner L0 version (runner={l0_supported:?}, daemon={L0_SUPPORTED:?}; upgrade to {MIN_COMPAT_VERSION} required)"
                             );
                             tracing::warn!(
                                 runner_id = %desc.runner_id,
@@ -1263,9 +1259,7 @@ impl TmatedEngine {
                         }
                     }
                     Ok(RunnerResponse::Error { message })
-                        if message
-                            .to_ascii_lowercase()
-                            .contains("incompatible protocol") =>
+                        if message.to_ascii_lowercase().contains("incompatible") =>
                     {
                         tracing::warn!(
                             runner_id = %desc.runner_id,
@@ -7769,9 +7763,11 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
         if send_runner_request(
             endpoint,
             &RunnerRequest::Hello {
+                l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 app_version: DAEMON_VERSION.to_string(),
+                control_capabilities: default_control_capabilities(),
             },
         )
         .await

@@ -14,9 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_protocol::{
-    CompatibilityState, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, PROTOCOL_VERSION,
-    RunnerDescriptor, RunnerInfo, RunnerRequest, RunnerResponse, classify_compatibility,
-    read_frame, write_frame,
+    MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, PROTOCOL_VERSION, RunnerDescriptor,
+    RunnerInfo, RunnerRequest, RunnerResponse, read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use vt_snapshot::RunnerVtScreen;
@@ -353,31 +352,37 @@ impl PtyPaneHost {
     pub fn handle_request(&self, req: RunnerRequest) -> (RunnerResponse, bool) {
         match req {
             RunnerRequest::Hello {
-                protocol_version,
-                min_supported_protocol,
-                app_version,
+                l0_supported,
+                protocol_version: _,
+                min_supported_protocol: _,
+                app_version: _,
+                control_capabilities: _,
             } => {
-                let state = classify_compatibility(
-                    protocol_version,
-                    (min_supported_protocol > 0).then_some(min_supported_protocol),
-                    env!("CARGO_PKG_VERSION"),
-                    &app_version,
-                );
-                if state == CompatibilityState::Incompatible {
+                // Runner handshake uses L0-style long compatibility: as long as L0 versions
+                // overlap, tmated upgrades across L1/L2 PROTOCOL_VERSION bumps seamlessly
+                // re-attach to running terminals without dropping panes.
+                let Some(l0_version) = tmate_protocol::negotiate_l0_version(
+                    tmate_protocol::L0_SUPPORTED,
+                    l0_supported,
+                ) else {
                     return (
                         RunnerResponse::Error {
                             message: format!(
-                                "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
+                                "incompatible runner L0 version (daemon={l0_supported:?}, runner={:?}; upgrade to {MIN_COMPAT_VERSION} required)",
+                                tmate_protocol::L0_SUPPORTED
                             ),
                         },
                         false,
                     );
-                }
+                };
                 (
                     RunnerResponse::HelloAck {
+                        l0_version,
+                        l0_supported: tmate_protocol::L0_SUPPORTED,
                         protocol_version: PROTOCOL_VERSION,
                         min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                         app_version: env!("CARGO_PKG_VERSION").to_string(),
+                        control_capabilities: tmate_protocol::default_control_capabilities(),
                         runner_id: self.runner_id.clone(),
                     },
                     false,
@@ -409,6 +414,12 @@ impl PtyPaneHost {
                 self.terminate();
                 (RunnerResponse::Ok, true)
             }
+            RunnerRequest::Unknown => (
+                RunnerResponse::Unsupported {
+                    message: "unsupported runner request".to_string(),
+                },
+                false,
+            ),
         }
     }
 }
@@ -1020,5 +1031,74 @@ mod tests {
             "unexpected pty output: {last_text:?}"
         );
         assert!(last_offset > 0);
+    }
+
+    #[tokio::test]
+    async fn runner_hello_reattaches_across_future_business_protocol_within_l0_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe".to_string(), vec!["/Q".into()])
+        } else {
+            ("/bin/sh".to_string(), vec!["-c".into(), "sleep 5".into()])
+        };
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-l0-reattach".into(),
+            pane_id: "pane-l0-reattach".into(),
+            program,
+            args,
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+
+        // 1. Future tmated with higher business PROTOCOL_VERSION=99 but overlapping L0 succeeds!
+        let (resp, should_exit) = host.handle_request(RunnerRequest::Hello {
+            l0_supported: [tmate_protocol::L0_VERSION, tmate_protocol::L0_VERSION + 2],
+            protocol_version: 99,
+            min_supported_protocol: 99,
+            app_version: "0.9.0".into(),
+            control_capabilities: vec!["reattach".into()],
+        });
+        assert!(!should_exit);
+        match resp {
+            RunnerResponse::HelloAck {
+                l0_version,
+                runner_id,
+                ..
+            } => {
+                assert_eq!(l0_version, tmate_protocol::L0_VERSION);
+                assert_eq!(runner_id, "run-l0-reattach");
+            }
+            other => panic!("expected HelloAck across business protocol bump, got {other:?}"),
+        }
+
+        // 2. GetInfo / Resize / ReadOutput all remain usable after re-attach.
+        let (info_resp, _) = host.handle_request(RunnerRequest::GetInfo);
+        assert!(matches!(info_resp, RunnerResponse::Info(_)));
+        let (resize_resp, _) = host.handle_request(RunnerRequest::Resize {
+            cols: 100,
+            rows: 30,
+        });
+        assert!(matches!(resize_resp, RunnerResponse::Ok));
+
+        // 3. Unknown future request variant returns Unsupported gracefully (no error/drop).
+        let unknown: RunnerRequest =
+            serde_json::from_str(r#"{"type":"future_runner_op","x":1}"#).unwrap();
+        let (unk_resp, _) = host.handle_request(unknown);
+        assert!(matches!(unk_resp, RunnerResponse::Unsupported { .. }));
+
+        // 4. Disjoint L0 range is rejected with Error.
+        let (err_resp, _) = host.handle_request(RunnerRequest::Hello {
+            l0_supported: [10, 12],
+            protocol_version: 99,
+            min_supported_protocol: 99,
+            app_version: "2.0.0".into(),
+            control_capabilities: vec![],
+        });
+        assert!(matches!(err_resp, RunnerResponse::Error { .. }));
+
+        host.terminate();
     }
 }

@@ -1197,21 +1197,33 @@ impl MeshFrame {
 // 3. `tmated` <-> `tmate-runner` Protocol (Zero-Loss Re-Attach)
 // ============================================================================
 
+/// **L0-style Long-Compat Runner Control Plane** (`tmated` ↔ `tmate-runner`).
+///
+/// Compatibility window: `>= 12 months` or `>= 2 minor releases` (whichever is longer).
+/// Rules:
+/// - Only add optional fields (`#[serde(default)]`); never rename/remove/retype existing fields.
+/// - Re-attach compatibility is negotiated via `l0_supported` so `tmated` upgrades across
+///   L1/L2 `PROTOCOL_VERSION` bumps keep live terminal panes attached without terminal loss.
+/// - Unknown future variants deserialize to `Unknown` and receive `RunnerResponse::Unsupported`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunnerRequest {
     Hello {
+        #[serde(default = "crate::l0::default_l0_supported")]
+        l0_supported: [u32; 2],
         protocol_version: u32,
         #[serde(default)]
         min_supported_protocol: u32,
         #[serde(default)]
         app_version: String,
+        #[serde(default)]
+        control_capabilities: Vec<String>,
     },
     GetInfo,
     ReadOutput {
         since_offset: u64,
         /// Optional long-poll wait budget in ms (event-driven via `Notify` in `tmate-runner`).
-        /// Defaults to `None` for full `N`/`N-1` compatibility with older runners/daemons.
+        /// Defaults to `None` for full L0 long-compat with older runners/daemons.
         #[serde(default)]
         wait_ms: Option<u64>,
     },
@@ -1223,6 +1235,8 @@ pub enum RunnerRequest {
         rows: u16,
     },
     Terminate,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1258,11 +1272,17 @@ pub struct RunnerInfo {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum RunnerResponse {
     HelloAck {
+        #[serde(default = "crate::l0::default_l0_version")]
+        l0_version: u32,
+        #[serde(default = "crate::l0::default_l0_supported")]
+        l0_supported: [u32; 2],
         protocol_version: u32,
         #[serde(default)]
         min_supported_protocol: u32,
         #[serde(default)]
         app_version: String,
+        #[serde(default)]
+        control_capabilities: Vec<String>,
         runner_id: String,
     },
     Info(RunnerInfo),
@@ -1273,9 +1293,14 @@ pub enum RunnerResponse {
         exit_code: Option<i32>,
     },
     Ok,
+    Unsupported {
+        message: String,
+    },
     Error {
         message: String,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 /// Metadata written to `<runners_dir>/<runner_id>.json` so a restarted or upgraded `tmated`
