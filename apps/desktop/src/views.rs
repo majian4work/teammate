@@ -2107,126 +2107,127 @@ impl TmateApp {
             + self.notification_history.len()
             + usize::from(pending_banner.is_some());
 
-        let mut list = v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_3()
-            .pr_4()
-            .gap_2()
-            .overflow_y_scrollbar();
+        let is_empty = self.snapshot.approvals.is_empty() && !has_error && !has_history;
 
-        if let Some(err) = &self.snapshot.last_error {
-            list = list.child(
-                h_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .justify_between()
-                    .items_start()
-                    .border_1()
-                    .border_color(cx.theme().red)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().red)
-                            .child(err.clone()),
-                    )
-                    .child(
-                        Button::new("notif-clear-err")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.snapshot.last_error = None;
-                                this.status_notice_last = None;
-                                this.status_notice_shown_at = None;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
+        let body = if is_empty {
+            div()
+                .px_4()
+                .py_4()
+                .text_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(t(loc, TextKey::EmptyNoApprovals))
+                .into_any_element()
+        } else {
+            let mut list = v_flex()
+                .max_h(px(276.0))
+                .p_3()
+                .pr_4()
+                .gap_2()
+                .overflow_y_scrollbar();
 
-        if let Some(msg) = pending_banner {
-            list = list.child(
-                h_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .justify_between()
-                    .items_start()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(msg),
-                    )
-                    .child(
-                        Button::new("notif-clear-pending-banner")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.banner_message = None;
-                                this.last_recorded_banner = None;
-                                this.status_notice_shown_at = None;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
+            if let Some(err) = &self.snapshot.last_error {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().red)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().red)
+                                .child(err.clone()),
+                        )
+                        .child(
+                            Button::new("notif-clear-err")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.snapshot.last_error = None;
+                                    this.status_notice_last = None;
+                                    this.status_notice_shown_at = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
 
-        for (notif_id, msg) in self.notification_history.clone() {
-            list = list.child(
-                h_flex()
-                    .p_2p5()
-                    .gap_2()
-                    .justify_between()
-                    .items_start()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(msg.clone()),
-                    )
-                    .child(
-                        Button::new(("notif-clear-item", notif_id))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.notification_history.retain(|(id, _)| *id != notif_id);
-                                if this.banner_message.as_deref() == Some(msg.as_str()) {
+            if let Some(msg) = pending_banner {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("notif-clear-pending-banner")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.banner_message = None;
                                     this.last_recorded_banner = None;
                                     this.status_notice_shown_at = None;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
 
-        if self.snapshot.approvals.is_empty() && !has_error && !has_history {
-            list = list.child(
-                div()
-                    .py_6()
-                    .text_center()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoApprovals)),
-            );
-        } else {
+            for (notif_id, msg) in self.notification_history.clone() {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg.clone()),
+                        )
+                        .child(
+                            Button::new(("notif-clear-item", notif_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.notification_history.retain(|(id, _)| *id != notif_id);
+                                    if this.banner_message.as_deref() == Some(msg.as_str()) {
+                                        this.banner_message = None;
+                                        this.last_recorded_banner = None;
+                                        this.status_notice_shown_at = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
             for (idx, item) in self.snapshot.approvals.iter().enumerate() {
                 let id_ok = item.id.clone();
                 let id_no = item.id.clone();
@@ -2286,7 +2287,8 @@ impl TmateApp {
                 }
                 list = list.child(row);
             }
-        }
+            list.into_any_element()
+        };
 
         let header = h_flex()
             .px_3()
@@ -2357,7 +2359,7 @@ impl TmateApp {
                         .bottom(px(34.0))
                         .right(px(12.0))
                         .w(px(380.0))
-                        .h(px(320.0))
+                        .max_h(px(320.0))
                         .bg(cx.theme().popover)
                         .text_color(cx.theme().popover_foreground)
                         .border_1()
@@ -2368,7 +2370,7 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .child(header)
-                        .child(list),
+                        .child(body),
                 )
                 .into_any_element(),
         )

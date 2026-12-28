@@ -1776,12 +1776,10 @@ impl TmateApp {
                 {
                     list = list.child(
                         div()
+                            .h(px(crate::QUICK_SWITCHER_GROUP_HEADER_HEIGHT))
+                            .flex()
+                            .items_end()
                             .px_2p5()
-                            .pt(if last_group.is_some() {
-                                px(10.0)
-                            } else {
-                                px(2.0)
-                            })
                             .pb(px(4.0))
                             .text_xs()
                             .font_medium()
@@ -1801,7 +1799,7 @@ impl TmateApp {
 
                 let row = h_flex()
                     .id(SharedString::from(item.id))
-                    .h(px(36.0))
+                    .h(px(crate::QUICK_SWITCHER_ROW_HEIGHT))
                     .px_2p5()
                     .gap_2p5()
                     .items_center()
@@ -1880,9 +1878,10 @@ impl TmateApp {
                     .child(
                         div()
                             .id("quick-switcher-list")
-                            .h(px(342.0))
+                            .h(px(crate::QUICK_SWITCHER_VIEWPORT_HEIGHT))
                             .overflow_y_scroll()
                             .track_scroll(&self.quick_switcher_scroll_handle)
+                            .vertical_scrollbar(&self.quick_switcher_scroll_handle)
                             .child(list),
                     ),
             )

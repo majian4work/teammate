@@ -234,6 +234,39 @@ pub(crate) struct TeamContextMenu {
     pub(crate) confirming_delete: bool,
 }
 
+pub(crate) const QUICK_SWITCHER_ROW_HEIGHT: f32 = 36.0;
+pub(crate) const QUICK_SWITCHER_GROUP_HEADER_HEIGHT: f32 = 24.0;
+pub(crate) const QUICK_SWITCHER_VISIBLE_ROWS: usize = 9;
+pub(crate) const QUICK_SWITCHER_VIEWPORT_HEIGHT: f32 =
+    QUICK_SWITCHER_ROW_HEIGHT * QUICK_SWITCHER_VISIBLE_ROWS as f32;
+
+/// Returns `(top_y, bottom_y)` in pixels for `target_idx` in the rendered Quick Switcher list,
+/// accounting for group headers when shown (`!commands_mode && !has_query`).
+pub(crate) fn quick_switcher_item_bounds(
+    items: &[QuickSwitcherItem],
+    commands_mode: bool,
+    has_query: bool,
+    target_idx: usize,
+) -> (f32, f32) {
+    let mut y = 0.0_f32;
+    let mut last_group: Option<&str> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if !commands_mode
+            && !has_query
+            && !item.group_label.is_empty()
+            && last_group != Some(item.group_label.as_str())
+        {
+            y += QUICK_SWITCHER_GROUP_HEADER_HEIGHT;
+            last_group = Some(item.group_label.as_str());
+        }
+        if idx == target_idx {
+            return (y, y + QUICK_SWITCHER_ROW_HEIGHT);
+        }
+        y += QUICK_SWITCHER_ROW_HEIGHT;
+    }
+    (y, y + QUICK_SWITCHER_ROW_HEIGHT)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum RowOverflowTarget {
     ServerActions { server_id: String, removable: bool },
@@ -4623,7 +4656,8 @@ impl TmateApp {
     }
 
     pub(crate) fn step_quick_switcher(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.quick_switcher_items(cx).len();
+        let items = self.quick_switcher_items(cx);
+        let len = items.len();
         if len == 0 {
             self.quick_switcher_selected = 0;
             return;
@@ -4631,16 +4665,21 @@ impl TmateApp {
         let next =
             (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
         self.quick_switcher_selected = next;
-        let row_h = 38.0_f32;
-        let target_y = (next as f32) * row_h;
+        let commands_mode = self.quick_switcher_effective_commands_mode(cx);
+        let has_query = !self.quick_switcher_input.read(cx).value().trim().is_empty();
+        let (target_top, target_bottom) =
+            quick_switcher_item_bounds(&items, commands_mode, has_query, next);
         let cur_top = -f32::from(self.quick_switcher_scroll_handle.offset().y);
-        let view_h = 342.0_f32;
-        if target_y < cur_top {
+        let view_h = QUICK_SWITCHER_VIEWPORT_HEIGHT;
+        if next == 0 {
             self.quick_switcher_scroll_handle
-                .set_offset(point(px(0.0), px(-target_y)));
-        } else if target_y + row_h > cur_top + view_h {
+                .set_offset(point(px(0.0), px(0.0)));
+        } else if target_top < cur_top {
             self.quick_switcher_scroll_handle
-                .set_offset(point(px(0.0), px(-(target_y + row_h - view_h))));
+                .set_offset(point(px(0.0), px(-target_top)));
+        } else if target_bottom > cur_top + view_h {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(-(target_bottom - view_h))));
         }
         cx.notify();
     }
@@ -8501,6 +8540,49 @@ mod tests {
         assert_eq!(
             super::shorten_quick_switcher_path("/home/majian/code/teammate", false),
             "~/code/teammate"
+        );
+    }
+
+    #[test]
+    fn quick_switcher_item_bounds_accounts_for_group_headers_and_flat_mode() {
+        let make = |id: &str, group: &str| super::QuickSwitcherItem {
+            id: id.into(),
+            kind: super::QuickSwitcherKind::Pane,
+            group_label: group.into(),
+            is_agent: false,
+            is_active: false,
+            title: id.into(),
+            meta: String::new(),
+            right_label: String::new(),
+            search_text: id.into(),
+            action: super::QuickSwitcherAction::NewTerminalTab,
+        };
+        let items = vec![
+            make("a", "Workspaces"),
+            make("b", "Workspaces"),
+            make("c", "Commands"),
+        ];
+        // With group headers (default browse mode)
+        assert_eq!(
+            super::quick_switcher_item_bounds(&items, false, false, 0),
+            (24.0, 60.0)
+        );
+        assert_eq!(
+            super::quick_switcher_item_bounds(&items, false, false, 1),
+            (60.0, 96.0)
+        );
+        assert_eq!(
+            super::quick_switcher_item_bounds(&items, false, false, 2),
+            (120.0, 156.0)
+        );
+        // Flat mode (commands or search query active): exact integer multiples of row height
+        assert_eq!(
+            super::quick_switcher_item_bounds(&items, false, true, 2),
+            (72.0, 108.0)
+        );
+        assert_eq!(
+            super::QUICK_SWITCHER_VIEWPORT_HEIGHT % super::QUICK_SWITCHER_ROW_HEIGHT,
+            0.0
         );
     }
 
