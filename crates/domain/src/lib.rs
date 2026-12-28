@@ -1409,6 +1409,82 @@ impl Default for DotenvConfig {
     }
 }
 
+/// Default upstream GitHub repository for Teammate release downloads.
+pub const DEFAULT_GITHUB_REPO: &str = "majian4work/teammate";
+
+/// Normalize a release tag (`"latest"` or empty -> `"latest"`, `"0.4.0"` -> `"v0.4.0"`).
+pub fn normalize_release_tag(release_tag: &str) -> String {
+    let trimmed = release_tag.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
+        "latest".to_string()
+    } else if trimmed.starts_with('v') {
+        trimmed.to_string()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+/// Shared release server-archive filename matching `.github/workflows/release.yml`:
+/// - `tmate-server-{TAG}-{os}-{arch}.{tar.gz|zip}`
+/// - `tmate-server-latest-{os}-{arch}.{tar.gz|zip}`
+pub fn server_release_artifact_filename(
+    release_tag: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<String, String> {
+    let (norm_os, ext) = match target_os.to_ascii_lowercase().as_str() {
+        "windows" | "win32" | "win64" => ("windows", "zip"),
+        "darwin" | "macos" => ("macos", "tar.gz"),
+        "linux" => ("linux", "tar.gz"),
+        other => return Err(format!("unsupported release OS '{other}'")),
+    };
+    let norm_arch = match target_arch.to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        other => return Err(format!("unsupported release arch '{other}'")),
+    };
+    let norm_tag = normalize_release_tag(release_tag);
+    Ok(format!(
+        "tmate-server-{norm_tag}-{norm_os}-{norm_arch}.{ext}"
+    ))
+}
+
+/// Build `(archive_url, checksums_url, archive_filename)` for a Teammate server release asset.
+pub fn server_release_urls(
+    repo: &str,
+    release_tag: &str,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<(String, String, String), String> {
+    let norm_tag = normalize_release_tag(release_tag);
+    let filename = server_release_artifact_filename(&norm_tag, target_os, target_arch)?;
+    let base_url = if norm_tag == "latest" {
+        format!("https://github.com/{repo}/releases/latest/download")
+    } else {
+        format!("https://github.com/{repo}/releases/download/{norm_tag}")
+    };
+    Ok((
+        format!("{base_url}/{filename}"),
+        format!("{base_url}/SHA256SUMS.txt"),
+        filename,
+    ))
+}
+
+/// Extract a concrete release tag (e.g. `"v0.4.0"`) from a server archive filename
+/// (`tmate-server-<TAG>-<os>-<arch>.{tar.gz|zip}`). Returns `None` for `"latest"` or unrecognized names.
+pub fn extract_release_tag_from_archive_name(filename: &str) -> Option<String> {
+    let rest = filename.strip_prefix("tmate-server-")?;
+    for os_marker in ["-linux-", "-windows-", "-macos-"] {
+        if let Some(idx) = rest.find(os_marker) {
+            let tag = &rest[..idx];
+            if !tag.is_empty() && !tag.eq_ignore_ascii_case("latest") {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    None
+}
+
 impl DotenvConfig {
     pub fn is_enabled_for_server(&self, server_id: &str) -> bool {
         self.enabled && !self.disabled_servers.iter().any(|s| s == server_id)

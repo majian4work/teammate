@@ -540,19 +540,28 @@ pub fn build_github_release_plan(
         other => other,
     };
 
-    let ext = if norm_os == "windows" {
-        "zip"
-    } else {
-        "tar.gz"
-    };
-    let archive_filename = format!("tmate-server-{release_tag}-{norm_os}-{norm_arch}.{ext}");
-    let base_url = if release_tag == "latest" {
-        format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download")
-    } else {
-        format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{release_tag}")
-    };
-    let archive_url = format!("{base_url}/{archive_filename}");
-    let checksums_url = format!("{base_url}/SHA256SUMS.txt");
+    let (archive_url, checksums_url, archive_filename) =
+        tmate_domain::server_release_urls(DEFAULT_GITHUB_REPO, release_tag, norm_os, norm_arch)
+            .unwrap_or_else(|_| {
+                let ext = if norm_os == "windows" {
+                    "zip"
+                } else {
+                    "tar.gz"
+                };
+                let filename = format!("tmate-server-{release_tag}-{norm_os}-{norm_arch}.{ext}");
+                let base_url = if release_tag == "latest" {
+                    format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest/download")
+                } else {
+                    format!(
+                        "https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{release_tag}"
+                    )
+                };
+                (
+                    format!("{base_url}/{filename}"),
+                    format!("{base_url}/SHA256SUMS.txt"),
+                    filename,
+                )
+            });
 
     let ssh_target = match ssh {
         Some(ep) if !ep.host_alias.is_empty() => ep.host_alias.clone(),

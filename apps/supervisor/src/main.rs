@@ -289,43 +289,60 @@ async fn wait_for_daemon_healthy(
     Err(last_err)
 }
 
-fn release_artifact_filename(os: &str, arch: &str) -> anyhow::Result<String> {
-    let (os_part, ext) = match os {
-        "linux" => ("linux", "tar.gz"),
-        "windows" => ("windows", "zip"),
-        "macos" => ("macos", "tar.gz"),
-        other => bail!("unsupported release OS '{other}'"),
-    };
-    let arch_part = match arch {
-        "x86_64" | "amd64" => "x86_64",
-        "aarch64" | "arm64" => "aarch64",
-        other => bail!("unsupported release arch '{other}'"),
-    };
-    Ok(format!("tmate-server-{os_part}-{arch_part}.{ext}"))
-}
-
 fn build_release_urls(
     target_version: &str,
     os: &str,
     arch: &str,
 ) -> anyhow::Result<(String, String, String)> {
-    let filename = release_artifact_filename(os, arch)?;
-    let trimmed = target_version.trim();
-    let base = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
-        "https://github.com/majian4work/teammate/releases/latest/download".to_string()
+    tmate_domain::server_release_urls(tmate_domain::DEFAULT_GITHUB_REPO, target_version, os, arch)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Resolve `"latest"` (or empty) to a concrete release tag via GitHub Releases redirect.
+fn resolve_github_latest_tag() -> anyhow::Result<String> {
+    let url = format!(
+        "https://github.com/{}/releases/latest",
+        tmate_domain::DEFAULT_GITHUB_REPO
+    );
+    let out = Command::new("curl")
+        .args(["-fsSLI", "-o"])
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .args(["-w", "%{url_effective}"])
+        .arg(&url)
+        .output()
+        .with_context(|| format!("resolving latest release tag from {url}"))?;
+    if !out.status.success() {
+        bail!(
+            "failed to resolve latest release tag from {url} (exit {:?})",
+            out.status.code()
+        );
+    }
+    let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tag = effective
+        .rsplit("/tag/")
+        .next()
+        .map(|s| s.trim_matches('/').to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("latest") && !s.contains("://"))
+        .with_context(|| format!("could not parse concrete release tag from '{effective}'"))?;
+    Ok(tag)
+}
+
+/// Probe a candidate `tmated` binary's `--version` output to derive a concrete version tag
+/// when upgrading from an explicit URL that used `"latest"`.
+fn probe_candidate_version_tag(candidate_bin: &Path) -> Option<String> {
+    let out = Command::new(candidate_bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // e.g. "tmated 0.4.0 (2026-...)" -> "v0.4.0"
+    let ver = stdout.split_whitespace().nth(1)?;
+    let cleaned = ver.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("latest") {
+        None
     } else {
-        let tag = if trimmed.starts_with('v') {
-            trimmed.to_string()
-        } else {
-            format!("v{trimmed}")
-        };
-        format!("https://github.com/majian4work/teammate/releases/download/{tag}")
-    };
-    Ok((
-        format!("{base}/{filename}"),
-        format!("{base}/SHA256SUMS.txt"),
-        filename,
-    ))
+        Some(tmate_domain::normalize_release_tag(cleaned))
+    }
 }
 
 fn curl_download(url: &str, dest: &Path) -> anyhow::Result<()> {
@@ -407,11 +424,24 @@ async fn run_release_upgrade(
     health_timeout_secs: u64,
     sandbox: bool,
 ) -> anyhow::Result<String> {
-    let (default_url, default_sums_url, default_name) = build_release_urls(
-        &target_version,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )?;
+    let norm_req = tmate_domain::normalize_release_tag(&target_version);
+    // F3: Resolve `"latest"` to a concrete release tag before downloading/staging so we
+    // never create `versions/latest` or record `"latest"` in `current.json`.
+    let mut resolved_tag = if norm_req == "latest" {
+        if let Some(u) = artifact_url.as_deref() {
+            u.rsplit('/')
+                .next()
+                .and_then(tmate_domain::extract_release_tag_from_archive_name)
+        } else {
+            Some(resolve_github_latest_tag()?)
+        }
+    } else {
+        Some(norm_req)
+    };
+
+    let url_tag = resolved_tag.as_deref().unwrap_or("latest");
+    let (default_url, default_sums_url, default_name) =
+        build_release_urls(url_tag, std::env::consts::OS, std::env::consts::ARCH)?;
     let url = artifact_url.unwrap_or(default_url);
     let sums_url = checksums_url.unwrap_or(default_sums_url);
     let archive_name = url
@@ -447,8 +477,26 @@ async fn run_release_upgrade(
     let candidate_bin = find_extracted_binary(&extract_dir, &tmated_name)
         .with_context(|| format!("extracted archive missing {tmated_name}"))?;
 
+    if resolved_tag.is_none() {
+        resolved_tag = probe_candidate_version_tag(&candidate_bin)
+            .or_else(|| Some(format!("v-build-{}", Utc::now().format("%Y%m%d%H%M%S"))));
+    }
+    let concrete_version = resolved_tag.expect("resolved concrete version tag");
+
+    // Determine final staging version label without ever overwriting the running version dir.
+    let pointer_path = install_root.join("current.json");
+    let prev = std::fs::read_to_string(&pointer_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CurrentPointer>(&s).ok())
+        .map(|p| p.active_version);
+    let stage_version = if prev.as_deref() == Some(concrete_version.as_str()) {
+        format!("{concrete_version}-{}", Utc::now().format("%Y%m%d%H%M%S"))
+    } else {
+        concrete_version
+    };
+
     // Stage companion binaries (tmate-runner, tmate) into the version directory as well.
-    let version_dir = install_root.join("versions").join(&target_version);
+    let version_dir = install_root.join("versions").join(&stage_version);
     std::fs::create_dir_all(&version_dir)?;
     for companion in ["tmate-runner", "tmate"] {
         let cname = bin_name(companion);
@@ -465,7 +513,7 @@ async fn run_release_upgrade(
 
     run_online_upgrade(
         install_root,
-        target_version,
+        stage_version,
         candidate_bin,
         data_dir,
         ipc,
@@ -489,6 +537,9 @@ async fn run_online_upgrade(
     health_timeout_secs: u64,
     sandbox: bool,
 ) -> anyhow::Result<String> {
+    if version.trim().is_empty() || version.trim().eq_ignore_ascii_case("latest") {
+        bail!("online-upgrade requires a concrete version tag (refusing literal '{version}')");
+    }
     if let Some(manifest_path) = manifest.as_deref() {
         verify_file_against_manifest(manifest_path, &candidate_bin)?;
     }
@@ -502,6 +553,19 @@ async fn run_online_upgrade(
             );
         }
     }
+
+    let pointer_path = install_root.join("current.json");
+    let prev = std::fs::read_to_string(&pointer_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CurrentPointer>(&s).ok())
+        .map(|p| p.active_version);
+
+    // Never overwrite the currently active version directory (needed for rollback & running binary).
+    let version = if prev.as_deref() == Some(version.as_str()) {
+        format!("{version}-{}", Utc::now().format("%Y%m%d%H%M%S"))
+    } else {
+        version
+    };
 
     // 1. Atomic WAL-checkpointed SQLite backup BEFORE touching the live daemon.
     let backup_path = backup_daemon_db(&data_dir, &format!("pre-{version}"))?;
@@ -517,12 +581,6 @@ async fn run_online_upgrade(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755));
     }
-
-    let pointer_path = install_root.join("current.json");
-    let prev = std::fs::read_to_string(&pointer_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<CurrentPointer>(&s).ok())
-        .map(|p| p.active_version);
 
     // 3. Gracefully stop running `tmated` and wait for its PID/IPC to exit so
     //    health checks can never accidentally succeed against the old daemon.
@@ -868,16 +926,26 @@ mod tests {
     #[test]
     fn release_urls_target_host_os_and_arch_accurately() {
         let (url, sums, name) = build_release_urls("0.4.0", "linux", "x86_64").unwrap();
-        assert_eq!(name, "tmate-server-linux-x86_64.tar.gz");
-        assert!(url.ends_with("/download/v0.4.0/tmate-server-linux-x86_64.tar.gz"));
+        assert_eq!(name, "tmate-server-v0.4.0-linux-x86_64.tar.gz");
+        assert!(url.ends_with("/download/v0.4.0/tmate-server-v0.4.0-linux-x86_64.tar.gz"));
         assert!(sums.ends_with("/download/v0.4.0/SHA256SUMS.txt"));
 
         let (win_url, _, win_name) = build_release_urls("latest", "windows", "x86_64").unwrap();
-        assert_eq!(win_name, "tmate-server-windows-x86_64.zip");
-        assert!(win_url.ends_with("/latest/download/tmate-server-windows-x86_64.zip"));
+        assert_eq!(win_name, "tmate-server-latest-windows-x86_64.zip");
+        assert!(
+            win_url.ends_with("/releases/latest/download/tmate-server-latest-windows-x86_64.zip")
+        );
+        assert_eq!(
+            tmate_domain::extract_release_tag_from_archive_name(&name).as_deref(),
+            Some("v0.4.0")
+        );
+        assert_eq!(
+            tmate_domain::extract_release_tag_from_archive_name(&win_name),
+            None
+        );
 
         let (arm_url, _, _) = build_release_urls("v0.5.0", "macos", "aarch64").unwrap();
-        assert!(arm_url.ends_with("/download/v0.5.0/tmate-server-macos-aarch64.tar.gz"));
+        assert!(arm_url.ends_with("/download/v0.5.0/tmate-server-v0.5.0-macos-aarch64.tar.gz"));
     }
 
     #[cfg(unix)]
