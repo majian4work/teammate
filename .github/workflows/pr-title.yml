@@ -1,0 +1,20 @@
+name: PR Title Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  self-evolve-pr-title:
+    name: Self-Evolve PR Title Prefix
+    if: startsWith(github.head_ref, 'self-evolve/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify [Self-Improve] title prefix
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ "$PR_TITLE" != "[Self-Improve] "* ]]; then
+            echo "::error::PRs from self-evolve/* branches must have a title starting with '[Self-Improve] ' (got: '$PR_TITLE')"
+            exit 1
+          fi
