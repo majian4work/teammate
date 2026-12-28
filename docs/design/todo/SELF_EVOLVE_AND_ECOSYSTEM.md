@@ -6,9 +6,9 @@ Items consolidated from `PROJECT_PLAN.md` and `UI_DESIGN_SPEC.md` that are not y
 
 ---
 
-## 1. Self-Evolve Automated Crash-Feedback Loop (`crates/self-evolve`, `apps/supervisor`)
+## 1. Self-Evolve Automated Crash-Feedback Loop (`crates/self-evolve`, `apps/cli`)
 
-- **Current**: Isolated `self-evolve/<slug>` worktree creation, UI-only vs. daemon/protocol diff classification, Preview Build and `--sandbox` trial planning/launching, and `tmate-supervisor` atomic binary swap + rollback exist.
+- **Current**: Isolated `self-evolve/<slug>` worktree creation, UI-only vs. daemon/protocol diff classification, Preview Build and `--sandbox` trial planning/launching (`tmate evolve trial` / `tmate evolve sandbox-trial`), and `tmated` self-managed in-place upgrade + `*.prev` rollback exist.
 - **Pending**:
   - Automatically capture candidate binary startup panic / non-zero exit stderr during trial launch.
   - Restore the stable binary immediately and feed the captured crash diagnostic back into the active Self-Evolve agent session for automated diagnosis and fix.

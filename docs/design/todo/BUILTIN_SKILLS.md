@@ -8,7 +8,7 @@ Teammate orchestrates coding agents across multiple servers (Windows / Linux / m
 
 1. **Zero Packaging Overhead & Strict Version Lockstep**:
    - Built-in skills are **embedded into binaries at compile time** (`include_str!`), never shipped as loose files in `.tar.gz`, `.zip`, `.deb`, or `.msi` bundles.
-   - Any server bootstrapped via SSH (`crates/ssh-bootstrap`) or upgraded online (`apps/supervisor`) automatically carries the exact skills matching its `tmate` CLI version.
+   - Any server bootstrapped via SSH (`crates/ssh-bootstrap`) or upgraded online (`tmated` self-managed in-place upgrade) automatically carries the exact skills matching its `tmate` CLI version.
 2. **Session-Scoped Injection (Minimal Interference)**:
    - Skills are materialized per session into an ephemeral runtime directory (`<data_dir>/runtime/sessions/<session_id>/skills/`), containing **only** the skills relevant to that session's role.
    - Teammate **never** writes untracked `.agents/skills/` files into a user's Git workspace and **never** silently mutates `~/.copilot/skills/` or `~/.claude/skills/`.

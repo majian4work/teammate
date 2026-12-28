@@ -88,7 +88,7 @@ jobs:
           SRV_VER="tmate-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           SRV_LAT="tmate-server-latest-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${SRV_VER}" -C target/release \
-            tmated tmate-runner tmate-supervisor tmate
+            tmated tmate-runner tmate
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
           # Desktop bundle (native GPUI desktop + local daemon/runner/CLI + desktop icon/entry)
@@ -102,7 +102,6 @@ jobs:
             target/release/tmate-desktop \
             target/release/tmated \
             target/release/tmate-runner \
-            target/release/tmate-supervisor \
             target/release/tmate \
             "${DESK_STAGE}/"
           install -m 644 assets/icons/teammate.svg "${DESK_STAGE}/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
@@ -123,7 +122,7 @@ jobs:
           DESK_VER="tmate-desktop-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           DESK_LAT="tmate-desktop-latest-linux-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${DESK_VER}" -C "${DESK_STAGE}" \
-            tmate-desktop tmated tmate-runner tmate-supervisor tmate share
+            tmate-desktop tmated tmate-runner tmate share
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
           # Debian/Ubuntu .deb package (full desktop bundle)
@@ -143,7 +142,6 @@ jobs:
             target/release/tmate-desktop \
             target/release/tmated \
             target/release/tmate-runner \
-            target/release/tmate-supervisor \
             target/release/tmate \
             "${DEB_ROOT}/usr/bin/"
           install -m 644 assets/icons/teammate.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
@@ -185,7 +183,7 @@ jobs:
           SRV_VER="tmate-server-${TAG}-macos-${{ matrix.arch }}.tar.gz"
           SRV_LAT="tmate-server-latest-macos-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${SRV_VER}" -C target/release \
-            tmated tmate-runner tmate-supervisor tmate
+            tmated tmate-runner tmate
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
           # Build macOS Teammate.app bundle with AppIcon.icns and Info.plist
@@ -238,14 +236,13 @@ jobs:
             target/release/tmate-desktop \
             target/release/tmated \
             target/release/tmate-runner \
-            target/release/tmate-supervisor \
             target/release/tmate \
             macos-stage/
 
           DESK_VER="tmate-desktop-${TAG}-macos-${{ matrix.arch }}.tar.gz"
           DESK_LAT="tmate-desktop-latest-macos-${{ matrix.arch }}.tar.gz"
           tar -czf "dist/${DESK_VER}" -C macos-stage \
-            tmate-desktop tmated tmate-runner tmate-supervisor tmate Teammate.app
+            tmate-desktop tmated tmate-runner tmate Teammate.app
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
 
       - name: Package Windows Server, Desktop & MSI bundles
@@ -261,7 +258,6 @@ jobs:
           Compress-Archive -Force -Path `
             target/release/tmated.exe, `
             target/release/tmate-runner.exe, `
-            target/release/tmate-supervisor.exe, `
             target/release/tmate.exe `
             -DestinationPath $SrvVer
           Copy-Item -Force $SrvVer $SrvLat
@@ -272,7 +268,6 @@ jobs:
             target/release/tmate-desktop.exe, `
             target/release/tmated.exe, `
             target/release/tmate-runner.exe, `
-            target/release/tmate-supervisor.exe, `
             target/release/tmate.exe `
             -DestinationPath $DeskVer
           Copy-Item -Force $DeskVer $DeskLat

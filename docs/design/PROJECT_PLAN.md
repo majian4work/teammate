@@ -10,7 +10,7 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 
 - **Zero Electron / Chromium / WebView**: Desktop UI built on standalone [GPUI](https://github.com/zed-industries/gpui) + [GPUI Kit](https://github.com/longbridge/gpui-kit) GPU rendering, with a first-class native terminal emulator (`apps/desktop/src/term/`) and native Diff / Code / Markdown / HTML previews.
 - **Auto-Spawned Daemon + Peer-to-Peer mTLS Mesh**: `apps/desktop` (`tmate-desktop`) and `apps/cli` (`tmate`) share `crates/client` (`tmate-client`) to talk strictly to the local auto-spawned `tmated` (`apps/daemon`). All `tmated` nodes form a peer-to-peer mTLS Mesh with gossip membership and causal SQLite replication.
-- **Detached Session Host for Zero-Loss Online Upgrades**: `tmate-runner` (`apps/runner`) directly holds PTY/ConPTY, Login Shells, coding agents (`copilot`, `claude`, `codex`, `opencode`, `gemini`), and Dev Container `exec` sessions so `tmated` upgrades online via `tmate-supervisor` without interrupting live sessions.
+- **Detached Session Host for Zero-Loss Online Upgrades**: `tmate-runner` (`apps/runner`) directly holds PTY/ConPTY, Login Shells, coding agents (`copilot`, `claude`, `codex`, `opencode`, `gemini`), and Dev Container `exec` sessions so `tmated` upgrades itself in-place without interrupting live sessions.
 - **No FUSE / VFS**: Model weights and Python venvs stay strictly on each server's local disk, exposed portably via **Server-Local Path Aliases** (`.tm/<alias>` symlinks/Junctions, `$TM_<ALIAS>`, container `/tm/<alias>:ro`) and **Server-Local Venvs**.
 - **Read-Only `~/.ssh/config`**: `crates/ssh-bootstrap` discovers SSH hosts read-only; manually added servers are stored exclusively in Teammate's own `servers.toml`.
 - **English-First with i18n**: Default locale is `Locale::En`, with full `Locale::ZhCn` catalog in `crates/i18n`.
@@ -35,7 +35,7 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 ### 3.1 Server Discovery & GitHub Releases Bootstrap (`crates/ssh-bootstrap`)
 - Read-only `~/.ssh/config` parsing (skipping wildcards) + custom `servers.toml`.
 - Three server states: **This device (Local)**, **Discovered / Not Initialized**, and **Online (Mesh Connected)**.
-- One-click **Setup / Connect…** probes OS/arch over SSH, downloads SHA-256 verified server bundles (`tmated`, `tmate-runner`, `tmate-supervisor`, `tmate`) from GitHub Releases (or pushes local matching binaries), starts `tmated`, and joins the Mesh—falling back to copyable manual/SCP commands on air-gapped hosts.
+- One-click **Setup / Connect…** probes OS/arch over SSH, downloads SHA-256 verified server bundles (`tmated`, `tmate-runner`, `tmate`) from GitHub Releases (or pushes local matching binaries), starts `tmated`, and joins the Mesh—falling back to copyable manual/SCP commands on air-gapped hosts.
 
 ### 3.2 Peer-to-Peer Mesh & Storage (`crates/mesh-transport`, `crates/mesh-sync`, `crates/storage`, `crates/protocol`)
 - Mutual TLS (`rustls` + node identity certificates) with persistent stream pooling.
@@ -56,11 +56,11 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 - **Dynamic / External Credentials** (`Local SSH Agent`, `GitHub CLI (gh)`): **On/Off toggle ONLY** (dimmed when not detected locally)—never reads, displays, edits, or persists secret material.
 - **Environment (`.env`)**: Global + per-server `.env` variable configuration with live Login Shell refresh and secret redaction for memory/handoff capture.
 
-### 3.6 GitHub PRs, Bots & Self-Evolve (`crates/forge`, `crates/automation`, `crates/self-evolve`, `apps/supervisor`)
+### 3.6 GitHub PRs, Bots & Self-Evolve (`crates/forge`, `crates/automation`, `crates/self-evolve`, `apps/cli`)
 - **Pull Requests**: Repo-grouped PR tracking with deterministic single-node poller election via `gh` CLI.
 - **Bots & Rules**: Declarative cron/event rules with deterministic `Precheck` gates, single-owner idempotency leases, and `tmate events --json` stream.
-- **Self-Evolve**: In-app **Improve Teammate…** workflow creating isolated `self-evolve/<slug>` worktrees, classifying UI-only vs. daemon/protocol diffs, and launching Preview Builds or isolated `--sandbox` `tmated` trials.
-- **Online Upgrade (`tmate-supervisor`)**: SHA-256 verification, pre-upgrade WAL backup, atomic version pointer swap, and rollback protection.
+- **Self-Evolve**: In-app **Improve Teammate…** workflow creating isolated `self-evolve/<slug>` worktrees, classifying UI-only vs. daemon/protocol diffs, and launching Preview Builds or isolated `--sandbox` `tmated` trials via `tmate evolve trial` / `tmate evolve sandbox-trial`.
+- **Online Upgrade (`tmated` self-managed)**: `tmated` owns its own upgrade, restart, and rollback lifecycle — SHA-256 verification, pre-upgrade SQLite WAL backup, in-place replacement preserving `*.prev`, detached self-restart + health check, and automatic rollback on failure.
 
 ---
 
@@ -73,10 +73,9 @@ teammate/
   .agents/skills/self-evolve/ # In-repo Self-Evolve skill
   apps/
     desktop/                  # `tmate-desktop` — Native GPUI + gpui-kit app & terminal emulator
-    cli/                      # `tmate` — Standalone CLI sharing crates/client
-    daemon/                   # `tmated` — Persistent local daemon & P2P Mesh node
+    cli/                      # `tmate` — Standalone CLI sharing crates/client (incl. `tmate evolve trial` / `sandbox-trial`)
+    daemon/                   # `tmated` — Persistent local daemon, P2P Mesh node & self-managed upgrade/restart/rollback
     runner/                   # `tmate-runner` — Minimal detached PTY/ConPTY session host
-    supervisor/               # `tmate-supervisor` — Atomic online upgrade & trial launcher
   crates/
     client/                   # `tmate-client` — Shared local IPC client & auto-spawn for desktop + cli
     domain/                   # Pure domain models (no IO/UI deps)

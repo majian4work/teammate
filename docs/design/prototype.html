@@ -4226,7 +4226,7 @@ ssh ${srv.sshHost} "mkdir -p ~/.local/bin && tar -xzf /tmp/${asset} -C ~/.local/
       <div class="group-head"><span style="font-weight:600;font-size:12px;">GitHub Releases auto-install plan</span><span class="badge info">SHA-256 + Ed25519 verified</span></div>
       <div style="padding:10px 12px;font-size:12px;color:var(--fg-muted);display:flex;flex-direction:column;gap:4px;">
         <div>1. Probed over SSH (<span class="mono">${srv.sshHost}</span>): <strong class="mono" style="color:var(--fg);">${srv.arch}</strong></div>
-        <div>2. Download <span class="mono" style="color:var(--fg);">${asset}</span> (<span class="mono">teammated</span>, <span class="mono">teammate-runner</span>, <span class="mono">teammate-supervisor</span>, <span class="mono">tmate</span>) to <span class="mono">~/.local/bin</span></div>
+        <div>2. Download <span class="mono" style="color:var(--fg);">${asset}</span> (<span class="mono">tmated</span>, <span class="mono">tmate-runner</span>, <span class="mono">tmate</span>) to <span class="mono">~/.local/bin</span></div>
         <div>3. Start <span class="mono">teammated</span>, join Mesh, and probe installed CLIs &amp; GPUs</div>
       </div>
     </div>`;

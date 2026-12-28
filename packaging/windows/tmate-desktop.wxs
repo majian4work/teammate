@@ -25,7 +25,6 @@
             <File Id="TmateDesktopExe" Source="$(var.BinDir)\tmate-desktop.exe" />
             <File Id="TmatedExe" Source="$(var.BinDir)\tmated.exe" />
             <File Id="TmateRunnerExe" Source="$(var.BinDir)\tmate-runner.exe" />
-            <File Id="TmateSupervisorExe" Source="$(var.BinDir)\tmate-supervisor.exe" />
             <File Id="TmateCliExe" Source="$(var.BinDir)\tmate.exe" />
             <Environment
               Id="TmateUserPath"

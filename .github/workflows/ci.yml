@@ -29,7 +29,7 @@ jobs:
       - name: Clippy headless crates
         run: cargo clippy --workspace --exclude tmate-desktop --all-targets -- -D warnings
       - name: Build server & CLI binaries
-        run: cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate
+        run: cargo build -p tmated -p tmate-runner -p tmate
       - name: Test headless crates & E2E Mesh workflows
         run: cargo test --workspace --exclude tmate-desktop
 

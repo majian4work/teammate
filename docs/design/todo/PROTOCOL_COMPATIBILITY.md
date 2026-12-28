@@ -1,6 +1,6 @@
 # Protocol Compatibility: Three-Layer Architecture (`L0` / `L1` / `L2`), Isolation & Auto-Upgrade
 
-Status: **Implemented** (Three-layer `L0`/`L1`/`L2` protocol separation, independent `L0_VERSION` range negotiation with `>= 12 months / >= 2 minor releases` compat window, fast Local IPC `ProtocolMismatch`, auth-first Mesh L0 handshake + control-only session mode, Runner L0 re-attach, Supervisor release-upgrade transport, golden JSON snapshots & cross-version CI)
+Status: **Implemented** (Three-layer `L0`/`L1`/`L2` protocol separation, independent `L0_VERSION` range negotiation with `>= 12 months / >= 2 minor releases` compat window, fast Local IPC `ProtocolMismatch`, auth-first Mesh L0 handshake + control-only session mode, Runner L0 re-attach, `tmated` self-managed in-place release upgrade & rollback, golden JSON snapshots & cross-version CI)
 
 ## 1. Three-Layer Protocol Architecture
 
@@ -16,7 +16,7 @@ Starting with `v0.4.0`, Teammate separates all wire protocols into three explici
 - **Fast Local IPC mismatch**: `tmate-client::ensure_connected` opens every connection with `L0Request::ControlHello` and distinguishes transport failure (auto-spawn/retry) from `ClientError::ProtocolMismatch` (immediate typed error, `< 500 ms`).
 - **Auth-first Mesh security**: `tmated` / `tmate-mesh-sync` verifies mTLS identity (`auth_id == node_id`) and pairing (`join_token` / paired cert) *before* classifying L1/L2 incompatibility or recording a peer in `IncompatibleRegistry`. Paired incompatible peers stay open in an authenticated **L0 control-only session** (heartbeat + `ControlUpgrade` allowed; all L1/L2 frames receive `MeshFrame::Unsupported`).
 - **Zero-loss Runner re-attach**: `tmate-runner` negotiates `l0_supported` on `RunnerRequest::Hello`, keeping live PTYs attached across `tmated` L1/L2 upgrades.
-- **Supervisor self-download upgrade**: `ControlUpgrade` delegates to `tmate-supervisor release-upgrade`, which downloads the target host's own OS/arch release artifact from GitHub Releases, verifies `SHA256SUMS.txt`, backs up SQLite WAL, swaps `current.json`, health-checks via L0 `ControlHello`, and auto-rolls back on failure.
+- **`tmated` self-managed in-place upgrade**: `ControlUpgrade` is handled directly by `tmated`, which downloads the target host's own OS/arch release artifact from GitHub Releases, verifies `SHA256SUMS.txt`, backs up SQLite WAL, replaces binaries in-place while preserving `*.prev` (including on first-ever upgrade), spawns a detached self-restart + L0 `ControlHello` health-check helper, and auto-rolls back `*.prev` + DB backup on failure.
 - **Permanent fallback**: If even `l0_supported` ranges have no overlap, Desktop/CLI instruct the user to run manual or SSH bootstrap reinstall.
 - **Automated guards**: Static test `l0_module_never_references_l1_or_l2_business_types`, golden JSON snapshots in `crates/protocol/snapshots/l0/` (`l0_golden_snapshots.rs`), pinned-fixture cross-version integration test (`apps/daemon/tests/l0_cross_version.rs`), and the `l0-cross-version` CI job in `.github/workflows/ci.yml`.
 
@@ -32,7 +32,7 @@ Target behavior:
    - **Exit** (stop and upgrade manually), or
    - **Ignore incompatible peers** and continue connecting **only** to compatible nodes/runners.
 3. **Cleanup Visibility**: Provide a dedicated diagnostics / compatibility section (e.g. under **Servers → Updates / Compatibility** or **Settings**) listing every hidden incompatible `server` and `runner` (with version, protocol version, PID/endpoint, and last seen time) so users can inspect and clean up stale processes.
-4. **Auto-Upgrade on Compatible Connection**: When a peer is protocol-compatible (`N` / `N-1`) but running an older build version than the local node, automatically trigger rolling online upgrade (`tmate-supervisor` / `StageBinaryChunk` + `CommitBinaryUpgrade`) once connected, keeping live `tmate-runner` PTYs intact.
+4. **Auto-Upgrade on Compatible Connection**: When a peer is protocol-compatible (`N` / `N-1`) but running an older build version than the local node, automatically trigger rolling online upgrade (`tmated` self-upgrade / `StageBinaryChunk` + `CommitBinaryUpgrade`) once connected, keeping live `tmate-runner` PTYs intact.
 
 ---
 

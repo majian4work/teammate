@@ -71,7 +71,7 @@ Requires Rust 1.100+ (edition 2024).
 
 ```bash
 # Service + CLI (no GUI dependencies)
-cargo build -p tmated -p tmate-runner -p tmate-supervisor -p tmate
+cargo build -p tmated -p tmate-runner -p tmate
 
 # Desktop app
 cargo run --release -p tmate-desktop
