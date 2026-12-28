@@ -2462,17 +2462,6 @@ impl TmateApp {
         let header = self.render_page_header(
             PageHeaderLeft::Title(t(loc, TextKey::NavPullRequests).into()),
             vec![
-                Button::new("pr-hide-drafts")
-                    .outline()
-                    .small()
-                    .h(px(24.0))
-                    .selected(self.hide_draft_prs)
-                    .label(t(loc, TextKey::HideDraftPrs))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.hide_draft_prs = !this.hide_draft_prs;
-                        cx.notify();
-                    }))
-                    .into_any_element(),
                 Button::new("pr-sync-gh")
                     .outline()
                     .small()
@@ -2481,6 +2470,17 @@ impl TmateApp {
                     .label(t(loc, TextKey::ActionSyncPrs))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_github_prs(cx);
+                    }))
+                    .into_any_element(),
+                Button::new("pr-open-link-modal")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .icon(IconName::Plus)
+                    .label(t(loc, TextKey::ActionLinkPr))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_modal = Some(crate::ActiveModal::LinkPr);
+                        cx.notify();
                     }))
                     .into_any_element(),
             ],
@@ -2495,45 +2495,47 @@ impl TmateApp {
             .p_4()
             .pr_3()
             .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .p_2()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(div().w_48().child(Input::new(&self.pr_repo_input).xsmall()))
-                    .child(
-                        div()
-                            .w_20()
-                            .child(Input::new(&self.pr_number_input).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.pr_title_input).xsmall()),
-                    )
-                    .child(
-                        Button::new("pr-link-btn")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label(t(loc, TextKey::ActionLinkPr))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_link_pr(window, cx);
-                            })),
-                    ),
+            .overflow_y_scrollbar();
+
+        if !self.snapshot.prs.is_empty() {
+            col = col.child(
+                h_flex().justify_end().items_center().child(
+                    Button::new("pr-hide-drafts")
+                        .outline()
+                        .xsmall()
+                        .selected(self.hide_draft_prs)
+                        .label(t(loc, TextKey::HideDraftPrs))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hide_draft_prs = !this.hide_draft_prs;
+                            cx.notify();
+                        })),
+                ),
             );
+        }
 
         if grouped.is_empty() {
             col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoPrs)),
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoPrs)),
+                    )
+                    .child(
+                        Button::new("pr-empty-link-cta")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::ActionLinkPr))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = Some(crate::ActiveModal::LinkPr);
+                                cx.notify();
+                            })),
+                    ),
             );
         } else {
             for (repo, list) in grouped {
@@ -2643,7 +2645,19 @@ impl TmateApp {
         let loc = self.locale;
         let header = self.render_page_header(
             PageHeaderLeft::Title(t(loc, TextKey::NavBots).into()),
-            Vec::new(),
+            vec![
+                Button::new("bot-open-add-modal")
+                    .outline()
+                    .small()
+                    .h(px(24.0))
+                    .icon(IconName::Plus)
+                    .label(t(loc, TextKey::ActionAddBot))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_modal = Some(crate::ActiveModal::AddBotRule);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ],
             cx,
         );
         let mut col = v_flex()
@@ -2654,49 +2668,31 @@ impl TmateApp {
             .p_4()
             .pr_3()
             .gap_3()
-            .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .p_2()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .child(
-                        div()
-                            .w_32()
-                            .child(Input::new(&self.bot_name_input).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .w_32()
-                            .child(Input::new(&self.bot_cron_input).xsmall()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.bot_precheck_input).xsmall()),
-                    )
-                    .child(
-                        Button::new("bot-add-btn")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label(t(loc, TextKey::ActionAddBot))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_add_bot_rule(window, cx);
-                            })),
-                    ),
-            );
+            .overflow_y_scrollbar();
 
         if self.snapshot.bot_rules.is_empty() {
             col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoBots)),
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoBots)),
+                    )
+                    .child(
+                        Button::new("bot-empty-add-cta")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t(loc, TextKey::ActionAddBot))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = Some(crate::ActiveModal::AddBotRule);
+                                cx.notify();
+                            })),
+                    ),
             );
         } else {
             let mut rows: Vec<AnyElement> = Vec::with_capacity(self.snapshot.bot_rules.len());

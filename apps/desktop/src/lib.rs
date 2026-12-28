@@ -107,6 +107,8 @@ pub enum ActiveModal {
         display_name: String,
     },
     IncompatibleEntities,
+    LinkPr,
+    AddBotRule,
     QuickSwitcher {
         commands: bool,
     },
@@ -6050,6 +6052,9 @@ impl TmateApp {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.pr_title_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
+                    if matches!(this.active_modal, Some(ActiveModal::LinkPr)) {
+                        this.active_modal = None;
+                    }
                     if let Some(snap) = maybe_snap {
                         this.sync_tabs_with_snapshot(&snap);
                         this.snapshot = snap;
@@ -6132,6 +6137,9 @@ impl TmateApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.bot_precheck_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        if matches!(self.active_modal, Some(ActiveModal::AddBotRule)) {
+            self.active_modal = None;
+        }
         cx.notify();
 
         let client = Arc::clone(&self.client);

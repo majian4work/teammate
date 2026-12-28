@@ -31,7 +31,10 @@ impl TmateApp {
         let modal = self.active_modal.clone()?;
         let modal_width = match modal {
             ActiveModal::NewSession => px(480.0),
-            ActiveModal::CreateTeam | ActiveModal::AddTeamMember => px(440.0),
+            ActiveModal::CreateTeam
+            | ActiveModal::AddTeamMember
+            | ActiveModal::LinkPr
+            | ActiveModal::AddBotRule => px(440.0),
             ActiveModal::RenameSession { .. } => px(400.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::QuickSwitcher { .. } => px(560.0),
@@ -59,6 +62,8 @@ impl TmateApp {
             ActiveModal::IncompatibleEntities => self
                 .render_incompatible_entities_modal(cx)
                 .into_any_element(),
+            ActiveModal::LinkPr => self.render_link_pr_modal(cx).into_any_element(),
+            ActiveModal::AddBotRule => self.render_add_bot_rule_modal(cx).into_any_element(),
             ActiveModal::QuickSwitcher { .. } => {
                 self.render_quick_switcher_modal(cx).into_any_element()
             }
@@ -1383,6 +1388,103 @@ impl TmateApp {
                                         .bg(cx.theme().overlay),
                                 )
                             }),
+                    ),
+            )
+    }
+
+    fn render_link_pr_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        v_flex()
+            .size_full()
+            .child(self.render_modal_header(t(loc, TextKey::ActionLinkPr), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(Input::new(&self.pr_repo_input).small())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_24()
+                                    .child(Input::new(&self.pr_number_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.pr_title_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("modal-link-pr-cancel")
+                                    .outline()
+                                    .small()
+                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                    .label(t(loc, TextKey::ActionCancel))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("modal-link-pr-submit")
+                                    .primary()
+                                    .small()
+                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                    .label(t(loc, TextKey::ActionLinkPr))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_link_pr(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_add_bot_rule_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        v_flex()
+            .size_full()
+            .child(self.render_modal_header(t(loc, TextKey::ActionAddBot), cx))
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(Input::new(&self.bot_name_input).small())
+                    .child(Input::new(&self.bot_cron_input).small())
+                    .child(Input::new(&self.bot_precheck_input).small())
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("modal-add-bot-cancel")
+                                    .outline()
+                                    .small()
+                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                    .label(t(loc, TextKey::ActionCancel))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("modal-add-bot-submit")
+                                    .primary()
+                                    .small()
+                                    .min_w(px(MODAL_ACTION_MIN_W))
+                                    .label(t(loc, TextKey::ActionAddBot))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_add_bot_rule(window, cx);
+                                    })),
+                            ),
                     ),
             )
     }
