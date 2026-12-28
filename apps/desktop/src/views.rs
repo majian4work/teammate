@@ -3188,6 +3188,22 @@ impl TmateApp {
                                         ),
                                 );
                             }
+                            Some(crate::NodeUpdateUiStatus::Restarting) => {
+                                right = right.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(t(loc, TextKey::RestartStatusRestarting)),
+                                        ),
+                                );
+                            }
                             Some(crate::NodeUpdateUiStatus::Done(done_detail)) => {
                                 right = right.child(
                                     div()
@@ -3339,8 +3355,9 @@ impl TmateApp {
                             );
                         }
 
-                        if srv.id != "local" {
-                            let sid_rm_btn = sid_rm.clone();
+                        {
+                            let sid_menu = sid_rm.clone();
+                            let removable = srv.id != "local";
                             right = right.child(
                                 Button::new(("srv-overflow", idx))
                                     .ghost()
@@ -3351,9 +3368,10 @@ impl TmateApp {
                                     .on_click(cx.listener(
                                         move |this, ev: &gpui::ClickEvent, _, cx| {
                                             this.row_overflow_menu = Some(crate::RowOverflowMenu {
-                                                target: crate::RowOverflowTarget::RemoveServer(
-                                                    sid_rm_btn.clone(),
-                                                ),
+                                                target: crate::RowOverflowTarget::ServerActions {
+                                                    server_id: sid_menu.clone(),
+                                                    removable,
+                                                },
                                                 position: ev.position(),
                                                 align_right: true,
                                                 confirming: false,
@@ -3364,23 +3382,24 @@ impl TmateApp {
                             );
                         }
 
-                        let mut row = h_flex()
+                        let sid_ctx = sid_rm.clone();
+                        let removable_ctx = srv.id != "local";
+                        let row = h_flex()
                             .px_3()
                             .py_2()
                             .justify_between()
                             .items_center()
                             .border_1()
                             .border_color(cx.theme().border)
-                            .rounded(cx.theme().radius);
-                        if srv.id != "local" {
-                            let sid_ctx = sid_rm.clone();
-                            row = row.on_mouse_down(
+                            .rounded(cx.theme().radius)
+                            .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     this.row_overflow_menu = Some(crate::RowOverflowMenu {
-                                        target: crate::RowOverflowTarget::RemoveServer(
-                                            sid_ctx.clone(),
-                                        ),
+                                        target: crate::RowOverflowTarget::ServerActions {
+                                            server_id: sid_ctx.clone(),
+                                            removable: removable_ctx,
+                                        },
                                         position: ev.position,
                                         align_right: false,
                                         confirming: false,
@@ -3389,7 +3408,6 @@ impl TmateApp {
                                     cx.notify();
                                 }),
                             );
-                        }
 
                         col = col.child(
                             row.child(
@@ -3488,6 +3506,26 @@ impl TmateApp {
                                             .text_xs()
                                             .text_color(cx.theme().warning)
                                             .child(t(loc, TextKey::StatusNeedsUpdate)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "srv-incompat-restart-{}",
+                                            peer.node_id
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .h(px(24.0))
+                                        .disabled(is_updating)
+                                        .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                                        .on_click({
+                                            let peer_restart_target = peer_target.clone();
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.restart_server_daemon(
+                                                    peer_restart_target.clone(),
+                                                    cx,
+                                                );
+                                            })
+                                        }),
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!(
@@ -3635,11 +3673,60 @@ impl TmateApp {
             pos.x
         };
 
+        let restart_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions { server_id, .. } => {
+                let sid = server_id.clone();
+                let busy = self.is_node_updating(&sid);
+                Some(
+                    h_flex()
+                        .id("row-overflow-restart-daemon")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(if busy {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .when(!busy, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.row_overflow_menu = None;
+                            if !this.is_node_updating(&sid) {
+                                this.restart_server_daemon(sid.clone(), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::RefreshCw)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(t(loc, TextKey::ProtocolMismatchRestartDaemon)),
+                )
+            }
+            _ => None,
+        };
+
+        let show_destructive = !matches!(
+            &target,
+            crate::RowOverflowTarget::ServerActions {
+                removable: false,
+                ..
+            }
+        );
+
         let label = match (&target, confirming) {
-            (crate::RowOverflowTarget::RemoveServer(_), false) => {
+            (crate::RowOverflowTarget::ServerActions { .. }, false) => {
                 t(loc, TextKey::ActionRemoveServer)
             }
-            (crate::RowOverflowTarget::RemoveServer(_), true) => {
+            (crate::RowOverflowTarget::ServerActions { .. }, true) => {
                 t(loc, TextKey::ConfirmRemoveAction)
             }
             (crate::RowOverflowTarget::DeleteBotRule(_), false) => t(loc, TextKey::ActionDelete),
@@ -3652,54 +3739,56 @@ impl TmateApp {
             }
         };
 
-        let destructive_item = h_flex()
-            .id("row-overflow-destructive")
-            .w_full()
-            .px_2()
-            .py_1()
-            .gap_2()
-            .items_center()
-            .rounded_sm()
-            .text_xs()
-            .text_color(if confirming {
-                cx.theme().danger_foreground
-            } else {
-                cx.theme().danger
-            })
-            .when(confirming, |s| s.bg(cx.theme().danger))
-            .when(!confirming, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if confirming {
-                    this.row_overflow_menu = None;
-                    match &target {
-                        crate::RowOverflowTarget::RemoveServer(sid) => {
-                            this.remove_server(sid.clone(), cx);
+        let destructive_item = show_destructive.then(|| {
+            h_flex()
+                .id("row-overflow-destructive")
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded_sm()
+                .text_xs()
+                .text_color(if confirming {
+                    cx.theme().danger_foreground
+                } else {
+                    cx.theme().danger
+                })
+                .when(confirming, |s| s.bg(cx.theme().danger))
+                .when(!confirming, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if confirming {
+                        this.row_overflow_menu = None;
+                        match &target {
+                            crate::RowOverflowTarget::ServerActions { server_id, .. } => {
+                                this.remove_server(server_id.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::DeleteBotRule(rid) => {
+                                this.delete_bot_rule_by_id(rid.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::RemoveGlobalEnv(key) => {
+                                this.remove_global_env_var(key.clone(), cx);
+                            }
                         }
-                        crate::RowOverflowTarget::DeleteBotRule(rid) => {
-                            this.delete_bot_rule_by_id(rid.clone(), cx);
-                        }
-                        crate::RowOverflowTarget::RemoveGlobalEnv(key) => {
-                            this.remove_global_env_var(key.clone(), cx);
-                        }
+                    } else if let Some(m) = this.row_overflow_menu.as_mut() {
+                        m.confirming = true;
                     }
-                } else if let Some(m) = this.row_overflow_menu.as_mut() {
-                    m.confirming = true;
-                }
-                cx.notify();
-            }))
-            .child(
-                Icon::new(IconName::Close)
-                    .size(px(12.0))
-                    .text_color(if confirming {
-                        cx.theme().danger_foreground
-                    } else {
-                        cx.theme().danger
-                    }),
-            )
-            .child(label);
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(IconName::Close)
+                        .size(px(12.0))
+                        .text_color(if confirming {
+                            cx.theme().danger_foreground
+                        } else {
+                            cx.theme().danger
+                        }),
+                )
+                .child(label)
+        });
 
         Some(
             div()
@@ -3736,7 +3825,8 @@ impl TmateApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(destructive_item),
+                        .children(restart_server_item)
+                        .children(destructive_item),
                 )
                 .into_any_element(),
         )

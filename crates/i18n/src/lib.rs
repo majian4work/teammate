@@ -192,6 +192,7 @@ pub enum TextKey {
     StatusNeedsUpdate,
     ProtocolMismatchTitle,
     ProtocolMismatchRestartDaemon,
+    RestartStatusRestarting,
     ProtocolMismatchUpdateDesktop,
     ProtocolMismatchManualReinstall,
     ServerLocalAliasSuffix,
@@ -859,6 +860,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ProtocolMismatchRestartDaemon) => "Restart daemon",
         (Locale::ZhCn, TextKey::ProtocolMismatchRestartDaemon) => "重启守护进程",
+        (Locale::En, TextKey::RestartStatusRestarting) => "Restarting…",
+        (Locale::ZhCn, TextKey::RestartStatusRestarting) => "重启中…",
 
         (Locale::En, TextKey::ProtocolMismatchUpdateDesktop) => "Update Desktop",
         (Locale::ZhCn, TextKey::ProtocolMismatchUpdateDesktop) => "更新桌面端",

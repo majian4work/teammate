@@ -236,7 +236,7 @@ pub(crate) struct TeamContextMenu {
 
 #[derive(Debug, Clone)]
 pub(crate) enum RowOverflowTarget {
-    RemoveServer(String),
+    ServerActions { server_id: String, removable: bool },
     DeleteBotRule(String),
     RemoveGlobalEnv(String),
 }
@@ -631,6 +631,7 @@ pub struct WorkbenchSnapshot {
 #[derive(Debug, Clone)]
 pub(crate) enum NodeUpdateUiStatus {
     Updating,
+    Restarting,
     Done(String),
     Failed(String),
 }
@@ -3165,7 +3166,7 @@ impl TmateApp {
     pub(crate) fn is_node_updating(&self, server_id: &str) -> bool {
         matches!(
             self.node_update_status.get(server_id),
-            Some(NodeUpdateUiStatus::Updating)
+            Some(NodeUpdateUiStatus::Updating | NodeUpdateUiStatus::Restarting)
         )
     }
 
@@ -6096,6 +6097,104 @@ impl TmateApp {
             config.server_disabled_keys.remove(&server_id);
         }
         self.apply_dotenv_config(config, cx);
+    }
+
+    pub(crate) fn restart_server_daemon(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if self.is_node_updating(&server_id) {
+            return;
+        }
+        let label = self.server_display_label(&server_id);
+        self.node_update_status
+            .insert(server_id.clone(), NodeUpdateUiStatus::Restarting);
+        self.banner_message = Some(format!("Restarting daemon on {label}…"));
+        self.snapshot.last_error = None;
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let runtime = Arc::clone(&self.runtime);
+        let target_id = server_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = runtime
+                .spawn(async move {
+                    if target_id == "local" {
+                        let st = client
+                            .restart_local_daemon()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(Arc::clone(&client))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok::<_, String>((
+                            format!("v{}, pid {}", st.app_version, st.pid),
+                            Some(snap),
+                        ))
+                    } else {
+                        let resp = match tokio::time::timeout(
+                            Duration::from_secs(90),
+                            client.control_restart_server(target_id.clone()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => return Err(e.to_string()),
+                            Err(_) => return Err("Restart timed out after 90s".to_string()),
+                        };
+                        match resp {
+                            tmate_protocol::l0::L0Response::RestartResult {
+                                restarted: true,
+                                method,
+                                mode,
+                                pid,
+                                ..
+                            } => {
+                                let snap = fetch_snapshot(Arc::clone(&client)).await.ok();
+                                let detail = match pid {
+                                    Some(p) => format!("{method}/{mode} (pid {p})"),
+                                    None => format!("{method}/{mode}"),
+                                };
+                                Ok((detail, snap))
+                            }
+                            tmate_protocol::l0::L0Response::RestartResult {
+                                restarted: false,
+                                message,
+                                ..
+                            } => Err(message),
+                            tmate_protocol::l0::L0Response::Error { message, .. } => Err(message),
+                            other => Err(format!("Unexpected L0 response: {other:?}")),
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok((detail, snap))) => {
+                        if let Some(snap) = snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::Done(detail.clone()));
+                        this.banner_message =
+                            Some(format!("Daemon restarted on {label} ({detail})"));
+                    }
+                    Ok(Err(err)) => {
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(err.clone()));
+                        this.banner_message = None;
+                    }
+                    Err(join_err) => {
+                        this.node_update_status.insert(
+                            server_id.clone(),
+                            NodeUpdateUiStatus::Failed(join_err.to_string()),
+                        );
+                        this.banner_message = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn restart_local_daemon(&mut self, cx: &mut Context<Self>) {
