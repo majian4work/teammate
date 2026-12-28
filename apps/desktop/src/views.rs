@@ -1960,57 +1960,113 @@ impl TmateApp {
             }
         };
 
+        let is_files = self.right_tab == RightInspectorTab::Files;
+        let is_changes = self.right_tab == RightInspectorTab::Changes;
+
         v_flex()
             .w_72()
             .min_w_72()
             .flex_shrink_0()
             .h_full()
             .overflow_hidden()
-            .p_2()
-            .gap_2()
             .bg(cx.theme().sidebar)
             .border_l_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .pr_2()
                     .justify_between()
                     .items_center()
+                    .bg(cx.theme().tab_bar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
                         h_flex()
-                            .gap_1()
+                            .h_full()
+                            .items_center()
                             .child(
-                                Button::new("rp-files")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.right_tab == RightInspectorTab::Files)
-                                    .label(t(loc, TextKey::TabFiles))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.right_tab = RightInspectorTab::Files;
-                                        if matches!(this.preview, Some(PreviewContent::Diff { .. }))
-                                        {
-                                            this.preview = None;
-                                        }
-                                        this.refresh_workspace_inspector(cx);
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .id("rp-files")
+                                    .h_full()
+                                    .px_3()
+                                    .items_center()
+                                    .text_xs()
+                                    .border_b_2()
+                                    .when(is_files, |el| {
+                                        el.bg(cx.theme().sidebar)
+                                            .border_color(cx.theme().primary)
+                                            .text_color(cx.theme().foreground)
+                                            .font_semibold()
+                                    })
+                                    .when(!is_files, |el| {
+                                        el.border_color(gpui::transparent_black())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(cx.theme().secondary)
+                                                    .text_color(cx.theme().foreground)
+                                            })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if this.right_tab != RightInspectorTab::Files {
+                                                this.right_tab = RightInspectorTab::Files;
+                                                this.preview = None;
+                                                this.current_files_dir.clear();
+                                                this.files_filter_input.update(cx, |inp, cx| {
+                                                    if !inp.value().is_empty() {
+                                                        inp.set_value(String::new(), window, cx);
+                                                    }
+                                                });
+                                            }
+                                            this.refresh_workspace_inspector(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(t(loc, TextKey::TabFiles)),
                             )
                             .child(
-                                Button::new("rp-changes")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.right_tab == RightInspectorTab::Changes)
-                                    .label(changes_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.right_tab = RightInspectorTab::Changes;
-                                        if !matches!(
-                                            this.preview,
-                                            Some(PreviewContent::Diff { .. })
-                                        ) {
-                                            this.preview = None;
-                                        }
-                                        this.refresh_workspace_inspector(cx);
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .id("rp-changes")
+                                    .h_full()
+                                    .px_3()
+                                    .items_center()
+                                    .text_xs()
+                                    .border_b_2()
+                                    .when(is_changes, |el| {
+                                        el.bg(cx.theme().sidebar)
+                                            .border_color(cx.theme().primary)
+                                            .text_color(cx.theme().foreground)
+                                            .font_semibold()
+                                    })
+                                    .when(!is_changes, |el| {
+                                        el.border_color(gpui::transparent_black())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(cx.theme().secondary)
+                                                    .text_color(cx.theme().foreground)
+                                            })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if this.right_tab != RightInspectorTab::Changes {
+                                                this.right_tab = RightInspectorTab::Changes;
+                                                this.preview = None;
+                                                this.current_files_dir.clear();
+                                                this.files_filter_input.update(cx, |inp, cx| {
+                                                    if !inp.value().is_empty() {
+                                                        inp.set_value(String::new(), window, cx);
+                                                    }
+                                                });
+                                            }
+                                            this.refresh_workspace_inspector(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(changes_label),
                             ),
                     )
                     .child(
@@ -2025,7 +2081,16 @@ impl TmateApp {
                             })),
                     ),
             )
-            .child(body)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_2()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(body),
+            )
     }
 
     pub(crate) fn render_notifications_popover(

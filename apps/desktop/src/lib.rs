@@ -675,6 +675,7 @@ pub struct TmateApp {
     pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) current_files_dir: String,
     pub(crate) files_filter_input: Entity<InputState>,
+    pub(crate) pending_clear_files_filter: bool,
     pub(crate) quick_switcher_input: Entity<InputState>,
     pub(crate) quick_switcher_selected: usize,
     pub(crate) quick_switcher_scroll_handle: ScrollHandle,
@@ -1740,6 +1741,7 @@ impl TmateApp {
             poll_boost,
             current_files_dir: String::new(),
             files_filter_input,
+            pending_clear_files_filter: false,
             quick_switcher_input,
             quick_switcher_selected: 0,
             quick_switcher_scroll_handle: ScrollHandle::new(),
@@ -2853,6 +2855,9 @@ impl TmateApp {
         if prev_group != next_group {
             self.current_files_dir.clear();
             self.preview = None;
+            self.workspace_files.clear();
+            self.workspace_diffs.clear();
+            self.pending_clear_files_filter = true;
         }
         if self.right_panel_open {
             self.refresh_workspace_inspector(cx);
@@ -7028,6 +7033,14 @@ impl TmateApp {
 
 impl Render for TmateApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_clear_files_filter {
+            self.pending_clear_files_filter = false;
+            self.files_filter_input.update(cx, |inp, cx| {
+                if !inp.value().is_empty() {
+                    inp.set_value(String::new(), window, cx);
+                }
+            });
+        }
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_sessions_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
