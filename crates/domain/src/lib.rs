@@ -359,6 +359,127 @@ pub fn normalize_server_id(raw: &str) -> ServerId {
     raw.trim().to_ascii_lowercase()
 }
 
+/// Sanitize an arbitrary string (such as a hostname) into a valid lowercase `ServerId` slug
+/// matching `[a-z0-9._-]` (never containing `/`). Falls back to `"local"` when no valid
+/// ASCII characters remain.
+pub fn sanitize_server_slug(raw: &str) -> ServerId {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_') {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| matches!(c, '-' | '.'));
+    if trimmed.is_empty() {
+        "local".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Derive the default readable local server slug from an OS hostname (using the short label
+/// before the first `.` for FQDNs like `devbox.corp.internal` -> `devbox`).
+pub fn default_local_server_slug(hostname: &str) -> ServerId {
+    let short = hostname.trim().split('.').next().unwrap_or("");
+    sanitize_server_slug(short)
+}
+
+/// Returns `true` if `candidate` refers to the local server via `"local"`, the readable
+/// `local_slug`, the daemon's internal `local_node_id`, or a local-alias `ServerRecord`.
+pub fn is_local_server_ref(
+    candidate: &str,
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[ServerRecord],
+) -> bool {
+    let norm = normalize_server_id(candidate);
+    if norm.is_empty() || norm == "local" {
+        return true;
+    }
+    if !local_slug.is_empty() && norm == normalize_server_id(local_slug) {
+        return true;
+    }
+    // COMPAT(sunset: v0.5.0, scope: address-parser, reason: accept legacy mesh node-id alongside readable local server slug)
+    if !local_node_id.is_empty() && norm == normalize_server_id(local_node_id) {
+        return true;
+    }
+    servers.iter().any(|s| {
+        (s.id == "local" || s.is_local_alias)
+            && (normalize_server_id(&s.id) == norm
+                || s.node_id
+                    .as_deref()
+                    .is_some_and(|nid| normalize_server_id(nid) == norm))
+    })
+}
+
+/// Check whether a record's `server_id` matches a parsed `TargetAddr.server_id`,
+/// accepting the readable local `server_slug`, `"local"`, and legacy `node_id`
+/// interchangeably for the local server, as well as a remote server's `id` and `node_id`.
+///
+/// COMPAT(sunset: v0.5.0, scope: address-parser, reason: accept legacy node-id and "local" alongside readable local server slug)
+pub fn server_id_matches_target(
+    record_server_id: &str,
+    target_server_id: &str,
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[ServerRecord],
+) -> bool {
+    let rec = normalize_server_id(record_server_id);
+    let tgt = normalize_server_id(target_server_id);
+    if rec == tgt {
+        return true;
+    }
+    if is_local_server_ref(&rec, local_slug, local_node_id, servers)
+        && is_local_server_ref(&tgt, local_slug, local_node_id, servers)
+    {
+        return true;
+    }
+    servers.iter().any(|s| {
+        let matches_rec = normalize_server_id(&s.id) == rec
+            || s.node_id
+                .as_deref()
+                .is_some_and(|nid| normalize_server_id(nid) == rec);
+        let matches_tgt = normalize_server_id(&s.id) == tgt
+            || s.node_id
+                .as_deref()
+                .is_some_and(|nid| normalize_server_id(nid) == tgt);
+        matches_rec && matches_tgt
+    })
+}
+
+/// Map a stored `server_id` (which may be `"local"` or an internal `node-…` Mesh ID)
+/// to its canonical readable slug for user-facing addresses, CLI output, and the status bar.
+pub fn format_display_server_id(
+    server_id: &str,
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[ServerRecord],
+) -> ServerId {
+    if is_local_server_ref(server_id, local_slug, local_node_id, servers) {
+        let slug = sanitize_server_slug(local_slug);
+        return if slug.is_empty() {
+            "local".to_string()
+        } else {
+            slug
+        };
+    }
+    let norm = normalize_server_id(server_id);
+    if let Some(srv) = servers.iter().find(|s| {
+        normalize_server_id(&s.id) == norm
+            || s.node_id
+                .as_deref()
+                .is_some_and(|nid| normalize_server_id(nid) == norm)
+    }) {
+        return normalize_server_id(&srv.id);
+    }
+    norm
+}
+
 /// Canonical hierarchical address:
 /// - `server_id`           -> whole Server
 /// - `server_id/w1`        -> Workspace #1 on that Server
@@ -684,6 +805,25 @@ impl SessionRecord {
             self.addr()
         } else {
             self.tab_addr()
+        }
+    }
+
+    /// Display address using an explicit readable `display_server_id` (e.g. local hostname slug
+    /// instead of `"local"` or an internal `node-…` Mesh ID).
+    pub fn display_addr_with_server(&self, display_server_id: &str, is_split: bool) -> TargetAddr {
+        if is_split || self.pane_num > 1 {
+            TargetAddr::pane(
+                display_server_id,
+                self.workspace_num.max(1),
+                self.tab_num.max(1),
+                self.pane_num.max(1),
+            )
+        } else {
+            TargetAddr::tab(
+                display_server_id,
+                self.workspace_num.max(1),
+                self.tab_num.max(1),
+            )
         }
     }
 
@@ -1541,5 +1681,111 @@ EMPTY=
         for bad in ["", "a/w0", "a/t1", "a/w1/p1", "a/w1/t2/p3/x4", "a b/w1"] {
             assert!(bad.parse::<TargetAddr>().is_err(), "expected err for {bad}");
         }
+    }
+
+    #[test]
+    fn local_server_slug_and_dual_identity_address_matching() {
+        assert_eq!(default_local_server_slug("MAJIAN-PC"), "majian-pc");
+        assert_eq!(default_local_server_slug("devbox.corp.internal"), "devbox");
+        assert_eq!(default_local_server_slug("  My Work PC! "), "my-work-pc");
+        assert_eq!(default_local_server_slug("   "), "local");
+
+        let servers = vec![
+            ServerRecord {
+                id: "local".to_string(),
+                node_id: Some("node-2232e8d7d1ae".to_string()),
+                ..Default::default()
+            },
+            ServerRecord {
+                id: "bmg-dev".to_string(),
+                node_id: Some("node-remote9988".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        // Local record stored as "local" or "node-2232e8d7d1ae" matches slug, "local", and node-id.
+        for stored in ["local", "node-2232e8d7d1ae", "majian-pc"] {
+            for target in ["majian-pc", "MAJIAN-PC", "local", "node-2232e8d7d1ae"] {
+                assert!(
+                    server_id_matches_target(
+                        stored,
+                        target,
+                        "majian-pc",
+                        "node-2232e8d7d1ae",
+                        &servers
+                    ),
+                    "expected stored='{stored}' to match target='{target}'"
+                );
+            }
+            assert!(!server_id_matches_target(
+                stored,
+                "bmg-dev",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ));
+        }
+
+        // Remote server matches by both slug and node-id.
+        assert!(server_id_matches_target(
+            "bmg-dev",
+            "node-remote9988",
+            "majian-pc",
+            "node-2232e8d7d1ae",
+            &servers
+        ));
+        assert!(server_id_matches_target(
+            "node-remote9988",
+            "bmg-dev",
+            "majian-pc",
+            "node-2232e8d7d1ae",
+            &servers
+        ));
+
+        // Display server ID maps local/"node-…" to readable slug and remote node-id to remote id.
+        assert_eq!(
+            format_display_server_id("local", "majian-pc", "node-2232e8d7d1ae", &servers),
+            "majian-pc"
+        );
+        assert_eq!(
+            format_display_server_id(
+                "node-2232e8d7d1ae",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "majian-pc"
+        );
+        assert_eq!(
+            format_display_server_id(
+                "node-remote9988",
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "bmg-dev"
+        );
+
+        let local_sess = SessionRecord {
+            server_id: "node-2232e8d7d1ae".to_string(),
+            workspace_num: 2,
+            tab_num: 1,
+            pane_num: 1,
+            ..Default::default()
+        };
+        let srv = format_display_server_id(
+            &local_sess.server_id,
+            "majian-pc",
+            "node-2232e8d7d1ae",
+            &servers,
+        );
+        assert_eq!(
+            local_sess.display_addr_with_server(&srv, false).to_string(),
+            "majian-pc/w2/t1"
+        );
+        assert_eq!(
+            local_sess.display_addr_with_server(&srv, true).to_string(),
+            "majian-pc/w2/t1/p1"
+        );
     }
 }

@@ -1987,7 +1987,8 @@ impl TmateApp {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "This node: {} · mTLS listener: {}",
+                            "This server: {} ({}) · mTLS listener: {}",
+                            self.local_server_slug(),
                             st.node_id,
                             st.mesh_listen_addr.as_deref().unwrap_or("disabled")
                         )),

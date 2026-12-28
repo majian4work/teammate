@@ -207,12 +207,7 @@ impl TmateApp {
                 .map(|s| s.id == "local" || s.is_local_alias)
                 .unwrap_or(false);
         if is_local {
-            let host = self.team_server_label(server_id);
-            let slug = sanitize_slug_part(&host);
-            if !slug.is_empty() {
-                return slug;
-            }
-            return "local".to_string();
+            return self.local_server_slug();
         }
         srv_rec
             .map(|s| s.id.clone())

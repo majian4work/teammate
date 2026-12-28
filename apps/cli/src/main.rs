@@ -106,10 +106,12 @@ enum Commands {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
-    /// List, inspect, send input to, or stop sessions.
-    Sessions {
+    /// List, inspect, send input to, or stop panes.
+    // COMPAT(sunset: v0.5.0, scope: cli/panes, reason: keep `tmate sessions` as hidden alias for `tmate panes`)
+    #[command(alias = "sessions")]
+    Panes {
         #[command(subcommand)]
-        action: SessionCmd,
+        action: PaneCmd,
     },
     /// Fast server switch: hand off a Workspace (with uncommitted patches) to another server.
     Handoff {
@@ -413,22 +415,26 @@ enum WorkspaceCmd {
 }
 
 #[derive(Debug, Subcommand)]
-enum SessionCmd {
+enum PaneCmd {
     Ls,
     Read {
+        /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
         session_id: String,
         #[arg(long, default_value_t = 0)]
         since: u64,
     },
     Send {
+        /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
         session_id: String,
         text: String,
     },
     Stop {
+        /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
         session_id: String,
     },
-    /// Queue invisible `additionalContext` to be injected into an agent session on its next hook turn.
+    /// Queue invisible `additionalContext` to be injected into an agent pane on its next hook turn.
     InjectContext {
+        /// Pane address (`<server>/wX/tY[/pZ]`) or raw pane ID.
         session_id: String,
         text: String,
         #[arg(long)]
@@ -648,6 +654,12 @@ async fn main() -> anyhow::Result<()> {
                     "tmated v{} (protocol v{})",
                     st.daemon_version, st.protocol_version
                 );
+                let slug = if st.server_slug.is_empty() {
+                    "local"
+                } else {
+                    st.server_slug.as_str()
+                };
+                println!("  server:            {slug}");
                 println!("  node_id:           {}", st.node_id);
                 println!(
                     "  pid:               {}{}",
@@ -663,7 +675,7 @@ async fn main() -> anyhow::Result<()> {
                     "  servers:           {}/{} online",
                     st.online_servers, st.total_servers
                 );
-                println!("  active_sessions:   {}", st.active_sessions);
+                println!("  active_panes:      {}", st.active_sessions);
                 println!("  pending_approvals: {}", st.pending_approvals);
                 if st.incompatible_count > 0 {
                     println!(
@@ -995,25 +1007,24 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&sess)?);
         }
-        Commands::Sessions { action } => match action {
-            SessionCmd::Ls => {
+        Commands::Panes { action } => match action {
+            PaneCmd::Ls => {
                 let list = client.list_sessions().await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
+                    let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
                     for s in &list {
-                        let is_split = list
-                            .iter()
-                            .filter(|other| {
-                                other.workspace_key() == s.workspace_key()
-                                    && other.tab_num == s.tab_num
-                            })
-                            .count()
-                            > 1;
+                        let addr = format_session_display_addr(
+                            s,
+                            &list,
+                            &local_slug,
+                            &local_node_id,
+                            &servers,
+                        );
                         println!(
-                            "{:<24} {:<16} {:<10} {:<16} {}",
-                            s.display_addr(is_split),
-                            s.id,
+                            "{:<28} {:<10} {:<16} {}",
+                            addr,
                             format!("{:?}", s.status),
                             s.agent_label,
                             s.title
@@ -1021,7 +1032,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            SessionCmd::Read { session_id, since } => {
+            PaneCmd::Read { session_id, since } => {
                 let resolved = resolve_target_session(&client, &session_id).await?;
                 let chunk = client.read_terminal(resolved, since).await?;
                 if cli.json {
@@ -1030,19 +1041,19 @@ async fn main() -> anyhow::Result<()> {
                     print!("{}", String::from_utf8_lossy(&chunk.data));
                 }
             }
-            SessionCmd::Send { session_id, text } => {
+            PaneCmd::Send { session_id, text } => {
                 let resolved = resolve_target_session(&client, &session_id).await?;
                 let mut bytes = text.into_bytes();
                 bytes.push(b'\n');
                 client.write_terminal(resolved, bytes).await?;
                 println!("sent");
             }
-            SessionCmd::Stop { session_id } => {
+            PaneCmd::Stop { session_id } => {
                 let resolved = resolve_target_session(&client, &session_id).await?;
                 let s = client.stop_session(resolved).await?;
                 println!("{}", serde_json::to_string_pretty(&s)?);
             }
-            SessionCmd::InjectContext {
+            PaneCmd::InjectContext {
                 session_id,
                 text,
                 source,
@@ -1051,7 +1062,22 @@ async fn main() -> anyhow::Result<()> {
                 client
                     .enqueue_session_context(resolved.clone(), text, source)
                     .await?;
-                println!("queued context for {resolved}");
+                let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
+                let sessions = client.list_sessions().await.unwrap_or_default();
+                let label = sessions
+                    .iter()
+                    .find(|s| s.id == resolved)
+                    .map(|s| {
+                        format_session_display_addr(
+                            s,
+                            &sessions,
+                            &local_slug,
+                            &local_node_id,
+                            &servers,
+                        )
+                    })
+                    .unwrap_or(resolved);
+                println!("queued context for {label}");
             }
         },
         Commands::Handoff {
@@ -1428,15 +1454,21 @@ async fn main() -> anyhow::Result<()> {
                 } else if teams.is_empty() {
                     println!("No teams yet. Create one with `tmate team create <name>`.");
                 } else {
+                    let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
+                    let sessions = client.list_sessions().await.unwrap_or_default();
                     for t in teams {
                         println!("{}\t{}\t({} member(s))", t.id, t.name, t.members.len());
                         for m in &t.members {
-                            let alias = if m.alias.is_empty() {
-                                m.workspace_id.as_str()
-                            } else {
-                                m.alias.as_str()
-                            };
-                            println!("  - @{}  [{}:{}]", alias, m.server_id, m.workspace_id);
+                            println!(
+                                "{}",
+                                format_team_member_line(
+                                    m,
+                                    &sessions,
+                                    &local_slug,
+                                    &local_node_id,
+                                    &servers,
+                                )
+                            );
                         }
                     }
                 }
@@ -1501,12 +1533,19 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&msg)?);
                 } else {
+                    let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
+                    let sessions = client.list_sessions().await.unwrap_or_default();
                     println!("Sent {} ({} dispatch(es))", msg.id, msg.dispatches.len());
                     for d in &msg.dispatches {
-                        println!(
-                            "  -> {} [{}] status={:?}",
-                            d.resolved_session_id, d.resolved_server_id, d.status
+                        let target_label = format_dispatch_pane_label(
+                            &d.resolved_session_id,
+                            &d.resolved_server_id,
+                            &sessions,
+                            &local_slug,
+                            &local_node_id,
+                            &servers,
                         );
+                        println!("  -> {} status={:?}", target_label, d.status);
                     }
                 }
             }
@@ -1581,6 +1620,8 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&msgs)?);
                 } else {
+                    let (local_slug, local_node_id, servers) = fetch_address_context(&client).await;
+                    let sessions = client.list_sessions().await.unwrap_or_default();
                     for m in msgs {
                         let who = match &m.author {
                             tmate_domain::TeamMessageAuthor::User => "You".to_string(),
@@ -1591,10 +1632,15 @@ async fn main() -> anyhow::Result<()> {
                         };
                         println!("[{}] {}: {}", m.id, who, m.body);
                         for d in &m.dispatches {
-                            println!(
-                                "    dispatch {} ({}) [{:?}]",
-                                d.id, d.resolved_session_id, d.status
+                            let target_label = format_dispatch_pane_label(
+                                &d.resolved_session_id,
+                                &d.resolved_server_id,
+                                &sessions,
+                                &local_slug,
+                                &local_node_id,
+                                &servers,
                             );
+                            println!("    dispatch {} ({}) [{:?}]", d.id, target_label, d.status);
                             if !d.output_excerpt.is_empty() {
                                 for line in d.output_excerpt.lines().take(5) {
                                     println!("      | {line}");
@@ -1621,11 +1667,128 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `SessionId`
-/// to the concrete `SessionId` for terminal read/write/stop operations.
-async fn resolve_target_session(
+async fn fetch_address_context(
     client: &tmate_client::TmateClient,
+) -> (String, String, Vec<tmate_domain::ServerRecord>) {
+    let status = client.status().await.ok();
+    let servers = client.list_servers().await.unwrap_or_default();
+    let local_node_id = status
+        .as_ref()
+        .map(|s| s.node_id.clone())
+        .unwrap_or_default();
+    let local_slug = status
+        .as_ref()
+        .map(|s| s.server_slug.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            servers
+                .iter()
+                .find(|s| s.id == "local")
+                .map(|s| tmate_domain::default_local_server_slug(&s.capabilities.hostname))
+        })
+        .unwrap_or_else(|| "local".to_string());
+    (local_slug, local_node_id, servers)
+}
+
+fn format_session_display_addr(
+    s: &tmate_domain::SessionRecord,
+    all_sessions: &[tmate_domain::SessionRecord],
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> String {
+    let is_split = all_sessions
+        .iter()
+        .filter(|other| other.workspace_key() == s.workspace_key() && other.tab_num == s.tab_num)
+        .count()
+        > 1;
+    let display_srv =
+        tmate_domain::format_display_server_id(&s.server_id, local_slug, local_node_id, servers);
+    s.display_addr_with_server(&display_srv, is_split)
+        .to_string()
+}
+
+fn format_dispatch_pane_label(
+    session_id: &str,
+    server_id: &str,
+    sessions: &[tmate_domain::SessionRecord],
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> String {
+    if let Some(sess) = sessions.iter().find(|s| s.id == session_id) {
+        return format_session_display_addr(sess, sessions, local_slug, local_node_id, servers);
+    }
+    let display_srv =
+        tmate_domain::format_display_server_id(server_id, local_slug, local_node_id, servers);
+    format!("{session_id} [{display_srv}]")
+}
+
+/// Format a single `tmate team ls` member line showing its hierarchical pane address
+/// (e.g. `bmg-dev/w1/t2/p1` or `<local-slug>/w1/t1`) instead of `[server:ws-…]`.
+fn format_team_member_line(
+    member: &tmate_domain::TeamMember,
+    sessions: &[tmate_domain::SessionRecord],
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> String {
+    let matched_session = member
+        .session_id
+        .as_deref()
+        .filter(|sid| !sid.is_empty())
+        .and_then(|sid| sessions.iter().find(|s| s.id == sid))
+        .or_else(|| {
+            sessions.iter().find(|s| {
+                s.workspace_key() == member.workspace_id
+                    && tmate_domain::server_id_matches_target(
+                        &s.server_id,
+                        &member.server_id,
+                        local_slug,
+                        local_node_id,
+                        servers,
+                    )
+            })
+        });
+    let target_label = if let Some(sess) = matched_session {
+        let display_srv = tmate_domain::format_display_server_id(
+            &sess.server_id,
+            local_slug,
+            local_node_id,
+            servers,
+        );
+        tmate_domain::TargetAddr::pane(
+            display_srv,
+            sess.workspace_num.max(1),
+            sess.tab_num.max(1),
+            sess.pane_num.max(1),
+        )
+        .to_string()
+    } else {
+        let display_srv = tmate_domain::format_display_server_id(
+            &member.server_id,
+            local_slug,
+            local_node_id,
+            servers,
+        );
+        format!("{display_srv}:{}", member.workspace_id)
+    };
+    let alias = if member.alias.is_empty() {
+        target_label.as_str()
+    } else {
+        member.alias.as_str()
+    };
+    format!("  - @{alias}  [{target_label}]")
+}
+
+/// Pure resolver for `resolve_target_session` so address matching (slug + legacy node-id)
+/// can be unit-tested without a live daemon.
+fn resolve_target_from_list(
     target: &str,
+    sessions: &[tmate_domain::SessionRecord],
+    local_slug: &str,
+    local_node_id: &str,
+    servers: &[tmate_domain::ServerRecord],
 ) -> anyhow::Result<String> {
     if !target.contains('/') {
         return Ok(target.to_string());
@@ -1633,11 +1796,16 @@ async fn resolve_target_session(
     let parsed: tmate_domain::TargetAddr = target
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid target address '{target}': {e}"))?;
-    let sessions = client.list_sessions().await?;
     let matches: Vec<_> = sessions
-        .into_iter()
+        .iter()
         .filter(|s| {
-            if s.server_id != parsed.server_id {
+            if !tmate_domain::server_id_matches_target(
+                &s.server_id,
+                &parsed.server_id,
+                local_slug,
+                local_node_id,
+                servers,
+            ) {
                 return false;
             }
             if let Some(w) = parsed.workspace_num
@@ -1665,6 +1833,20 @@ async fn resolve_target_session(
             "target address '{target}' is ambiguous ({n} panes matched); specify /tY/pZ"
         ),
     }
+}
+
+/// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `SessionId`
+/// to the concrete `SessionId` for terminal read/write/stop operations.
+async fn resolve_target_session(
+    client: &tmate_client::TmateClient,
+    target: &str,
+) -> anyhow::Result<String> {
+    if !target.contains('/') {
+        return Ok(target.to_string());
+    }
+    let (local_slug, local_node_id, servers) = fetch_address_context(client).await;
+    let sessions = client.list_sessions().await?;
+    resolve_target_from_list(target, &sessions, &local_slug, &local_node_id, &servers)
 }
 
 /// Forward an agent's stdin hook JSON directly to `tmated`'s loopback `/agent-hook` server
@@ -1883,5 +2065,155 @@ mod tests {
         .unwrap();
         server.await.unwrap();
         assert!(out.contains("hookSpecificOutput"));
+    }
+
+    #[test]
+    fn panes_command_and_hidden_sessions_compat_alias_parse() {
+        let panes_cli = Cli::try_parse_from(["tmate", "panes", "ls"]).expect("tmate panes ls");
+        assert!(matches!(
+            panes_cli.cmd,
+            Commands::Panes {
+                action: PaneCmd::Ls
+            }
+        ));
+
+        let alias_cli =
+            Cli::try_parse_from(["tmate", "sessions", "ls"]).expect("tmate sessions ls alias");
+        assert!(matches!(
+            alias_cli.cmd,
+            Commands::Panes {
+                action: PaneCmd::Ls
+            }
+        ));
+    }
+
+    #[test]
+    fn resolve_target_accepts_local_slug_local_and_legacy_node_id() {
+        let servers = vec![
+            tmate_domain::ServerRecord {
+                id: "local".to_string(),
+                node_id: Some("node-2232e8d7d1ae".to_string()),
+                ..Default::default()
+            },
+            tmate_domain::ServerRecord {
+                id: "bmg-dev".to_string(),
+                node_id: Some("node-remote9988".to_string()),
+                ..Default::default()
+            },
+        ];
+        let sessions = vec![
+            tmate_domain::SessionRecord {
+                id: "sess-local-1".to_string(),
+                server_id: "local".to_string(),
+                workspace_num: 2,
+                tab_num: 1,
+                pane_num: 1,
+                ..Default::default()
+            },
+            tmate_domain::SessionRecord {
+                id: "sess-remote-1".to_string(),
+                server_id: "bmg-dev".to_string(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 1,
+                ..Default::default()
+            },
+        ];
+
+        for addr in ["majian-pc/w2/t1", "local/w2/t1", "node-2232e8d7d1ae/w2/t1"] {
+            let resolved = resolve_target_from_list(
+                addr,
+                &sessions,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers,
+            )
+            .expect(addr);
+            assert_eq!(resolved, "sess-local-1");
+        }
+
+        for addr in ["bmg-dev/w1/t2/p1", "node-remote9988/w1/t2/p1"] {
+            let resolved = resolve_target_from_list(
+                addr,
+                &sessions,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers,
+            )
+            .expect(addr);
+            assert_eq!(resolved, "sess-remote-1");
+        }
+    }
+
+    #[test]
+    fn team_ls_formats_member_pane_addresses_instead_of_ws_ids() {
+        let servers = vec![
+            tmate_domain::ServerRecord {
+                id: "local".to_string(),
+                node_id: Some("node-2232e8d7d1ae".to_string()),
+                ..Default::default()
+            },
+            tmate_domain::ServerRecord {
+                id: "bmg-dev".to_string(),
+                node_id: Some("node-remote9988".to_string()),
+                ..Default::default()
+            },
+        ];
+        let sessions = vec![
+            tmate_domain::SessionRecord {
+                id: "sess-bmg-t2".to_string(),
+                server_id: "bmg-dev".to_string(),
+                workspace_id: "ws-bmg-1".to_string(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 1,
+                ..Default::default()
+            },
+            tmate_domain::SessionRecord {
+                id: "sess-local-t1".to_string(),
+                server_id: "node-2232e8d7d1ae".to_string(),
+                workspace_id: "ws-local-2".to_string(),
+                workspace_num: 2,
+                tab_num: 1,
+                pane_num: 1,
+                ..Default::default()
+            },
+        ];
+
+        let remote_member = tmate_domain::TeamMember {
+            server_id: "bmg-dev".to_string(),
+            workspace_id: "ws-bmg-1".to_string(),
+            session_id: Some("sess-bmg-t2".to_string()),
+            alias: "bmg-dev/t2".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_team_member_line(
+                &remote_member,
+                &sessions,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "  - @bmg-dev/t2  [bmg-dev/w1/t2/p1]"
+        );
+
+        let local_member = tmate_domain::TeamMember {
+            server_id: "node-2232e8d7d1ae".to_string(),
+            workspace_id: "ws-local-2".to_string(),
+            session_id: Some("sess-local-t1".to_string()),
+            alias: "local-dev".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_team_member_line(
+                &local_member,
+                &sessions,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "  - @local-dev  [majian-pc/w2/t1/p1]"
+        );
     }
 }

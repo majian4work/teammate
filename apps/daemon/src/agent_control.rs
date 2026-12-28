@@ -1443,12 +1443,20 @@ fn resolve_workspace_target(
         if let Ok(parsed) = raw.parse::<TargetAddr>()
             && let Some(w_num) = parsed.workspace_num
             && let Ok(workspaces) = engine.store.list_workspaces()
-            && let Some(ws) = workspaces.into_iter().find(|w| {
-                w.primary_server_id.eq_ignore_ascii_case(&parsed.server_id)
-                    && w.workspace_num == w_num
-            })
+            && let Ok(servers) = engine.store.list_servers()
         {
-            return Some(ws.id);
+            let local_slug = engine.local_server_slug();
+            if let Some(ws) = workspaces.into_iter().find(|w| {
+                tmate_domain::server_id_matches_target(
+                    &w.primary_server_id,
+                    &parsed.server_id,
+                    &local_slug,
+                    &engine.node_id,
+                    &servers,
+                ) && w.workspace_num == w_num
+            }) {
+                return Some(ws.id);
+            }
         }
         return None;
     }
@@ -1484,8 +1492,16 @@ fn resolve_session_target(engine: &TmatedEngine, target: &str) -> Option<Session
     }
     let parsed = trimmed.parse::<TargetAddr>().ok()?;
     let sessions = engine.store.list_sessions().ok()?;
+    let servers = engine.store.list_servers().unwrap_or_default();
+    let local_slug = engine.local_server_slug();
     sessions.into_iter().find(|s| {
-        if !s.server_id.eq_ignore_ascii_case(&parsed.server_id) {
+        if !tmate_domain::server_id_matches_target(
+            &s.server_id,
+            &parsed.server_id,
+            &local_slug,
+            &engine.node_id,
+            &servers,
+        ) {
             return false;
         }
         if let Some(w) = parsed.workspace_num

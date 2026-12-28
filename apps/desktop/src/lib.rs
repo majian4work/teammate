@@ -6894,7 +6894,37 @@ impl TmateApp {
         }
     }
 
+    pub(crate) fn local_server_slug(&self) -> String {
+        if let Some(slug) = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|st| st.server_slug.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return tmate_domain::sanitize_server_slug(slug);
+        }
+        if let Some(host) = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == "local")
+            .map(|s| s.capabilities.hostname.trim())
+            .filter(|h| !h.is_empty())
+        {
+            return tmate_domain::default_local_server_slug(host);
+        }
+        "local".to_string()
+    }
+
     pub(crate) fn active_session_addr_label(&self) -> Option<String> {
+        let local_slug = self.local_server_slug();
+        let local_node_id = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|st| st.node_id.as_str())
+            .unwrap_or("");
         self.active_session().map(|s| {
             let is_split = self
                 .snapshot
@@ -6905,14 +6935,14 @@ impl TmateApp {
                 })
                 .count()
                 > 1;
-            let raw_addr = s.display_addr(is_split).to_string();
-            if self.is_local_server_id(&s.server_id)
-                && let Some(rest) = raw_addr.strip_prefix(&format!("{}/", s.server_id))
-            {
-                format!("local/{rest}")
-            } else {
-                raw_addr
-            }
+            let display_srv = tmate_domain::format_display_server_id(
+                &s.server_id,
+                &local_slug,
+                local_node_id,
+                &self.snapshot.servers,
+            );
+            s.display_addr_with_server(&display_srv, is_split)
+                .to_string()
         })
     }
 

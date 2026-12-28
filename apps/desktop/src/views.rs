@@ -5045,7 +5045,8 @@ impl TmateApp {
                             .font_family(mono.clone())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "Started: {started_local} · Build: {build_local} · Node: {}",
+                                "Started: {started_local} · Build: {build_local} · Server: {} ({})",
+                                self.local_server_slug(),
                                 st.node_id
                             )),
                     )

@@ -3051,9 +3051,11 @@ impl TmatedEngine {
             .unwrap_or((None, None));
 
         let incompat = self.incompatible_report();
+        let server_slug = self.local_server_slug();
 
         ClientResponse::Status(DaemonStatus {
             node_id: self.node_id.clone(),
+            server_slug,
             daemon_version: DAEMON_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             pid: std::process::id(),
@@ -3071,6 +3073,30 @@ impl TmatedEngine {
             incompatible_count: incompat.total_count(),
             ignore_incompatible: incompat.ignore_incompatible,
         })
+    }
+
+    /// Readable lowercase slug (`[a-z0-9._-]`) for this local server, derived from the local
+    /// machine's hostname (fallback `"local"`). `self.node_id` remains the internal Mesh identity.
+    pub(crate) fn local_server_slug(&self) -> String {
+        let host = self
+            .store
+            .list_servers()
+            .ok()
+            .and_then(|servers| {
+                servers
+                    .into_iter()
+                    .find(|s| s.id == "local")
+                    .map(|s| s.capabilities.hostname)
+            })
+            .filter(|h| !h.trim().is_empty())
+            .or_else(|| {
+                std::env::var("COMPUTERNAME")
+                    .ok()
+                    .or_else(|| std::env::var("HOSTNAME").ok())
+                    .filter(|h| !h.trim().is_empty())
+            })
+            .unwrap_or_default();
+        tmate_domain::default_local_server_slug(&host)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -650,6 +650,12 @@ pub struct AgentDiagnosticsSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub node_id: NodeId,
+    /// Readable slug for this local server (default: sanitized short hostname, `[a-z0-9._-]`),
+    /// used in hierarchical addresses, CLI output, and the desktop status bar while `node_id`
+    /// remains the internal cryptographic Mesh identity.
+    // COMPAT(sunset: v0.5.0, scope: protocol/DaemonStatus, reason: N-1 daemons omit server_slug; clients default to empty and fall back to local hostname/"local")
+    #[serde(default)]
+    pub server_slug: String,
     pub daemon_version: String,
     pub protocol_version: u32,
     pub pid: u32,
