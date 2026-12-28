@@ -1694,14 +1694,20 @@ async fn fetch_address_context(
 
 fn format_pane_display_addr(
     s: &tmate_domain::PaneRecord,
-    all_sessions: &[tmate_domain::PaneRecord],
+    all_panes: &[tmate_domain::PaneRecord],
     local_slug: &str,
     local_node_id: &str,
     servers: &[tmate_domain::ServerRecord],
 ) -> String {
-    let is_split = all_sessions
+    let is_split = all_panes
         .iter()
-        .filter(|other| other.workspace_key() == s.workspace_key() && other.tab_num == s.tab_num)
+        .filter(|other| {
+            matches!(
+                other.status,
+                tmate_domain::PaneStatus::Running | tmate_domain::PaneStatus::Starting
+            ) && other.workspace_key() == s.workspace_key()
+                && other.tab_num == s.tab_num
+        })
         .count()
         > 1;
     let display_srv =
@@ -2323,6 +2329,79 @@ mod tests {
                 &servers
             ),
             "  - @local-dev  [majian-pc/w2/t1/p1]"
+        );
+    }
+
+    #[test]
+    fn format_pane_display_addr_only_counts_live_panes_for_split() {
+        let servers = vec![tmate_domain::ServerRecord {
+            id: "local".to_string(),
+            node_id: Some("node-2232e8d7d1ae".to_string()),
+            ..Default::default()
+        }];
+        let old_completed = tmate_domain::PaneRecord {
+            id: "pane-old".to_string(),
+            workspace_id: "ws-1".to_string(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "node-2232e8d7d1ae".to_string(),
+            status: tmate_domain::PaneStatus::Completed,
+            ..Default::default()
+        };
+        let live_p1 = tmate_domain::PaneRecord {
+            id: "pane-live-1".to_string(),
+            workspace_id: "ws-1".to_string(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "node-2232e8d7d1ae".to_string(),
+            status: tmate_domain::PaneStatus::Running,
+            ..Default::default()
+        };
+        let unsplit_panes = vec![old_completed.clone(), live_p1.clone()];
+        assert_eq!(
+            format_pane_display_addr(
+                &live_p1,
+                &unsplit_panes,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "majian-pc/w1/t1",
+            "completed pane in same tab must not make live pane appear split"
+        );
+
+        let live_p2 = tmate_domain::PaneRecord {
+            id: "pane-live-2".to_string(),
+            workspace_id: "ws-1".to_string(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 2,
+            server_id: "node-2232e8d7d1ae".to_string(),
+            status: tmate_domain::PaneStatus::Running,
+            ..Default::default()
+        };
+        let split_panes = vec![old_completed, live_p1.clone(), live_p2.clone()];
+        assert_eq!(
+            format_pane_display_addr(
+                &live_p1,
+                &split_panes,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "majian-pc/w1/t1/p1"
+        );
+        assert_eq!(
+            format_pane_display_addr(
+                &live_p2,
+                &split_panes,
+                "majian-pc",
+                "node-2232e8d7d1ae",
+                &servers
+            ),
+            "majian-pc/w1/t1/p2"
         );
     }
 }

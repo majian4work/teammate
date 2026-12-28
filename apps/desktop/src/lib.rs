@@ -6916,7 +6916,11 @@ impl TmateApp {
                 .sessions
                 .iter()
                 .filter(|other| {
-                    other.workspace_key() == s.workspace_key() && other.tab_num == s.tab_num
+                    matches!(
+                        other.status,
+                        tmate_domain::PaneStatus::Running | tmate_domain::PaneStatus::Starting
+                    ) && other.workspace_key() == s.workspace_key()
+                        && other.tab_num == s.tab_num
                 })
                 .count()
                 > 1;

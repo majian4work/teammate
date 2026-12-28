@@ -1472,9 +1472,10 @@ impl TmatedEngine {
             .as_deref()
             .and_then(|vname| srv.local_venvs.iter().find(|v| v.name == vname).cloned());
 
+        let display_server = self.display_server_slug(&sess.server_id);
         let tmate_addr = format!(
             "{}/w{}/t{}/p{}",
-            sess.server_id, sess.workspace_num, sess.tab_num, sess.pane_num
+            display_server, sess.workspace_num, sess.tab_num, sess.pane_num
         );
 
         let spawned = match self
@@ -1545,7 +1546,7 @@ impl TmatedEngine {
             &sess.id,
             format!(
                 "Restored {} ({}) on {} after {}",
-                sess.title, tmate_addr, sess.server_id, reason
+                sess.title, tmate_addr, display_server, reason
             ),
             serde_json::json!({
                 "runner_id": spawned.runner_id,
@@ -3089,6 +3090,14 @@ impl TmatedEngine {
             })
             .unwrap_or_default();
         tmate_domain::default_local_server_slug(&host)
+    }
+
+    /// Resolve the human-readable `server_slug` for any `server_id` (local `node-*` / `"local"`
+    /// -> `local_server_slug()`, remote -> matching `ServerRecord` slug).
+    pub(crate) fn display_server_slug(&self, server_id: &str) -> String {
+        let servers = self.store.list_servers().unwrap_or_default();
+        let local_slug = self.local_server_slug();
+        tmate_domain::format_display_server_id(server_id, &local_slug, &self.node_id, &servers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5218,16 +5227,19 @@ impl TmatedEngine {
                 }
 
                 let _ = self.store.upsert_pane(&sess);
+                let display_server = self.display_server_slug(&sess.server_id);
+                let display_addr = format!(
+                    "{}/w{}/t{}/p{}",
+                    display_server, sess.workspace_num, sess.tab_num, sess.pane_num
+                );
                 self.emit_event(
                     "pane.created_remote",
                     &sess.id,
                     format!(
                         "Started remote pane {} ({}) on {}",
-                        sess.title,
-                        sess.addr(),
-                        sess.server_id
+                        sess.title, display_addr, display_server
                     ),
-                    serde_json::json!({ "server_id": sess.server_id, "addr": sess.addr().to_string() }),
+                    serde_json::json!({ "server_id": display_server, "addr": display_addr }),
                 );
                 return ClientResponse::Pane(sess);
             }
@@ -5325,9 +5337,10 @@ impl TmatedEngine {
             Ok(n) => n,
             Err(e) => return err_resp("storage", e),
         };
+        let display_server = self.display_server_slug(&server_id);
         let tmate_addr = format!(
             "{}/w{}/t{}/p{}",
-            server_id, workspace.workspace_num, resolved_tab_num, resolved_pane_num
+            display_server, workspace.workspace_num, resolved_tab_num, resolved_pane_num
         );
 
         let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
@@ -5400,7 +5413,7 @@ impl TmatedEngine {
             &session.id,
             format!(
                 "Started {} ({}) on {}",
-                session.title, tmate_addr, session.server_id
+                session.title, tmate_addr, display_server
             ),
             serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
         );
@@ -5662,11 +5675,16 @@ impl TmatedEngine {
         sess.version += 1;
         let _ = self.store.upsert_pane(&sess);
         self.prune_closed_pane_from_teams(&sess.id);
+        let display_server = self.display_server_slug(&sess.server_id);
+        let display_addr = format!(
+            "{}/w{}/t{}/p{}",
+            display_server, sess.workspace_num, sess.tab_num, sess.pane_num
+        );
         self.emit_event(
             "pane.stopped",
             &pane_id,
-            format!("Stopped pane {pane_id}"),
-            serde_json::json!({}),
+            format!("Stopped pane {pane_id} ({display_addr})"),
+            serde_json::json!({ "addr": display_addr }),
         );
         ClientResponse::Pane(sess)
     }
