@@ -118,7 +118,7 @@ async fn l0_pinned_fixtures_hello_list_incompatible_and_dry_run_upgrade() {
     let mut future_hello: serde_json::Value =
         serde_json::from_slice(&raw_hello).expect("parse hello fixture as raw JSON");
     future_hello["request"]["protocol_version"] = serde_json::json!(999);
-    future_hello["request"]["min_compat_protocol"] = serde_json::json!(999);
+    future_hello["request"]["min_supported_protocol"] = serde_json::json!(999);
     let raw_future_resp =
         send_raw_ipc_frame(&ipc, &serde_json::to_vec(&future_hello).unwrap()).await;
     let future_resp: L0Response = serde_json::from_slice(&raw_future_resp)

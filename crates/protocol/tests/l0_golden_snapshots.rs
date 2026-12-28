@@ -95,7 +95,7 @@ fn l0_local_ipc_golden_snapshots_match() {
                 l0_supported: L0_SUPPORTED,
                 app_version: "0.4.0".to_string(),
                 protocol_version: PROTOCOL_VERSION,
-                min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 control_capabilities: default_control_capabilities(),
                 pid: 4242,
                 data_dir_kind: DataDirKind::Prod,
@@ -109,7 +109,7 @@ fn l0_local_ipc_golden_snapshots_match() {
             l0_supported: L0_SUPPORTED,
             app_version: "0.4.0".to_string(),
             protocol_version: PROTOCOL_VERSION,
-            min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
             control_capabilities: default_control_capabilities(),
             pid: 4242,
             data_dir_kind: DataDirKind::Prod,
@@ -201,8 +201,8 @@ fn l0_local_ipc_golden_snapshots_match() {
             previous_version: Some("0.4.0".to_string()),
             target_version: Some("0.4.1".to_string()),
             message: "Upgrade healthy (pid 4343)".to_string(),
-            started_at: Some("2026-04-20T00:00:00Z".to_string()),
-            completed_at: Some("2026-04-20T00:00:05Z".to_string()),
+            started_at: Some("2026-12-20T00:00:00Z".to_string()),
+            completed_at: Some("2026-12-20T00:00:05Z".to_string()),
         },
     );
     assert_golden(
@@ -252,7 +252,7 @@ fn l0_local_ipc_golden_snapshots_match() {
                 node_id: "node-gpu-1".to_string(),
                 app_version: "0.3.9".to_string(),
                 protocol_version: 1,
-                min_compat_protocol: 1,
+                min_supported_protocol: 1,
                 l0_supported: [1, 1],
                 mesh_addr: "10.0.0.2:7777".to_string(),
                 reason: "Protocol v1 outside supported range".to_string(),
@@ -297,7 +297,7 @@ fn l0_local_ipc_golden_snapshots_match() {
 
 #[test]
 fn l0_mesh_golden_snapshots_match() {
-    let ts = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let ts = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
     assert_golden(
         "mesh_hello",
         &MeshFrame::Hello {
@@ -387,8 +387,8 @@ fn l0_mesh_golden_snapshots_match() {
             previous_version: Some("0.4.0".to_string()),
             target_version: Some("0.4.1".to_string()),
             message: "Upgrade healthy".to_string(),
-            started_at: Some("2026-04-20T00:00:00Z".to_string()),
-            completed_at: Some("2026-04-20T00:00:05Z".to_string()),
+            started_at: Some("2026-12-20T00:00:00Z".to_string()),
+            completed_at: Some("2026-12-20T00:00:05Z".to_string()),
         },
     );
     assert_golden(

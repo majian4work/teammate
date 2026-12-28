@@ -16,7 +16,6 @@
     "upgrade",
     "list_incompatible",
     "mesh_control_only",
-    "self_upgrade",
     "mesh_restart",
     "upgrade_status",
     "rollback",

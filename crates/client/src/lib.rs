@@ -39,7 +39,7 @@ pub struct ControlHelloInfo {
     pub l0_supported: [u32; 2],
     pub app_version: String,
     pub protocol_version: u32,
-    pub min_compat_protocol: u32,
+    pub min_supported_protocol: u32,
     pub control_capabilities: Vec<String>,
     pub pid: u32,
     pub data_dir_kind: DataDirKind,
@@ -218,13 +218,14 @@ impl TmateClient {
 
         let l0_overlap = info.negotiated_l0.is_some();
         let business_compat = is_compatible_version(info.protocol_version)
-            && (info.min_compat_protocol == 0 || info.min_compat_protocol <= PROTOCOL_VERSION);
+            && (info.min_supported_protocol == 0
+                || info.min_supported_protocol <= PROTOCOL_VERSION);
 
         if !l0_overlap || !business_compat {
             return Err(ClientError::ProtocolMismatch {
                 daemon_version: info.app_version,
                 protocol_version: info.protocol_version,
-                min_compat_version: info.min_compat_protocol,
+                min_compat_version: info.min_supported_protocol,
                 l0_overlap,
                 legacy_daemon: false,
                 pid: info.pid,
@@ -443,7 +444,7 @@ impl TmateClient {
                 l0_supported: L0_SUPPORTED,
                 app_version: tmate_domain::FULL_VERSION.to_string(),
                 protocol_version: PROTOCOL_VERSION,
-                min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                 control_capabilities: default_control_capabilities(),
                 pid: std::process::id(),
                 data_dir_kind,
@@ -454,7 +455,7 @@ impl TmateClient {
                 l0_supported,
                 app_version,
                 protocol_version,
-                min_compat_protocol,
+                min_supported_protocol,
                 control_capabilities,
                 pid,
                 data_dir_kind,
@@ -464,7 +465,7 @@ impl TmateClient {
                 l0_supported,
                 app_version,
                 protocol_version,
-                min_compat_protocol,
+                min_supported_protocol,
                 control_capabilities,
                 pid,
                 data_dir_kind,
@@ -1611,7 +1612,7 @@ impl TmateClient {
                         display_name: row.server_slug,
                         mesh_addr: row.mesh_addr,
                         protocol_version: row.protocol_version,
-                        min_supported_protocol: row.min_compat_protocol,
+                        min_supported_protocol: row.min_supported_protocol,
                         app_version: row.app_version,
                         reason: row.reason,
                         detected_at_ms: row.detected_at_ms,
@@ -2121,7 +2122,7 @@ mod tests {
                 l0_supported: L0_SUPPORTED,
                 app_version: "0.9.0".to_string(),
                 protocol_version: PROTOCOL_VERSION + 5,
-                min_compat_protocol: PROTOCOL_VERSION + 4,
+                min_supported_protocol: PROTOCOL_VERSION + 4,
                 control_capabilities: default_control_capabilities(),
                 pid: 4242,
                 data_dir_kind: DataDirKind::Sandbox,

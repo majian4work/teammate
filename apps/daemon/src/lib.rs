@@ -2601,7 +2601,7 @@ impl TmatedEngine {
                     l0_supported: L0_SUPPORTED,
                     app_version: DAEMON_VERSION.to_string(),
                     protocol_version: PROTOCOL_VERSION,
-                    min_compat_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                     control_capabilities: default_control_capabilities(),
                     pid: std::process::id(),
                     data_dir_kind: if self.config.sandbox_mode {
@@ -2800,7 +2800,7 @@ impl TmatedEngine {
                         node_id: p.node_id,
                         app_version: p.app_version,
                         protocol_version: p.protocol_version,
-                        min_compat_protocol: p.min_supported_protocol,
+                        min_supported_protocol: p.min_supported_protocol,
                         l0_supported: [0, 0],
                         mesh_addr: p.mesh_addr,
                         reason: p.reason,

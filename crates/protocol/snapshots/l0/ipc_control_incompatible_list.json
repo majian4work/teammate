@@ -6,7 +6,7 @@
       "node_id": "node-gpu-1",
       "app_version": "0.3.9",
       "protocol_version": 1,
-      "min_compat_protocol": 1,
+      "min_supported_protocol": 1,
       "l0_supported": [
         1,
         1
