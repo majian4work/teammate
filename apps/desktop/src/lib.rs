@@ -760,7 +760,36 @@ pub(crate) struct LocalProtocolMismatch {
     pub foreign: bool,
     pub pid: u32,
     pub busy: bool,
+    pub restart_failed: bool,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalMismatchAction {
+    RestartDaemon,
+    ManualReinstall,
+    UpgradeDesktop,
+}
+
+/// Decide the primary recovery action for a **local** `tmated` protocol mismatch.
+/// Remote Foreign peers remain SSH-reinstall-only (handled in the Servers view).
+pub(crate) fn classify_local_protocol_mismatch_action(
+    mismatch: &LocalProtocolMismatch,
+    desktop_proto: u32,
+) -> LocalMismatchAction {
+    if mismatch.foreign {
+        if mismatch.restart_failed {
+            LocalMismatchAction::ManualReinstall
+        } else {
+            LocalMismatchAction::RestartDaemon
+        }
+    } else if !mismatch.l0_overlap {
+        LocalMismatchAction::ManualReinstall
+    } else if mismatch.protocol_version < desktop_proto {
+        LocalMismatchAction::RestartDaemon
+    } else {
+        LocalMismatchAction::UpgradeDesktop
+    }
 }
 
 pub struct TmateApp {
@@ -1613,6 +1642,7 @@ impl TmateApp {
                     foreign,
                     pid,
                     busy: false,
+                    restart_failed: false,
                     error: None,
                 });
             }
@@ -1622,50 +1652,53 @@ impl TmateApp {
         }
         // Populate Files/Git inspector asynchronously right after first paint.
         app.refresh_workspace_inspector(cx);
-        // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
-        app.start_l1_subscription(cx);
+        if app.local_protocol_mismatch.is_none() {
+            // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
+            app.start_l1_subscription(cx);
 
-        // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
-        // audit log) right after first paint without slowing down window open.
-        let init_client = Arc::clone(&app.client);
-        let init_rt = Arc::clone(&app.runtime);
-        cx.spawn(async move |weak, cx| {
-            let snap_res = cx
-                .background_executor()
-                .spawn(async move { init_rt.block_on(fetch_snapshot(init_client)) })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                match snap_res {
-                    Ok(snap) => {
-                        this.local_protocol_mismatch = None;
-                        this.sync_tabs_with_snapshot(&snap);
-                        this.snapshot = snap;
-                    }
-                    Err(tmate_client::ClientError::ProtocolMismatch {
-                        daemon_version,
-                        protocol_version,
-                        min_compat_version,
-                        l0_overlap,
-                        foreign,
-                        pid,
-                    }) => {
-                        this.local_protocol_mismatch = Some(LocalProtocolMismatch {
+            // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
+            // audit log) right after first paint without slowing down window open.
+            let init_client = Arc::clone(&app.client);
+            let init_rt = Arc::clone(&app.runtime);
+            cx.spawn(async move |weak, cx| {
+                let snap_res = cx
+                    .background_executor()
+                    .spawn(async move { init_rt.block_on(fetch_snapshot(init_client)) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    match snap_res {
+                        Ok(snap) => {
+                            this.local_protocol_mismatch = None;
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        Err(tmate_client::ClientError::ProtocolMismatch {
                             daemon_version,
                             protocol_version,
                             min_compat_version,
                             l0_overlap,
                             foreign,
                             pid,
-                            busy: false,
-                            error: None,
-                        });
+                        }) => {
+                            this.local_protocol_mismatch = Some(LocalProtocolMismatch {
+                                daemon_version,
+                                protocol_version,
+                                min_compat_version,
+                                l0_overlap,
+                                foreign,
+                                pid,
+                                busy: false,
+                                restart_failed: false,
+                                error: None,
+                            });
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         app
     }
 
@@ -2025,6 +2058,7 @@ impl TmateApp {
                             foreign,
                             pid,
                             busy: false,
+                            restart_failed: false,
                             error: None,
                         });
                     }
@@ -2545,6 +2579,7 @@ impl TmateApp {
                                                     foreign: false,
                                                     pid: st.pid,
                                                     busy: false,
+                                                    restart_failed: false,
                                                     error: Some(message),
                                                 },
                                                 Err(tmate_client::ClientError::ProtocolMismatch {
@@ -2562,6 +2597,7 @@ impl TmateApp {
                                                     foreign,
                                                     pid,
                                                     busy: false,
+                                                    restart_failed: false,
                                                     error: Some(message),
                                                 },
                                                 Err(_) => LocalProtocolMismatch {
@@ -2572,6 +2608,7 @@ impl TmateApp {
                                                     foreign: false,
                                                     pid: 0,
                                                     busy: false,
+                                                    restart_failed: false,
                                                     error: Some(message),
                                                 },
                                             };
@@ -2654,6 +2691,7 @@ impl TmateApp {
                                 foreign,
                                 pid,
                                 busy: false,
+                                restart_failed: false,
                                 error: None,
                             }))
                             .await;
@@ -7906,104 +7944,109 @@ impl TmateApp {
             );
         }
 
-        if !mismatch.foreign && mismatch.l0_overlap && daemon_older {
-            card = card.child(
-                Button::new("mismatch-restart-daemon-btn")
-                    .primary()
-                    .mt_2()
-                    .loading(mismatch.busy)
-                    .disabled(mismatch.busy)
-                    .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
-                            m.busy = true;
-                            m.error = None;
-                        }
-                        cx.notify();
-                        let client = Arc::clone(&this.client);
-                        let rt = Arc::clone(&this.runtime);
-                        cx.spawn(async move |weak, cx| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    rt.block_on(async move {
-                                        client.restart_local_daemon().await?;
-                                        fetch_snapshot(client).await
-                                    })
-                                })
-                                .await;
-                            let _ = weak.update(cx, |this, cx| {
-                                match res {
-                                    Ok(snap) => {
-                                        this.local_protocol_mismatch = None;
-                                        this.sync_tabs_with_snapshot(&snap);
-                                        this.snapshot = snap;
-                                        this.start_l1_subscription(cx);
-                                    }
-                                    Err(e) => {
-                                        if let Some(m) = this.local_protocol_mismatch.as_mut() {
-                                            m.busy = false;
-                                            m.error = Some(e.to_string());
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    })),
-            );
-        } else if !mismatch.l0_overlap {
-            card = card.child(
-                div()
-                    .pt_2()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().warning)
-                    .child(t(loc, TextKey::ProtocolMismatchManualReinstall)),
-            );
-        } else {
-            // F4: Desktop is older than the local daemon — NEVER touch or downgrade `tmated`.
-            // Open the GitHub Releases page for the matching version and show the URL.
-            let target_tag = mismatch
-                .daemon_version
-                .split_whitespace()
-                .next()
-                .filter(|v| !v.is_empty() && *v != "unknown")
-                .map(tmate_domain::normalize_release_tag);
-            let release_url = match target_tag.as_deref() {
-                Some(tag) if tag != "latest" => format!(
-                    "https://github.com/{}/releases/tag/{tag}",
-                    tmate_domain::DEFAULT_GITHUB_REPO
-                ),
-                _ => format!(
-                    "https://github.com/{}/releases/latest",
-                    tmate_domain::DEFAULT_GITHUB_REPO
-                ),
-            };
-            let open_url = release_url.clone();
-            card = card
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(release_url),
-                )
-                .child(
-                    Button::new("mismatch-update-desktop-btn")
+        match classify_local_protocol_mismatch_action(&mismatch, desktop_proto) {
+            LocalMismatchAction::RestartDaemon => {
+                card = card.child(
+                    Button::new("mismatch-restart-daemon-btn")
                         .primary()
                         .mt_2()
-                        .label(t(loc, TextKey::ProtocolMismatchUpdateDesktop))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            open_external_url(&open_url);
-                            cx.write_to_clipboard(ClipboardItem::new_string(open_url.clone()));
+                        .loading(mismatch.busy)
+                        .disabled(mismatch.busy)
+                        .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                m.busy = true;
                                 m.error = None;
                             }
                             cx.notify();
+                            let client = Arc::clone(&this.client);
+                            let rt = Arc::clone(&this.runtime);
+                            cx.spawn(async move |weak, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        rt.block_on(async move {
+                                            client.restart_local_daemon().await?;
+                                            fetch_snapshot(client).await
+                                        })
+                                    })
+                                    .await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(snap) => {
+                                            this.local_protocol_mismatch = None;
+                                            this.sync_tabs_with_snapshot(&snap);
+                                            this.snapshot = snap;
+                                            this.start_l1_subscription(cx);
+                                        }
+                                        Err(e) => {
+                                            if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                                m.busy = false;
+                                                m.restart_failed = true;
+                                                m.error = Some(e.to_string());
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         })),
                 );
+            }
+            LocalMismatchAction::ManualReinstall => {
+                card = card.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().warning)
+                        .child(t(loc, TextKey::ProtocolMismatchManualReinstall)),
+                );
+            }
+            LocalMismatchAction::UpgradeDesktop => {
+                // F4: Desktop is older than the local daemon — NEVER touch or downgrade `tmated`.
+                // Open the GitHub Releases page for the matching version and show the URL.
+                let target_tag = mismatch
+                    .daemon_version
+                    .split_whitespace()
+                    .next()
+                    .filter(|v| !v.is_empty() && *v != "unknown")
+                    .map(tmate_domain::normalize_release_tag);
+                let release_url = match target_tag.as_deref() {
+                    Some(tag) if tag != "latest" => format!(
+                        "https://github.com/{}/releases/tag/{tag}",
+                        tmate_domain::DEFAULT_GITHUB_REPO
+                    ),
+                    _ => format!(
+                        "https://github.com/{}/releases/latest",
+                        tmate_domain::DEFAULT_GITHUB_REPO
+                    ),
+                };
+                let open_url = release_url.clone();
+                card = card
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(release_url),
+                    )
+                    .child(
+                        Button::new("mismatch-update-desktop-btn")
+                            .primary()
+                            .mt_2()
+                            .label(t(loc, TextKey::ProtocolMismatchUpdateDesktop))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                open_external_url(&open_url);
+                                cx.write_to_clipboard(ClipboardItem::new_string(open_url.clone()));
+                                if let Some(m) = this.local_protocol_mismatch.as_mut() {
+                                    m.error = None;
+                                }
+                                cx.notify();
+                            })),
+                    );
+            }
         }
 
         div()
@@ -9387,6 +9430,75 @@ mod tests {
         assert_eq!(
             super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::ZhCn),
             "协议 v1，需要 v2–v3"
+        );
+    }
+
+    #[test]
+    fn local_protocol_mismatch_action_allows_restart_for_local_foreign_and_falls_back_on_failure() {
+        let foreign_initial = super::LocalProtocolMismatch {
+            daemon_version: "0.3.9".into(),
+            protocol_version: 2,
+            min_compat_version: 1,
+            l0_overlap: false,
+            foreign: true,
+            pid: 4242,
+            busy: false,
+            restart_failed: false,
+            error: Some("initial subscribe mismatch".into()),
+        };
+        assert_eq!(
+            super::classify_local_protocol_mismatch_action(&foreign_initial, 1),
+            super::LocalMismatchAction::RestartDaemon,
+            "local foreign tmated should still offer one-click Restart daemon"
+        );
+
+        let foreign_after_failed_restart = super::LocalProtocolMismatch {
+            restart_failed: true,
+            error: Some("stop_local_daemon timed out".into()),
+            ..foreign_initial.clone()
+        };
+        assert_eq!(
+            super::classify_local_protocol_mismatch_action(&foreign_after_failed_restart, 1),
+            super::LocalMismatchAction::ManualReinstall,
+            "local foreign tmated should fall back to manual reinstall guidance after restart fails"
+        );
+
+        let no_l0_overlap = super::LocalProtocolMismatch {
+            foreign: false,
+            l0_overlap: false,
+            restart_failed: false,
+            error: None,
+            ..foreign_initial.clone()
+        };
+        assert_eq!(
+            super::classify_local_protocol_mismatch_action(&no_l0_overlap, 1),
+            super::LocalMismatchAction::ManualReinstall
+        );
+
+        let older_daemon = super::LocalProtocolMismatch {
+            foreign: false,
+            l0_overlap: true,
+            protocol_version: 1,
+            restart_failed: false,
+            error: None,
+            ..foreign_initial.clone()
+        };
+        assert_eq!(
+            super::classify_local_protocol_mismatch_action(&older_daemon, 2),
+            super::LocalMismatchAction::RestartDaemon
+        );
+
+        let newer_daemon = super::LocalProtocolMismatch {
+            foreign: false,
+            l0_overlap: true,
+            protocol_version: 3,
+            restart_failed: false,
+            error: None,
+            ..foreign_initial
+        };
+        assert_eq!(
+            super::classify_local_protocol_mismatch_action(&newer_daemon, 2),
+            super::LocalMismatchAction::UpgradeDesktop
         );
     }
 
