@@ -1,0 +1,2280 @@
+use crate::*;
+
+impl TmateApp {
+    pub(crate) fn is_self_evolve_pane(sess: &PaneRecord) -> bool {
+        sess.workspace_name.starts_with("self-evolve-")
+    }
+
+    pub(crate) fn active_pane(&self) -> Option<&PaneRecord> {
+        let id = self.selected_pane_id.as_deref()?;
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == id && !Self::is_self_evolve_pane(s))
+    }
+
+    /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
+    /// when available; otherwise prefer a custom session title, or fall back to the working
+    /// directory basename / shell name instead of generic `"Login Shell"`.
+    pub(crate) fn pane_display_title(&self, sess: &PaneRecord) -> String {
+        if let Some(title) = self
+            .terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.title())
+        {
+            return clean_terminal_tab_title(&title);
+        }
+        let raw = sess.title.trim();
+        let is_generic_shell = raw.is_empty()
+            || raw.eq_ignore_ascii_case("login shell")
+            || raw.starts_with("Login Shell");
+        if !is_generic_shell {
+            return clean_terminal_tab_title(raw);
+        }
+        let cwd = self.pane_display_cwd(sess);
+        let trimmed_cwd = cwd.trim().trim_end_matches(['/', '\\']);
+        if let Some(name) = trimmed_cwd
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        self.snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == sess.server_id)
+            .and_then(|s| s.capabilities.default_shell.rsplit(['/', '\\']).next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell")
+            .to_string()
+    }
+
+    /// Prefer the live OSC 7 working directory reported by the shell when available.
+    pub(crate) fn pane_display_cwd(&self, sess: &PaneRecord) -> String {
+        if let Some(cwd) = self
+            .terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.cwd())
+        {
+            return cwd.to_string();
+        }
+        sess.working_dir.clone()
+    }
+
+    /// Return the live coding agent running in this tab, falling back to live OSC title
+    /// detection for remote sessions where local process-tree inspection is unavailable.
+    pub(crate) fn pane_detected_agent(&self, sess: &PaneRecord) -> Option<String> {
+        if let Some(agent) = sess.detected_agent.as_deref()
+            && !agent.trim().is_empty()
+        {
+            return Some(agent.to_string());
+        }
+        if let Some(osc_title) = self
+            .terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.title())
+            && let Some(agent) = detect_agent_from_title(&osc_title)
+        {
+            return Some(agent.to_string());
+        }
+        detect_agent_from_title(&sess.title).map(ToString::to_string)
+    }
+
+    /// Non-blocking snapshot refresh that runs all IPC calls off the UI thread.
+    pub(crate) fn refresh_async(&self, cx: &mut Context<Self>) {
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(fetch_snapshot(client)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(snap) => {
+                        this.local_protocol_mismatch = None;
+                        this.sync_tabs_with_snapshot(&snap);
+                        this.snapshot = snap;
+                    }
+                    Err(tmate_client::ClientError::ProtocolMismatch {
+                        daemon_version,
+                        protocol_version,
+                        min_compat_version,
+                        l0_overlap,
+                        foreign,
+                        pid,
+                    }) => {
+                        this.local_protocol_mismatch = Some(LocalProtocolMismatch {
+                            daemon_version,
+                            protocol_version,
+                            min_compat_version,
+                            l0_overlap,
+                            foreign,
+                            pid,
+                            busy: false,
+                            restart_failed: false,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        this.snapshot.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
+        // Incompatible / Foreign servers are surfaced inline on their server cards
+        // rather than auto-opening a modal dialog over the current view.
+        self.open_terminal_tabs.retain(|id| {
+            snap.sessions.iter().any(|s| {
+                &s.id == id
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
+            })
+        });
+
+        if !self.tabs_initialized && !snap.sessions.is_empty() {
+            self.tabs_initialized = true;
+            let mut active_rows: Vec<&PaneRecord> = snap
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                        && !Self::is_self_evolve_pane(s)
+                })
+                .collect();
+            // Sort ascending by creation time so tab order matches creation order across restarts
+            // (`tmated` returns sessions ordered by `created_at DESC`).
+            active_rows.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+            let active: Vec<String> = active_rows.into_iter().map(|s| s.id.clone()).collect();
+            if !active.is_empty() {
+                self.open_terminal_tabs = active;
+                self.selected_pane_id = self.open_terminal_tabs.first().cloned();
+            }
+        }
+
+        if let Some(sid) = self.selected_pane_id.clone() {
+            let is_active = snap.sessions.iter().any(|s| {
+                s.id == sid
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
+            });
+            if is_active {
+                if !self.open_terminal_tabs.contains(&sid) {
+                    self.open_terminal_tabs.push(sid.clone());
+                }
+                self.terminal_buffers
+                    .entry(sid)
+                    .or_insert_with(PaneTerminalBuffer::new);
+            } else {
+                self.selected_pane_id = self.open_terminal_tabs.first().cloned();
+            }
+        }
+
+        self.sync_workspace_leads(&snap.sessions);
+    }
+
+    pub(crate) fn open_pane_tab(&mut self, sid: String) {
+        self.open_pane_tab_with_size(sid, None);
+    }
+
+    pub(crate) fn open_pane_tab_with_size(&mut self, sid: String, size: Option<(u16, u16)>) {
+        if !self.open_terminal_tabs.contains(&sid) {
+            self.open_terminal_tabs.push(sid.clone());
+        }
+        self.terminal_buffers
+            .entry(sid.clone())
+            .or_insert_with(|| match size {
+                Some((cols, rows)) => PaneTerminalBuffer::with_size(cols, rows),
+                None => PaneTerminalBuffer::new(),
+            });
+        self.selected_pane_id = Some(sid);
+    }
+
+    pub(crate) fn close_pane_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.session_context_menu = None;
+        let group_tabs: Vec<(String, String, bool)> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| !Self::is_self_evolve_pane(s) && s.workspace_key() == group_id)
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.server_id.clone(),
+                    matches!(s.status, PaneStatus::Running | PaneStatus::Starting),
+                )
+            })
+            .collect();
+
+        let closed_server_id = group_tabs.first().map(|(_, srv, _)| srv.clone());
+        let mut closed_selected = false;
+        let mut ids_to_stop: Vec<String> = Vec::new();
+
+        for (sid, _, is_running) in group_tabs {
+            if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
+                closed_selected = true;
+            }
+            self.open_terminal_tabs.retain(|id| id != &sid);
+            self.terminal_buffers.remove(&sid);
+            self.input_txs.remove(&sid);
+            // Optimistically mark completed so the sidebar & tabs update immediately without
+            // waiting on remote Mesh/SSH stop round-trips.
+            if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid) {
+                sess.status = PaneStatus::Completed;
+            }
+            if is_running {
+                ids_to_stop.push(sid);
+            }
+        }
+
+        self.purge_pane_group_prefs(&group_id);
+
+        if closed_selected {
+            let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.server_id == srv_id)
+                    })
+                    .cloned()
+            });
+            self.selected_pane_id =
+                same_server_next.or_else(|| self.open_terminal_tabs.first().cloned());
+        }
+
+        cx.notify();
+
+        if !ids_to_stop.is_empty() {
+            let client = Arc::clone(&self.client);
+            let rt = Arc::clone(&self.runtime);
+            cx.spawn(async move |weak, cx| {
+                let first_err = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            let mut err_msg: Option<String> = None;
+                            for stop_id in ids_to_stop {
+                                if let Err(e) = client.stop_pane(stop_id).await
+                                    && err_msg.is_none()
+                                {
+                                    err_msg = Some(e.to_string());
+                                }
+                            }
+                            err_msg
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(e) = first_err {
+                        this.banner_message = Some(format!("Close workspace error: {e}"));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Remove all persisted UI state (custom alias, virtual group membership, unlink flag)
+    /// associated with a closed logical session group.
+    pub(crate) fn purge_pane_group_prefs(&mut self, group_id: &str) {
+        let mut changed = self.session_group_aliases.remove(group_id).is_some();
+        if self.workspace_root_paths.remove(group_id).is_some() {
+            changed = true;
+        }
+        if self.workspace_lead_sessions.remove(group_id).is_some() {
+            changed = true;
+        }
+        if changed {
+            self.persist_ui_prefs();
+        }
+    }
+
+    pub(crate) fn open_rename_pane_modal(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        let current_name = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| !Self::is_self_evolve_pane(s) && s.workspace_key() == group_id)
+            .map(|s| self.pane_group_display_name(s))
+            .unwrap_or_default();
+        self.rename_session_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+            input.focus(window, cx);
+        });
+        self.active_modal = Some(ActiveModal::RenamePane { group_id });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_rename_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenamePane { group_id }) = self.active_modal.clone() else {
+            return;
+        };
+        let next_name = self.rename_session_input.read(cx).value().to_string();
+        let trimmed = next_name.trim();
+        if trimmed.is_empty() {
+            self.session_group_aliases.remove(&group_id);
+        } else {
+            self.session_group_aliases
+                .insert(group_id, trimmed.to_string());
+        }
+        self.persist_ui_prefs();
+        self.active_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn close_terminal_tab(&mut self, sid: String, cx: &mut Context<Self>) {
+        let removed_idx = self.open_terminal_tabs.iter().position(|id| id == &sid);
+        if let Some(idx) = removed_idx {
+            self.open_terminal_tabs.remove(idx);
+        }
+        self.input_txs.remove(&sid);
+
+        let closed_group_id = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.workspace_key().to_string());
+        let closed_server_id = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.server_id.clone());
+        let is_running = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
+            .unwrap_or(false);
+
+        // Optimistically mark completed so the tab disappears immediately without UI stall.
+        if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid) {
+            sess.status = PaneStatus::Completed;
+        }
+        self.terminal_buffers.remove(&sid);
+
+        // If this was the last live tab in its logical session group, purge persisted prefs;
+        // otherwise re-elect the Workspace's Lead tab/pane and sync its root path if it changed.
+        let mut lead_root_changed = false;
+        if let Some(ref gid) = closed_group_id {
+            let group_still_live = self.snapshot.sessions.iter().any(|s| {
+                !Self::is_self_evolve_pane(s)
+                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && s.workspace_key() == gid
+            });
+            if !group_still_live {
+                self.purge_pane_group_prefs(gid);
+            } else {
+                let sessions_clone = self.snapshot.sessions.clone();
+                lead_root_changed = self.sync_workspace_leads(&sessions_clone);
+            }
+        }
+
+        if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
+            let same_group_next = closed_group_id.as_deref().and_then(|gid| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.workspace_key() == gid)
+                    })
+                    .cloned()
+            });
+            let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
+                self.open_terminal_tabs
+                    .iter()
+                    .find(|tid| {
+                        self.snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| &s.id == *tid)
+                            .is_some_and(|s| s.server_id == srv_id)
+                    })
+                    .cloned()
+            });
+            let next_sid = same_group_next.or(same_server_next).or_else(|| {
+                if self.open_terminal_tabs.is_empty() {
+                    None
+                } else {
+                    let next_idx = removed_idx
+                        .unwrap_or(0)
+                        .min(self.open_terminal_tabs.len() - 1);
+                    self.open_terminal_tabs.get(next_idx).cloned()
+                }
+            });
+            self.selected_pane_id = next_sid;
+        }
+
+        if lead_root_changed && self.right_panel_open {
+            self.current_files_dir.clear();
+            self.refresh_workspace_inspector(cx);
+        }
+
+        cx.notify();
+
+        if is_running {
+            let client = Arc::clone(&self.client);
+            let rt = Arc::clone(&self.runtime);
+            let stop_id = sid;
+            cx.spawn(async move |weak, cx| {
+                let err_msg = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client.stop_pane(stop_id).await.err().map(|e| e.to_string())
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(e) = err_msg {
+                        this.banner_message = Some(format!("Close terminal error: {e}"));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Start the single long-lived L1 push subscription stream (Epoch 1).
+    /// Replaces all periodic polling timers; reconnects with 50ms -> 1s exponential backoff
+    /// and immediately surfaces a subtle "Reconnecting…" indicator while disconnected.
+    pub(crate) fn start_l1_subscription(&mut self, cx: &mut Context<Self>) {
+        // Signal any prior subscription loop to stop before starting a fresh one
+        // (e.g. after recovering from a LocalProtocolMismatch restart).
+        let _ = self.sub_stop_tx.send(true);
+        let (fresh_stop_tx, _) = tokio::sync::watch::channel(false);
+        self.sub_stop_tx = fresh_stop_tx;
+
+        enum DesktopSubSignal {
+            Connected,
+            Reconnecting,
+            ProtocolMismatch(LocalProtocolMismatch),
+            Message(tmate_client::SubscriptionMessage),
+        }
+
+        let initial_rev = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.current_revision)
+            .unwrap_or(0);
+        let initial_inst = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.instance_id.clone())
+            .filter(|id| !id.is_empty());
+
+        let (sig_tx, mut sig_rx) = tokio::sync::mpsc::channel::<DesktopSubSignal>(256);
+        let sub_client = Arc::clone(&self.client);
+        let mut vis_rx = self.sub_vis_tx.subscribe();
+        let mut stop_rx = self.sub_stop_tx.subscribe();
+
+        self.runtime.spawn(async move {
+            let mut last_rev = initial_rev;
+            let mut last_instance_id = initial_inst;
+            let mut backoff_ms: u64 = 50;
+
+            'outer: loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let cur_vis = vis_rx.borrow().clone();
+                match sub_client
+                    .subscribe(last_rev, last_instance_id.clone(), cur_vis)
+                    .await
+                {
+                    Ok(mut sub) => {
+                        let connected_at = std::time::Instant::now();
+                        let mut received_valid_frame = false;
+                        if sig_tx.send(DesktopSubSignal::Connected).await.is_err() {
+                            break;
+                        }
+                        loop {
+                            tokio::select! {
+                                maybe_msg = sub.next() => {
+                                    match maybe_msg {
+                                        Some(tmate_client::SubscriptionMessage::ProtocolMismatch {
+                                            message,
+                                            ..
+                                        }) => {
+                                            // AGENTS.md §6.8: never spin-retry on L1 protocol mismatch;
+                                            // surface explicit incompatible-daemon UI and exit loop.
+                                            let mismatch = match sub_client.status().await {
+                                                Ok(st) => LocalProtocolMismatch {
+                                                    daemon_version: st.daemon_version,
+                                                    protocol_version: st.protocol_version,
+                                                    min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                                    l0_overlap: true,
+                                                    foreign: false,
+                                                    pid: st.pid,
+                                                    busy: false,
+                                                    restart_failed: false,
+                                                    error: Some(message),
+                                                },
+                                                Err(tmate_client::ClientError::ProtocolMismatch {
+                                                    daemon_version,
+                                                    protocol_version,
+                                                    min_compat_version,
+                                                    l0_overlap,
+                                                    foreign,
+                                                    pid,
+                                                }) => LocalProtocolMismatch {
+                                                    daemon_version,
+                                                    protocol_version,
+                                                    min_compat_version,
+                                                    l0_overlap,
+                                                    foreign,
+                                                    pid,
+                                                    busy: false,
+                                                    restart_failed: false,
+                                                    error: Some(message),
+                                                },
+                                                Err(_) => LocalProtocolMismatch {
+                                                    daemon_version: "unknown".to_string(),
+                                                    protocol_version: 0,
+                                                    min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                                    l0_overlap: true,
+                                                    foreign: false,
+                                                    pid: 0,
+                                                    busy: false,
+                                                    restart_failed: false,
+                                                    error: Some(message),
+                                                },
+                                            };
+                                            let _ = sig_tx
+                                                .send(DesktopSubSignal::ProtocolMismatch(mismatch))
+                                                .await;
+                                            break 'outer;
+                                        }
+                                        Some(tmate_client::SubscriptionMessage::Error {
+                                            ..
+                                        }) => {
+                                            break;
+                                        }
+                                        Some(msg) => {
+                                            received_valid_frame = true;
+                                            backoff_ms = 50;
+                                            match &msg {
+                                                tmate_client::SubscriptionMessage::Event(ev) => {
+                                                    if ev.seq > last_rev {
+                                                        last_rev = ev.seq;
+                                                    }
+                                                }
+                                                tmate_client::SubscriptionMessage::Resync {
+                                                    current_revision,
+                                                    instance_id,
+                                                    ..
+                                                } => {
+                                                    last_rev = *current_revision;
+                                                    if !instance_id.is_empty() {
+                                                        last_instance_id = Some(instance_id.clone());
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            if sig_tx.send(DesktopSubSignal::Message(msg)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        None => {
+                                            if received_valid_frame
+                                                || connected_at.elapsed() >= Duration::from_secs(2)
+                                            {
+                                                backoff_ms = 50;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                changed = vis_rx.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    let next_vis = vis_rx.borrow().clone();
+                                    if sub.set_visible_panes(next_vis).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(tmate_client::ClientError::ProtocolMismatch {
+                        daemon_version,
+                        protocol_version,
+                        min_compat_version,
+                        l0_overlap,
+                        foreign,
+                        pid,
+                    }) => {
+                        let _ = sig_tx
+                            .send(DesktopSubSignal::ProtocolMismatch(LocalProtocolMismatch {
+                                daemon_version,
+                                protocol_version,
+                                min_compat_version,
+                                l0_overlap,
+                                foreign,
+                                pid,
+                                busy: false,
+                                restart_failed: false,
+                                error: None,
+                            }))
+                            .await;
+                        break 'outer;
+                    }
+                    Err(_) => {}
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if sig_tx.send(DesktopSubSignal::Reconnecting).await.is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                backoff_ms = (backoff_ms * 2).min(1000);
+            }
+        });
+
+        // Dedicated coalesced snapshot refresher so multi-RPC `fetch_snapshot` calls never
+        // head-of-line block live `PaneOutput` delivery in `_sub_task`.
+        let snapshot_notify = Arc::new(tokio::sync::Notify::new());
+        let pending_banner: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let snap_notify_bg = Arc::clone(&snapshot_notify);
+        let snap_banner_bg = Arc::clone(&pending_banner);
+        let snap_client = Arc::clone(&self.client);
+        let snap_rt = Arc::clone(&self.runtime);
+        let mut snap_stop_rx = self.sub_stop_tx.subscribe();
+        self._snapshot_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                tokio::select! {
+                    _ = snap_notify_bg.notified() => {}
+                    _ = snap_stop_rx.changed() => {
+                        if *snap_stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if weak.upgrade().is_none() || *snap_stop_rx.borrow() {
+                    break;
+                }
+                let c = Arc::clone(&snap_client);
+                let rt = Arc::clone(&snap_rt);
+                let snap_res = cx
+                    .background_executor()
+                    .spawn(async move { rt.block_on(fetch_snapshot(c)) })
+                    .await;
+                if let Ok(snap) = snap_res {
+                    let banner = snap_banner_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if weak
+                        .update(cx, |this, cx| {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                            if this.active_view == ActiveView::TeamChat {
+                                this.refresh_active_team_messages(cx);
+                            }
+                            if let Some(msg) = banner {
+                                this.banner_message = Some(msg);
+                            }
+                            this.sync_status_notice_timer(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }));
+
+        let stop_tx = self.sub_stop_tx.clone();
+        self._sub_task = cx.spawn(async move |weak, cx| {
+            while let Some(first) = sig_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = sig_rx.try_recv() {
+                    batch.push(more);
+                }
+
+                if weak.upgrade().is_none() {
+                    let _ = stop_tx.send(true);
+                    break;
+                }
+
+                let mut terminal_chunks: Vec<tmate_protocol::TerminalChunk> = Vec::new();
+                let mut dirty_panes: Vec<(String, bool)> = Vec::new();
+                let mut latest_banner: Option<String> = None;
+                let mut need_snapshot_refresh = false;
+                let mut need_resync_catchup = false;
+                let mut conn_state_change: Option<bool> = None;
+                let mut protocol_mismatch_signal: Option<LocalProtocolMismatch> = None;
+
+                for sig in batch {
+                    match sig {
+                        DesktopSubSignal::Connected => conn_state_change = Some(false),
+                        DesktopSubSignal::Reconnecting => conn_state_change = Some(true),
+                        DesktopSubSignal::ProtocolMismatch(mismatch) => {
+                            protocol_mismatch_signal = Some(mismatch);
+                            conn_state_change = None;
+                            need_snapshot_refresh = false;
+                            need_resync_catchup = false;
+                        }
+                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Event(ev)) => {
+                            need_snapshot_refresh = true;
+                            if matches!(
+                                ev.event_type.as_str(),
+                                "approval.created"
+                                    | "pr.auto_linked"
+                                    | "mesh.peer_joined"
+                                    | "workspace.handed_off"
+                            ) {
+                                latest_banner = Some(ev.summary);
+                            }
+                        }
+                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Resync {
+                            ..
+                        }) => {
+                            need_snapshot_refresh = true;
+                            need_resync_catchup = true;
+                        }
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::PaneOutput(chunk),
+                        ) => {
+                            terminal_chunks.push(chunk);
+                        }
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::PaneOutputAvailable {
+                                pane_id,
+                                exited,
+                                ..
+                            },
+                        ) => {
+                            dirty_panes.push((pane_id, exited));
+                        }
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::ProtocolMismatch { .. }
+                            | tmate_client::SubscriptionMessage::Error { .. },
+                        ) => {}
+                    }
+                }
+
+                let answerbacks_res = weak.update(cx, |this, cx| {
+                    let mut changed = false;
+                    let mut reconnected_from_drop = false;
+                    if let Some(mismatch) = protocol_mismatch_signal {
+                        this.daemon_reconnecting = false;
+                        this.local_protocol_mismatch = Some(mismatch);
+                        changed = true;
+                    } else if let Some(reconnecting) = conn_state_change
+                        && this.daemon_reconnecting != reconnecting
+                    {
+                        if this.daemon_reconnecting && !reconnecting {
+                            reconnected_from_drop = true;
+                        }
+                        this.daemon_reconnecting = reconnecting;
+                        changed = true;
+                    }
+                    let mut visible_catchup_ids: Vec<String> = Vec::new();
+                    for (pid, exited) in dirty_panes {
+                        this.dirty_output_panes.insert(pid.clone());
+                        if exited && let Some(buf) = this.terminal_buffers.get_mut(&pid) {
+                            buf.exited = true;
+                            buf.grid.set_exited(true);
+                            changed = true;
+                        }
+                        // If a visible pane received `PaneOutputAvailable` (e.g. after daemon
+                        // broadcast lag), immediately schedule a lossless catch-up read.
+                        if this.last_synced_visible_panes.contains(&pid) {
+                            visible_catchup_ids.push(pid);
+                        }
+                    }
+                    let answerbacks = if !terminal_chunks.is_empty() {
+                        changed = true;
+                        this.apply_terminal_chunks(&terminal_chunks, true, cx)
+                    } else {
+                        Vec::new()
+                    };
+                    if need_resync_catchup || reconnected_from_drop {
+                        let vis = this.last_synced_visible_panes.clone();
+                        for pid in vis {
+                            this.request_pane_catchup(pid, cx);
+                        }
+                    } else {
+                        for pid in visible_catchup_ids {
+                            this.request_pane_catchup(pid, cx);
+                        }
+                    }
+                    if changed {
+                        this.sync_status_notice_timer(cx);
+                        cx.notify();
+                    }
+                    (
+                        answerbacks,
+                        Arc::clone(&this.client),
+                        Arc::clone(&this.runtime),
+                    )
+                });
+
+                let Ok((answerbacks, c, rt)) = answerbacks_res else {
+                    let _ = stop_tx.send(true);
+                    break;
+                };
+
+                for (sid, bytes) in answerbacks {
+                    let client = Arc::clone(&c);
+                    let rt_ans = Arc::clone(&rt);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = rt_ans
+                                .block_on(async move { client.write_terminal(sid, bytes).await });
+                        })
+                        .detach();
+                }
+
+                if need_snapshot_refresh {
+                    if let Some(msg) = latest_banner {
+                        *pending_banner.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    }
+                    snapshot_notify.notify_one();
+                }
+            }
+            let _ = stop_tx.send(true);
+        });
+    }
+
+    pub(crate) fn apply_terminal_chunks(
+        &mut self,
+        chunks: &[tmate_protocol::TerminalChunk],
+        is_live_push: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, Vec<u8>)> {
+        let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
+        let viewport_size = self.last_viewport_size;
+        let mut cwd_updates: Vec<(String, String)> = Vec::new();
+        let mut gap_panes: Vec<String> = Vec::new();
+        let mut sync_panes: Vec<String> = Vec::new();
+
+        for chunk in chunks {
+            if is_live_push && self.catchup_in_flight.contains(&chunk.pane_id) {
+                // Defer live frames while an authoritative catch-up RPC is in flight so live
+                // chunks can never race ahead of and invalidate the catch-up offset.
+                let cur_offset = self
+                    .terminal_buffers
+                    .get(&chunk.pane_id)
+                    .map(|b| b.next_offset)
+                    .unwrap_or(0);
+                if chunk.next_offset > cur_offset || chunk.exited {
+                    self.catchup_needs_rerun.insert(chunk.pane_id.clone());
+                }
+                continue;
+            }
+
+            let buf = self
+                .terminal_buffers
+                .entry(chunk.pane_id.clone())
+                .or_insert_with(PaneTerminalBuffer::new);
+            if buf.negotiated_cols == 0
+                && let Some((cols, rows)) = viewport_size
+            {
+                buf.grid.resize(cols as usize, rows as usize);
+            }
+
+            let start_offset = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
+
+            if chunk.next_offset < buf.next_offset {
+                // Only wipe & reset on an authoritative catch-up or a true runner restart
+                // starting at offset 0; ignore stale out-of-order live chunks.
+                if !is_live_push || start_offset == 0 {
+                    let (cols, rows) = viewport_size.unwrap_or((120, 32));
+                    buf.grid = TermGrid::new(cols as usize, rows as usize);
+                    buf.next_offset = 0;
+                    buf.negotiated_cols = 0;
+                    buf.negotiated_rows = 0;
+                    buf.selection = None;
+                    buf.selecting = false;
+                    buf.selection_anchor = None;
+                } else {
+                    continue;
+                }
+            }
+
+            if is_live_push && start_offset > buf.next_offset {
+                // Byte gap detected in live stream: never feed mid-stream bytes into VT state;
+                // schedule a lossless catch-up read from `buf.next_offset` instead.
+                self.dirty_output_panes.insert(chunk.pane_id.clone());
+                gap_panes.push(chunk.pane_id.clone());
+                continue;
+            }
+
+            self.dirty_output_panes.remove(&chunk.pane_id);
+            if chunk.next_offset > buf.next_offset {
+                let is_initial_replay = buf.next_offset == 0;
+                let slice: &[u8] = if is_live_push && start_offset < buf.next_offset {
+                    let overlap = (buf.next_offset - start_offset) as usize;
+                    chunk.data.get(overlap..).unwrap_or(&[])
+                } else {
+                    &chunk.data
+                };
+                if !slice.is_empty() {
+                    let prev_cwd = buf.grid.cwd().map(str::to_string);
+                    let generated = buf.grid.feed(slice);
+                    if !is_initial_replay {
+                        for bytes in generated {
+                            all_answerbacks.push((chunk.pane_id.clone(), bytes));
+                        }
+                    }
+                    let next_cwd = buf.grid.cwd().map(str::to_string);
+                    if next_cwd != prev_cwd
+                        && let Some(cwd) = next_cwd
+                    {
+                        cwd_updates.push((chunk.pane_id.clone(), cwd));
+                    }
+                }
+                buf.next_offset = chunk.next_offset;
+                if buf.grid.is_sync_updating() {
+                    sync_panes.push(chunk.pane_id.clone());
+                }
+            }
+            buf.exited = chunk.exited;
+            if chunk.exited {
+                buf.grid.set_exited(true);
+            }
+        }
+
+        for pid in gap_panes {
+            self.request_pane_catchup(pid, cx);
+        }
+        for pid in sync_panes {
+            self.schedule_sync_update_flush(pid, cx);
+        }
+
+        let mut prefs_changed = false;
+        let mut refresh_inspector = false;
+        let active_gid = self.active_pane_group_id();
+        for (sid, cwd) in cwd_updates {
+            if let Some(gid) = self
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.workspace_key().to_string())
+                && self.is_workspace_lead_pane(&gid, &sid)
+                && self.workspace_root_paths.get(&gid).map(String::as_str) != Some(cwd.as_str())
+            {
+                self.workspace_root_paths.insert(gid.clone(), cwd);
+                prefs_changed = true;
+                if active_gid.as_deref() == Some(gid.as_str()) && self.right_panel_open {
+                    self.current_files_dir.clear();
+                    refresh_inspector = true;
+                }
+            }
+        }
+        if prefs_changed {
+            self.persist_ui_prefs();
+        }
+        if refresh_inspector {
+            self.refresh_workspace_inspector(cx);
+        }
+        all_answerbacks
+    }
+
+    /// One-shot safety timer for DEC Mode 2026 synchronized output (flushes stale `sync_buf`
+    /// if a TUI omits the closing `\x1b[?2026l`, with zero idle polling).
+    pub(crate) fn schedule_sync_update_flush(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.sync_flush_timers.insert(pane_id.clone()) {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(260))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_flush_timers.remove(&pane_id);
+                if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
+                    if buf.grid.flush_stale_sync_update() {
+                        cx.notify();
+                    } else if buf.grid.is_sync_updating() {
+                        this.schedule_sync_update_flush(pane_id, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// One-shot expiry timer for Mosh-style speculative local echo on remote panes (e.g. when
+    /// typing at a password prompt with `ECHO` disabled, with zero idle polling).
+    pub(crate) fn schedule_prediction_expiry(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.predict_expire_timers.insert(pane_id.clone()) {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(620))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.predict_expire_timers.remove(&pane_id);
+                if let Some(buf) = this.terminal_buffers.get_mut(&pane_id)
+                    && buf.grid.expire_stale_predictions()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Keep the daemon L1 subscription's `visible_panes` in sync with the active view/tab
+    /// and perform a single one-shot catch-up read when a newly visible pane needs replay.
+    pub(crate) fn sync_visible_panes_if_changed(&mut self, cx: &mut Context<Self>) {
+        let mut desired: Vec<String> = Vec::new();
+        if self.last_viewport_size.is_some() {
+            let primary_sid = if self.active_view == ActiveView::SelfImproveDebug
+                && self.self_improve_tab == SelfImproveSubTab::SelfImprove
+            {
+                self.active_self_evolve_pane().map(|s| s.id.clone())
+            } else if self.active_view == ActiveView::Sessions {
+                self.selected_pane_id.clone()
+            } else {
+                None
+            };
+            if let Some(sid) = primary_sid {
+                desired.push(sid);
+            }
+        }
+        if desired == self.last_synced_visible_panes {
+            return;
+        }
+        self.last_synced_visible_panes = desired.clone();
+        let _ = self.sub_vis_tx.send(desired.clone());
+        for sid in desired {
+            let needs_catchup = self.dirty_output_panes.contains(&sid)
+                || self
+                    .terminal_buffers
+                    .get(&sid)
+                    .map(|b| b.next_offset == 0)
+                    .unwrap_or(true);
+            if needs_catchup {
+                self.request_pane_catchup(sid, cx);
+            }
+        }
+    }
+
+    pub(crate) fn request_pane_catchup(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.catchup_in_flight.insert(pane_id.clone()) {
+            return;
+        }
+        let offset = self
+            .terminal_buffers
+            .get(&pane_id)
+            .map(|b| b.next_offset)
+            .unwrap_or(0);
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let pid_bg = pane_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let chunk_res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.read_terminal(pid_bg, offset).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.catchup_in_flight.remove(&pane_id);
+                if let Ok(chunk) = chunk_res
+                    && (!chunk.data.is_empty() || chunk.exited || chunk.next_offset != offset)
+                {
+                    let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
+                    for (sid, bytes) in answerbacks {
+                        let c = Arc::clone(&this.client);
+                        let rt_ans = Arc::clone(&this.runtime);
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = rt_ans
+                                    .block_on(async move { c.write_terminal(sid, bytes).await });
+                            })
+                            .detach();
+                    }
+                    cx.notify();
+                }
+                if this.catchup_needs_rerun.remove(&pane_id)
+                    && this.last_synced_visible_panes.contains(&pane_id)
+                {
+                    this.request_pane_catchup(pane_id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_pane(&mut self, sid: String, cx: &mut Context<Self>) {
+        let prev_group = self.active_pane_group_id();
+        self.open_pane_tab(sid.clone());
+        // Clear unread completed-turn attention dot on focus.
+        if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
+            && sess.unread_completed
+        {
+            sess.unread_completed = false;
+            let client = Arc::clone(&self.client);
+            let read_sid = sid.clone();
+            self.runtime.spawn(async move {
+                let _ = client.mark_pane_read(read_sid).await;
+            });
+        }
+        let next_group = self.active_pane_group_id();
+        if prev_group != next_group {
+            self.current_files_dir.clear();
+            self.preview = None;
+            self.workspace_files.clear();
+            self.workspace_diffs.clear();
+            self.pending_clear_files_filter = true;
+        }
+        if self.right_panel_open {
+            self.refresh_workspace_inspector(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_terminal_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let active_group = self.active_pane_group_id();
+        let visible_tabs: Vec<String> = self
+            .open_terminal_tabs
+            .iter()
+            .filter(|tid| {
+                let Some(ref gid) = active_group else {
+                    return true;
+                };
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == *tid)
+                    .is_some_and(|s| s.workspace_key() == gid)
+            })
+            .cloned()
+            .collect();
+        if visible_tabs.len() <= 1 {
+            return;
+        }
+        let current = self
+            .selected_pane_id
+            .as_deref()
+            .and_then(|sid| visible_tabs.iter().position(|id| id == sid))
+            .unwrap_or(0);
+        let len = visible_tabs.len() as isize;
+        let next = ((current as isize + delta).rem_euclid(len)) as usize;
+        if let Some(sid) = visible_tabs.get(next).cloned() {
+            self.select_pane(sid, cx);
+        }
+    }
+
+    pub(crate) fn scroll_terminal(
+        &mut self,
+        pane_id: &str,
+        delta_lines: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            buf.grid.scroll_display(delta_lines);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn paste_clipboard_to_terminal(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(text) = item.text() else {
+            return;
+        };
+        self.paste_text_to_terminal(pane_id, &text, cx);
+    }
+
+    pub(crate) fn paste_text_to_terminal(
+        &mut self,
+        pane_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .terminal_buffers
+            .get(pane_id)
+            .map(|b| b.grid.bracketed_paste())
+            .unwrap_or(false);
+        let bytes = encode_terminal_paste(text, bracketed);
+        self.send_terminal_bytes(pane_id, bytes, cx);
+    }
+
+    pub(crate) fn handle_terminal_external_paths_drop(
+        &mut self,
+        pane_id: &str,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_is_windows = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == pane_id)
+            .and_then(|sess| {
+                self.snapshot
+                    .servers
+                    .iter()
+                    .find(|srv| srv.id == sess.server_id)
+                    .map(|srv| srv.capabilities.os.eq_ignore_ascii_case("windows"))
+            })
+            .unwrap_or(cfg!(windows));
+        let formatted = format_dropped_paths_for_shell(paths.paths(), target_is_windows);
+        if formatted.is_empty() {
+            return;
+        }
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            buf.selection = None;
+            buf.grid.scroll_to_bottom();
+        }
+        self.paste_text_to_terminal(pane_id, &formatted, cx);
+        window.focus(&self.term_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_active_workspace_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(active) = self.active_pane().cloned() else {
+            return;
+        };
+        let ws_key = active.workspace_key().to_string();
+        let ws_tabs: Vec<String> = self
+            .open_terminal_tabs
+            .iter()
+            .filter(|sid| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == *sid)
+                    .is_some_and(|s| s.workspace_key() == ws_key)
+            })
+            .cloned()
+            .collect();
+        if ws_tabs.len() < 2 {
+            return;
+        }
+        let cur_idx = ws_tabs
+            .iter()
+            .position(|sid| sid == &active.id)
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + delta).rem_euclid(ws_tabs.len() as isize) as usize;
+        self.select_pane(ws_tabs[next_idx].clone(), cx);
+    }
+
+    pub(crate) fn set_terminal_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+        if (self.terminal_font_size - clamped).abs() < f32::EPSILON {
+            return;
+        }
+        self.terminal_font_size = clamped;
+        self.persist_ui_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn copy_terminal_selection(
+        &mut self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(buf) = self.terminal_buffers.get(pane_id) else {
+            return false;
+        };
+        let Some(sel) = buf.selection else {
+            return false;
+        };
+        let text = buf.grid.extract_text(sel);
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    pub(crate) fn active_terminal_pane_id(&self) -> Option<String> {
+        if self.active_view == ActiveView::SelfImproveDebug {
+            self.self_evolve_pane_id.clone()
+        } else {
+            self.selected_pane_id.clone()
+        }
+    }
+
+    pub(crate) fn open_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search_open = true;
+        self.term_search_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.refresh_terminal_search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.term_search_open = false;
+        self.term_search_matches.clear();
+        self.term_search_active_idx = 0;
+        window.focus(&self.term_focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_terminal_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.term_search_input.read(cx).value().to_string();
+        let Some(sid) = self.active_terminal_pane_id() else {
+            self.term_search_matches.clear();
+            self.term_search_active_idx = 0;
+            cx.notify();
+            return;
+        };
+        let Some(buf) = self.terminal_buffers.get_mut(&sid) else {
+            self.term_search_matches.clear();
+            self.term_search_active_idx = 0;
+            cx.notify();
+            return;
+        };
+        self.term_search_matches = buf.grid.search_text(&query);
+        if self.term_search_matches.is_empty() {
+            self.term_search_active_idx = 0;
+        } else {
+            // Default to the newest (bottom-most) match, matching Ghostty/Alacritty UX.
+            self.term_search_active_idx = self.term_search_matches.len() - 1;
+            let target_line = self.term_search_matches[self.term_search_active_idx].line;
+            buf.grid.scroll_to_line(target_line);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_terminal_search(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.term_search_matches.is_empty() {
+            return;
+        }
+        let len = self.term_search_matches.len() as isize;
+        let next = ((self.term_search_active_idx as isize + delta).rem_euclid(len)) as usize;
+        self.term_search_active_idx = next;
+        let target_line = self.term_search_matches[next].line;
+        if let Some(sid) = self.active_terminal_pane_id()
+            && let Some(buf) = self.terminal_buffers.get_mut(&sid)
+        {
+            buf.grid.scroll_to_line(target_line);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_terminal_key_down(
+        &mut self,
+        pane_id: &str,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        // Copy: Ctrl+Shift+C (Linux/Win) or Cmd+C (macOS when selection exists).
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("c") {
+            if self.copy_terminal_selection(pane_id, cx) {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            if m.control && m.shift {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
+
+        // Paste: Ctrl+Shift+V or Cmd+V.
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("v") {
+            if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                buf.selection = None;
+                buf.grid.scroll_to_bottom();
+            }
+            self.paste_clipboard_to_terminal(pane_id, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // Terminal search: Ctrl+Shift+F or Cmd+F.
+        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("f") {
+            self.open_terminal_search(window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // New terminal tab in active workspace: Ctrl+Shift+T or Cmd+T.
+        if ((m.control && m.shift) || (m.platform && !m.shift))
+            && !m.alt
+            && key.eq_ignore_ascii_case("t")
+        {
+            self.quick_new_terminal(cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // Close active terminal tab: Ctrl+Shift+W or Cmd+W.
+        if ((m.control && m.shift) || (m.platform && !m.shift))
+            && !m.alt
+            && key.eq_ignore_ascii_case("w")
+        {
+            self.close_terminal_tab(pane_id.to_string(), cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+
+        // Keyboard scrollback navigation: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End.
+        if m.shift && !m.control && !m.alt && !m.platform {
+            let scrolled = match key {
+                "pageup" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                        buf.grid.scroll_page_up();
+                    }
+                    true
+                }
+                "pagedown" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                        buf.grid.scroll_page_down();
+                    }
+                    true
+                }
+                "home" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                        buf.grid.scroll_to_top();
+                    }
+                    true
+                }
+                "end" => {
+                    if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                        buf.grid.scroll_to_bottom();
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if scrolled {
+                cx.notify();
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
+
+        // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (or Cmd on macOS).
+        if (m.control || m.platform) && !m.alt {
+            if key == "=" || key == "+" {
+                self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            if key == "-" && !m.shift {
+                self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            if key == "0" && !m.shift {
+                self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
+
+        let app_cursor = self
+            .terminal_buffers
+            .get(pane_id)
+            .map(|b| b.grid.app_cursor_keys())
+            .unwrap_or(false);
+        if let Some(bytes) = crate::term::encode_keystroke(&ev.keystroke, app_cursor) {
+            if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+                buf.selection = None;
+                if buf.grid.display_offset() > 0 {
+                    buf.grid.scroll_to_bottom();
+                }
+            }
+            self.send_terminal_bytes(pane_id, bytes, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+        }
+    }
+
+    pub(crate) fn handle_terminal_mouse_down(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.term_focus_handle, cx);
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            return;
+        };
+
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            let btn = match ev.button {
+                MouseButton::Left => Some(MouseButtonCode::Left),
+                MouseButton::Middle => Some(MouseButtonCode::Middle),
+                MouseButton::Right => Some(MouseButtonCode::Right),
+                _ => None,
+            };
+            if let Some(btn) = btn
+                && let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    false,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mouse_mode.sgr,
+                )
+            {
+                self.send_terminal_bytes(pane_id, bytes, cx);
+            }
+            return;
+        }
+
+        // Middle-click paste (classic Unix/X11 terminal ergonomics).
+        if ev.button == MouseButton::Middle {
+            buf.selection = None;
+            buf.grid.scroll_to_bottom();
+            self.paste_clipboard_to_terminal(pane_id, cx);
+            return;
+        }
+
+        if ev.button != MouseButton::Left {
+            return;
+        }
+
+        // Ctrl+Click (or Cmd+Click on macOS) opens hovered OSC 8 or HTTP(S) hyperlink.
+        if (ev.modifiers.control || ev.modifiers.platform)
+            && let Some(link) = buf.grid.hyperlink_at(row, col)
+        {
+            open_external_url(&link.url);
+            return;
+        }
+
+        let gp = buf.grid.viewport_to_grid_point(row, col);
+        match ev.click_count {
+            2 => {
+                buf.selection = Some(buf.grid.word_bounds_at(gp));
+                buf.selecting = false;
+                buf.selection_anchor = None;
+            }
+            n if n >= 3 => {
+                buf.selection = Some(buf.grid.line_bounds_at(gp));
+                buf.selecting = false;
+                buf.selection_anchor = None;
+            }
+            _ => {
+                buf.selection = None;
+                buf.selecting = true;
+                buf.selection_anchor = Some(gp);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_terminal_mouse_up(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            if let Some((row, col)) = layout.point_to_cell(ev.position) {
+                let btn = match ev.button {
+                    MouseButton::Left => Some(MouseButtonCode::Left),
+                    MouseButton::Middle => Some(MouseButtonCode::Middle),
+                    MouseButton::Right => Some(MouseButtonCode::Right),
+                    _ => None,
+                };
+                if let Some(btn) = btn
+                    && let Some(bytes) = encode_mouse_event(
+                        btn,
+                        col,
+                        row,
+                        false,
+                        false,
+                        ev.modifiers.shift,
+                        ev.modifiers.alt,
+                        ev.modifiers.control,
+                        mouse_mode.sgr,
+                    )
+                {
+                    self.send_terminal_bytes(pane_id, bytes, cx);
+                }
+            }
+            return;
+        }
+
+        if ev.button == MouseButton::Left && buf.selecting {
+            buf.selecting = false;
+            buf.selection_anchor = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_terminal_mouse_move(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
+            return;
+        };
+        let layout = buf.layout.get();
+        let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            return;
+        };
+
+        let mouse_mode = buf.grid.mouse_mode();
+        if mouse_mode.is_active() && !ev.modifiers.shift {
+            let pressed_btn = ev.pressed_button.and_then(|b| match b {
+                MouseButton::Left => Some(MouseButtonCode::Left),
+                MouseButton::Middle => Some(MouseButtonCode::Middle),
+                MouseButton::Right => Some(MouseButtonCode::Right),
+                _ => None,
+            });
+            let should_send = mouse_mode.motion || (mouse_mode.drag && pressed_btn.is_some());
+            if should_send {
+                let btn = pressed_btn.unwrap_or(MouseButtonCode::Left);
+                if let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    true,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mouse_mode.sgr,
+                ) {
+                    self.send_terminal_bytes(pane_id, bytes, cx);
+                }
+            }
+            return;
+        }
+
+        let mut changed = false;
+        if buf.selecting
+            && let Some(anchor) = buf.selection_anchor
+        {
+            let gp = buf.grid.viewport_to_grid_point(row, col);
+            let next_sel = Some(SelectionRange::normalized(anchor, gp));
+            if buf.selection != next_sel {
+                buf.selection = next_sel;
+                changed = true;
+            }
+        }
+
+        let next_link = if ev.modifiers.control || ev.modifiers.platform {
+            buf.grid.hyperlink_at(row, col)
+        } else {
+            None
+        };
+        if buf.hovered_link != next_link {
+            buf.hovered_link = next_link;
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_terminal_scroll(
+        &mut self,
+        pane_id: &str,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => (p.y * 3.0).round() as i32,
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / 16.0).round() as i32,
+        };
+        if lines == 0 {
+            return;
+        }
+        let mouse_send = self.terminal_buffers.get(pane_id).and_then(|buf| {
+            let mm = buf.grid.mouse_mode();
+            if mm.is_active() && !ev.modifiers.shift {
+                let (row, col) = buf.layout.get().point_to_cell(ev.position)?;
+                let btn = if lines > 0 {
+                    MouseButtonCode::WheelUp
+                } else {
+                    MouseButtonCode::WheelDown
+                };
+                encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    true,
+                    false,
+                    ev.modifiers.shift,
+                    ev.modifiers.alt,
+                    ev.modifiers.control,
+                    mm.sgr,
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(bytes) = mouse_send {
+            self.send_terminal_bytes(pane_id, bytes, cx);
+            return;
+        }
+        self.scroll_terminal(pane_id, lines, cx);
+    }
+
+    pub(crate) fn send_text_to_active_pane(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_pane_id.clone() else {
+            self.banner_message = Some("No active workspace selected.".into());
+            cx.notify();
+            return;
+        };
+        let mut bytes = text.into_bytes();
+        bytes.push(b'\n');
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.write_terminal(sid, bytes).await })
+                })
+                .await;
+            if let Err(e) = res {
+                let _ = weak.update(cx, |this, cx| {
+                    this.banner_message = Some(format!("Send failed: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Send raw, unbuffered bytes straight to a session's PTY — used by the terminal canvas
+    /// element's `on_key_down` handler so every keystroke (including control sequences) reaches
+    /// the shell immediately, the same way a real terminal emulator works (no forced trailing
+    /// newline, no line buffering).
+    pub(crate) fn send_terminal_bytes(
+        &mut self,
+        pane_id: &str,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let is_remote = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == pane_id)
+            .is_some_and(|s| !self.is_local_server_id(&s.server_id));
+
+        let mut scheduled_prediction = false;
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            buf.grid.scroll_to_bottom();
+            // Mosh-style speculative local echo on remote sessions (safe: primary screen only,
+            // auto-reconciles on PTY echo and auto-clears on mismatch/password/alt-screen).
+            if is_remote {
+                buf.grid.predict_local_input(&bytes);
+                scheduled_prediction = true;
+                cx.notify();
+            }
+        }
+        if scheduled_prediction {
+            self.schedule_prediction_expiry(pane_id.to_string(), cx);
+        }
+
+        // Route through a per-session ordered FIFO sender that coalesces any back-to-back
+        // queued bytes into a single RPC and guarantees strict keystroke ordering.
+        if let Some(tx) = self.input_txs.get(pane_id)
+            && tx.send(bytes.clone()).is_ok()
+        {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let _ = tx.send(bytes);
+        self.input_txs.insert(pane_id.to_string(), tx);
+        let client = Arc::clone(&self.client);
+        let sid = pane_id.to_string();
+        self.runtime.spawn(async move {
+            while let Some(mut batch) = rx.recv().await {
+                // Coalesce any additional keystrokes already queued while the previous RPC was
+                // in flight (0ms extra delay for single keystrokes, huge speedup for fast typing).
+                while let Ok(more) = rx.try_recv() {
+                    batch.extend_from_slice(&more);
+                    if batch.len() >= 4096 {
+                        break;
+                    }
+                }
+                let _ = client.write_terminal(sid.clone(), batch).await;
+            }
+        });
+    }
+
+    /// Called (cheaply) from every paint of the terminal canvas with the just-measured
+    /// viewport size; no-ops unless the negotiated size actually changed, then resizes both the
+    /// local VT100 grid and the remote PTY (`ResizeTerminal`) to match.
+    pub(crate) fn handle_terminal_resize(
+        &mut self,
+        pane_id: &str,
+        cols: usize,
+        rows: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let cols = cols.clamp(1, u16::MAX as usize) as u16;
+        let rows = rows.clamp(1, u16::MAX as usize) as u16;
+        self.last_viewport_size = Some((cols, rows));
+        let buf = self
+            .terminal_buffers
+            .entry(pane_id.to_string())
+            .or_insert_with(PaneTerminalBuffer::new);
+        if buf.negotiated_cols == cols && buf.negotiated_rows == rows {
+            return;
+        }
+        buf.negotiated_cols = cols;
+        buf.negotiated_rows = rows;
+        buf.grid.resize(cols as usize, rows as usize);
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let sid = pane_id.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rt.block_on(async move { client.resize_terminal(sid, cols, rows).await });
+            })
+            .detach();
+    }
+
+    pub(crate) fn send_diff_comment(
+        &mut self,
+        repo: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let note = self.diff_comment_input.read(cx).value().to_string();
+        if note.trim().is_empty() {
+            return;
+        }
+        self.diff_comment_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let formatted = format!("# Review comment on {repo}/{path}: {}", note.trim());
+        self.send_text_to_active_pane(formatted, cx);
+        self.banner_message = Some(format!("Sent diff review note on {path}."));
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_new_pane_modal(
+        &mut self,
+        server_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sid) = server_id {
+            self.ns_server_id = sid;
+        } else {
+            let active_online = self.active_server_id().filter(|sid| {
+                self.snapshot
+                    .servers
+                    .iter()
+                    .any(|s| s.id == *sid && s.status == tmate_domain::ServerStatus::Online)
+            });
+            if let Some(active_sid) = active_online {
+                self.ns_server_id = active_sid;
+            } else if self.ns_server_id.is_empty()
+                || !self.snapshot.servers.iter().any(|s| {
+                    s.id == self.ns_server_id && s.status == tmate_domain::ServerStatus::Online
+                })
+            {
+                self.ns_server_id = self
+                    .snapshot
+                    .servers
+                    .iter()
+                    .find(|s| s.status == tmate_domain::ServerStatus::Online)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| "local".to_string());
+            }
+        }
+        self.ns_runtime = RuntimeKind::LoginShell;
+        self.ns_use_devcontainer = false;
+        self.ns_selected_aliases.clear();
+        self.ns_advanced_expanded = false;
+        let cwd = self.default_cwd_for_server(&self.ns_server_id);
+        self.ns_cwd_input
+            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        self.active_modal = Some(ActiveModal::NewSession);
+        cx.notify();
+    }
+
+    pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
+        if let Some(active) = self.active_pane()
+            && active.server_id == server_id
+            && !active.working_dir.is_empty()
+        {
+            return active.working_dir.clone();
+        }
+        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+            && let Some(root) = srv.default_workspace_root.clone()
+            && !root.is_empty()
+        {
+            return root;
+        }
+        if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
+            s.server_id == server_id && !s.working_dir.is_empty() && !Self::is_self_evolve_pane(s)
+        }) {
+            return sess.working_dir.clone();
+        }
+        if server_id == "local" {
+            self.active_working_dir()
+        } else {
+            "~".to_string()
+        }
+    }
+
+    pub(crate) fn recent_dirs_for_server(&self, server_id: &str) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        let mut push_unique = |p: String| {
+            let trimmed = p.trim().to_string();
+            if !trimmed.is_empty() && !dirs.iter().any(|d| d == &trimmed) {
+                dirs.push(trimmed);
+            }
+        };
+        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+            && let Some(root) = &srv.default_workspace_root
+        {
+            push_unique(root.clone());
+        }
+        for sess in &self.snapshot.sessions {
+            if sess.server_id == server_id && !Self::is_self_evolve_pane(sess) {
+                push_unique(sess.working_dir.clone());
+            }
+        }
+        push_unique("~".to_string());
+        dirs.truncate(6);
+        dirs
+    }
+
+    pub(crate) fn browse_local_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial_dir = self.ns_cwd_input.read(cx).value().trim().to_string();
+        let input = self.ns_cwd_input.clone();
+
+        #[cfg(target_os = "linux")]
+        {
+            let bg = cx.background_executor().clone();
+            cx.spawn_in(window, async move |_weak, cx| {
+                let picked: Option<String> = bg
+                    .spawn(async move {
+                        let start_dir = if initial_dir.is_empty() || initial_dir == "~" {
+                            std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+                        } else {
+                            initial_dir
+                        };
+                        let start_with_slash = if start_dir.ends_with('/') {
+                            start_dir.clone()
+                        } else {
+                            format!("{start_dir}/")
+                        };
+                        if let Ok(out) = std::process::Command::new("zenity")
+                            .args([
+                                "--file-selection",
+                                "--directory",
+                                "--title=Select Working Directory",
+                                &format!("--filename={start_with_slash}"),
+                            ])
+                            .output()
+                        {
+                            if out.status.success() {
+                                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !p.is_empty() {
+                                    return Some(p);
+                                }
+                            }
+                            return None;
+                        }
+                        if let Ok(out) = std::process::Command::new("kdialog")
+                            .args(["--getexistingdirectory", &start_dir])
+                            .output()
+                            && out.status.success()
+                        {
+                            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !p.is_empty() {
+                                return Some(p);
+                            }
+                        }
+                        None
+                    })
+                    .await;
+                if let Some(path_str) = picked {
+                    let _ = cx.update(|window, cx| {
+                        input.update(cx, |state, cx| {
+                            state.set_value(path_str, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = initial_dir;
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: None,
+            });
+            cx.spawn_in(window, async move |_weak, cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(dir) = paths.into_iter().next()
+                {
+                    let path_str = dir.to_string_lossy().to_string();
+                    let _ = cx.update(|window, cx| {
+                        input.update(cx, |state, cx| {
+                            state.set_value(path_str, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn select_new_pane_server(
+        &mut self,
+        server_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ns_server_id = server_id.clone();
+        self.ns_runtime = RuntimeKind::LoginShell;
+        self.ns_use_devcontainer = false;
+        self.ns_selected_aliases.clear();
+        let cwd = self.default_cwd_for_server(&server_id);
+        self.ns_cwd_input
+            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server_id = self.ns_server_id.clone();
+        let cwd = self.ns_cwd_input.read(cx).value().trim().to_string();
+        let title_raw = self.ns_title_input.read(cx).value().trim().to_string();
+        let title = if title_raw.is_empty() {
+            None
+        } else {
+            Some(title_raw)
+        };
+        let runtime = self.ns_runtime;
+        let use_devcontainer = self.ns_use_devcontainer;
+        let aliases = self.ns_selected_aliases.clone();
+
+        let viewport_size = self.last_viewport_size;
+        let (cols, rows) = match viewport_size {
+            Some((c, r)) => (Some(c), Some(r)),
+            None => (None, None),
+        };
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        self.active_modal = None;
+        self.ns_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.banner_message = None;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let sess = client
+                            .create_pane_with_size(
+                                server_id,
+                                if cwd.is_empty() { ".".into() } else { cwd },
+                                None,
+                                title,
+                                runtime,
+                                use_devcontainer,
+                                aliases,
+                                None,
+                                Vec::new(),
+                                None,
+                                None,
+                                cols,
+                                rows,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((sess, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((sess, maybe_snap)) => {
+                        this.open_pane_tab_with_size(sess.id.clone(), viewport_size);
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.refresh_workspace_inspector(cx);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to start workspace: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fast path for the center pane's `+` button: start a new Login Shell terminal on the
+    /// same server as the currently active session (or the last-picked new-session server,
+    /// falling back to `local`) without going through the full New Session modal.
+    /// Create a brand-new logical Session (with its first Login Shell tab in `$HOME`) on `server_id`.
+    pub(crate) fn quick_new_terminal(&mut self, cx: &mut Context<Self>) {
+        let active_info = self.active_pane().map(|s| {
+            let gid = s.workspace_key().to_string();
+            let root = self.workspace_root_dir(&gid, s);
+            (s.server_id.clone(), gid, root)
+        });
+        let (server_id, workspace_id, working_dir) = match active_info {
+            Some((srv, gid, root)) => (srv, Some(gid), root),
+            None => ("local".to_string(), None, "~".to_string()),
+        };
+        self.spawn_shell_tab(server_id, workspace_id, working_dir, cx);
+    }
+
+    pub(crate) fn create_new_pane_on_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        self.spawn_shell_tab(server_id, None, "~".to_string(), cx);
+    }
+
+    pub(crate) fn spawn_shell_tab(
+        &mut self,
+        server_id: String,
+        workspace_id: Option<String>,
+        working_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_size = self.last_viewport_size;
+        let (cols, rows) = match viewport_size {
+            Some((c, r)) => (Some(c), Some(r)),
+            None => (None, None),
+        };
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let sess = client
+                            .create_pane_with_size(
+                                server_id,
+                                working_dir,
+                                None,
+                                None,
+                                RuntimeKind::LoginShell,
+                                false,
+                                Vec::new(),
+                                None,
+                                Vec::new(),
+                                workspace_id,
+                                None,
+                                cols,
+                                rows,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<_, String>((sess, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok((sess, maybe_snap)) => {
+                        this.open_pane_tab_with_size(sess.id.clone(), viewport_size);
+                        this.banner_message = None;
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        this.refresh_workspace_inspector(cx);
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to start terminal: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

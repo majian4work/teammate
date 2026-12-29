@@ -1,0 +1,887 @@
+use crate::*;
+
+impl TmateApp {
+    /// Returns true if `pane_id` is currently the Lead tab/pane for `group_id`.
+    pub(crate) fn is_workspace_lead_pane(&self, group_id: &str, pane_id: &str) -> bool {
+        if let Some(lead) = self.workspace_lead_sessions.get(group_id) {
+            return lead == pane_id;
+        }
+        elect_workspace_lead_pane(&self.snapshot.sessions, group_id, None).as_deref()
+            == Some(pane_id)
+    }
+
+    /// Re-elects Lead tab/pane for every live workspace and syncs `workspace_root_paths` whenever
+    /// leadership transfers (e.g. previous Lead pane/tab closed). Returns `true` if the active
+    /// workspace's root path changed so callers can refresh the Files/Git inspector.
+    pub(crate) fn sync_workspace_leads(&mut self, sessions: &[PaneRecord]) -> bool {
+        let active_gid = self.active_pane_group_id();
+        let mut live_gids = std::collections::BTreeSet::new();
+        for s in sessions {
+            if !Self::is_self_evolve_pane(s)
+                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+            {
+                live_gids.insert(s.workspace_key().to_string());
+            }
+        }
+
+        let mut prefs_changed = false;
+        let mut active_root_changed = false;
+
+        let stale_gids: Vec<String> = self
+            .workspace_lead_sessions
+            .keys()
+            .filter(|gid| !live_gids.contains(*gid))
+            .cloned()
+            .collect();
+        for gid in stale_gids {
+            self.workspace_lead_sessions.remove(&gid);
+            prefs_changed = true;
+        }
+
+        for gid in live_gids {
+            let prev = self.workspace_lead_sessions.get(&gid).cloned();
+            let elected = elect_workspace_lead_pane(sessions, &gid, prev.as_deref());
+            if let Some(new_sid) = elected {
+                if prev.as_deref() != Some(new_sid.as_str()) {
+                    self.workspace_lead_sessions
+                        .insert(gid.clone(), new_sid.clone());
+                    prefs_changed = true;
+                }
+
+                // Always keep the workspace root aligned with the Lead's live CWD
+                // (covers both leadership handoff and runner `/proc/<pid>/cwd` updates).
+                if let Some(lead_sess) = sessions.iter().find(|s| s.id == new_sid) {
+                    let new_cwd = self.pane_display_cwd(lead_sess);
+                    if !new_cwd.trim().is_empty()
+                        && self.workspace_root_paths.get(&gid).map(String::as_str)
+                            != Some(new_cwd.as_str())
+                    {
+                        self.workspace_root_paths.insert(gid.clone(), new_cwd);
+                        prefs_changed = true;
+                        if active_gid.as_deref() == Some(gid.as_str()) {
+                            active_root_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if prefs_changed {
+            self.persist_ui_prefs();
+        }
+        active_root_changed
+    }
+
+    /// Resolve a Workspace's canonical root directory: follows its Lead tab/pane's live CWD.
+    pub(crate) fn workspace_root_dir(&self, group_id: &str, fallback_sess: &PaneRecord) -> String {
+        if let Some(root) = self.workspace_root_paths.get(group_id)
+            && !root.trim().is_empty()
+        {
+            return root.clone();
+        }
+        if let Some(lead_id) = self.workspace_lead_sessions.get(group_id)
+            && let Some(lead_sess) = self.snapshot.sessions.iter().find(|s| &s.id == lead_id)
+        {
+            return self.pane_display_cwd(lead_sess);
+        }
+        self.pane_display_cwd(fallback_sess)
+    }
+
+    pub(crate) fn active_working_dir(&self) -> String {
+        if let Some(sess) = self.active_pane() {
+            return self.workspace_root_dir(sess.workspace_key(), sess);
+        }
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".to_string())
+    }
+
+    pub(crate) fn is_workspace_name_locked(&self, group_id: &str) -> bool {
+        self.session_group_aliases
+            .get(group_id)
+            .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    pub(crate) fn reset_workspace_auto_name(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.session_context_menu = None;
+        if self.session_group_aliases.remove(&group_id).is_some() {
+            self.persist_ui_prefs();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn active_server_id(&self) -> Option<String> {
+        self.active_pane().map(|s| s.server_id.clone())
+    }
+
+    pub(crate) fn active_pane_group_id(&self) -> Option<String> {
+        self.active_pane().map(|s| s.workspace_key().to_string())
+    }
+
+    pub(crate) fn pane_group_display_name(&self, first_tab: &PaneRecord) -> String {
+        if let Some(custom) = self.session_group_aliases.get(first_tab.workspace_key())
+            && !custom.trim().is_empty()
+        {
+            return custom.clone();
+        }
+        let cwd = self.workspace_root_dir(first_tab.workspace_key(), first_tab);
+        let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "~" {
+            return "~".to_string();
+        }
+        if self.is_local_server_id(&first_tab.server_id)
+            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            let home_norm = home
+                .to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .replace('\\', "/");
+            let cwd_norm = trimmed.replace('\\', "/");
+            if if cfg!(windows) {
+                cwd_norm.eq_ignore_ascii_case(&home_norm)
+            } else {
+                cwd_norm == home_norm
+            } {
+                return "~".to_string();
+            }
+        }
+        std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| trimmed.to_string())
+    }
+
+    /// On-demand, non-blocking workspace inspector refresh:
+    /// - No-op when the right inspector panel is closed.
+    /// - Only fetches data for the currently active tab (`Files` vs `Changes`) so `git diff`
+    ///   is never spawned when the Changes panel isn't open.
+    pub(crate) fn refresh_workspace_inspector(&mut self, cx: &mut Context<Self>) {
+        if !self.right_panel_open {
+            return;
+        }
+        let tab = self.right_tab;
+        let dir = self.active_working_dir();
+        let srv = self.active_server_id();
+        let sub = self.current_files_dir.clone();
+        let expected_dir = dir.clone();
+        let expected_srv = srv.clone();
+        let expected_sub = sub.clone();
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| match tab {
+            RightInspectorTab::Files => {
+                let files = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client
+                                .list_workspace_files(dir, srv, Some(sub), Some(400))
+                                .await
+                                .unwrap_or_default()
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_working_dir() == expected_dir
+                        && this.active_server_id() == expected_srv
+                        && this.current_files_dir == expected_sub
+                    {
+                        this.workspace_files = files;
+                        cx.notify();
+                    }
+                });
+            }
+            RightInspectorTab::Changes => {
+                let diffs = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client
+                                .get_workspace_diff(dir, srv)
+                                .await
+                                .unwrap_or_default()
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_working_dir() == expected_dir
+                        && this.active_server_id() == expected_srv
+                    {
+                        this.workspace_diffs = diffs;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {
+        self.current_files_dir = rel_dir.trim_matches('/').to_string();
+        self.refresh_workspace_inspector(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn enter_workspace_dir_clearing_filter(
+        &mut self,
+        rel_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_filter_input.update(cx, |inp, cx| {
+            if !inp.value().is_empty() {
+                inp.set_value(String::new(), window, cx);
+            }
+        });
+        self.enter_workspace_dir(rel_dir, cx);
+    }
+
+    pub(crate) fn navigate_workspace_dir_up(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_files_dir.is_empty() {
+            return;
+        }
+        self.files_filter_input.update(cx, |inp, cx| {
+            if !inp.value().is_empty() {
+                inp.set_value(String::new(), window, cx);
+            }
+        });
+        match self.current_files_dir.rsplit_once('/') {
+            Some((parent, _)) => self.current_files_dir = parent.to_string(),
+            None => self.current_files_dir.clear(),
+        }
+        self.refresh_workspace_inspector(cx);
+        cx.notify();
+    }
+
+    /// Fuzzy match score for file/folder names (lower is better; `None` = no match).
+    pub(crate) fn fuzzy_file_score(query: &str, candidate: &str) -> Option<u32> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Some(0);
+        }
+        let c = candidate.to_ascii_lowercase();
+        if c == q {
+            return Some(1);
+        }
+        if c.starts_with(&q) {
+            return Some(2);
+        }
+        if let Some(pos) = c.find(&q) {
+            return Some(10 + pos as u32);
+        }
+        // Ordered subsequence match (e.g. `tcr` -> `team_chat.rs`).
+        let mut c_chars = c.char_indices();
+        let mut prev_idx: Option<usize> = None;
+        let mut gap_penalty: u32 = 0;
+        for qc in q.chars() {
+            let mut found = None;
+            for (idx, cc) in c_chars.by_ref() {
+                if cc == qc {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            let idx = found?;
+            if let Some(prev) = prev_idx {
+                gap_penalty = gap_penalty.saturating_add(idx.saturating_sub(prev + 1) as u32);
+            } else {
+                gap_penalty = gap_penalty.saturating_add(idx as u32);
+            }
+            prev_idx = Some(idx);
+        }
+        Some(1000 + gap_penalty)
+    }
+
+    /// Return current directory entries filtered & ranked by `files_filter_input`.
+    pub(crate) fn filtered_workspace_files<'a>(
+        &'a self,
+        cx: &Context<Self>,
+    ) -> Vec<&'a WorkspaceFileEntry> {
+        let query = self.files_filter_input.read(cx).value().to_string();
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.workspace_files.iter().take(400).collect();
+        }
+        let mut scored: Vec<(u32, usize, &WorkspaceFileEntry)> = self
+            .workspace_files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let name = entry
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&entry.relative_path);
+                let score = Self::fuzzy_file_score(trimmed, name)
+                    .or_else(|| Self::fuzzy_file_score(trimmed, &entry.relative_path))?;
+                Some((score, idx, entry))
+            })
+            .collect();
+        scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+        scored.into_iter().take(400).map(|(_, _, e)| e).collect()
+    }
+
+    pub(crate) fn confirm_files_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = self
+            .filtered_workspace_files(cx)
+            .into_iter()
+            .next()
+            .cloned()
+        else {
+            return;
+        };
+        if first.is_dir {
+            self.enter_workspace_dir_clearing_filter(first.relative_path, window, cx);
+        } else {
+            self.open_workspace_file_preview(first.relative_path, cx);
+        }
+    }
+
+    pub(crate) fn open_workspace_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let dir = self.active_working_dir();
+        let srv = self.active_server_id();
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let rel = rel_path.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.read_workspace_file(dir, srv, rel).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(file) => {
+                        let lower = file.relative_path.to_ascii_lowercase();
+                        this.preview =
+                            Some(if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                                PreviewContent::Markdown {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+                                PreviewContent::Html {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            } else {
+                                PreviewContent::Code {
+                                    path: file.relative_path,
+                                    content: file.content,
+                                    truncated: file.truncated,
+                                }
+                            });
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Failed to open {rel_path}: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_quick_switcher(
+        &mut self,
+        commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.active_modal,
+            Some(ActiveModal::QuickSwitcher { commands: cur }) if cur == commands
+        ) {
+            self.active_modal = None;
+            window.focus(&self.term_focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        self.open_quick_switcher(commands, window, cx);
+    }
+
+    pub(crate) fn open_quick_switcher(
+        &mut self,
+        commands: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.locale;
+        self.active_modal = Some(ActiveModal::QuickSwitcher { commands });
+        self.session_context_menu = None;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        let placeholder = if commands {
+            t(loc, TextKey::CommandPalettePlaceholder)
+        } else {
+            t(loc, TextKey::QuickSwitcherPlaceholder)
+        };
+        self.quick_switcher_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder, window, cx);
+            inp.set_value("", window, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn quick_switcher_effective_commands_mode(&self, cx: &Context<Self>) -> bool {
+        let explicit_commands = matches!(
+            self.active_modal,
+            Some(ActiveModal::QuickSwitcher { commands: true })
+        );
+        if explicit_commands {
+            return true;
+        }
+        self.quick_switcher_input
+            .read(cx)
+            .value()
+            .trim_start()
+            .starts_with('>')
+    }
+
+    pub(crate) fn quick_switcher_items(&self, cx: &Context<Self>) -> Vec<QuickSwitcherItem> {
+        let loc = self.locale;
+        let raw_query = self.quick_switcher_input.read(cx).value().to_string();
+        let commands_mode = self.quick_switcher_effective_commands_mode(cx);
+        let query = if let Some(stripped) = raw_query.trim_start().strip_prefix('>') {
+            stripped.trim().to_string()
+        } else {
+            raw_query.trim().to_string()
+        };
+
+        if !commands_mode {
+            // Ctrl+K Quick Switcher: strictly LIVE (non-completed/failed) panes & workspaces,
+            // matching the sidebar 1:1 so closed historical sessions never pollute the list.
+            let active_panes: Vec<&PaneRecord> = self
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                        && !Self::is_self_evolve_pane(s)
+                })
+                .collect();
+
+            let server_display = |server_id: &str| -> String {
+                if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
+                    && !srv.display_name.trim().is_empty()
+                {
+                    return srv.display_name.clone();
+                }
+                if self.is_local_server_id(server_id) {
+                    t(loc, TextKey::LocalServerLabel).to_string()
+                } else {
+                    server_id.to_string()
+                }
+            };
+
+            let mut sessions = active_panes;
+            sessions.sort_by(|a, b| {
+                let a_local = !self.is_local_server_id(&a.server_id);
+                let b_local = !self.is_local_server_id(&b.server_id);
+                a_local
+                    .cmp(&b_local)
+                    .then_with(|| {
+                        server_display(&a.server_id)
+                            .to_ascii_lowercase()
+                            .cmp(&server_display(&b.server_id).to_ascii_lowercase())
+                    })
+                    .then_with(|| a.workspace_num.cmp(&b.workspace_num))
+                    .then_with(|| a.tab_num.cmp(&b.tab_num))
+                    .then_with(|| a.pane_num.cmp(&b.pane_num))
+            });
+
+            let has_query = !query.is_empty();
+            let mut items = Vec::with_capacity(sessions.len());
+            for sess in sessions {
+                let ws_name = self.pane_group_display_name(sess);
+                let detected_agent = self.pane_detected_agent(sess);
+                let tab_title = clean_terminal_tab_title(&sess.title);
+                let (title, short_addr) = format_quick_switcher_pane_labels(
+                    &ws_name,
+                    detected_agent.as_deref(),
+                    &tab_title,
+                    &sess.workspace_label(),
+                    &sess.tab_label(),
+                );
+
+                let srv_label = server_display(&sess.server_id);
+                let is_local = self.is_local_server_id(&sess.server_id);
+                let live_cwd = self.pane_display_cwd(sess);
+                let short_dir = shorten_quick_switcher_path(&live_cwd, is_local);
+                let right_label = if has_query {
+                    format!("{srv_label} · {short_addr}")
+                } else {
+                    short_addr.clone()
+                };
+                let addr = sess.addr().to_string();
+                let is_active = self.selected_pane_id.as_deref() == Some(sess.id.as_str());
+
+                items.push(QuickSwitcherItem {
+                    id: format!("qs-pane-{}", sess.id),
+                    kind: QuickSwitcherKind::Pane,
+                    group_label: srv_label.clone(),
+                    is_active,
+                    is_agent: detected_agent.is_some(),
+                    title,
+                    meta: short_dir,
+                    right_label,
+                    search_text: format!(
+                        "{ws_name} {tab_title} {srv_label} {} {addr} {short_addr} {live_cwd} {}",
+                        sess.server_id,
+                        detected_agent.as_deref().unwrap_or("")
+                    ),
+                    action: QuickSwitcherAction::SelectSession(sess.id.clone()),
+                });
+            }
+            return rank_quick_switcher_items(&query, items);
+        }
+
+        // Ctrl+Shift+P Command Palette: all Teammate commands with shortcut hints.
+        let mut actions: Vec<(&str, &str, &str, &str, QuickSwitcherAction)> = vec![
+            (
+                "cmd-new-tab",
+                t(loc, TextKey::QuickSwitcherActionNewTab),
+                "Ctrl+Shift+T",
+                "new tab terminal shell",
+                QuickSwitcherAction::NewTerminalTab,
+            ),
+            (
+                "cmd-close-tab",
+                t(loc, TextKey::QuickSwitcherActionCloseTab),
+                "Ctrl+Shift+W",
+                "close tab terminal stop session",
+                QuickSwitcherAction::CloseActiveTab,
+            ),
+            (
+                "cmd-new-session",
+                t(loc, TextKey::NewWorkspace),
+                "",
+                "new workspace session create",
+                QuickSwitcherAction::OpenNewSessionModal,
+            ),
+            (
+                "cmd-rename-ws",
+                t(loc, TextKey::QuickSwitcherActionRenameWorkspace),
+                "",
+                "rename workspace session alias",
+                QuickSwitcherAction::RenameActiveWorkspace,
+            ),
+            (
+                "cmd-next-tab",
+                t(loc, TextKey::QuickSwitcherActionNextTab),
+                "Ctrl+Tab",
+                "next tab cycle workspace",
+                QuickSwitcherAction::NextTerminalTab,
+            ),
+            (
+                "cmd-prev-tab",
+                t(loc, TextKey::QuickSwitcherActionPrevTab),
+                "Ctrl+Shift+Tab",
+                "previous tab cycle workspace",
+                QuickSwitcherAction::PrevTerminalTab,
+            ),
+            (
+                "cmd-search-term",
+                t(loc, TextKey::QuickSwitcherActionSearchTerminal),
+                "Ctrl+Shift+F",
+                "search find terminal scrollback output",
+                QuickSwitcherAction::SearchTerminal,
+            ),
+            (
+                "cmd-zoom-in",
+                t(loc, TextKey::QuickSwitcherActionZoomIn),
+                "Ctrl+=",
+                "font zoom increase larger terminal",
+                QuickSwitcherAction::ZoomInTerminal,
+            ),
+            (
+                "cmd-zoom-out",
+                t(loc, TextKey::QuickSwitcherActionZoomOut),
+                "Ctrl+-",
+                "font zoom decrease smaller terminal",
+                QuickSwitcherAction::ZoomOutTerminal,
+            ),
+            (
+                "cmd-zoom-reset",
+                t(loc, TextKey::QuickSwitcherActionZoomReset),
+                "Ctrl+0",
+                "font zoom reset default terminal",
+                QuickSwitcherAction::ZoomResetTerminal,
+            ),
+            (
+                "cmd-toggle-inspector",
+                t(loc, TextKey::QuickSwitcherActionToggleInspector),
+                "",
+                "inspector files changes sidebar toggle",
+                QuickSwitcherAction::ToggleRightInspector,
+            ),
+            (
+                "cmd-open-files",
+                t(loc, TextKey::TabFiles),
+                "",
+                "inspector files tree explorer",
+                QuickSwitcherAction::OpenInspectorFiles,
+            ),
+            (
+                "cmd-open-changes",
+                t(loc, TextKey::TabChanges),
+                "",
+                "inspector git diff changes",
+                QuickSwitcherAction::OpenInspectorChanges,
+            ),
+            (
+                "cmd-open-teams",
+                t(loc, TextKey::NavTeams),
+                "",
+                "teams chat mention agents",
+                QuickSwitcherAction::OpenTeamChat,
+            ),
+            (
+                "cmd-open-servers",
+                t(loc, TextKey::NavServers),
+                "",
+                "servers nodes mesh machines",
+                QuickSwitcherAction::OpenServersNodes,
+            ),
+            (
+                "cmd-open-env",
+                t(loc, TextKey::NavCredentials),
+                "",
+                "environment env variables credentials aliases",
+                QuickSwitcherAction::OpenServersEnvironment,
+            ),
+            (
+                "cmd-add-machine",
+                t(loc, TextKey::AddServer),
+                "",
+                "add machine server ssh connect",
+                QuickSwitcherAction::OpenAddMachineModal,
+            ),
+            (
+                "cmd-pair-mesh",
+                t(loc, TextKey::ActionPairMesh),
+                "",
+                "pair mesh token join invite",
+                QuickSwitcherAction::OpenPairMeshModal,
+            ),
+            (
+                "cmd-check-updates",
+                t(loc, TextKey::UpdatesCheckNowAction),
+                "",
+                "check updates release upgrade version",
+                QuickSwitcherAction::CheckUpdates,
+            ),
+            (
+                "cmd-open-settings",
+                t(loc, TextKey::NavSettings),
+                "",
+                "settings preferences language font labs",
+                QuickSwitcherAction::OpenSettings,
+            ),
+            (
+                "cmd-switch-lang",
+                t(loc, TextKey::QuickSwitcherActionSwitchLanguage),
+                "",
+                "language locale english chinese en zh",
+                QuickSwitcherAction::SwitchLanguage,
+            ),
+        ];
+        if self.labs_memory_enabled {
+            actions.push((
+                "cmd-open-memory",
+                t(loc, TextKey::NavSync),
+                "",
+                "memory hindsight sqlite fts5",
+                QuickSwitcherAction::OpenMemory,
+            ));
+        }
+
+        let items = actions
+            .into_iter()
+            .map(
+                |(id, label, shortcut, keywords, action)| QuickSwitcherItem {
+                    id: id.to_string(),
+                    kind: QuickSwitcherKind::Action,
+                    group_label: String::new(),
+                    is_active: false,
+                    is_agent: false,
+                    title: label.to_string(),
+                    meta: String::new(),
+                    right_label: shortcut.to_string(),
+                    search_text: format!("{label} {keywords}"),
+                    action,
+                },
+            )
+            .collect();
+
+        rank_quick_switcher_items(&query, items)
+    }
+
+    pub(crate) fn step_quick_switcher(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let items = self.quick_switcher_items(cx);
+        let len = items.len();
+        if len == 0 {
+            self.quick_switcher_selected = 0;
+            return;
+        }
+        let next =
+            (self.quick_switcher_selected as isize + delta).rem_euclid(len as isize) as usize;
+        self.quick_switcher_selected = next;
+        let commands_mode = self.quick_switcher_effective_commands_mode(cx);
+        let has_query = !self.quick_switcher_input.read(cx).value().trim().is_empty();
+        let (target_top, target_bottom) =
+            quick_switcher_item_bounds(&items, commands_mode, has_query, next);
+        let cur_top = -f32::from(self.quick_switcher_scroll_handle.offset().y);
+        let view_h = QUICK_SWITCHER_VIEWPORT_HEIGHT;
+        if next == 0 {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(0.0)));
+        } else if target_top < cur_top {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(-target_top)));
+        } else if target_bottom > cur_top + view_h {
+            self.quick_switcher_scroll_handle
+                .set_offset(point(px(0.0), px(-(target_bottom - view_h))));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.quick_switcher_items(cx);
+        if items.is_empty() {
+            return;
+        }
+        let idx = self.quick_switcher_selected.min(items.len() - 1);
+        let action = items[idx].action.clone();
+        self.execute_quick_switcher_action(action, window, cx);
+    }
+
+    pub(crate) fn execute_quick_switcher_action(
+        &mut self,
+        action: QuickSwitcherAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = None;
+        match action {
+            QuickSwitcherAction::SelectSession(sid) => {
+                self.active_view = ActiveView::Sessions;
+                self.select_pane(sid, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::NewTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.quick_new_terminal(cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::CloseActiveTab => {
+                if let Some(sid) = self.selected_pane_id.clone() {
+                    self.close_terminal_tab(sid, cx);
+                }
+            }
+            QuickSwitcherAction::SearchTerminal => {
+                self.active_view = ActiveView::Sessions;
+                self.open_terminal_search(window, cx);
+            }
+            QuickSwitcherAction::ZoomInTerminal => {
+                self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
+            }
+            QuickSwitcherAction::ZoomOutTerminal => {
+                self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
+            }
+            QuickSwitcherAction::ZoomResetTerminal => {
+                self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+            }
+            QuickSwitcherAction::NextTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.cycle_active_workspace_tab(1, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::PrevTerminalTab => {
+                self.active_view = ActiveView::Sessions;
+                self.cycle_active_workspace_tab(-1, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::OpenNewSessionModal => {
+                self.open_new_pane_modal(None, window, cx);
+            }
+            QuickSwitcherAction::RenameActiveWorkspace => {
+                if let Some(gid) = self.active_pane_group_id() {
+                    self.open_rename_pane_modal(gid, window, cx);
+                }
+            }
+            QuickSwitcherAction::ToggleRightInspector => {
+                self.right_panel_open = !self.right_panel_open;
+                if !self.right_panel_open {
+                    self.preview = None;
+                } else {
+                    self.refresh_workspace_inspector(cx);
+                }
+            }
+            QuickSwitcherAction::OpenInspectorFiles => {
+                self.active_view = ActiveView::Sessions;
+                self.right_panel_open = true;
+                self.right_tab = RightInspectorTab::Files;
+                self.preview = None;
+                self.refresh_workspace_inspector(cx);
+            }
+            QuickSwitcherAction::OpenInspectorChanges => {
+                self.active_view = ActiveView::Sessions;
+                self.right_panel_open = true;
+                self.right_tab = RightInspectorTab::Changes;
+                self.preview = None;
+                self.refresh_workspace_inspector(cx);
+            }
+            QuickSwitcherAction::OpenTeamChat => {
+                self.active_view = ActiveView::TeamChat;
+            }
+            QuickSwitcherAction::OpenServersNodes => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Nodes;
+                self.trigger_check_updates(false, cx);
+            }
+            QuickSwitcherAction::OpenServersEnvironment => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Environment;
+            }
+            QuickSwitcherAction::OpenAddMachineModal => {
+                self.open_add_machine_modal(cx);
+            }
+            QuickSwitcherAction::OpenPairMeshModal => {
+                self.active_modal = Some(ActiveModal::PairMesh);
+            }
+            QuickSwitcherAction::CheckUpdates => {
+                self.active_view = ActiveView::Servers;
+                self.server_sub_tab = ServerSubTab::Nodes;
+                self.trigger_check_updates(true, cx);
+            }
+            QuickSwitcherAction::OpenMemory => {
+                self.labs_memory_enabled = true;
+                self.active_view = ActiveView::Memory;
+            }
+            QuickSwitcherAction::OpenSettings => {
+                self.active_view = ActiveView::Settings;
+            }
+            QuickSwitcherAction::SwitchLanguage => {
+                let next = match self.locale {
+                    Locale::En => Locale::ZhCn,
+                    Locale::ZhCn => Locale::En,
+                };
+                self.set_locale(next, window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+}
