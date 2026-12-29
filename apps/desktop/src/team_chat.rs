@@ -2120,18 +2120,20 @@ impl TmateApp {
                                             .child(t(loc, TextKey::TeamEmptyBadge)),
                                     )
                                 })
-                                .child(
-                                    Button::new(add_btn_id)
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Plus)
-                                        .tooltip(t(loc, TextKey::TeamAddMember))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_team_chat(add_team_id.clone(), cx);
-                                            this.open_add_team_member_modal(window, cx);
-                                        })),
-                                ),
+                                .when(!(is_active && team.members.is_empty()), |el| {
+                                    el.child(
+                                        Button::new(add_btn_id)
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .tooltip(t(loc, TextKey::TeamAddMember))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_team_chat(add_team_id.clone(), cx);
+                                                this.open_add_team_member_modal(window, cx);
+                                            })),
+                                    )
+                                }),
                         ),
                 );
 
@@ -2267,16 +2269,18 @@ impl TmateApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(t(loc, TextKey::TeamsSectionTitle)),
                     )
-                    .child(
-                        Button::new("teams-sidebar-new-btn")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip(t(loc, TextKey::NewTeam))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_create_team_modal(window, cx);
-                            })),
-                    ),
+                    .when(!self.snapshot.teams.is_empty(), |el| {
+                        el.child(
+                            Button::new("teams-sidebar-new-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(t(loc, TextKey::NewTeam))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_create_team_modal(window, cx);
+                                })),
+                        )
+                    }),
             )
             .child(list)
             .into_any_element()
@@ -2457,7 +2461,6 @@ impl TmateApp {
                             Button::new("empty-new-team-btn")
                                 .primary()
                                 .small()
-                                .icon(IconName::Plus)
                                 .label(t(loc, TextKey::NewTeam))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_create_team_modal(window, cx);
@@ -2503,7 +2506,6 @@ impl TmateApp {
                             Button::new("empty-chat-add-member-btn")
                                 .outline()
                                 .small()
-                                .icon(IconName::Plus)
                                 .label(t(loc, TextKey::TeamAddMember))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_team_member_modal(window, cx);
@@ -2679,7 +2681,6 @@ impl TmateApp {
                                                 Button::new("empty-team-add-member-btn")
                                                     .primary()
                                                     .small()
-                                                    .icon(IconName::Plus)
                                                     .label(t(loc, TextKey::TeamAddMember))
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {

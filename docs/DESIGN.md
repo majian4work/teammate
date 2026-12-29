@@ -85,6 +85,8 @@ Never dump every possible action into a panel header or toolbar. Classify every 
 - **Universal `Esc` dismissal**: `Esc` MUST dismiss any open context menu, popover, autocomplete list, search bar, or modal regardless of focus.
 - **Scrollbar safety**: Always reserve right padding (`pr_3` / `p_4`) on scrollable containers so overlay scrollbars never clip buttons or right-aligned badges.
 - **Uniform peer button sizing**: Sibling action buttons inside the same modal or bar share the same size variant and minimum width.
+- **No `Plus` icons on text buttons**: Text-labeled buttons and menu items (e.g., `Add server`, `Link PR`, `Add rule`, `New Team`, `New worktree`) MUST NOT include `.icon(IconName::Plus)` or a leading `"+ "` prefix — reserve `IconName::Plus` strictly for icon-only buttons (with a tooltip).
+- **Single empty-state CTA**: When a list is empty and renders a centered empty-state primary CTA, hide the duplicate header/sidebar creation button; show the header/sidebar button only when the list is non-empty.
 - **Cursor discipline**: Arrow cursor on native controls; pointer + underline only on external HTTP(S) links.
 
 ---

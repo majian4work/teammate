@@ -10034,4 +10034,208 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn text_buttons_never_combine_plus_icon_with_label() {
+        /// Skip a Rust comment (`//` or nested `/* */`), normal/raw string literal,
+        /// or char literal starting at `bytes[i]`, returning the next index if skipped.
+        fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+            let n = bytes.len();
+            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                let mut j = i + 2;
+                while j < n && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                return Some(j);
+            }
+            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                let mut j = i + 2;
+                let mut nest = 1u32;
+                while j + 1 < n && nest > 0 {
+                    if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                        nest += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                        nest -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(j);
+            }
+            // Raw string literal: r"...", r#"..."#, br#"..."#
+            let raw_start = if bytes[i] == b'r' {
+                Some(i + 1)
+            } else if i + 1 < n && bytes[i] == b'b' && bytes[i + 1] == b'r' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < n && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'"' {
+                    j += 1;
+                    while j < n {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < n && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                return Some(k);
+                            }
+                        }
+                        j += 1;
+                    }
+                    return Some(n);
+                }
+            }
+            // Normal string literal
+            if bytes[i] == b'"' {
+                let mut j = i + 1;
+                while j < n {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                    } else if bytes[j] == b'"' {
+                        return Some(j + 1);
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(n);
+            }
+            // Char literal (avoid lifetimes like `'static` / `'a`)
+            if bytes[i] == b'\'' {
+                if i + 2 < n && bytes[i + 1] == b'\\' {
+                    let mut j = i + 3;
+                    while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'\'' {
+                        return Some(j + 1);
+                    }
+                } else if i + 2 < n && bytes[i + 2] == b'\'' {
+                    return Some(i + 3);
+                }
+            }
+            None
+        }
+
+        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut violations = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("read apps/desktop/src") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            let content = std::fs::read_to_string(&path).expect("read desktop source");
+            let prod = content
+                .split_once("\n#[cfg(test)]")
+                .map(|(head, _)| head)
+                .unwrap_or(&content);
+            let bytes = prod.as_bytes();
+            let n = bytes.len();
+
+            let mut idx = 0usize;
+            while idx < n {
+                if let Some(next) = skip_non_code(bytes, idx) {
+                    idx = next;
+                    continue;
+                }
+                if prod[idx..].starts_with("Button::new(") {
+                    let start = idx;
+                    let mut i = idx + "Button::new(".len();
+                    let mut paren = 1i32;
+                    let mut brace = 0i32;
+                    let mut bracket = 0i32;
+                    let mut has_plus_icon = false;
+                    let mut has_label = false;
+
+                    while i < n {
+                        if let Some(next) = skip_non_code(bytes, i) {
+                            i = next;
+                            continue;
+                        }
+                        if paren == 0 && brace == 0 && bracket == 0 {
+                            let tail = &prod[i..];
+                            if let Some(after_icon) = tail.strip_prefix(".icon(") {
+                                if after_icon.trim_start().starts_with("IconName::Plus") {
+                                    has_plus_icon = true;
+                                }
+                            } else if tail.starts_with(".label(") {
+                                has_label = true;
+                            }
+                        }
+                        match bytes[i] {
+                            b'(' => paren += 1,
+                            b')' => {
+                                if paren == 0 {
+                                    break;
+                                }
+                                paren -= 1;
+                            }
+                            b'{' => brace += 1,
+                            b'}' => {
+                                if brace == 0 {
+                                    break;
+                                }
+                                brace -= 1;
+                            }
+                            b'[' => bracket += 1,
+                            b']' => {
+                                if bracket == 0 {
+                                    break;
+                                }
+                                bracket -= 1;
+                            }
+                            b',' | b';' if paren == 0 && brace == 0 && bracket == 0 => break,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if has_plus_icon && has_label {
+                        let line_no = prod[..start].lines().count() + 1;
+                        violations.push(format!(
+                            "{rel}:{line_no}: Button combines .icon(IconName::Plus) with .label(...)"
+                        ));
+                    }
+                    idx += "Button::new(".len();
+                    continue;
+                }
+                if prod[idx..].starts_with("PopupMenuItem::new(") {
+                    let after = prod[idx + "PopupMenuItem::new(".len()..].trim_start();
+                    let arg = after
+                        .strip_prefix("format!(")
+                        .map(str::trim_start)
+                        .unwrap_or(after);
+                    if arg.starts_with("\"+ ") {
+                        let line_no = prod[..idx].lines().count() + 1;
+                        violations.push(format!(
+                            "{rel}:{line_no}: PopupMenuItem uses redundant \"+ \" prefix"
+                        ));
+                    }
+                    idx += "PopupMenuItem::new(".len();
+                    continue;
+                }
+                // Advance by one UTF-8 character so `prod[idx..]` is always char-boundary aligned.
+                idx += prod[idx..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Text buttons/menu items must not combine Plus icon/prefix with text labels (see docs/DESIGN.md):\n{}",
+            violations.join("\n")
+        );
+    }
 }

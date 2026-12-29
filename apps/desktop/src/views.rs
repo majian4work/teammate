@@ -2449,31 +2449,35 @@ impl TmateApp {
             grouped.entry(pr.repo.as_str()).or_default().push(pr);
         }
 
-        let header = self.render_page_header(
-            PageHeaderLeft::Title(t(loc, TextKey::NavPullRequests).into()),
-            vec![
-                Button::new("pr-sync-gh")
-                    .outline()
-                    .small()
-                    .h(px(24.0))
-                    .icon(IconName::RefreshCw)
-                    .label(t(loc, TextKey::ActionSyncPrs))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sync_github_prs(cx);
-                    }))
-                    .into_any_element(),
+        let mut header_actions = vec![
+            Button::new("pr-sync-gh")
+                .outline()
+                .small()
+                .h(px(24.0))
+                .icon(IconName::RefreshCw)
+                .label(t(loc, TextKey::ActionSyncPrs))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sync_github_prs(cx);
+                }))
+                .into_any_element(),
+        ];
+        if !grouped.is_empty() {
+            header_actions.push(
                 Button::new("pr-open-link-modal")
                     .outline()
                     .small()
                     .h(px(24.0))
-                    .icon(IconName::Plus)
                     .label(t(loc, TextKey::ActionLinkPr))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_modal = Some(crate::ActiveModal::LinkPr);
                         cx.notify();
                     }))
                     .into_any_element(),
-            ],
+            );
+        }
+        let header = self.render_page_header(
+            PageHeaderLeft::Title(t(loc, TextKey::NavPullRequests).into()),
+            header_actions,
             cx,
         );
 
@@ -2519,7 +2523,6 @@ impl TmateApp {
                         Button::new("pr-empty-link-cta")
                             .primary()
                             .small()
-                            .icon(IconName::Plus)
                             .label(t(loc, TextKey::ActionLinkPr))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = Some(crate::ActiveModal::LinkPr);
@@ -2642,21 +2645,25 @@ impl TmateApp {
 
     pub(crate) fn render_bots_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let header = self.render_page_header(
-            PageHeaderLeft::Title(t(loc, TextKey::NavBots).into()),
+        let header_actions = if self.snapshot.bot_rules.is_empty() {
+            Vec::new()
+        } else {
             vec![
                 Button::new("bot-open-add-modal")
                     .outline()
                     .small()
                     .h(px(24.0))
-                    .icon(IconName::Plus)
                     .label(t(loc, TextKey::ActionAddBot))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_modal = Some(crate::ActiveModal::AddBotRule);
                         cx.notify();
                     }))
                     .into_any_element(),
-            ],
+            ]
+        };
+        let header = self.render_page_header(
+            PageHeaderLeft::Title(t(loc, TextKey::NavBots).into()),
+            header_actions,
             cx,
         );
         let mut col = v_flex()
@@ -2685,7 +2692,6 @@ impl TmateApp {
                         Button::new("bot-empty-add-cta")
                             .primary()
                             .small()
-                            .icon(IconName::Plus)
                             .label(t(loc, TextKey::ActionAddBot))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = Some(crate::ActiveModal::AddBotRule);
@@ -2993,9 +2999,6 @@ impl TmateApp {
                                 div()
                                     .id("srv-release-summary")
                                     .text_xs()
-                                    .when(check_error.is_none(), |d| {
-                                        d.font_family(cx.theme().mono_font_family.clone())
-                                    })
                                     .max_w(px(280.))
                                     .truncate()
                                     .text_color(if check_error.is_some() {
@@ -3015,8 +3018,9 @@ impl TmateApp {
                         .child(
                             Button::new("srv-check-updates-btn")
                                 .outline()
-                                .small()
+                                .xsmall()
                                 .h(px(24.0))
+                                .px_2p5()
                                 .loading(self.checking_updates)
                                 .disabled(self.checking_updates)
                                 .label(if self.checking_updates {
@@ -3041,8 +3045,9 @@ impl TmateApp {
                                     .child(
                                         Button::new("srv-update-all-btn")
                                             .primary()
-                                            .small()
+                                            .xsmall()
                                             .h(px(24.0))
+                                            .px_2p5()
                                             .disabled(
                                                 !has_idle_release_outdated
                                                     || !latest_release_compatible,
@@ -3126,8 +3131,8 @@ impl TmateApp {
                 });
 
                 if !node_idx.is_empty() {
-                    const NODE_CHIP_W: f32 = 72.0;
-                    const NODE_CHIP_H: f32 = 26.0;
+                    const NODE_ACTION_MIN_W: f32 = 88.0;
+                    const NODE_ACTION_H: f32 = 24.0;
                     for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
                         let dot_color = match srv.status {
@@ -3309,8 +3314,10 @@ impl TmateApp {
                             right = right.child(
                                 Button::new(("srv-rel-update", idx))
                                     .primary()
-                                    .small()
-                                    .h(px(NODE_CHIP_H))
+                                    .xsmall()
+                                    .min_w(px(NODE_ACTION_MIN_W))
+                                    .h(px(NODE_ACTION_H))
+                                    .px_2p5()
                                     .label(t(loc, TextKey::UpdateNodeAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
@@ -3330,8 +3337,10 @@ impl TmateApp {
                             right = right.child(
                                 Button::new(("srv-dev-sync", idx))
                                     .outline()
-                                    .small()
-                                    .h(px(NODE_CHIP_H))
+                                    .xsmall()
+                                    .min_w(px(NODE_ACTION_MIN_W))
+                                    .h(px(NODE_ACTION_H))
+                                    .px_2p5()
                                     .label(t(loc, TextKey::UpdatesDevSyncAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
@@ -3381,9 +3390,10 @@ impl TmateApp {
                                 right = right.child(
                                     Button::new(("srv-setup", idx))
                                         .primary()
-                                        .small()
-                                        .w(px(NODE_CHIP_W))
-                                        .h(px(NODE_CHIP_H))
+                                        .xsmall()
+                                        .min_w(px(NODE_ACTION_MIN_W))
+                                        .h(px(NODE_ACTION_H))
+                                        .px_2p5()
                                         .label(if srv.status == ServerStatus::Offline {
                                             t(loc, TextKey::ActionReconnectServer)
                                         } else {
@@ -3421,7 +3431,7 @@ impl TmateApp {
                                 Button::new(("srv-overflow", idx))
                                     .ghost()
                                     .small()
-                                    .h(px(NODE_CHIP_H))
+                                    .h(px(NODE_ACTION_H))
                                     .icon(IconName::Ellipsis)
                                     .tooltip(t(loc, TextKey::MoreActionsTooltip))
                                     .on_click(cx.listener(
@@ -3749,7 +3759,6 @@ impl TmateApp {
                         Button::new("srv-add-bottom")
                             .outline()
                             .small()
-                            .icon(IconName::Plus)
                             .label(t(loc, TextKey::AddServer))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_machine_modal(cx);
@@ -4976,7 +4985,6 @@ impl TmateApp {
                         .xsmall()
                         .h(px(24.0))
                         .text_xs()
-                        .icon(IconName::Plus)
                         .label(t(loc, TextKey::NewSelfImproveWorktree))
                         .disabled(is_deleting)
                         .on_click(cx.listener(|this, _, window, cx| {

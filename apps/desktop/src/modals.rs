@@ -172,40 +172,39 @@ impl TmateApp {
             .map(|s| s.id.clone())
             .unwrap_or_else(|| self.ns_server_id.clone());
 
-        let server_picker = Button::new("ns-srv-picker")
-            .outline()
-            .small()
-            .w_full()
-            .justify_between()
-            .label(trigger_label)
-            .icon(IconName::ChevronDown)
-            .dropdown_menu(move |mut menu, _window, _cx| {
-                for srv in &online_servers {
-                    let sid = srv.id.clone();
-                    let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("● {}", server_short_name(loc, srv)))
-                            .checked(sid == current_server_id)
-                            .on_click(move |_, window, cx| {
-                                let sid = sid.clone();
-                                _ = weak.update(cx, |this, cx| {
-                                    this.select_new_pane_server(sid, window, cx);
-                                });
-                            }),
-                    );
-                }
-                let weak_add = weak.clone();
-                menu = menu.separator().item(
-                    PopupMenuItem::new(format!("+ {}", t(loc, TextKey::AddServer))).on_click(
-                        move |_, _, cx| {
+        let server_picker =
+            Button::new("ns-srv-picker")
+                .outline()
+                .small()
+                .w_full()
+                .justify_between()
+                .label(trigger_label)
+                .icon(IconName::ChevronDown)
+                .dropdown_menu(move |mut menu, _window, _cx| {
+                    for srv in &online_servers {
+                        let sid = srv.id.clone();
+                        let weak = weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("● {}", server_short_name(loc, srv)))
+                                .checked(sid == current_server_id)
+                                .on_click(move |_, window, cx| {
+                                    let sid = sid.clone();
+                                    _ = weak.update(cx, |this, cx| {
+                                        this.select_new_pane_server(sid, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    let weak_add = weak.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new(t(loc, TextKey::AddServer)).on_click(move |_, _, cx| {
                             _ = weak_add.update(cx, |this, cx| {
                                 this.open_add_machine_modal(cx);
                             });
-                        },
-                    ),
-                );
-                menu
-            });
+                        }),
+                    );
+                    menu
+                });
 
         let is_local_server = selected_srv
             .as_ref()
