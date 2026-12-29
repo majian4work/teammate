@@ -1732,6 +1732,7 @@ impl MeshSyncEngine {
                 ServerSource::MeshPeer => out.push(srv),
                 ServerSource::Custom if srv.node_id.is_some() => {
                     srv.source = ServerSource::MeshPeer;
+                    srv.ssh = None;
                     out.push(srv);
                 }
                 ServerSource::SshConfig | ServerSource::Custom => {}
@@ -2321,10 +2322,37 @@ impl MeshSyncEngine {
                                         .clone()
                                         .unwrap_or_else(|| ev.origin_node_id.clone());
                                 }
-                                if srv.source == ServerSource::Local {
+                                // Remote causal "server" snapshots must never replicate another
+                                // machine's local Custom/SshConfig source or local SSH key paths.
+                                if is_remote {
+                                    srv.source = ServerSource::MeshPeer;
+                                    srv.ssh = None;
+                                    // Historical causal events do not prove current liveness;
+                                    // live status comes from Hello/Welcome/GossipPeers. Keep
+                                    // Online only if we already know this exact node_id is Online.
+                                    let already_online =
+                                        srv.node_id.as_deref().is_some_and(|nid| {
+                                            self.store
+                                                .list_servers()
+                                                .ok()
+                                                .map(|list| {
+                                                    list.into_iter().any(|existing| {
+                                                        existing.node_id.as_deref() == Some(nid)
+                                                            && existing.status
+                                                                == ServerStatus::Online
+                                                    })
+                                                })
+                                                .unwrap_or(false)
+                                        });
+                                    if srv.status == ServerStatus::Online && !already_online {
+                                        srv.status = ServerStatus::Offline;
+                                    }
+                                } else if srv.source == ServerSource::Local {
                                     srv.source = ServerSource::MeshPeer;
                                 }
-                                if !self.is_self_server_record(&srv) {
+                                if !self.is_self_server_record(&srv)
+                                    && !self.is_peer_forgotten(&srv)
+                                {
                                     let _ = self.upsert_remote_peer(srv);
                                 }
                             }
@@ -3288,6 +3316,96 @@ mod tests {
                 .any(|s| s.node_id.as_deref() == Some(init_node_id.as_str())),
             "reset target must receive Welcome and record initiator as paired peer"
         );
+    }
+
+    #[test]
+    fn remote_causal_server_event_strips_custom_ssh_and_drops_stale_self_ghost() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        store
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(id.node_id.clone()),
+                display_name: "foreign-024".into(),
+                server_slug: Some("foreign-024".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "foreign-024".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // 1. Stale historical Custom/Online event for this same slug (old pre-reset node_id)
+        //    with a Windows identity_file must be normalized and dropped as a self-ghost.
+        let stale_self = ServerRecord {
+            id: "foreign-024".into(),
+            node_id: Some("node-old-pre-reset".into()),
+            display_name: "foreign-024".into(),
+            server_slug: Some("foreign-024".into()),
+            server_slug_claimed: true,
+            source: ServerSource::Custom,
+            status: ServerStatus::Online,
+            ssh: Some(tmate_domain::SshEndpoint {
+                host_alias: "foreign-024".into(),
+                hostname: "10.238.4.56".into(),
+                user: Some("tmtest".into()),
+                port: Some(2224),
+                identity_file: Some(r"C:\Users\majian\AppData\Local\Temp\tm-scen-c-key".into()),
+                proxy_jump: None,
+            }),
+            mesh_addr: Some("172.18.0.2:9876".into()),
+            ..Default::default()
+        };
+        let ev_self = CausalEvent {
+            origin_node_id: "node-win-peer".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-win-peer"),
+            entity_type: "server".into(),
+            entity_id: "foreign-024".into(),
+            payload_json: serde_json::to_string(&stale_self).unwrap(),
+        };
+
+        // 2. Remote Custom event for a distinct peer must become MeshPeer with ssh stripped.
+        let other_peer = ServerRecord {
+            id: "other-box".into(),
+            node_id: Some("node-other-box".into()),
+            display_name: "other-box".into(),
+            server_slug: Some("other-box".into()),
+            server_slug_claimed: true,
+            source: ServerSource::Custom,
+            status: ServerStatus::Online,
+            ssh: Some(tmate_domain::SshEndpoint {
+                host_alias: "other-box".into(),
+                hostname: "10.0.0.9".into(),
+                user: Some("dev".into()),
+                port: Some(2222),
+                identity_file: Some(r"C:\Users\majian\.ssh\id_ed25519".into()),
+                proxy_jump: None,
+            }),
+            mesh_addr: Some("10.0.0.9:9876".into()),
+            ..Default::default()
+        };
+        let ev_other = CausalEvent {
+            origin_node_id: "node-win-peer".into(),
+            origin_seq: 2,
+            hlc: tmate_domain::HlcTimestamp::now("node-win-peer"),
+            entity_type: "server".into(),
+            entity_id: "other-box".into(),
+            payload_json: serde_json::to_string(&other_peer).unwrap(),
+        };
+
+        engine.apply_causal_batch(&[ev_self, ev_other]).unwrap();
+
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "stale historical Custom/Online self-slug event must not create a ghost row"
+        );
+        let saved_other = store.get_server("other-box").unwrap().unwrap();
+        assert_eq!(saved_other.source, ServerSource::MeshPeer);
+        assert!(saved_other.ssh.is_none());
+        assert_eq!(saved_other.status, ServerStatus::Offline);
     }
 
     #[test]
