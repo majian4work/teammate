@@ -6304,4 +6304,63 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             false, false, false, false
         ));
     }
+
+    #[tokio::test]
+    async fn delegated_bootstrap_times_out_promptly_on_stalled_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Bind a TCP listener that accepts connections and stalls forever (never sends TLS/reply).
+        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap().to_string();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = stalled_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let req = ClientRequest::ExecuteRemoteBootstrap {
+            server_id: "foreign-024".into(),
+            target_os: "linux".into(),
+            target_arch: "x86_64".into(),
+            release_tag: None,
+            target_host: Some("10.238.4.56".into()),
+            target_user: Some("tmtest".into()),
+            target_port: Some(2224),
+            delegated: true,
+            initiator_mesh_addr: None,
+            initiator_join_token: None,
+        };
+        let started = std::time::Instant::now();
+        let res = engine
+            .try_delegate_bootstrap_to_peer_with_timeouts(
+                "dvt02",
+                &stalled_addr,
+                req,
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(250),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err().contains("timed out"),
+            "stalled peer must fail with explicit timeout"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "stalled peer must not hang: elapsed={elapsed:?}"
+        );
+    }
 }

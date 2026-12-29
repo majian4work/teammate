@@ -684,6 +684,8 @@ pub fn build_ssh_base_args(
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
+        "ConnectionAttempts=1".to_string(),
+        "-o".to_string(),
         format!("ConnectTimeout={}", connect_timeout_secs.clamp(2, 30)),
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
@@ -1103,6 +1105,8 @@ fn build_scp_base_args(
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectionAttempts=1".to_string(),
         "-o".to_string(),
         format!("ConnectTimeout={}", connect_timeout_secs.clamp(2, 30)),
         "-o".to_string(),

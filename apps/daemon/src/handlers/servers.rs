@@ -18,6 +18,16 @@ fn strip_ansi_codes(s: &str) -> String {
     out
 }
 
+/// Fast TCP reachability probe before delegating a bootstrap over Mesh L3 so an unreachable
+/// peer fails in <=3s instead of blocking on the OS TCP SYN timeout (~127s).
+const DELEGATE_TCP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Overall deadline for a delegated `ExecuteRemoteBootstrap` RPC to a reachable peer.
+const DELEGATE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Deadline for the initial L0 `ListArtifacts` RPC when falling back to peer artifact fetch.
+const L0_LIST_ARTIFACTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Tight SSH/SCP connect timeout used on the delegated executor side.
+const DELEGATED_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+
 /// Whether `handle_execute_remote_bootstrap` may take the `existing-join` shortcut instead of
 /// pushing fresh binaries. Delegated bootstraps MUST always reinstall binaries because the
 /// executor's local store may have never seen the target and therefore cannot tell whether the
@@ -893,11 +903,61 @@ impl TmatedEngine {
         peer_mesh_addr: &str,
         req: ClientRequest,
     ) -> Result<RemoteBootstrapOutcome, String> {
+        self.try_delegate_bootstrap_to_peer_with_timeouts(
+            peer_slug,
+            peer_mesh_addr,
+            req,
+            DELEGATE_TCP_PROBE_TIMEOUT,
+            DELEGATE_BOOTSTRAP_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn try_delegate_bootstrap_to_peer_with_timeouts(
+        &self,
+        peer_slug: &str,
+        peer_mesh_addr: &str,
+        req: ClientRequest,
+        tcp_probe_timeout: std::time::Duration,
+        rpc_timeout: std::time::Duration,
+    ) -> Result<RemoteBootstrapOutcome, String> {
+        // Fast TCP reachability pre-check so an unreachable Mesh peer never stalls for 120+s.
+        match tokio::time::timeout(
+            tcp_probe_timeout,
+            tokio::net::TcpStream::connect(peer_mesh_addr),
+        )
+        .await
+        {
+            Ok(Ok(_stream)) => {}
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "peer `{peer_slug}` ({peer_mesh_addr}) unreachable for delegation: {e}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "peer `{peer_slug}` ({peer_mesh_addr}) timed out after {}s during delegation reachability probe",
+                    tcp_probe_timeout.as_secs()
+                ));
+            }
+        }
         let frame = MeshFrame::ForwardRequest {
             origin_node_id: self.node_id.clone(),
             request: Box::new(req),
         };
-        match self.mesh.send_frame(peer_mesh_addr, &frame).await {
+        let send_res =
+            match tokio::time::timeout(rpc_timeout, self.mesh.send_frame(peer_mesh_addr, &frame))
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(format!(
+                        "delegated bootstrap to peer `{peer_slug}` timed out after {}s",
+                        rpc_timeout.as_secs()
+                    ));
+                }
+            };
+        match send_res {
             Ok(MeshFrame::ForwardResponse { response }) => match *response {
                 ClientResponse::BootstrapOutcome(mut outcome) if outcome.succeeded => {
                     if outcome.executed_by.is_none() {
@@ -1028,7 +1088,21 @@ impl TmatedEngine {
             os: Some(target_os.to_string()),
             arch: Some(target_arch.to_string()),
         };
-        let mut manifests = match self.mesh.send_frame(peer_mesh_addr, &list_req).await {
+        let list_res = match tokio::time::timeout(
+            L0_LIST_ARTIFACTS_TIMEOUT,
+            self.mesh.send_frame(peer_mesh_addr, &list_req),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(format!(
+                    "L0 ListArtifacts to `{peer_slug}` timed out after {}s",
+                    L0_LIST_ARTIFACTS_TIMEOUT.as_secs()
+                ));
+            }
+        };
+        let mut manifests = match list_res {
             Ok(MeshFrame::ListArtifactsAck {
                 accepted: true,
                 manifests,
@@ -1560,11 +1634,21 @@ impl TmatedEngine {
             early
         } else {
             // Probe remote OS/arch and existing binaries first so we pick the right strategy.
+            let ssh_probe_timeout = if delegated {
+                DELEGATED_SSH_CONNECT_TIMEOUT_SECS
+            } else {
+                10
+            };
+            let scp_connect_timeout = if delegated {
+                DELEGATED_SSH_CONNECT_TIMEOUT_SECS
+            } else {
+                15
+            };
             let ssh_probe_started = std::time::Instant::now();
             let ssh_probe = ssh.clone();
             let sid_probe = server_id.clone();
             let probe = tokio::task::spawn_blocking(move || {
-                probe_remote_ssh_host(&sid_probe, ssh_probe.as_ref(), 10)
+                probe_remote_ssh_host(&sid_probe, ssh_probe.as_ref(), ssh_probe_timeout)
             })
             .await;
             tracing::info!(
@@ -1777,7 +1861,7 @@ impl TmatedEngine {
                                         plan,
                                         bin_paths,
                                         (peer_addr.clone(), token.clone(), extra_join.clone()),
-                                        15,
+                                        scp_connect_timeout,
                                     )
                                     .await
                                 {
@@ -1853,7 +1937,7 @@ impl TmatedEngine {
                                         plan,
                                         bin_paths,
                                         (peer_addr.clone(), token.clone(), extra_join.clone()),
-                                        15,
+                                        scp_connect_timeout,
                                     )
                                     .await
                                 {
