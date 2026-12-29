@@ -1593,9 +1593,8 @@ impl TmateApp {
                                         .child(Input::new(&self.diff_comment_input).xsmall()),
                                 )
                                 .child(
-                                    Button::new("diff-comment-send")
+                                    row_action_button("diff-comment-send")
                                         .primary()
-                                        .xsmall()
                                         .label(t(loc, TextKey::SendReviewNote))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.send_diff_comment(
@@ -2266,18 +2265,16 @@ impl TmateApp {
                             .justify_end()
                             .gap_1p5()
                             .child(
-                                Button::new(("apr-no", idx))
+                                row_action_button(("apr-no", idx))
                                     .danger()
-                                    .xsmall()
                                     .label(t(loc, TextKey::ActionReject))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.resolve_approval_item(id_no.clone(), false, ver, cx);
                                     })),
                             )
                             .child(
-                                Button::new(("apr-ok", idx))
+                                row_action_button(("apr-ok", idx))
                                     .primary()
-                                    .xsmall()
                                     .label(t(loc, TextKey::ActionApprove))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.resolve_approval_item(id_ok.clone(), true, ver, cx);
@@ -2377,6 +2374,21 @@ impl TmateApp {
     }
 }
 
+/// Tier A — Page header text action button (`xsmall` 12px text + 24px height).
+pub(crate) fn header_action_button(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id).xsmall().h(px(24.0)).px_2p5()
+}
+
+/// Tier A — Card, list row, and inline toolbar text action button (`xsmall` 12px text + 24px height).
+pub(crate) fn row_action_button(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id).xsmall().h(px(24.0)).px_2p5()
+}
+
+/// Tier C — Centered empty-state primary CTA button (`primary` + `small`).
+pub(crate) fn empty_state_cta_button(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id).primary().small()
+}
+
 enum PageHeaderLeft {
     Title(SharedString),
     Tabs(Vec<AnyElement>),
@@ -2450,10 +2462,8 @@ impl TmateApp {
         }
 
         let mut header_actions = vec![
-            Button::new("pr-sync-gh")
+            header_action_button("pr-sync-gh")
                 .outline()
-                .small()
-                .h(px(24.0))
                 .icon(IconName::RefreshCw)
                 .label(t(loc, TextKey::ActionSyncPrs))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2463,10 +2473,8 @@ impl TmateApp {
         ];
         if !grouped.is_empty() {
             header_actions.push(
-                Button::new("pr-open-link-modal")
+                header_action_button("pr-open-link-modal")
                     .outline()
-                    .small()
-                    .h(px(24.0))
                     .label(t(loc, TextKey::ActionLinkPr))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_modal = Some(crate::ActiveModal::LinkPr);
@@ -2494,9 +2502,8 @@ impl TmateApp {
         if !self.snapshot.prs.is_empty() {
             col = col.child(
                 h_flex().justify_end().items_center().child(
-                    Button::new("pr-hide-drafts")
+                    row_action_button("pr-hide-drafts")
                         .outline()
-                        .xsmall()
                         .selected(self.hide_draft_prs)
                         .label(t(loc, TextKey::HideDraftPrs))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2520,9 +2527,7 @@ impl TmateApp {
                             .child(t(loc, TextKey::EmptyNoPrs)),
                     )
                     .child(
-                        Button::new("pr-empty-link-cta")
-                            .primary()
-                            .small()
+                        empty_state_cta_button("pr-empty-link-cta")
                             .label(t(loc, TextKey::ActionLinkPr))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = Some(crate::ActiveModal::LinkPr);
@@ -2649,10 +2654,8 @@ impl TmateApp {
             Vec::new()
         } else {
             vec![
-                Button::new("bot-open-add-modal")
+                header_action_button("bot-open-add-modal")
                     .outline()
-                    .small()
-                    .h(px(24.0))
                     .label(t(loc, TextKey::ActionAddBot))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_modal = Some(crate::ActiveModal::AddBotRule);
@@ -2689,9 +2692,7 @@ impl TmateApp {
                             .child(t(loc, TextKey::EmptyNoBots)),
                     )
                     .child(
-                        Button::new("bot-empty-add-cta")
-                            .primary()
-                            .small()
+                        empty_state_cta_button("bot-empty-add-cta")
                             .label(t(loc, TextKey::ActionAddBot))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = Some(crate::ActiveModal::AddBotRule);
@@ -2771,9 +2772,8 @@ impl TmateApp {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("bot-run", idx))
+                                    row_action_button(("bot-run", idx))
                                         .outline()
-                                        .xsmall()
                                         .icon(IconName::Play)
                                         .label(t(loc, TextKey::ActionRunNow))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3016,11 +3016,8 @@ impl TmateApp {
                             )
                         })
                         .child(
-                            Button::new("srv-check-updates-btn")
+                            header_action_button("srv-check-updates-btn")
                                 .outline()
-                                .xsmall()
-                                .h(px(24.0))
-                                .px_2p5()
                                 .loading(self.checking_updates)
                                 .disabled(self.checking_updates)
                                 .label(if self.checking_updates {
@@ -3043,11 +3040,8 @@ impl TmateApp {
                                         })
                                     })
                                     .child(
-                                        Button::new("srv-update-all-btn")
+                                        header_action_button("srv-update-all-btn")
                                             .primary()
-                                            .xsmall()
-                                            .h(px(24.0))
-                                            .px_2p5()
                                             .disabled(
                                                 !has_idle_release_outdated
                                                     || !latest_release_compatible,
@@ -3132,7 +3126,6 @@ impl TmateApp {
 
                 if !node_idx.is_empty() {
                     const NODE_ACTION_MIN_W: f32 = 88.0;
-                    const NODE_ACTION_H: f32 = 24.0;
                     for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
                         let dot_color = match srv.status {
@@ -3312,12 +3305,9 @@ impl TmateApp {
                             let target_id = srv.id.clone();
                             let tag_clone = latest_release_tag.clone();
                             right = right.child(
-                                Button::new(("srv-rel-update", idx))
+                                row_action_button(("srv-rel-update", idx))
                                     .primary()
-                                    .xsmall()
                                     .min_w(px(NODE_ACTION_MIN_W))
-                                    .h(px(NODE_ACTION_H))
-                                    .px_2p5()
                                     .label(t(loc, TextKey::UpdateNodeAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
@@ -3335,12 +3325,9 @@ impl TmateApp {
                             let target_id = srv.id.clone();
                             let dir_clone = local_dev_dir.clone();
                             right = right.child(
-                                Button::new(("srv-dev-sync", idx))
+                                row_action_button(("srv-dev-sync", idx))
                                     .outline()
-                                    .xsmall()
                                     .min_w(px(NODE_ACTION_MIN_W))
-                                    .h(px(NODE_ACTION_H))
-                                    .px_2p5()
                                     .label(t(loc, TextKey::UpdatesDevSyncAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
@@ -3377,10 +3364,9 @@ impl TmateApp {
                                 );
                             } else if srv.status == ServerStatus::Foreign {
                                 right = right.child(
-                                    Button::new(("srv-setup", idx))
+                                    row_action_button(("srv-setup", idx))
                                         .primary()
-                                        .small()
-                                        .h(px(NODE_CHIP_H))
+                                        .min_w(px(NODE_ACTION_MIN_W))
                                         .label(t(loc, TextKey::ActionReinstallServer))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.connect_server(sid.clone(), cx);
@@ -3388,12 +3374,9 @@ impl TmateApp {
                                 );
                             } else {
                                 right = right.child(
-                                    Button::new(("srv-setup", idx))
+                                    row_action_button(("srv-setup", idx))
                                         .primary()
-                                        .xsmall()
                                         .min_w(px(NODE_ACTION_MIN_W))
-                                        .h(px(NODE_ACTION_H))
-                                        .px_2p5()
                                         .label(if srv.status == ServerStatus::Offline {
                                             t(loc, TextKey::ActionReconnectServer)
                                         } else {
@@ -3431,7 +3414,6 @@ impl TmateApp {
                                 Button::new(("srv-overflow", idx))
                                     .ghost()
                                     .small()
-                                    .h(px(NODE_ACTION_H))
                                     .icon(IconName::Ellipsis)
                                     .tooltip(t(loc, TextKey::MoreActionsTooltip))
                                     .on_click(cx.listener(
@@ -3655,13 +3637,11 @@ impl TmateApp {
                                     .items_center()
                                     .child({
                                         let peer_restart_target = peer_target.clone();
-                                        Button::new(SharedString::from(format!(
+                                        row_action_button(SharedString::from(format!(
                                             "srv-incompat-restart-{}",
                                             peer.node_id
                                         )))
                                         .outline()
-                                        .small()
-                                        .h(px(24.0))
                                         .disabled(is_updating)
                                         .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -3689,13 +3669,12 @@ impl TmateApp {
                                                 },
                                             )
                                             .child(
-                                                Button::new(SharedString::from(format!(
+                                                row_action_button(SharedString::from(format!(
                                                     "srv-incompat-upd-{}",
                                                     peer.node_id
                                                 )))
                                                 .primary()
-                                                .small()
-                                                .h(px(24.0))
+                                                .min_w(px(88.0))
                                                 .loading(is_updating)
                                                 .disabled(
                                                     is_updating || !latest_release_compatible,
@@ -3723,7 +3702,6 @@ impl TmateApp {
                                         )))
                                         .ghost()
                                         .small()
-                                        .h(px(24.0))
                                         .icon(IconName::Ellipsis)
                                         .tooltip(t(loc, TextKey::MoreActionsTooltip))
                                         .on_click(cx.listener(
@@ -3756,9 +3734,8 @@ impl TmateApp {
 
                 col = col.child(
                     h_flex().pt_2().child(
-                        Button::new("srv-add-bottom")
+                        row_action_button("srv-add-bottom")
                             .outline()
-                            .small()
                             .label(t(loc, TextKey::AddServer))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_add_machine_modal(cx);
@@ -3826,9 +3803,8 @@ impl TmateApp {
                                         ),
                                 )
                                 .child(
-                                    Button::new("dev-sync-all-btn")
+                                    row_action_button("dev-sync-all-btn")
                                         .outline()
-                                        .small()
                                         .disabled(!has_idle_dev_targets)
                                         .label(t(loc, TextKey::UpdatesDevSyncAllAction))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4257,9 +4233,8 @@ impl TmateApp {
                                 ),
                         )
                         .child(
-                            Button::new(("compat-term-runner", idx))
+                            row_action_button(("compat-term-runner", idx))
                                 .danger()
-                                .small()
                                 .label(t(loc, TextKey::CompatTerminateRunner))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cleanup_incompatible_runner_action(sid.clone(), cx);
@@ -4298,8 +4273,7 @@ impl TmateApp {
                         .child(Input::new(&self.env_val_input).small()),
                 )
                 .child(
-                    Button::new("global-env-add")
-                        .small()
+                    row_action_button("global-env-add")
                         .primary()
                         .w(px(80.))
                         .label(t(loc, TextKey::ActionAdd))
@@ -4428,10 +4402,8 @@ impl TmateApp {
                             .child(t(loc, TextKey::DynamicCredentialsTitle)),
                     )
                     .child(
-                        Button::new("dyn-cred-reprobe")
+                        row_action_button("dyn-cred-reprobe")
                             .outline()
-                            .small()
-                            .h(px(24.0))
                             .icon(Icon::new(IconName::RefreshCw).xsmall())
                             .label(t(loc, TextKey::ActionRefresh))
                             .disabled(self.dynamic_creds_probing)
@@ -4868,9 +4840,8 @@ impl TmateApp {
                                         )),
                                 )
                                 .child(
-                                    Button::new("sync-hindsight-save")
+                                    row_action_button("sync-hindsight-save")
                                         .primary()
-                                        .xsmall()
                                         .label(t(loc, TextKey::ActionSave))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.save_hindsight_settings(cx);
@@ -4980,11 +4951,8 @@ impl TmateApp {
             if active_evolve.is_some() {
                 let is_deleting = self.self_improve_deleting_ws_id.is_some();
                 actions.push(
-                    Button::new("evolve-new-worktree")
+                    header_action_button("evolve-new-worktree")
                         .outline()
-                        .xsmall()
-                        .h(px(24.0))
-                        .text_xs()
                         .label(t(loc, TextKey::NewSelfImproveWorktree))
                         .disabled(is_deleting)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -4997,10 +4965,8 @@ impl TmateApp {
             }
         } else {
             actions.push(
-                Button::new("debug-sync-mesh")
+                header_action_button("debug-sync-mesh")
                     .outline()
-                    .small()
-                    .h(px(24.0))
                     .label(t(loc, TextKey::ActionSyncMesh))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sync_mesh_now(cx);
@@ -5008,10 +4974,8 @@ impl TmateApp {
                     .into_any_element(),
             );
             actions.push(
-                Button::new("debug-refresh")
+                header_action_button("debug-refresh")
                     .outline()
-                    .small()
-                    .h(px(24.0))
                     .icon(IconName::RefreshCw)
                     .label(t(loc, TextKey::ActionRefresh))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5501,25 +5465,24 @@ impl TmateApp {
         if detected.len() > 1 {
             for (idx, (id, label)) in detected.iter().enumerate() {
                 let id_str = (*id).to_string();
-                let btn = Button::new(("pick-self-improve-agent", idx))
-                    .small()
-                    .icon(IconName::Play)
-                    .label(*label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.launch_interactive_self_evolve_with_agent(id_str.clone(), window, cx);
-                    }));
-                action_row = action_row.child(if idx == 0 {
-                    btn.primary()
+                let btn = if idx == 0 {
+                    empty_state_cta_button(("pick-self-improve-agent", idx))
                 } else {
-                    btn.outline()
-                });
+                    Button::new(("pick-self-improve-agent", idx))
+                        .outline()
+                        .small()
+                }
+                .icon(IconName::Play)
+                .label(*label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.launch_interactive_self_evolve_with_agent(id_str.clone(), window, cx);
+                }));
+                action_row = action_row.child(btn);
             }
         } else if let Some((id, label)) = detected.first() {
             let id_str = (*id).to_string();
             action_row = action_row.child(
-                Button::new("start-self-improve-agent")
-                    .primary()
-                    .small()
+                empty_state_cta_button("start-self-improve-agent")
                     .icon(IconName::Play)
                     .label(format!(
                         "{} ({label})",
@@ -5531,9 +5494,7 @@ impl TmateApp {
             );
         } else {
             action_row = action_row.child(
-                Button::new("start-self-improve-shell")
-                    .primary()
-                    .small()
+                empty_state_cta_button("start-self-improve-shell")
                     .icon(IconName::Play)
                     .label(t(loc, TextKey::StartIsolatedShell))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -5747,9 +5708,8 @@ impl TmateApp {
                                             )),
                                     )
                                     .child(
-                                        Button::new("debug-restart-tmated")
+                                        row_action_button("debug-restart-tmated")
                                             .outline()
-                                            .xsmall()
                                             .icon(IconName::RefreshCw)
                                             .label(t(loc, TextKey::RestartLocalDaemon))
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5813,9 +5773,8 @@ impl TmateApp {
                             .child(t(loc, TextKey::DaemonNotConnected)),
                     )
                     .child(
-                        Button::new("debug-start-tmated")
+                        row_action_button("debug-start-tmated")
                             .outline()
-                            .xsmall()
                             .icon(IconName::RefreshCw)
                             .label(t(loc, TextKey::RestartLocalDaemon))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5900,9 +5859,8 @@ impl TmateApp {
                                 .child(t(loc, TextKey::DebugAgentHooksTitle)),
                         )
                         .child(
-                            Button::new("debug-refresh-agent-diag")
+                            row_action_button("debug-refresh-agent-diag")
                                 .outline()
-                                .xsmall()
                                 .icon(IconName::RefreshCw)
                                 .label(t(loc, TextKey::DebugRefresh))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -6240,9 +6198,8 @@ impl TmateApp {
                                 .gap_1()
                                 .flex_shrink_0()
                                 .child(
-                                    Button::new(("debug-open-tab", idx))
+                                    row_action_button(("debug-open-tab", idx))
                                         .outline()
-                                        .xsmall()
                                         .label(t(loc, TextKey::DebugActionOpenTab))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.active_view = crate::ActiveView::Sessions;
@@ -6251,9 +6208,8 @@ impl TmateApp {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("debug-stop-tab", idx))
+                                    row_action_button(("debug-stop-tab", idx))
                                         .outline()
-                                        .xsmall()
                                         .label(t(loc, TextKey::ActionStop))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.close_terminal_tab(sid_stop.clone(), cx);

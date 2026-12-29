@@ -2458,9 +2458,7 @@ impl TmateApp {
                                 .child(t(loc, TextKey::TeamListEmpty)),
                         )
                         .child(
-                            Button::new("empty-new-team-btn")
-                                .primary()
-                                .small()
+                            crate::views::empty_state_cta_button("empty-new-team-btn")
                                 .label(t(loc, TextKey::NewTeam))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_create_team_modal(window, cx);
@@ -2503,9 +2501,7 @@ impl TmateApp {
                     )
                     .when(team.members.is_empty(), |el| {
                         el.child(
-                            Button::new("empty-chat-add-member-btn")
-                                .outline()
-                                .small()
+                            crate::views::empty_state_cta_button("empty-chat-add-member-btn")
                                 .label(t(loc, TextKey::TeamAddMember))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_team_member_modal(window, cx);
@@ -2678,31 +2674,24 @@ impl TmateApp {
                                             .items_center()
                                             .gap_2()
                                             .child(
-                                                Button::new("empty-team-add-member-btn")
-                                                    .primary()
-                                                    .small()
-                                                    .label(t(loc, TextKey::TeamAddMember))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.open_add_team_member_modal(
-                                                                window, cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                crate::views::row_action_button(
+                                                    "empty-team-add-member-btn",
+                                                )
+                                                .primary()
+                                                .label(t(loc, TextKey::TeamAddMember))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_add_team_member_modal(window, cx);
+                                                })),
                                             )
                                             .child(
-                                                Button::new("empty-team-delete-btn")
-                                                    .danger()
-                                                    .small()
-                                                    .label(t(loc, TextKey::TeamDeleteEmpty))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.delete_team_by_id(
-                                                                del_tid.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                crate::views::row_action_button(
+                                                    "empty-team-delete-btn",
+                                                )
+                                                .danger()
+                                                .label(t(loc, TextKey::TeamDeleteEmpty))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_team_by_id(del_tid.clone(), cx);
+                                                })),
                                             ),
                                     ),
                             )
@@ -2938,70 +2927,70 @@ impl TmateApp {
                             .gap_1()
                             .when(has_output, |el| {
                                 el.child(
-                                    Button::new(gpui::SharedString::from(format!(
-                                        "dsp-toggle-{}",
-                                        dispatch.id
-                                    )))
+                                    crate::views::row_action_button(gpui::SharedString::from(
+                                        format!("dsp-toggle-{}", dispatch.id),
+                                    ))
                                     .outline()
-                                    .xsmall()
                                     .label(if is_expanded {
                                         t(loc, TextKey::TeamHideOutput)
                                     } else {
                                         t(loc, TextKey::TeamShowOutput)
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.expanded_dispatch_ids.remove(&d_id_toggle) {
-                                            this.expanded_dispatch_ids.insert(d_id_toggle.clone());
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if !this.expanded_dispatch_ids.remove(&d_id_toggle) {
+                                                this.expanded_dispatch_ids
+                                                    .insert(d_id_toggle.clone());
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .when(is_queued || is_running, |el| {
                                 // Running -> Cancel sends Ctrl+C; Queued -> Cancel removes from queue.
                                 let send_ctrl_c = is_running;
                                 el.child(
-                                    Button::new(gpui::SharedString::from(format!(
-                                        "dsp-cancel-{}",
-                                        dispatch.id
-                                    )))
+                                    crate::views::row_action_button(gpui::SharedString::from(
+                                        format!("dsp-cancel-{}", dispatch.id),
+                                    ))
                                     .outline()
-                                    .xsmall()
                                     .label(t(loc, TextKey::TeamCancelDispatch))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_team_dispatch_action(
-                                            d_id_cancel.clone(),
-                                            send_ctrl_c,
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cancel_team_dispatch_action(
+                                                d_id_cancel.clone(),
+                                                send_ctrl_c,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
                             .when(is_queued, |el| {
                                 el.child(
-                                    Button::new(gpui::SharedString::from(format!(
-                                        "dsp-interrupt-{}",
-                                        dispatch.id
-                                    )))
+                                    crate::views::row_action_button(gpui::SharedString::from(
+                                        format!("dsp-interrupt-{}", dispatch.id),
+                                    ))
                                     .outline()
-                                    .xsmall()
                                     .label(t(loc, TextKey::TeamInterruptAndSend))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.cancel_team_dispatch_action(
-                                            d_id_interrupt.clone(),
-                                            true,
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.cancel_team_dispatch_action(
+                                                d_id_interrupt.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
                             .child(
-                                Button::new(gpui::SharedString::from(format!(
+                                crate::views::row_action_button(gpui::SharedString::from(format!(
                                     "dsp-open-{}",
                                     dispatch.id
                                 )))
                                 .outline()
-                                .xsmall()
                                 .label(t(loc, TextKey::TeamOpenPane))
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {

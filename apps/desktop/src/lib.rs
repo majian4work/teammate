@@ -7624,18 +7624,16 @@ impl TmateApp {
                             .justify_end()
                             .gap_1p5()
                             .child(
-                                Button::new("toast-connect-retry")
+                                views::row_action_button("toast-connect-retry")
                                     .outline()
-                                    .xsmall()
                                     .label(t(loc, TextKey::RetryAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.connect_server(sid_retry.clone(), cx);
                                     })),
                             )
                             .child(
-                                Button::new("toast-connect-manual")
+                                views::row_action_button("toast-connect-manual")
                                     .primary()
-                                    .xsmall()
                                     .label(t(loc, TextKey::ManualSetupAction))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.connect_notice = None;
@@ -10147,15 +10145,26 @@ mod tests {
             let bytes = prod.as_bytes();
             let n = bytes.len();
 
+            const BUTTON_CONSTRUCTORS: &[&str] = &[
+                "Button::new(",
+                "header_action_button(",
+                "row_action_button(",
+                "empty_state_cta_button(",
+            ];
+
             let mut idx = 0usize;
             while idx < n {
                 if let Some(next) = skip_non_code(bytes, idx) {
                     idx = next;
                     continue;
                 }
-                if prod[idx..].starts_with("Button::new(") {
+                if let Some(ctor) = BUTTON_CONSTRUCTORS
+                    .iter()
+                    .copied()
+                    .find(|c| prod[idx..].starts_with(c))
+                {
                     let start = idx;
-                    let mut i = idx + "Button::new(".len();
+                    let mut i = idx + ctor.len();
                     let mut paren = 1i32;
                     let mut brace = 0i32;
                     let mut bracket = 0i32;
@@ -10210,7 +10219,7 @@ mod tests {
                             "{rel}:{line_no}: Button combines .icon(IconName::Plus) with .label(...)"
                         ));
                     }
-                    idx += "Button::new(".len();
+                    idx += ctor.len();
                     continue;
                 }
                 if prod[idx..].starts_with("PopupMenuItem::new(") {
@@ -10235,6 +10244,154 @@ mod tests {
         assert!(
             violations.is_empty(),
             "Text buttons/menu items must not combine Plus icon/prefix with text labels (see docs/DESIGN.md):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn button_size_tiers_use_shared_helpers() {
+        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut violations = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).expect("read apps/desktop/src") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let file = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            let content = std::fs::read_to_string(&path).expect("read desktop source");
+            let prod = content
+                .split_once("\n#[cfg(test)]")
+                .map(|(head, _)| head)
+                .unwrap_or(&content);
+            // Strip the shared helper definitions themselves in views.rs before checking call sites.
+            let check_body = if file == "views.rs" {
+                let helper_start = prod
+                    .find("pub(crate) fn header_action_button(")
+                    .expect("header_action_button helper must exist");
+                let helper_end = prod[helper_start..]
+                    .find("\nenum PageHeaderLeft")
+                    .map(|off| helper_start + off)
+                    .expect("PageHeaderLeft follows button helpers");
+                format!("{}{}", &prod[..helper_start], &prod[helper_end..])
+            } else {
+                prod.to_string()
+            };
+
+            // Reject any raw `Button::new(...)` chain combining `.small()`/`.xsmall()` with `.h(px(24...))`
+            // regardless of builder method order or intervening calls like `.min_w(...)`.
+            let bytes = check_body.as_bytes();
+            let n = bytes.len();
+            let mut idx = 0usize;
+            while idx < n {
+                if check_body[idx..].starts_with("Button::new(") {
+                    let start = idx;
+                    let mut i = idx + "Button::new(".len();
+                    let mut paren = 1i32;
+                    let mut brace = 0i32;
+                    let mut bracket = 0i32;
+                    let mut has_size = false;
+                    let mut has_h24 = false;
+                    while i < n {
+                        if paren == 0 && brace == 0 && bracket == 0 {
+                            let tail = &check_body[i..];
+                            if tail.starts_with(".small()") || tail.starts_with(".xsmall()") {
+                                has_size = true;
+                            } else if tail.starts_with(".h(px(24") {
+                                has_h24 = true;
+                            }
+                        }
+                        match bytes[i] {
+                            b'(' => paren += 1,
+                            b')' => {
+                                if paren == 0 {
+                                    break;
+                                }
+                                paren -= 1;
+                            }
+                            b'{' => brace += 1,
+                            b'}' => {
+                                if brace == 0 {
+                                    break;
+                                }
+                                brace -= 1;
+                            }
+                            b'[' => bracket += 1,
+                            b']' => {
+                                if bracket == 0 {
+                                    break;
+                                }
+                                bracket -= 1;
+                            }
+                            b',' | b';' if paren == 0 && brace == 0 && bracket == 0 => break,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if has_size && has_h24 {
+                        let line_no = check_body[..start].lines().count() + 1;
+                        violations.push(format!(
+                            "{file}:{line_no}: hand-written Button::new(...) combines .small()/.xsmall() with .h(px(24...)); use header_action_button / row_action_button"
+                        ));
+                    }
+                    idx += "Button::new(".len();
+                    continue;
+                }
+                idx += check_body[idx..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+
+        // Verify all full-page header sections in views.rs construct header actions exclusively
+        // via `header_action_button(` (never raw `Button::new(`).
+        let views_src = std::fs::read_to_string(src_dir.join("views.rs")).expect("read views.rs");
+        let views_prod = views_src
+            .split_once("\n#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(&views_src);
+        for (fn_sig, header_end_marker) in [
+            ("fn render_prs_view(", "self.render_page_header("),
+            ("fn render_bots_view(", "self.render_page_header("),
+            ("fn render_servers_view(", "if is_env {"),
+            (
+                "fn render_self_improve_debug_view(",
+                "self.render_page_header(",
+            ),
+        ] {
+            let start = views_prod
+                .find(fn_sig)
+                .unwrap_or_else(|| panic!("missing {fn_sig}"));
+            let after_sig = &views_prod[start + fn_sig.len()..];
+            let next_fn = [
+                after_sig.find("\n    pub(crate) fn "),
+                after_sig.find("\n    fn "),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|off| start + fn_sig.len() + off)
+            .unwrap_or(views_prod.len());
+            let body = &views_prod[start..next_fn];
+            let header_end = body
+                .find(header_end_marker)
+                .unwrap_or_else(|| panic!("{fn_sig} missing marker `{header_end_marker}`"));
+            let header_section = &body[..header_end];
+            if !header_section.contains("header_action_button(") {
+                violations.push(format!(
+                    "views.rs: {fn_sig} header section must use `header_action_button(`"
+                ));
+            }
+            if header_section.contains("Button::new(") {
+                violations.push(format!(
+                    "views.rs: {fn_sig} header section contains raw `Button::new(`; use `header_action_button(` instead"
+                ));
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Desktop views must follow the unified button size tiers (see docs/DESIGN.md):\n{}",
             violations.join("\n")
         );
     }
