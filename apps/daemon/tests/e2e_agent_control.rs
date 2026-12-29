@@ -935,3 +935,222 @@ async fn runner_hosted_agent_continuity_survives_tmated_restart() {
 
     runner.shutdown();
 }
+
+#[tokio::test]
+async fn in_flight_mcp_restart_returns_minus_32000_without_double_execution_and_hooks_dedupe() {
+    use tmate_protocol::{AgentBridgeRunnerFrame, connect_runner_stream, read_frame, write_frame};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg_dir = dir.path().join("config");
+    let ipc = dir
+        .path()
+        .join("tmated.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    let make_cfg = || DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: cfg_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".to_string(),
+        node_name: Some("inflight-node".to_string()),
+        runner_binary: None,
+        sandbox_mode: true,
+        repo_root_hint: None,
+    };
+
+    // Prepare team + pane in the shared SQLite store via engine0, then close engine0.
+    let team_id = {
+        let engine0 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+        seed_session(&engine0, "pane-inflight", RuntimeKind::CopilotCli);
+        match engine0
+            .handle_request(env(ClientRequest::CreateTeam {
+                name: "OnceOnly".to_string(),
+                description: "Non-idempotent MCP test".to_string(),
+                members: Vec::new(),
+            }))
+            .await
+        {
+            ClientResponse::Team(t) => t.id,
+            other => panic!("expected Team, got {other:?}"),
+        }
+    };
+
+    let runner = TestRunner::start(&data_dir, "pane-inflight").await;
+
+    // Connect a mock "tmated #1" L2 bridge that receives the delivered tool call and then
+    // crashes (drops the stream) before writing any response.
+    let mut mock_daemon1 = connect_runner_stream(&runner.endpoint).await.unwrap();
+    write_frame(&mut mock_daemon1, &RunnerRequest::AttachAgentBridge)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_frame::<_, RunnerResponse>(&mut mock_daemon1)
+            .await
+            .unwrap(),
+        RunnerResponse::Ok
+    ));
+
+    let addr = runner.addr;
+    let tok = runner.token.clone();
+    let tid = team_id.clone();
+    let call_task = tokio::spawn(async move {
+        http_post_json(
+            addr,
+            "/mcp",
+            Some(&tok),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {
+                    "name": "tmate_team_post",
+                    "arguments": {
+                        "team_id": tid,
+                        "body": "must-not-run-twice",
+                        "author": "Copilot"
+                    }
+                }
+            }),
+        )
+        .await
+    });
+
+    // Confirm mock daemon #1 actually received the full request (head + body), then drop it!
+    let first: AgentBridgeRunnerFrame = read_frame(&mut mock_daemon1).await.unwrap();
+    let head_eos = match first {
+        AgentBridgeRunnerFrame::HttpRequestHead { end_of_stream, .. } => end_of_stream,
+        other => panic!("expected HttpRequestHead, got {other:?}"),
+    };
+    if !head_eos {
+        let second: AgentBridgeRunnerFrame = read_frame(&mut mock_daemon1).await.unwrap();
+        assert!(matches!(
+            second,
+            AgentBridgeRunnerFrame::HttpRequestBody {
+                end_of_stream: true,
+                ..
+            }
+        ));
+    }
+    drop(mock_daemon1);
+
+    // Start real engine2 on the same data_dir (re-attaches to runner).
+    let engine2 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+
+    // Client must receive -32000 ("request outcome unknown") rather than replaying to engine2.
+    let (status, resp) = tokio::time::timeout(Duration::from_secs(3), call_task)
+        .await
+        .expect("in-flight MCP call should finish with -32000")
+        .unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(resp["id"], 77);
+    assert_eq!(resp["error"]["code"], -32000);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("request outcome unknown")
+    );
+
+    // Give engine2 a moment and verify the non-idempotent team message was NOT executed on engine2.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let msgs = match engine2
+        .handle_request(env(ClientRequest::ListTeamMessages {
+            team_id: team_id.clone(),
+            limit: Some(20),
+            before_ms: None,
+        }))
+        .await
+    {
+        ClientResponse::TeamMessages(m) => m,
+        other => panic!("expected TeamMessages, got {other:?}"),
+    };
+    assert!(
+        msgs.is_empty(),
+        "already-delivered MCP tool call must NOT be replayed onto restarted tmated: {msgs:?}"
+    );
+
+    // Hook (runner_id, seq) deduplication check on AgentControlRuntime.
+    assert!(engine2.mark_hook_seen(&runner.runner_id, 1));
+    assert!(
+        !engine2.mark_hook_seen(&runner.runner_id, 1),
+        "duplicate (runner_id, seq) must be deduped"
+    );
+    assert!(engine2.mark_hook_seen(&runner.runner_id, 2));
+    assert!(engine2.mark_hook_seen("other-runner", 1));
+
+    runner.shutdown();
+}
+
+#[test]
+fn f2_merge_loopback_no_proxy_merges_and_dedupes_only_when_proxy_active() {
+    use std::collections::BTreeMap;
+
+    // 1. No proxy vars -> NO_PROXY untouched.
+    let mut env_vars = BTreeMap::new();
+    let inherited = BTreeMap::new();
+    tmated::merge_loopback_no_proxy(&mut env_vars, &inherited);
+    assert!(!env_vars.contains_key("NO_PROXY"));
+    assert!(!env_vars.contains_key("no_proxy"));
+
+    // 2. HTTPS_PROXY in inherited env + existing NO_PROXY -> merged, deduped, both cases set.
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert(
+        "no_proxy".to_string(),
+        "internal.local, 127.0.0.1".to_string(),
+    );
+    let mut inherited = BTreeMap::new();
+    inherited.insert(
+        "HTTPS_PROXY".to_string(),
+        "http://corp-proxy:8080".to_string(),
+    );
+    inherited.insert(
+        "NO_PROXY".to_string(),
+        "corp.example.com,LOCALHOST".to_string(),
+    );
+
+    tmated::merge_loopback_no_proxy(&mut env_vars, &inherited);
+    let expected = "corp.example.com,LOCALHOST,internal.local,127.0.0.1,::1";
+    assert_eq!(env_vars.get("NO_PROXY").map(String::as_str), Some(expected));
+    assert_eq!(env_vars.get("no_proxy").map(String::as_str), Some(expected));
+
+    // 3. all_proxy in pane env_vars alone also triggers loopback NO_PROXY merge.
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert(
+        "all_proxy".to_string(),
+        "socks5://10.0.0.1:1080".to_string(),
+    );
+    tmated::merge_loopback_no_proxy(&mut env_vars, &BTreeMap::new());
+    assert_eq!(
+        env_vars.get("NO_PROXY").map(String::as_str),
+        Some("localhost,127.0.0.1,::1")
+    );
+    assert_eq!(
+        env_vars.get("no_proxy").map(String::as_str),
+        Some("localhost,127.0.0.1,::1")
+    );
+}
+
+#[test]
+fn f3_sandbox_and_custom_data_dir_never_install_global_copilot_hook() {
+    let tmp = tempdir().unwrap();
+
+    // Production default config -> allowed.
+    let prod = DaemonConfig::default_paths(false);
+    assert!(prod.should_install_global_copilot_hook());
+
+    // Sandbox config (even with default sandbox path or default prod path) -> forbidden.
+    let sandbox_default = DaemonConfig::default_paths(true);
+    assert!(!sandbox_default.should_install_global_copilot_hook());
+
+    let mut sandbox_on_prod_dir = DaemonConfig::default_paths(false);
+    sandbox_on_prod_dir.sandbox_mode = true;
+    assert!(!sandbox_on_prod_dir.should_install_global_copilot_hook());
+
+    // Non-sandbox with custom/temp data_dir -> forbidden.
+    let mut custom_dir = DaemonConfig::default_paths(false);
+    custom_dir.data_dir = tmp.path().join("custom-data");
+    assert!(!custom_dir.should_install_global_copilot_hook());
+}

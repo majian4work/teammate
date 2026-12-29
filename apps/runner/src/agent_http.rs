@@ -242,10 +242,10 @@ impl RunnerAgentBridge {
         let mut st = self.state.lock().expect("agent bridge state lock");
         if st.daemon.as_ref().is_some_and(|d| d.id == bridge_id) {
             st.daemon = None;
-            // Drop in-flight stream senders so waiting MCP handlers know the bridge disconnected
-            // (and can retry/wait for re-attach if response head hasn't been sent yet).
+            // Drop in-flight stream senders so already-delivered MCP handlers fail with
+            // unknown-outcome error (-32000 / 503) instead of replaying non-idempotent calls.
             st.mcp_streams.clear();
-            // Drop sync hook waiters so HTTP callers immediately get `{}` while hooks remain in queue.
+            // Drop sync hook waiters so HTTP callers immediately fail open with `{}`.
             st.hook_waiters.clear();
         }
     }
@@ -525,11 +525,10 @@ impl RunnerAgentBridge {
                     offset = end;
                 }
                 if !body_ok {
+                    // Request head was already delivered to the bridge; do NOT replay
+                    // non-idempotent tool calls to a subsequent daemon instance.
                     self.remove_mcp_stream(stream_id);
-                    if Instant::now() >= deadline {
-                        return write_mcp_timeout_error(stream).await;
-                    }
-                    continue;
+                    return write_mcp_restart_unknown_outcome(stream, &body).await;
                 }
             }
 
@@ -538,12 +537,10 @@ impl RunnerAgentBridge {
             let first_frame = match tokio::time::timeout(remaining, resp_rx.recv()).await {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
-                    // Daemon disconnected before sending response head; retry if budget remains.
+                    // Daemon disconnected after the request was already delivered to the bridge.
+                    // Never replay to the next daemon (may execute non-idempotent tools twice).
                     self.remove_mcp_stream(stream_id);
-                    if Instant::now() >= deadline {
-                        return write_mcp_timeout_error(stream).await;
-                    }
-                    continue;
+                    return write_mcp_restart_unknown_outcome(stream, &body).await;
                 }
                 Err(_) => {
                     let _ = daemon_tx.send(AgentBridgeRunnerFrame::HttpRequestCancel { stream_id });
@@ -660,6 +657,46 @@ async fn write_mcp_timeout_error(stream: &mut TcpStream) -> std::io::Result<()> 
         "Service Unavailable",
         &[("Content-Type", "application/json")],
         body,
+    )
+    .await
+}
+
+async fn write_mcp_restart_unknown_outcome(
+    stream: &mut TcpStream,
+    request_body: &[u8],
+) -> std::io::Result<()> {
+    const MSG: &str = "teammate daemon restarted; request outcome unknown";
+    if let Ok(req_json) = serde_json::from_slice::<serde_json::Value>(request_body)
+        && req_json.get("jsonrpc").is_some()
+    {
+        let id = req_json
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": MSG
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        return write_http_response(
+            stream,
+            503,
+            "Service Unavailable",
+            &[("Content-Type", "application/json")],
+            &bytes,
+        )
+        .await;
+    }
+    write_http_response(
+        stream,
+        503,
+        "Service Unavailable",
+        &[("Content-Type", "text/plain; charset=utf-8")],
+        MSG.as_bytes(),
     )
     .await
 }
@@ -981,6 +1018,92 @@ mod tests {
                 .unwrap_or("")
                 .contains("tmated")
         );
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn in_flight_mcp_does_not_replay_after_bridge_drop_and_returns_minus_32000() {
+        let bridge = RunnerAgentBridge::start(AgentBridgeConfig {
+            hook_queue_capacity: 8,
+            hook_sync_timeout: Duration::from_millis(200),
+            mcp_wait_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+
+        let (runner_side_1, mut daemon_side_1) = tokio::io::duplex(64 * 1024);
+        let b1 = Arc::clone(&bridge);
+        let t1 = tokio::spawn(async move {
+            b1.serve_bridge_stream(runner_side_1).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let addr = bridge.addr();
+        let tok = bridge.token().to_string();
+        let req_task = tokio::spawn(async move {
+            raw_http_post(
+                addr,
+                "/mcp",
+                Some(&tok),
+                &[],
+                r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"tmate_team_post"}}"#,
+            )
+            .await
+        });
+
+        // Daemon 1 receives the delivered request head + body, then crashes/drops without replying.
+        let head: AgentBridgeRunnerFrame = read_frame(&mut daemon_side_1).await.unwrap();
+        let end_of_stream = match head {
+            AgentBridgeRunnerFrame::HttpRequestHead { end_of_stream, .. } => end_of_stream,
+            other => panic!("expected HttpRequestHead, got {other:?}"),
+        };
+        if !end_of_stream {
+            let body_frame: AgentBridgeRunnerFrame = read_frame(&mut daemon_side_1).await.unwrap();
+            assert!(matches!(
+                body_frame,
+                AgentBridgeRunnerFrame::HttpRequestBody {
+                    end_of_stream: true,
+                    ..
+                }
+            ));
+        }
+        drop(daemon_side_1);
+        let _ = t1.await;
+
+        // Immediately attach daemon 2 to verify the already-delivered request is NOT replayed.
+        let (runner_side_2, mut daemon_side_2) = tokio::io::duplex(64 * 1024);
+        let b2 = Arc::clone(&bridge);
+        let t2 = tokio::spawn(async move {
+            b2.serve_bridge_stream(runner_side_2).await;
+        });
+
+        let (status, resp_body) = tokio::time::timeout(Duration::from_secs(2), req_task)
+            .await
+            .expect("in-flight request must fail immediately after bridge drop")
+            .unwrap();
+        assert_eq!(status, 503);
+        let parsed: serde_json::Value = serde_json::from_str(&resp_body).unwrap();
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["error"]["code"], -32000);
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("request outcome unknown")
+        );
+
+        // Daemon 2 must NOT receive any replayed frame.
+        let replayed = tokio::time::timeout(
+            Duration::from_millis(120),
+            read_frame::<_, AgentBridgeRunnerFrame>(&mut daemon_side_2),
+        )
+        .await;
+        assert!(
+            replayed.is_err(),
+            "already-delivered MCP request must never be replayed to daemon 2"
+        );
+
+        drop(daemon_side_2);
+        let _ = t2.await;
         bridge.shutdown();
     }
 }

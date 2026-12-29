@@ -136,6 +136,94 @@ impl DaemonConfig {
             repo_root_hint: std::env::current_dir().ok(),
         }
     }
+
+    /// Only the default (non-sandbox, default `data_dir`) `tmated` instance may write to
+    /// user-global hook files such as `~/.copilot/hooks/teammate.json`.
+    pub fn should_install_global_copilot_hook(&self) -> bool {
+        if self.sandbox_mode {
+            return false;
+        }
+        let prod_data_dir = Self::default_paths(false).data_dir;
+        paths_equivalent(&self.data_dir, &prod_data_dir)
+    }
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        let na = a.to_string_lossy().replace('/', "\\");
+        let nb = b.to_string_lossy().replace('/', "\\");
+        na.trim_end_matches('\\')
+            .eq_ignore_ascii_case(nb.trim_end_matches('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// When any proxy environment variable (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, either case)
+/// is active in `env_vars` or `inherited_env`, merge `localhost,127.0.0.1,::1` into both
+/// `NO_PROXY` and `no_proxy` (preserving existing entries without duplicates) so agent MCP
+/// and hook HTTP clients never route runner loopback traffic through a corporate proxy.
+pub fn merge_loopback_no_proxy(
+    env_vars: &mut BTreeMap<String, String>,
+    inherited_env: &BTreeMap<String, String>,
+) {
+    const PROXY_KEYS: [&str; 6] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    let has_proxy = PROXY_KEYS.iter().any(|k| {
+        env_vars
+            .get(*k)
+            .or_else(|| inherited_env.get(*k))
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    if !has_proxy {
+        return;
+    }
+
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_list = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                merged.push(trimmed.to_string());
+            }
+        }
+    };
+
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Some(v) = inherited_env.get(key) {
+            push_list(v);
+        }
+        if let Some(v) = env_vars.get(key) {
+            push_list(v);
+        }
+    }
+    for required in ["localhost", "127.0.0.1", "::1"] {
+        push_list(required);
+    }
+
+    let value = merged.join(",");
+    env_vars.insert("NO_PROXY".to_string(), value.clone());
+    env_vars.insert("no_proxy".to_string(), value);
 }
 
 pub fn default_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
@@ -1388,6 +1476,10 @@ impl TmatedEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    pub fn mark_hook_seen(&self, runner_id: &str, seq: u64) -> bool {
+        self.agent_control.mark_hook_seen(runner_id, seq)
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -8243,7 +8335,9 @@ fi
             };
             if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
             {
-                if runtime == tmate_domain::RuntimeKind::CopilotCli {
+                if runtime == tmate_domain::RuntimeKind::CopilotCli
+                    && self.config.should_install_global_copilot_hook()
+                {
                     let _ =
                         tmate_agent_adapters::ensure_copilot_user_hook_installed(&runner_bin_str);
                 }
@@ -8255,6 +8349,10 @@ fi
                 env_vars.extend(wiring.env);
             }
         }
+
+        // Ensure agent HTTP clients (MCP / hooks) bypass corporate proxies for loopback.
+        let inherited_env: BTreeMap<String, String> = std::env::vars().collect();
+        merge_loopback_no_proxy(&mut env_vars, &inherited_env);
 
         self.attach_runner_agent_bridge(
             runner_id.clone(),

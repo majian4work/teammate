@@ -58,10 +58,20 @@ struct DiagnosticsState {
     recent_events: VecDeque<AgentDiagnosticEvent>,
 }
 
+const MAX_SEEN_HOOK_SEQS_PER_RUNNER: usize = 1024;
+
+#[derive(Default)]
+struct SeenHookWindow {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
 /// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
 pub struct AgentControlRuntime {
     pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
     bootstrapped_panes: Mutex<HashSet<String>>,
+    /// Per-runner bounded deduplication window for `(runner_id, seq)` hook deliveries.
+    seen_hooks: Mutex<HashMap<String, SeenHookWindow>>,
     diagnostics: Mutex<DiagnosticsState>,
     turn_completed_tx: broadcast::Sender<String>,
 }
@@ -72,6 +82,7 @@ impl Default for AgentControlRuntime {
         Self {
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_panes: Mutex::new(HashSet::new()),
+            seen_hooks: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
             turn_completed_tx,
         }
@@ -79,6 +90,25 @@ impl Default for AgentControlRuntime {
 }
 
 impl AgentControlRuntime {
+    /// Records `(runner_id, seq)` as processed. Returns `true` if this is the first time
+    /// seeing this hook sequence number for `runner_id`, or `false` if it is a duplicate replay.
+    pub fn mark_hook_seen(&self, runner_id: &str, seq: u64) -> bool {
+        let mut map = self
+            .seen_hooks
+            .lock()
+            .expect("agent_control seen_hooks lock");
+        let window = map.entry(runner_id.to_string()).or_default();
+        if !window.set.insert(seq) {
+            return false;
+        }
+        window.order.push_back(seq);
+        while window.order.len() > MAX_SEEN_HOOK_SEQS_PER_RUNNER {
+            if let Some(oldest) = window.order.pop_front() {
+                window.set.remove(&oldest);
+            }
+        }
+        true
+    }
     /// Returns `true` the first time a session triggers scenario bootstrap injection.
     pub fn claim_first_turn_bootstrap(&self, pane_id: &str) -> bool {
         let mut set = self
@@ -343,17 +373,34 @@ pub async fn run_runner_agent_bridge(
                     expects_response,
                     ..
                 } => {
-                    let (status, headers, resp_body) =
-                        handle_runner_hook_event(&engine, &pane_id, query.as_deref(), &body);
-                    let reply = if expects_response {
-                        AgentBridgeDaemonFrame::HookResponse {
-                            seq,
-                            status,
-                            headers,
-                            body: resp_body,
+                    let reply = if !engine.agent_control.mark_hook_seen(&runner_id, seq) {
+                        // Duplicate snapshot replay for an already-applied (runner_id, seq).
+                        if expects_response {
+                            AgentBridgeDaemonFrame::HookResponse {
+                                seq,
+                                status: 200,
+                                headers: vec![(
+                                    "Content-Type".to_string(),
+                                    "application/json".to_string(),
+                                )],
+                                body: b"{}".to_vec(),
+                            }
+                        } else {
+                            AgentBridgeDaemonFrame::HookAck { seq }
                         }
                     } else {
-                        AgentBridgeDaemonFrame::HookAck { seq }
+                        let (status, headers, resp_body) =
+                            handle_runner_hook_event(&engine, &pane_id, query.as_deref(), &body);
+                        if expects_response {
+                            AgentBridgeDaemonFrame::HookResponse {
+                                seq,
+                                status,
+                                headers,
+                                body: resp_body,
+                            }
+                        } else {
+                            AgentBridgeDaemonFrame::HookAck { seq }
+                        }
                     };
                     if tx.send(reply).is_err() {
                         break;
