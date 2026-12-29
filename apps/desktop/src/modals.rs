@@ -612,7 +612,7 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(t(loc, TextKey::AddWorkspace), cx))
+            .child(self.render_modal_header(t(loc, TextKey::AddServer), cx))
             .child(
                 v_flex()
                     .p_4()

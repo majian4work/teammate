@@ -22,6 +22,22 @@ use std::collections::{BTreeMap, HashMap};
 use tmate_domain::{ApprovalStatus, CiStatus, PaneStatus, PrRecord, PrState, ServerStatus};
 use tmate_i18n::{Locale, TextKey, t};
 
+const LOCAL_DATETIME_FMT: &str = "%Y-%m-%d %H:%M";
+
+/// Format a UTC timestamp in the viewer's local timezone (`YYYY-MM-DD HH:MM`).
+pub(crate) fn format_local_datetime(dt: chrono::DateTime<chrono::Utc>) -> String {
+    dt.with_timezone(&chrono::Local)
+        .format(LOCAL_DATETIME_FMT)
+        .to_string()
+}
+
+/// Format a filesystem `SystemTime` in the viewer's local timezone (`YYYY-MM-DD HH:MM`).
+pub(crate) fn format_local_system_time(st: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(st)
+        .format(LOCAL_DATETIME_FMT)
+        .to_string()
+}
+
 /// Convert any embedded UTC build timestamp (`YYYY-MM-DD HH:MMZ`) in a version
 /// string into the viewer's local timezone (`YYYY-MM-DD HH:MM`) for display,
 /// while keeping the underlying canonical UTC string untouched for comparisons.
@@ -38,13 +54,9 @@ pub(crate) fn format_version_for_display(ver: &str) -> String {
             && slice[13] == b':'
             && slice[16] == b'Z'
             && let Ok(ts_str) = std::str::from_utf8(&slice[..16])
-            && let Ok(naive) = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M")
+            && let Ok(naive) = chrono::NaiveDateTime::parse_from_str(ts_str, LOCAL_DATETIME_FMT)
         {
-            let local = naive
-                .and_utc()
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string();
+            let local = format_local_datetime(naive.and_utc());
             let mut out = String::with_capacity(ver.len());
             out.push_str(&ver[..i]);
             out.push_str(&local);
@@ -4668,7 +4680,8 @@ impl TmateApp {
             let version_line = if let Some(st) = self.snapshot.status.as_ref() {
                 format!(
                     "v{app_ver} · tmated v{} · protocol v{}",
-                    st.daemon_version, st.protocol_version
+                    format_version_for_display(&st.daemon_version),
+                    st.protocol_version
                 )
             } else {
                 format!("v{app_ver} · {}", t(loc, TextKey::DaemonNotConnected))
@@ -5583,15 +5596,10 @@ impl TmateApp {
                 std::env::current_exe()
                     .ok()
                     .map(|p| {
-                        let mtime =
-                            std::fs::metadata(&p)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .map(|st| {
-                                    chrono::DateTime::<chrono::Local>::from(st)
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string()
-                                });
+                        let mtime = std::fs::metadata(&p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .map(format_local_system_time);
                         (p.to_string_lossy().to_string(), mtime)
                     })
                     .unwrap_or_else(|| ("(unknown)".to_string(), None))
@@ -5681,18 +5689,10 @@ impl TmateApp {
             );
 
         if let Some(st) = &self.snapshot.status {
-            let started_local = st
-                .started_at
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
+            let started_local = format_local_datetime(st.started_at);
             let build_local = st
                 .build_mtime
-                .map(|m| {
-                    m.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                })
+                .map(format_local_datetime)
                 .unwrap_or_else(|| "unknown (older tmated)".to_string());
             let mesh_str = st
                 .mesh_listen_addr
@@ -5860,7 +5860,10 @@ impl TmateApp {
                                     "{:?} · {} {} · {} {}",
                                     srv.status,
                                     t(loc, TextKey::DebugDaemonLabel),
-                                    srv.daemon_version.as_deref().unwrap_or("-"),
+                                    srv.daemon_version
+                                        .as_deref()
+                                        .map(format_version_for_display)
+                                        .unwrap_or_else(|| "-".to_string()),
                                     t(loc, TextKey::DebugMeshLabel),
                                     srv.mesh_addr.as_deref().unwrap_or("-")
                                 )),
@@ -6158,11 +6161,7 @@ impl TmateApp {
                     .unwrap_or_else(|| "-".to_string());
                 let build_str = sess
                     .runner_build_mtime
-                    .map(|m| {
-                        m.with_timezone(&chrono::Local)
-                            .format("%m-%d %H:%M:%S")
-                            .to_string()
-                    })
+                    .map(format_local_datetime)
                     .unwrap_or_else(|| "-".to_string());
                 let (vt_label, vt_color) = match sess.runner_vt_snapshot {
                     Some(true) => (t(loc, TextKey::DebugVtSnapshotReady), cx.theme().green),

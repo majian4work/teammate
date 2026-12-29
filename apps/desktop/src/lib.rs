@@ -7806,6 +7806,7 @@ impl TmateApp {
             String::new()
         };
 
+        let daemon_ver_disp = views::format_version_for_display(&mismatch.daemon_version);
         let detail = if mismatch.foreign {
             format!(
                 "Unrecognized local tmated{pid_part} — reinstall or restart tmated (Desktop v{desktop_ver}, epoch {}, protocol v{desktop_proto})",
@@ -7813,18 +7814,18 @@ impl TmateApp {
             )
         } else if !mismatch.l0_overlap {
             format!(
-                "Desktop v{desktop_ver} (protocol v{desktop_proto}) · tmated v{}{pid_part} (protocol v{})",
-                mismatch.daemon_version, mismatch.protocol_version
+                "Desktop v{desktop_ver} (protocol v{desktop_proto}) · tmated v{daemon_ver_disp}{pid_part} (protocol v{})",
+                mismatch.protocol_version
             )
         } else if daemon_older {
             format!(
-                "tmated v{}{pid_part} (protocol v{}) → Desktop v{desktop_ver} (protocol v{desktop_proto})",
-                mismatch.daemon_version, mismatch.protocol_version
+                "tmated v{daemon_ver_disp}{pid_part} (protocol v{}) → Desktop v{desktop_ver} (protocol v{desktop_proto})",
+                mismatch.protocol_version
             )
         } else {
             format!(
-                "Desktop v{desktop_ver} (protocol v{desktop_proto}) → tmated v{} (protocol v{}, min v{})",
-                mismatch.daemon_version, mismatch.protocol_version, mismatch.min_compat_version
+                "Desktop v{desktop_ver} (protocol v{desktop_proto}) → tmated v{daemon_ver_disp} (protocol v{}, min v{})",
+                mismatch.protocol_version, mismatch.min_compat_version
             )
         };
 
