@@ -772,19 +772,27 @@ pub(crate) fn format_bootstrap_progress(loc: Locale, p: &BootstrapProgressUi) ->
             _ => t(loc, TextKey::UpdateStatusUpdating).to_string(),
         },
         "fetching" => {
-            let prefix = t(loc, TextKey::BootstrapStageFetching);
-            let target = p.peer.as_deref().unwrap_or("");
+            let tpl = t(loc, TextKey::BootstrapStageFetching);
+            let target = p.peer.as_deref().unwrap_or("").trim();
+            let prefix = if target.is_empty() {
+                String::new()
+            } else {
+                tpl.replace("{server}", target)
+            };
             match (p.fetched_bytes, p.total_bytes) {
                 (Some(fetched), Some(total)) if total > 0 => {
                     let f_mib = fetched as f64 / (1024.0 * 1024.0);
                     let t_mib = total as f64 / (1024.0 * 1024.0);
-                    if target.is_empty() {
-                        format!("{prefix} {f_mib:.1}/{t_mib:.1} MiB")
+                    let pct = ((fetched as f64 / total as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u64;
+                    if prefix.is_empty() {
+                        format!("{f_mib:.1}/{t_mib:.1} MiB ({pct}%)")
                     } else {
-                        format!("{prefix} {target} ({f_mib:.1}/{t_mib:.1} MiB)")
+                        format!("{prefix} {f_mib:.1}/{t_mib:.1} MiB ({pct}%)")
                     }
                 }
-                _ if !target.is_empty() => format!("{prefix} {target}…"),
+                _ if !prefix.is_empty() => format!("{prefix}…"),
                 _ => t(loc, TextKey::UpdateStatusUpdating).to_string(),
             }
         }
@@ -2864,17 +2872,17 @@ mod tests {
 
         let fetching = super::BootstrapProgressUi {
             stage: "fetching".into(),
-            peer: Some("bmg-dev".into()),
-            fetched_bytes: Some(12 * 1024 * 1024),
-            total_bytes: Some(28 * 1024 * 1024),
+            peer: Some("majian-desk".into()),
+            fetched_bytes: Some(12 * 1024 * 1024 + 307 * 1024),
+            total_bytes: Some(27 * 1024 * 1024 + 717 * 1024),
         };
         assert_eq!(
             super::format_bootstrap_progress(Locale::En, &fetching),
-            "Fetching from bmg-dev (12.0/28.0 MiB)"
+            "Fetching from majian-desk 12.3/27.7 MiB (44%)"
         );
         assert_eq!(
             super::format_bootstrap_progress(Locale::ZhCn, &fetching),
-            "拉取自 bmg-dev (12.0/28.0 MiB)"
+            "正在从 majian-desk 拉取 12.3/27.7 MiB (44%)"
         );
 
         let installing = super::BootstrapProgressUi {

@@ -342,11 +342,12 @@ impl TmateApp {
                             }
                             parts.join(" · ")
                         } else if srv.status == ServerStatus::Offline {
+                            let offline = t(loc, TextKey::StatusOffline);
                             if let Some(addr) = &srv.mesh_addr {
-                                format!("Offline · {addr}")
+                                format!("{offline} · {addr}")
                             } else if let Some(ssh) = &srv.ssh {
                                 format!(
-                                    "Offline · ssh {}{}",
+                                    "{offline} · ssh {}{}",
                                     ssh.user
                                         .as_deref()
                                         .map(|u| format!("{u}@"))
@@ -354,10 +355,10 @@ impl TmateApp {
                                     ssh.hostname
                                 )
                             } else {
-                                "Offline".to_string()
+                                offline.to_string()
                             }
                         } else if srv.status == ServerStatus::Upgrading {
-                            "Upgrading…".to_string()
+                            format!("{}…", t(loc, TextKey::StatusUpgrading))
                         } else if let Some(ssh) = &srv.ssh {
                             format!(
                                 "ssh {}{}",
@@ -368,7 +369,7 @@ impl TmateApp {
                                 ssh.hostname
                             )
                         } else {
-                            "Not initialized".to_string()
+                            t(loc, TextKey::StatusNotInitialized).to_string()
                         };
 
                         let sid = srv.id.clone();
