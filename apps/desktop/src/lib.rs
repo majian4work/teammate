@@ -811,7 +811,15 @@ pub struct TmateApp {
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) rename_server_input: Entity<InputState>,
-    pub(crate) poll_boost: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) daemon_reconnecting: bool,
+    pub(crate) dirty_output_panes: std::collections::HashSet<String>,
+    pub(crate) catchup_in_flight: std::collections::HashSet<String>,
+    pub(crate) catchup_needs_rerun: std::collections::HashSet<String>,
+    pub(crate) sync_flush_timers: std::collections::HashSet<String>,
+    pub(crate) predict_expire_timers: std::collections::HashSet<String>,
+    pub(crate) last_synced_visible_panes: Vec<String>,
+    pub(crate) sub_vis_tx: tokio::sync::watch::Sender<Vec<String>>,
+    pub(crate) sub_stop_tx: tokio::sync::watch::Sender<bool>,
     pub(crate) current_files_dir: String,
     pub(crate) files_filter_input: Entity<InputState>,
     pub(crate) pending_clear_files_filter: bool,
@@ -924,8 +932,8 @@ pub struct TmateApp {
     last_saved_window_state: Option<window_state::PersistedWindowState>,
 
     _subscriptions: Vec<Subscription>,
-    _poll_task: Task<()>,
-    _event_task: Task<()>,
+    _sub_task: Task<()>,
+    _snapshot_task: Option<Task<()>>,
     _keystroke_sub: Subscription,
 }
 
@@ -1033,454 +1041,9 @@ impl TmateApp {
         );
 
         let client = Arc::new(client);
-        let poll_boost = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let poll_boost_bg = Arc::clone(&poll_boost);
-
-        let poll_task = cx.spawn(async move |weak, cx| {
-            let mut active_ticks: u8 = 20;
-            let mut poll_tick: u64 = 0;
-            let mut bg_cursor: usize = 0;
-            let mut last_was_long_poll = false;
-            let mut last_had_data = false;
-            loop {
-                poll_tick = poll_tick.wrapping_add(1);
-                if poll_boost_bg.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    active_ticks = 20;
-                }
-                let delay = if last_had_data {
-                    Duration::from_millis(2)
-                } else if last_was_long_poll {
-                    Duration::from_millis(6)
-                } else if active_ticks > 0 {
-                    active_ticks -= 1;
-                    Duration::from_millis(12)
-                } else {
-                    Duration::from_millis(100)
-                };
-                last_was_long_poll = false;
-                last_had_data = false;
-                cx.background_executor().timer(delay).await;
-
-                let maybe_reqs = weak
-                    .read_with(cx, |this, _| {
-                        // Wait until the terminal canvas has been measured at least once so
-                        // initial ring-buffer replay feeds into the real viewport `(cols, rows)`
-                        // instead of an 80x24 default grid that mangles full-screen TUIs.
-                        let has_viewport = this.last_viewport_size.is_some();
-                        let is_session_local = |sid: &str| {
-                            this.snapshot
-                                .sessions
-                                .iter()
-                                .find(|s| s.id == sid)
-                                .map(|s| this.is_local_server_id(&s.server_id))
-                                .unwrap_or(true)
-                        };
-                        let mut targets: Vec<(String, u64, bool)> = Vec::new();
-                        let primary_sid = if this.active_view == ActiveView::SelfImproveDebug
-                            && this.self_improve_tab == SelfImproveSubTab::SelfImprove
-                        {
-                            this.active_self_evolve_pane().map(|s| s.id.clone())
-                        } else {
-                            this.selected_pane_id.clone()
-                        };
-                        if let Some(sid) = primary_sid {
-                            let offset = this
-                                .terminal_buffers
-                                .get(&sid)
-                                .map(|b| b.next_offset)
-                                .unwrap_or(0);
-                            if offset > 0 || has_viewport {
-                                let local = is_session_local(&sid);
-                                targets.push((sid, offset, local));
-                            }
-                        }
-                        // Also round-robin poll one background open tab every 8 ticks so its
-                        // dynamic OSC title/cwd stays fresh even when unfocused.
-                        if poll_tick.is_multiple_of(8) {
-                            let bg_tabs: Vec<&String> = this
-                                .open_terminal_tabs
-                                .iter()
-                                .filter(|id| !targets.iter().any(|(t, _, _)| t == *id))
-                                .collect();
-                            if !bg_tabs.is_empty() {
-                                let bg_sid = bg_tabs[bg_cursor % bg_tabs.len()].clone();
-                                let bg_offset = this
-                                    .terminal_buffers
-                                    .get(&bg_sid)
-                                    .map(|b| b.next_offset)
-                                    .unwrap_or(0);
-                                if bg_offset > 0 || has_viewport {
-                                    let local = is_session_local(&bg_sid);
-                                    targets.push((bg_sid, bg_offset, local));
-                                }
-                            }
-                        }
-                        if targets.is_empty() {
-                            None
-                        } else {
-                            Some((Arc::clone(&this.client), Arc::clone(&this.runtime), targets))
-                        }
-                    })
-                    .ok()
-                    .flatten();
-
-                let Some((client, rt, targets)) = maybe_reqs else {
-                    if weak.upgrade().is_none() {
-                        break;
-                    }
-                    continue;
-                };
-                if targets.len() > 1 {
-                    bg_cursor = bg_cursor.wrapping_add(1);
-                }
-
-                let use_long_poll = targets.len() == 1;
-                last_was_long_poll = use_long_poll;
-                let chunks = cx
-                    .background_executor()
-                    .spawn(async move {
-                        rt.block_on(async move {
-                            let mut join_set = tokio::task::JoinSet::new();
-                            for (sid, offset, is_local) in targets {
-                                let client = Arc::clone(&client);
-                                join_set.spawn(async move {
-                                    // For the focused tab, use server-side long-poll (up to 180ms
-                                    // on remote Mesh sessions, 60ms on local) so PTY bytes return
-                                    // immediately like a push stream with zero idle polling waste.
-                                    let wait_ms = if use_long_poll {
-                                        Some(if is_local { 60 } else { 180 })
-                                    } else {
-                                        None
-                                    };
-                                    let Ok(mut chunk) = client
-                                        .read_terminal_wait(sid.clone(), offset, wait_ms)
-                                        .await
-                                    else {
-                                        return None;
-                                    };
-                                    if chunk.data.is_empty() && !chunk.exited {
-                                        return None;
-                                    }
-                                    // Burst-coalesce multi-write shell redraws (e.g. zsh-autocomplete
-                                    // clear + command output + prompt redraw) over a brief 4ms window
-                                    // for LOCAL sessions only. Remote Mesh sessions skip extra polls
-                                    // so every keystroke paints in a single network round-trip.
-                                    if is_local && !chunk.exited {
-                                        for _ in 0..3 {
-                                            tokio::time::sleep(Duration::from_millis(4)).await;
-                                            match client
-                                                .read_terminal(sid.clone(), chunk.next_offset)
-                                                .await
-                                            {
-                                                Ok(more)
-                                                    if !more.data.is_empty() || more.exited =>
-                                                {
-                                                    chunk.data.extend_from_slice(&more.data);
-                                                    chunk.next_offset = more.next_offset;
-                                                    chunk.exited = more.exited;
-                                                    if more.exited {
-                                                        break;
-                                                    }
-                                                }
-                                                _ => break,
-                                            }
-                                        }
-                                    }
-                                    Some(chunk)
-                                });
-                            }
-                            let mut out = Vec::new();
-                            while let Some(res) = join_set.join_next().await {
-                                if let Ok(Some(chunk)) = res {
-                                    out.push(chunk);
-                                }
-                            }
-                            out
-                        })
-                    })
-                    .await;
-
-                if !chunks.is_empty() {
-                    active_ticks = 20;
-                    last_had_data = true;
-                    let answerbacks = weak.update(cx, |this, cx| {
-                        let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
-                        let viewport_size = this.last_viewport_size;
-                        let mut cwd_updates: Vec<(String, String)> = Vec::new();
-                        for chunk in &chunks {
-                            let buf = this
-                                .terminal_buffers
-                                .entry(chunk.pane_id.clone())
-                                .or_insert_with(PaneTerminalBuffer::new);
-                            // Ensure background tabs also replay into the real viewport size
-                            // before feeding any buffered output.
-                            if buf.negotiated_cols == 0
-                                && let Some((cols, rows)) = viewport_size
-                            {
-                                buf.grid.resize(cols as usize, rows as usize);
-                            }
-                            if chunk.next_offset < buf.next_offset {
-                                // Runner was restored/restarted (e.g. after server reboot or crash):
-                                // reset local VT grid & re-negotiate viewport size so the new stream
-                                // replays cleanly without leaving stale pre-reboot output.
-                                let (cols, rows) = viewport_size.unwrap_or((120, 32));
-                                buf.grid = TermGrid::new(cols as usize, rows as usize);
-                                buf.next_offset = 0;
-                                buf.negotiated_cols = 0;
-                                buf.negotiated_rows = 0;
-                                buf.selection = None;
-                                buf.selecting = false;
-                                buf.selection_anchor = None;
-                            }
-                            if chunk.next_offset > buf.next_offset {
-                                let is_initial_replay = buf.next_offset == 0;
-                                let prev_cwd = buf.grid.cwd().map(str::to_string);
-                                let generated = buf.grid.feed(&chunk.data);
-                                // Never echo historical terminal query answerbacks (e.g. DSR/OSC)
-                                // back into a live PTY during initial ring-buffer replay.
-                                if !is_initial_replay {
-                                    for bytes in generated {
-                                        all_answerbacks.push((chunk.pane_id.clone(), bytes));
-                                    }
-                                }
-                                let next_cwd = buf.grid.cwd().map(str::to_string);
-                                if next_cwd != prev_cwd
-                                    && let Some(cwd) = next_cwd
-                                {
-                                    cwd_updates.push((chunk.pane_id.clone(), cwd));
-                                }
-                                buf.next_offset = chunk.next_offset;
-                            }
-                            buf.exited = chunk.exited;
-                            if chunk.exited {
-                                buf.grid.set_exited(true);
-                            }
-                        }
-                        // Lead-session follow: `cd` (OSC 7) inside a Workspace's Lead tab/pane
-                        // automatically updates that Workspace's root path, Files/Git inspector,
-                        // and default display name; non-lead tabs/panes stay independent.
-                        let mut prefs_changed = false;
-                        let mut refresh_inspector = false;
-                        let active_gid = this.active_pane_group_id();
-                        for (sid, cwd) in cwd_updates {
-                            if let Some(gid) = this
-                                .snapshot
-                                .sessions
-                                .iter()
-                                .find(|s| s.id == sid)
-                                .map(|s| s.workspace_key().to_string())
-                                && this.is_workspace_lead_pane(&gid, &sid)
-                                && this.workspace_root_paths.get(&gid).map(String::as_str)
-                                    != Some(cwd.as_str())
-                            {
-                                this.workspace_root_paths.insert(gid.clone(), cwd);
-                                prefs_changed = true;
-                                if active_gid.as_deref() == Some(gid.as_str())
-                                    && this.right_panel_open
-                                {
-                                    this.current_files_dir.clear();
-                                    refresh_inspector = true;
-                                }
-                            }
-                        }
-                        if prefs_changed {
-                            this.persist_ui_prefs();
-                        }
-                        if refresh_inspector {
-                            this.refresh_workspace_inspector(cx);
-                        }
-                        cx.notify();
-                        (
-                            all_answerbacks,
-                            Arc::clone(&this.client),
-                            Arc::clone(&this.runtime),
-                        )
-                    });
-
-                    // Some terminal escape sequences (cursor position reports, OSC color
-                    // queries, …) expect an immediate reply written back to the PTY — forward
-                    // any the VT100 parser generated while processing this chunk.
-                    if let Ok((answerbacks, client, rt)) = answerbacks {
-                        for (sid, bytes) in answerbacks {
-                            let client = Arc::clone(&client);
-                            let rt = Arc::clone(&rt);
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = rt.block_on(async move {
-                                        client.write_terminal(sid, bytes).await
-                                    });
-                                })
-                                .detach();
-                        }
-                    }
-                } else {
-                    let _ = weak.update(cx, |this, cx| {
-                        let mut changed = false;
-                        if let Some(sid) = this.selected_pane_id.clone()
-                            && let Some(buf) = this.terminal_buffers.get_mut(&sid)
-                        {
-                            if buf.grid.flush_stale_sync_update() {
-                                changed = true;
-                            }
-                            if buf.grid.expire_stale_predictions() {
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        });
-
-        // Live Mesh & daemon event stream (auto-reconnects cleanly across online `tmated`
-        // upgrades and refreshes the workbench snapshot off the UI thread).
-        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<tmate_protocol::DaemonEvent>();
-        let ev_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let ev_client = Arc::clone(&client);
-            let stop_bg = Arc::clone(&ev_stop);
-            runtime.spawn(async move {
-                let mut last_seq = 0u64;
-                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                    let tx = ev_tx.clone();
-                    let stop_cb = Arc::clone(&stop_bg);
-                    let res = ev_client
-                        .stream_events(last_seq, |ev| {
-                            if ev.seq > last_seq {
-                                last_seq = ev.seq;
-                            }
-                            if tx.send(ev).is_err() {
-                                stop_cb.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return false;
-                            }
-                            !stop_cb.load(std::sync::atomic::Ordering::Relaxed)
-                        })
-                        .await;
-                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    if res.is_err() {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                }
-            });
-        }
-
-        let event_task = cx.spawn(async move |weak, cx| {
-            let mut ticks_since_session_poll: u8 = 0;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-
-                if weak.upgrade().is_none() {
-                    ev_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
-
-                let mut latest_banner: Option<String> = None;
-                let mut got_events = false;
-                while let Ok(ev) = ev_rx.try_recv() {
-                    got_events = true;
-                    if matches!(
-                        ev.event_type.as_str(),
-                        "approval.created"
-                            | "pr.auto_linked"
-                            | "mesh.peer_joined"
-                            | "workspace.handed_off"
-                    ) {
-                        latest_banner = Some(ev.summary);
-                    }
-                }
-
-                let _ = weak.update(cx, |this, cx| {
-                    this.sync_status_notice_timer(cx);
-                });
-
-                if !got_events {
-                    ticks_since_session_poll = ticks_since_session_poll.saturating_add(1);
-                    // Lightweight ~2s poll for live `detected_agent` and `working_dir` changes
-                    // inside already-running PTY tabs (no daemon event is emitted when a user
-                    // runs `copilot` or `cd` inside a shell).
-                    if ticks_since_session_poll < 6 {
-                        continue;
-                    }
-                    ticks_since_session_poll = 0;
-
-                    let maybe_ctx = weak
-                        .read_with(cx, |this, _| {
-                            (Arc::clone(&this.client), Arc::clone(&this.runtime))
-                        })
-                        .ok();
-                    let Some((c, rt)) = maybe_ctx else {
-                        break;
-                    };
-
-                    let sessions_res = cx
-                        .background_executor()
-                        .spawn(async move { rt.block_on(c.list_panes()) })
-                        .await;
-
-                    if let Ok(fresh_sessions) = sessions_res {
-                        let _ = weak.update(cx, |this, cx| {
-                            let changed = this.snapshot.sessions.len() != fresh_sessions.len()
-                                || this
-                                    .snapshot
-                                    .sessions
-                                    .iter()
-                                    .zip(fresh_sessions.iter())
-                                    .any(|(old, new)| {
-                                        old.id != new.id
-                                            || old.status != new.status
-                                            || old.detected_agent != new.detected_agent
-                                            || old.working_dir != new.working_dir
-                                    });
-                            if changed {
-                                this.snapshot.sessions = fresh_sessions;
-                                let snap_clone = this.snapshot.clone();
-                                this.sync_tabs_with_snapshot(&snap_clone);
-                                cx.notify();
-                            }
-                        });
-                    }
-                    continue;
-                }
-
-                ticks_since_session_poll = 0;
-
-                let maybe_ctx = weak
-                    .read_with(cx, |this, _| {
-                        (Arc::clone(&this.client), Arc::clone(&this.runtime))
-                    })
-                    .ok();
-                let Some((c, rt)) = maybe_ctx else {
-                    break;
-                };
-
-                let snap_res = cx
-                    .background_executor()
-                    .spawn(async move { rt.block_on(fetch_snapshot(c)) })
-                    .await;
-
-                if let Ok(snap) = snap_res {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.sync_tabs_with_snapshot(&snap);
-                        this.snapshot = snap;
-                        if this.active_view == ActiveView::TeamChat {
-                            this.refresh_active_team_messages(cx);
-                        }
-                        if let Some(msg) = latest_banner {
-                            this.banner_message = Some(msg);
-                        }
-                        cx.notify();
-                    });
-                }
-            }
-        });
+        let (sub_vis_tx, _) = tokio::sync::watch::channel::<Vec<String>>(Vec::new());
+        let (sub_stop_tx, _) = tokio::sync::watch::channel::<bool>(false);
+        let sub_task = Task::ready(());
 
         let term_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1916,7 +1479,15 @@ impl TmateApp {
             dynamic_creds_probing: false,
             rename_session_input,
             rename_server_input,
-            poll_boost,
+            daemon_reconnecting: false,
+            dirty_output_panes: std::collections::HashSet::new(),
+            catchup_in_flight: std::collections::HashSet::new(),
+            catchup_needs_rerun: std::collections::HashSet::new(),
+            sync_flush_timers: std::collections::HashSet::new(),
+            predict_expire_timers: std::collections::HashSet::new(),
+            last_synced_visible_panes: Vec::new(),
+            sub_vis_tx,
+            sub_stop_tx,
             current_files_dir: String::new(),
             files_filter_input,
             pending_clear_files_filter: false,
@@ -2012,8 +1583,8 @@ impl TmateApp {
                 quick_switcher_sub,
                 window_bounds_sub,
             ],
-            _poll_task: poll_task,
-            _event_task: event_task,
+            _sub_task: sub_task,
+            _snapshot_task: None,
             _keystroke_sub: keystroke_sub,
         };
 
@@ -2051,6 +1622,8 @@ impl TmateApp {
         }
         // Populate Files/Git inspector asynchronously right after first paint.
         app.refresh_workspace_inspector(cx);
+        // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
+        app.start_l1_subscription(cx);
 
         // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
         // audit log) right after first paint without slowing down window open.
@@ -2596,8 +2169,6 @@ impl TmateApp {
                 same_server_next.or_else(|| self.open_terminal_tabs.first().cloned());
         }
 
-        self.poll_boost
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         cx.notify();
 
         if !ids_to_stop.is_empty() {
@@ -2624,8 +2195,6 @@ impl TmateApp {
                     if let Some(e) = first_err {
                         this.banner_message = Some(format!("Close workspace error: {e}"));
                     }
-                    this.poll_boost
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     cx.notify();
                 });
             })
@@ -2876,8 +2445,6 @@ impl TmateApp {
             self.refresh_workspace_inspector(cx);
         }
 
-        self.poll_boost
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         cx.notify();
 
         if is_running {
@@ -2897,13 +2464,608 @@ impl TmateApp {
                     if let Some(e) = err_msg {
                         this.banner_message = Some(format!("Close terminal error: {e}"));
                     }
-                    this.poll_boost
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     cx.notify();
                 });
             })
             .detach();
         }
+    }
+
+    /// Start the single long-lived L1 push subscription stream (Epoch 1).
+    /// Replaces all periodic polling timers; reconnects with 50ms -> 1s exponential backoff
+    /// and immediately surfaces a subtle "Reconnecting…" indicator while disconnected.
+    fn start_l1_subscription(&mut self, cx: &mut Context<Self>) {
+        enum DesktopSubSignal {
+            Connected,
+            Reconnecting,
+            Message(tmate_client::SubscriptionMessage),
+        }
+
+        let initial_rev = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.current_revision)
+            .unwrap_or(0);
+        let initial_inst = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.instance_id.clone())
+            .filter(|id| !id.is_empty());
+
+        let (sig_tx, mut sig_rx) = tokio::sync::mpsc::channel::<DesktopSubSignal>(256);
+        let sub_client = Arc::clone(&self.client);
+        let mut vis_rx = self.sub_vis_tx.subscribe();
+        let mut stop_rx = self.sub_stop_tx.subscribe();
+
+        self.runtime.spawn(async move {
+            let mut last_rev = initial_rev;
+            let mut last_instance_id = initial_inst;
+            let mut backoff_ms: u64 = 50;
+
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let cur_vis = vis_rx.borrow().clone();
+                match sub_client
+                    .subscribe(last_rev, last_instance_id.clone(), cur_vis)
+                    .await
+                {
+                    Ok(mut sub) => {
+                        let connected_at = std::time::Instant::now();
+                        let mut received_valid_frame = false;
+                        if sig_tx.send(DesktopSubSignal::Connected).await.is_err() {
+                            break;
+                        }
+                        loop {
+                            tokio::select! {
+                                maybe_msg = sub.next() => {
+                                    match maybe_msg {
+                                        Some(tmate_client::SubscriptionMessage::Error {
+                                            code,
+                                            ..
+                                        }) => {
+                                            if code == "protocol_mismatch" {
+                                                backoff_ms = backoff_ms.max(1000);
+                                            }
+                                            break;
+                                        }
+                                        Some(msg) => {
+                                            received_valid_frame = true;
+                                            backoff_ms = 50;
+                                            match &msg {
+                                                tmate_client::SubscriptionMessage::Event(ev) => {
+                                                    if ev.seq > last_rev {
+                                                        last_rev = ev.seq;
+                                                    }
+                                                }
+                                                tmate_client::SubscriptionMessage::Resync {
+                                                    current_revision,
+                                                    instance_id,
+                                                    ..
+                                                } => {
+                                                    last_rev = *current_revision;
+                                                    if !instance_id.is_empty() {
+                                                        last_instance_id = Some(instance_id.clone());
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            if sig_tx.send(DesktopSubSignal::Message(msg)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        None => {
+                                            if received_valid_frame
+                                                || connected_at.elapsed() >= Duration::from_secs(2)
+                                            {
+                                                backoff_ms = 50;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                changed = vis_rx.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    let next_vis = vis_rx.borrow().clone();
+                                    if sub.set_visible_panes(next_vis).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ = stop_rx.changed() => {
+                                    if *stop_rx.borrow() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if sig_tx.send(DesktopSubSignal::Reconnecting).await.is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                backoff_ms = (backoff_ms * 2).min(1000);
+            }
+        });
+
+        // Dedicated coalesced snapshot refresher so multi-RPC `fetch_snapshot` calls never
+        // head-of-line block live `PaneOutput` delivery in `_sub_task`.
+        let snapshot_notify = Arc::new(tokio::sync::Notify::new());
+        let pending_banner: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let snap_notify_bg = Arc::clone(&snapshot_notify);
+        let snap_banner_bg = Arc::clone(&pending_banner);
+        let snap_client = Arc::clone(&self.client);
+        let snap_rt = Arc::clone(&self.runtime);
+        let mut snap_stop_rx = self.sub_stop_tx.subscribe();
+        self._snapshot_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                tokio::select! {
+                    _ = snap_notify_bg.notified() => {}
+                    _ = snap_stop_rx.changed() => {
+                        if *snap_stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                if weak.upgrade().is_none() || *snap_stop_rx.borrow() {
+                    break;
+                }
+                let c = Arc::clone(&snap_client);
+                let rt = Arc::clone(&snap_rt);
+                let snap_res = cx
+                    .background_executor()
+                    .spawn(async move { rt.block_on(fetch_snapshot(c)) })
+                    .await;
+                if let Ok(snap) = snap_res {
+                    let banner = snap_banner_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if weak
+                        .update(cx, |this, cx| {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                            if this.active_view == ActiveView::TeamChat {
+                                this.refresh_active_team_messages(cx);
+                            }
+                            if let Some(msg) = banner {
+                                this.banner_message = Some(msg);
+                            }
+                            this.sync_status_notice_timer(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }));
+
+        let stop_tx = self.sub_stop_tx.clone();
+        self._sub_task = cx.spawn(async move |weak, cx| {
+            while let Some(first) = sig_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = sig_rx.try_recv() {
+                    batch.push(more);
+                }
+
+                if weak.upgrade().is_none() {
+                    let _ = stop_tx.send(true);
+                    break;
+                }
+
+                let mut terminal_chunks: Vec<tmate_protocol::TerminalChunk> = Vec::new();
+                let mut dirty_panes: Vec<(String, bool)> = Vec::new();
+                let mut latest_banner: Option<String> = None;
+                let mut need_snapshot_refresh = false;
+                let mut need_resync_catchup = false;
+                let mut conn_state_change: Option<bool> = None;
+
+                for sig in batch {
+                    match sig {
+                        DesktopSubSignal::Connected => conn_state_change = Some(false),
+                        DesktopSubSignal::Reconnecting => conn_state_change = Some(true),
+                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Event(ev)) => {
+                            need_snapshot_refresh = true;
+                            if matches!(
+                                ev.event_type.as_str(),
+                                "approval.created"
+                                    | "pr.auto_linked"
+                                    | "mesh.peer_joined"
+                                    | "workspace.handed_off"
+                            ) {
+                                latest_banner = Some(ev.summary);
+                            }
+                        }
+                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Resync {
+                            ..
+                        }) => {
+                            need_snapshot_refresh = true;
+                            need_resync_catchup = true;
+                        }
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::PaneOutput(chunk),
+                        ) => {
+                            terminal_chunks.push(chunk);
+                        }
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::PaneOutputAvailable {
+                                pane_id,
+                                exited,
+                                ..
+                            },
+                        ) => {
+                            dirty_panes.push((pane_id, exited));
+                        }
+                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Error {
+                            ..
+                        }) => {}
+                    }
+                }
+
+                let answerbacks_res = weak.update(cx, |this, cx| {
+                    let mut changed = false;
+                    let mut reconnected_from_drop = false;
+                    if let Some(reconnecting) = conn_state_change
+                        && this.daemon_reconnecting != reconnecting
+                    {
+                        if this.daemon_reconnecting && !reconnecting {
+                            reconnected_from_drop = true;
+                        }
+                        this.daemon_reconnecting = reconnecting;
+                        changed = true;
+                    }
+                    let mut visible_catchup_ids: Vec<String> = Vec::new();
+                    for (pid, exited) in dirty_panes {
+                        this.dirty_output_panes.insert(pid.clone());
+                        if exited && let Some(buf) = this.terminal_buffers.get_mut(&pid) {
+                            buf.exited = true;
+                            buf.grid.set_exited(true);
+                            changed = true;
+                        }
+                        // If a visible pane received `PaneOutputAvailable` (e.g. after daemon
+                        // broadcast lag), immediately schedule a lossless catch-up read.
+                        if this.last_synced_visible_panes.contains(&pid) {
+                            visible_catchup_ids.push(pid);
+                        }
+                    }
+                    let answerbacks = if !terminal_chunks.is_empty() {
+                        changed = true;
+                        this.apply_terminal_chunks(&terminal_chunks, true, cx)
+                    } else {
+                        Vec::new()
+                    };
+                    if need_resync_catchup || reconnected_from_drop {
+                        let vis = this.last_synced_visible_panes.clone();
+                        for pid in vis {
+                            this.request_pane_catchup(pid, cx);
+                        }
+                    } else {
+                        for pid in visible_catchup_ids {
+                            this.request_pane_catchup(pid, cx);
+                        }
+                    }
+                    if changed {
+                        this.sync_status_notice_timer(cx);
+                        cx.notify();
+                    }
+                    (
+                        answerbacks,
+                        Arc::clone(&this.client),
+                        Arc::clone(&this.runtime),
+                    )
+                });
+
+                let Ok((answerbacks, c, rt)) = answerbacks_res else {
+                    let _ = stop_tx.send(true);
+                    break;
+                };
+
+                for (sid, bytes) in answerbacks {
+                    let client = Arc::clone(&c);
+                    let rt_ans = Arc::clone(&rt);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = rt_ans
+                                .block_on(async move { client.write_terminal(sid, bytes).await });
+                        })
+                        .detach();
+                }
+
+                if need_snapshot_refresh {
+                    if let Some(msg) = latest_banner {
+                        *pending_banner.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    }
+                    snapshot_notify.notify_one();
+                }
+            }
+            let _ = stop_tx.send(true);
+        });
+    }
+
+    fn apply_terminal_chunks(
+        &mut self,
+        chunks: &[tmate_protocol::TerminalChunk],
+        is_live_push: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, Vec<u8>)> {
+        let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
+        let viewport_size = self.last_viewport_size;
+        let mut cwd_updates: Vec<(String, String)> = Vec::new();
+        let mut gap_panes: Vec<String> = Vec::new();
+        let mut sync_panes: Vec<String> = Vec::new();
+
+        for chunk in chunks {
+            if is_live_push && self.catchup_in_flight.contains(&chunk.pane_id) {
+                // Defer live frames while an authoritative catch-up RPC is in flight so live
+                // chunks can never race ahead of and invalidate the catch-up offset.
+                let cur_offset = self
+                    .terminal_buffers
+                    .get(&chunk.pane_id)
+                    .map(|b| b.next_offset)
+                    .unwrap_or(0);
+                if chunk.next_offset > cur_offset || chunk.exited {
+                    self.catchup_needs_rerun.insert(chunk.pane_id.clone());
+                }
+                continue;
+            }
+
+            let buf = self
+                .terminal_buffers
+                .entry(chunk.pane_id.clone())
+                .or_insert_with(PaneTerminalBuffer::new);
+            if buf.negotiated_cols == 0
+                && let Some((cols, rows)) = viewport_size
+            {
+                buf.grid.resize(cols as usize, rows as usize);
+            }
+
+            let start_offset = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
+
+            if chunk.next_offset < buf.next_offset {
+                // Only wipe & reset on an authoritative catch-up or a true runner restart
+                // starting at offset 0; ignore stale out-of-order live chunks.
+                if !is_live_push || start_offset == 0 {
+                    let (cols, rows) = viewport_size.unwrap_or((120, 32));
+                    buf.grid = TermGrid::new(cols as usize, rows as usize);
+                    buf.next_offset = 0;
+                    buf.negotiated_cols = 0;
+                    buf.negotiated_rows = 0;
+                    buf.selection = None;
+                    buf.selecting = false;
+                    buf.selection_anchor = None;
+                } else {
+                    continue;
+                }
+            }
+
+            if is_live_push && start_offset > buf.next_offset {
+                // Byte gap detected in live stream: never feed mid-stream bytes into VT state;
+                // schedule a lossless catch-up read from `buf.next_offset` instead.
+                self.dirty_output_panes.insert(chunk.pane_id.clone());
+                gap_panes.push(chunk.pane_id.clone());
+                continue;
+            }
+
+            self.dirty_output_panes.remove(&chunk.pane_id);
+            if chunk.next_offset > buf.next_offset {
+                let is_initial_replay = buf.next_offset == 0;
+                let slice: &[u8] = if is_live_push && start_offset < buf.next_offset {
+                    let overlap = (buf.next_offset - start_offset) as usize;
+                    chunk.data.get(overlap..).unwrap_or(&[])
+                } else {
+                    &chunk.data
+                };
+                if !slice.is_empty() {
+                    let prev_cwd = buf.grid.cwd().map(str::to_string);
+                    let generated = buf.grid.feed(slice);
+                    if !is_initial_replay {
+                        for bytes in generated {
+                            all_answerbacks.push((chunk.pane_id.clone(), bytes));
+                        }
+                    }
+                    let next_cwd = buf.grid.cwd().map(str::to_string);
+                    if next_cwd != prev_cwd
+                        && let Some(cwd) = next_cwd
+                    {
+                        cwd_updates.push((chunk.pane_id.clone(), cwd));
+                    }
+                }
+                buf.next_offset = chunk.next_offset;
+                if buf.grid.is_sync_updating() {
+                    sync_panes.push(chunk.pane_id.clone());
+                }
+            }
+            buf.exited = chunk.exited;
+            if chunk.exited {
+                buf.grid.set_exited(true);
+            }
+        }
+
+        for pid in gap_panes {
+            self.request_pane_catchup(pid, cx);
+        }
+        for pid in sync_panes {
+            self.schedule_sync_update_flush(pid, cx);
+        }
+
+        let mut prefs_changed = false;
+        let mut refresh_inspector = false;
+        let active_gid = self.active_pane_group_id();
+        for (sid, cwd) in cwd_updates {
+            if let Some(gid) = self
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.workspace_key().to_string())
+                && self.is_workspace_lead_pane(&gid, &sid)
+                && self.workspace_root_paths.get(&gid).map(String::as_str) != Some(cwd.as_str())
+            {
+                self.workspace_root_paths.insert(gid.clone(), cwd);
+                prefs_changed = true;
+                if active_gid.as_deref() == Some(gid.as_str()) && self.right_panel_open {
+                    self.current_files_dir.clear();
+                    refresh_inspector = true;
+                }
+            }
+        }
+        if prefs_changed {
+            self.persist_ui_prefs();
+        }
+        if refresh_inspector {
+            self.refresh_workspace_inspector(cx);
+        }
+        all_answerbacks
+    }
+
+    /// One-shot safety timer for DEC Mode 2026 synchronized output (flushes stale `sync_buf`
+    /// if a TUI omits the closing `\x1b[?2026l`, with zero idle polling).
+    fn schedule_sync_update_flush(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.sync_flush_timers.insert(pane_id.clone()) {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(260))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.sync_flush_timers.remove(&pane_id);
+                if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
+                    if buf.grid.flush_stale_sync_update() {
+                        cx.notify();
+                    } else if buf.grid.is_sync_updating() {
+                        this.schedule_sync_update_flush(pane_id, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// One-shot expiry timer for Mosh-style speculative local echo on remote panes (e.g. when
+    /// typing at a password prompt with `ECHO` disabled, with zero idle polling).
+    fn schedule_prediction_expiry(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.predict_expire_timers.insert(pane_id.clone()) {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(620))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.predict_expire_timers.remove(&pane_id);
+                if let Some(buf) = this.terminal_buffers.get_mut(&pane_id)
+                    && buf.grid.expire_stale_predictions()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Keep the daemon L1 subscription's `visible_panes` in sync with the active view/tab
+    /// and perform a single one-shot catch-up read when a newly visible pane needs replay.
+    fn sync_visible_panes_if_changed(&mut self, cx: &mut Context<Self>) {
+        let mut desired: Vec<String> = Vec::new();
+        if self.last_viewport_size.is_some() {
+            let primary_sid = if self.active_view == ActiveView::SelfImproveDebug
+                && self.self_improve_tab == SelfImproveSubTab::SelfImprove
+            {
+                self.active_self_evolve_pane().map(|s| s.id.clone())
+            } else if self.active_view == ActiveView::Sessions {
+                self.selected_pane_id.clone()
+            } else {
+                None
+            };
+            if let Some(sid) = primary_sid {
+                desired.push(sid);
+            }
+        }
+        if desired == self.last_synced_visible_panes {
+            return;
+        }
+        self.last_synced_visible_panes = desired.clone();
+        let _ = self.sub_vis_tx.send(desired.clone());
+        for sid in desired {
+            let needs_catchup = self.dirty_output_panes.contains(&sid)
+                || self
+                    .terminal_buffers
+                    .get(&sid)
+                    .map(|b| b.next_offset == 0)
+                    .unwrap_or(true);
+            if needs_catchup {
+                self.request_pane_catchup(sid, cx);
+            }
+        }
+    }
+
+    fn request_pane_catchup(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        if !self.catchup_in_flight.insert(pane_id.clone()) {
+            return;
+        }
+        let offset = self
+            .terminal_buffers
+            .get(&pane_id)
+            .map(|b| b.next_offset)
+            .unwrap_or(0);
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let pid_bg = pane_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let chunk_res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.read_terminal(pid_bg, offset).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.catchup_in_flight.remove(&pane_id);
+                if let Ok(chunk) = chunk_res
+                    && (!chunk.data.is_empty() || chunk.exited || chunk.next_offset != offset)
+                {
+                    let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
+                    for (sid, bytes) in answerbacks {
+                        let c = Arc::clone(&this.client);
+                        let rt_ans = Arc::clone(&this.runtime);
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = rt_ans
+                                    .block_on(async move { c.write_terminal(sid, bytes).await });
+                            })
+                            .detach();
+                    }
+                    cx.notify();
+                }
+                if this.catchup_needs_rerun.remove(&pane_id)
+                    && this.last_synced_visible_panes.contains(&pane_id)
+                {
+                    this.request_pane_catchup(pane_id, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn active_server_id(&self) -> Option<String> {
@@ -3154,8 +3316,6 @@ impl TmateApp {
             });
         }
         let next_group = self.active_pane_group_id();
-        self.poll_boost
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         if prev_group != next_group {
             self.current_files_dir.clear();
             self.preview = None;
@@ -4400,17 +4560,20 @@ impl TmateApp {
             .find(|s| s.id == pane_id)
             .is_some_and(|s| !self.is_local_server_id(&s.server_id));
 
+        let mut scheduled_prediction = false;
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             buf.grid.scroll_to_bottom();
             // Mosh-style speculative local echo on remote sessions (safe: primary screen only,
             // auto-reconciles on PTY echo and auto-clears on mismatch/password/alt-screen).
             if is_remote {
                 buf.grid.predict_local_input(&bytes);
+                scheduled_prediction = true;
                 cx.notify();
             }
         }
-        self.poll_boost
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if scheduled_prediction {
+            self.schedule_prediction_expiry(pane_id.to_string(), cx);
+        }
 
         // Route through a per-session ordered FIFO sender that coalesces any back-to-back
         // queued bytes into a single RPC and guarantees strict keystroke ordering.
@@ -5840,8 +6003,6 @@ impl TmateApp {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
                         }
-                        this.poll_boost
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         if this.active_view == ActiveView::SelfImproveDebug
                             && this.self_improve_tab == SelfImproveSubTab::SelfImprove
                         {
@@ -5901,8 +6062,6 @@ impl TmateApp {
                         if let Some(next_pane) = this.active_self_evolve_pane() {
                             this.self_evolve_pane_id = Some(next_pane.id.clone());
                         }
-                        this.poll_boost
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         this.banner_message =
@@ -7465,7 +7624,10 @@ impl TmateApp {
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let left_is_addr =
             self.snapshot.status.is_some() && self.active_view == ActiveView::Sessions;
-        let left = if self.snapshot.status.is_none() {
+        let loc = self.locale;
+        let left = if self.daemon_reconnecting {
+            t(loc, TextKey::StatusReconnecting).to_string()
+        } else if self.snapshot.status.is_none() {
             "Connecting".to_string()
         } else if left_is_addr {
             self.active_pane_addr_label().unwrap_or_default()
@@ -7475,7 +7637,6 @@ impl TmateApp {
         let visible_notice = self.status_bar_visible_notice();
         let has_error = self.snapshot.last_error.is_some();
 
-        let loc = self.locale;
         let pending_approvals = self
             .snapshot
             .approvals
@@ -7783,6 +7944,7 @@ impl Render for TmateApp {
                 }
             });
         }
+        self.sync_visible_panes_if_changed(cx);
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
@@ -8993,6 +9155,38 @@ mod tests {
                 assert!(
                     !trimmed.contains("refresh_sync("),
                     "{rel}:{} calls synchronous `refresh_sync(`; use `refresh_async(cx)` instead.",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p0_2_desktop_has_no_periodic_polling_loops() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "src/lib.rs",
+            "src/views.rs",
+            "src/modals.rs",
+            "src/team_chat.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains("read_terminal_wait("),
+                    "{rel}:{} uses periodic `read_terminal_wait(` polling; terminal output must arrive via L1 subscription push.",
+                    idx + 1
+                );
+                assert!(
+                    !trimmed.contains("ticks_since_session_poll"),
+                    "{rel}:{} contains periodic session polling timer; state changes must arrive via L1 subscription push.",
                     idx + 1
                 );
             }

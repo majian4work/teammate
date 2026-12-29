@@ -463,8 +463,23 @@ pub enum ClientRequest {
         token: String,
     },
     SyncMeshNow,
-    SubscribeEvents {
-        since_seq: u64,
+    /// Open a long-lived L1 push subscription stream (Epoch 1).
+    Subscribe {
+        #[serde(default)]
+        since_revision: u64,
+        /// Optional daemon `instance_id` from the last snapshot/status so `tmated` restarts
+        /// trigger an immediate `Resync` even if the new instance's revision catches up.
+        #[serde(default)]
+        expected_instance_id: Option<String>,
+        /// Pane IDs currently visible to this subscriber; receives full `PaneOutput` chunks.
+        /// Non-visible panes receive only coalesced `PaneOutputAvailable` dirty flags.
+        #[serde(default)]
+        visible_panes: Vec<String>,
+    },
+    /// Dynamically update the visible pane set on an already-open L1 subscription stream.
+    UpdateSubscription {
+        #[serde(default)]
+        visible_panes: Vec<String>,
     },
     /// Rename any server's user-facing display name (synced across Mesh without modifying `~/.ssh/config`).
     RenameServer {
@@ -705,6 +720,12 @@ pub struct DaemonStatus {
     pub incompatible_count: usize,
     #[serde(default)]
     pub ignore_incompatible: bool,
+    /// Ephemeral random ID generated per `tmated` process start for restart detection on L1 Subscribe.
+    #[serde(default)]
+    pub instance_id: String,
+    /// Current monotonic L1 event revision on this `tmated` instance.
+    #[serde(default)]
+    pub current_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1008,6 +1029,24 @@ pub enum ClientResponse {
         path: String,
     },
     Event(DaemonEvent),
+    /// Explicit resync signal emitted when `since_revision` falls behind the daemon's
+    /// bounded ring buffer, exceeds `current_revision`, the daemon restarted (`instance_id`
+    /// changed), or the live broadcast channel lagged.
+    Resync {
+        current_revision: u64,
+        #[serde(default)]
+        instance_id: String,
+        reason: String,
+    },
+    /// Live terminal output bytes pushed for a pane in the subscriber's `visible_panes` set.
+    PaneOutput(TerminalChunk),
+    /// Lightweight coalesced dirty flag pushed when a non-visible pane produces new output.
+    PaneOutputAvailable {
+        pane_id: String,
+        next_offset: u64,
+        #[serde(default)]
+        exited: bool,
+    },
     Ok {
         message: String,
     },

@@ -414,6 +414,7 @@ pub enum TextKey {
     PairMeshThisServerLabel,
     PairMeshMtlsListenerLabel,
     TeamHopLabel,
+    StatusReconnecting,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1609,6 +1610,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamHopLabel) => "hop",
         (Locale::ZhCn, TextKey::TeamHopLabel) => "跳转",
+
+        (Locale::En, TextKey::StatusReconnecting) => "Reconnecting…",
+        (Locale::ZhCn, TextKey::StatusReconnecting) => "正在重连…",
     }
 }
 

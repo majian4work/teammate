@@ -1260,9 +1260,20 @@ pub struct TmatedEngine {
     /// Monotonic generation bumped on `.env` save or forwarded dynamic credential change.
     remote_env_generation: AtomicU64,
     pub started_at: DateTime<Utc>,
+    /// Ephemeral random ID generated per `tmated` process start for L1 Subscribe restart detection.
+    pub instance_id: String,
     events_tx: broadcast::Sender<DaemonEvent>,
     event_history: Arc<Mutex<Vec<DaemonEvent>>>,
+    event_history_capacity: std::sync::atomic::AtomicUsize,
     event_seq: AtomicU64,
+    /// Shared PTY output fanout for active L1 subscribers (visible panes get bytes, hidden get dirty flags).
+    pane_output_tx: broadcast::Sender<TerminalChunk>,
+    active_l1_subscribers: Arc<std::sync::atomic::AtomicUsize>,
+    next_l1_subscriber_id: AtomicU64,
+    l1_subscriber_visible:
+        Arc<Mutex<std::collections::HashMap<u64, std::collections::HashSet<String>>>>,
+    pane_output_pumps: Arc<Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pane_metadata_watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
@@ -1366,6 +1377,7 @@ impl TmatedEngine {
         };
 
         let (events_tx, _) = broadcast::channel(512);
+        let (pane_output_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
 
         let engine = Arc::new(Self {
@@ -1380,9 +1392,17 @@ impl TmatedEngine {
             peer_env_sync_gen: Arc::new(Mutex::new(std::collections::HashMap::new())),
             remote_env_generation: AtomicU64::new(initial_dotenv.generation.max(1)),
             started_at: Utc::now(),
+            instance_id: new_id("inst"),
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
+            event_history_capacity: std::sync::atomic::AtomicUsize::new(1000),
             event_seq: AtomicU64::new(0),
+            pane_output_tx,
+            active_l1_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            next_l1_subscriber_id: AtomicU64::new(1),
+            l1_subscriber_visible: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pane_output_pumps: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pane_metadata_watcher: Arc::new(Mutex::new(None)),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
@@ -1438,6 +1458,291 @@ impl TmatedEngine {
         for (_, handle) in map.drain() {
             handle.abort();
         }
+        self.shutdown_subscription_pumps();
+    }
+
+    /// Abort all active L1 subscription PTY output pumps and metadata watcher.
+    pub fn shutdown_subscription_pumps(&self) {
+        let mut pumps = self
+            .pane_output_pumps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, handle) in pumps.drain() {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .pane_metadata_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.event_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    #[cfg(test)]
+    pub fn set_event_history_capacity_for_test(&self, capacity: usize) {
+        self.event_history_capacity
+            .store(capacity.max(1), Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn broadcast_pane_output_for_test(&self, chunk: TerminalChunk) {
+        let _ = self.pane_output_tx.send(chunk);
+    }
+
+    fn is_pane_viewed_by_any_subscriber(&self, pane_id: &str) -> bool {
+        let map = self
+            .l1_subscriber_visible
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.values().any(|set| set.contains(pane_id))
+    }
+
+    /// Ensure shared PTY output pumps are running for all live local panes and any visible
+    /// remote panes while at least one L1 subscriber is connected.
+    pub fn ensure_pane_output_pumps(&self) {
+        if self.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let Ok(panes) = self.store.list_panes() else {
+            return;
+        };
+        for pane in panes {
+            if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+                continue;
+            }
+            let is_local =
+                pane.runner_socket.is_some() && self.peer_mesh_addr(&pane.server_id).is_none();
+            let is_visible_remote = !is_local
+                && self.peer_mesh_addr(&pane.server_id).is_some()
+                && self.is_pane_viewed_by_any_subscriber(&pane.id);
+            if is_local || is_visible_remote {
+                engine.spawn_pane_output_pump(pane.id);
+            }
+        }
+        engine.ensure_pane_metadata_watcher();
+    }
+
+    fn spawn_pane_output_pump(self: &Arc<Self>, pane_id: String) {
+        let mut pumps = self
+            .pane_output_pumps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = pumps.get(&pane_id) {
+            if !existing.is_finished() {
+                return;
+            }
+            pumps.remove(&pane_id);
+        }
+        let engine = Arc::clone(self);
+        let pid_key = pane_id.clone();
+        let handle = tokio::spawn(async move {
+            let mut shutdown_rx = engine.subscribe_shutdown();
+            let mut cursor: u64 = 0;
+            // Seed initial cursor to the runner's current ring end so attaching a pump
+            // does not flood subscribers with historical scrollback (initial viewport replay
+            // is handled by Desktop's one-shot ReadTerminal once viewport dimensions are known).
+            if let Ok(Some(sess)) = engine.store.get_pane(&pane_id) {
+                let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
+                if !is_remote
+                    && let Some(endpoint) = sess.runner_socket.as_deref()
+                    && let Ok(RunnerResponse::Info(info)) =
+                        send_runner_request(endpoint, &RunnerRequest::GetInfo).await
+                {
+                    cursor = info.total_bytes_written;
+                } else if is_remote
+                    && let ClientResponse::Terminal(chunk) = engine
+                        .handle_read_terminal(pane_id.clone(), 0, Some(0), false)
+                        .await
+                {
+                    cursor = chunk.next_offset;
+                }
+            }
+
+            let mut backoff_ms: u64 = 100;
+            loop {
+                if engine.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let Ok(Some(sess)) = engine.store.get_pane(&pane_id) else {
+                    break;
+                };
+                if !matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
+                    break;
+                }
+                let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
+                // Stop remote Mesh pumps immediately once no subscriber is viewing the pane.
+                if is_remote && !engine.is_pane_viewed_by_any_subscriber(&pane_id) {
+                    break;
+                }
+
+                let read_fut =
+                    engine.handle_read_terminal(pane_id.clone(), cursor, Some(1000), false);
+                let resp = tokio::select! {
+                    r = read_fut => r,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                match resp {
+                    ClientResponse::Terminal(chunk) => {
+                        backoff_ms = 100;
+                        let progressed =
+                            !chunk.data.is_empty() || chunk.next_offset != cursor || chunk.exited;
+                        cursor = chunk.next_offset;
+                        let exited = chunk.exited;
+                        if progressed {
+                            let _ = engine.pane_output_tx.send(chunk);
+                        }
+                        if exited {
+                            break;
+                        }
+                    }
+                    ClientResponse::Error { code, .. }
+                        if code == "not_found" || code == "pane_inactive" =>
+                    {
+                        break;
+                    }
+                    _ => {
+                        // Keep retrying transient runner/Mesh errors with capped exponential
+                        // backoff while the pane remains live and (for remote panes) viewed.
+                        let sleep_ms = backoff_ms;
+                        backoff_ms = (backoff_ms * 2).min(2000);
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut map = engine
+                .pane_output_pumps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&pane_id);
+        });
+        pumps.insert(pid_key, handle);
+    }
+
+    fn ensure_pane_metadata_watcher(self: &Arc<Self>) {
+        let mut slot = self
+            .pane_metadata_watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let mut shutdown_rx = engine.subscribe_shutdown();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(2500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                if engine.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                let Ok(panes) = engine.store.list_panes() else {
+                    continue;
+                };
+                for mut sess in panes {
+                    if !matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
+                        continue;
+                    }
+                    if engine.peer_mesh_addr(&sess.server_id).is_some() {
+                        continue;
+                    }
+                    let Some(endpoint) = sess.runner_socket.clone() else {
+                        continue;
+                    };
+                    if let Ok(RunnerResponse::Info(info)) =
+                        send_runner_request(&endpoint, &RunnerRequest::GetInfo).await
+                    {
+                        let mut dirty = false;
+                        if !info.working_dir.is_empty() && info.working_dir != sess.working_dir {
+                            sess.working_dir = info.working_dir;
+                            dirty = true;
+                        }
+                        #[allow(unused_mut)]
+                        let mut detected = info.detected_agent;
+                        #[cfg(target_os = "windows")]
+                        if detected.is_none() && info.running && info.pid > 0 {
+                            detected = detect_live_agent_windows(info.pid);
+                        }
+                        if detected != sess.detected_agent {
+                            sess.detected_agent = detected;
+                            dirty = true;
+                        }
+                        let mut exited_now = false;
+                        if !info.running {
+                            sess.status = if info.exit_code == Some(0) {
+                                PaneStatus::Completed
+                            } else {
+                                PaneStatus::Failed
+                            };
+                            sess.updated_at = Utc::now();
+                            dirty = true;
+                            exited_now = true;
+                            engine.prune_closed_pane_from_teams(&sess.id);
+                        }
+                        if dirty {
+                            let _ = engine.store.upsert_pane(&sess);
+                            engine.emit_event(
+                                if exited_now {
+                                    "pane.exited"
+                                } else {
+                                    "pane.updated"
+                                },
+                                &sess.id,
+                                format!("Pane {} updated", sess.title),
+                                serde_json::json!({
+                                    "working_dir": sess.working_dir,
+                                    "detected_agent": sess.detected_agent,
+                                    "status": sess.status,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut guard = engine
+                .pane_metadata_watcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        });
+        *slot = Some(handle);
     }
 
     pub fn has_active_runner_bridge(&self) -> bool {
@@ -1471,6 +1776,10 @@ impl TmatedEngine {
         summary: impl Into<String>,
         payload: serde_json::Value,
     ) {
+        // Hold `event_history` across seq allocation, history append, and non-blocking broadcast
+        // so concurrent callers never observe or deliver out-of-order revisions.
+        let cap = self.event_history_capacity.load(Ordering::SeqCst).max(1);
+        let mut hist = self.event_history.lock().expect("event_history lock");
         let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let ev = DaemonEvent {
             seq,
@@ -1480,13 +1789,10 @@ impl TmatedEngine {
             summary: summary.into(),
             payload,
         };
-        {
-            let mut hist = self.event_history.lock().expect("event_history lock");
-            hist.push(ev.clone());
-            if hist.len() > 1000 {
-                let overflow = hist.len() - 1000;
-                hist.drain(0..overflow);
-            }
+        hist.push(ev.clone());
+        if hist.len() > cap {
+            let overflow = hist.len() - cap;
+            hist.drain(0..overflow);
         }
         let _ = self.events_tx.send(ev);
     }
@@ -4158,10 +4464,12 @@ impl TmatedEngine {
                         },
                     }
                 }
-                ClientRequest::SubscribeEvents { .. } => ClientResponse::Error {
-                    code: "streaming_handled_by_transport".into(),
-                    message: "SubscribeEvents must be handled at the stream loop".into(),
-                },
+                ClientRequest::Subscribe { .. } | ClientRequest::UpdateSubscription { .. } => {
+                    ClientResponse::Error {
+                        code: "streaming_handled_by_transport".into(),
+                        message: "Subscribe must be handled at the stream loop".into(),
+                    }
+                }
             }
         })
     }
@@ -4235,6 +4543,8 @@ impl TmatedEngine {
             build_mtime,
             incompatible_count: incompat.total_count(),
             ignore_incompatible: incompat.ignore_incompatible,
+            instance_id: self.instance_id.clone(),
+            current_revision: self.current_revision(),
         })
     }
 
@@ -6432,6 +6742,15 @@ fi
                 .lock()
                 .expect("cached_release_check lock")
                 .record_fetch_result(std::time::Instant::now(), Utc::now(), fetched);
+            self.emit_event(
+                "update.checked",
+                "local",
+                "Completed release update check",
+                serde_json::json!({
+                    "latest_release_version": rep.latest_release_version,
+                    "error": rep.error,
+                }),
+            );
             report = Some(rep);
         }
 
@@ -6473,10 +6792,31 @@ fi
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
     ) -> Result<NodeUpgradeOutcome, (String, String)> {
+        self.emit_event(
+            "update.progress",
+            &server_id,
+            format!("Starting upgrade for {server_id}"),
+            serde_json::json!({ "stage": "starting" }),
+        );
         if server_id == "local" || server_id == self.node_id {
-            return self
+            let res = self
                 .handle_upgrade_local_node(source, local_bin_dir, release_tag)
                 .await;
+            match &res {
+                Ok(out) => self.emit_event(
+                    "update.progress",
+                    &server_id,
+                    format!("Upgrade staged for {server_id}"),
+                    serde_json::json!({ "stage": "completed", "new_version": out.new_version }),
+                ),
+                Err((code, msg)) => self.emit_event(
+                    "update.progress",
+                    &server_id,
+                    format!("Upgrade failed for {server_id}: {msg}"),
+                    serde_json::json!({ "stage": "failed", "code": code }),
+                ),
+            }
+            return res;
         }
 
         let _ = self.sync_ssh_config_servers();
@@ -8101,6 +8441,9 @@ fi
             ),
             serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
         );
+        if self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+            self.ensure_pane_output_pumps();
+        }
         ClientResponse::Pane(session)
     }
 
@@ -9855,6 +10198,14 @@ fi
             let cfg = self.load_dotenv_config();
             self.apply_local_env_to_proxy(&cfg);
         }
+        if changed {
+            self.emit_event(
+                "credentials.updated",
+                "gh",
+                "GitHub CLI credential status changed",
+                serde_json::json!({ "source": "gh" }),
+            );
+        }
         self.sync_peer_envs(changed || force_push).await;
     }
 
@@ -10521,10 +10872,10 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
 }
 
 /// Serve one Client <-> `tmated` local IPC connection (supports L0 control plane,
-/// L1/L2 request/response, and live event streaming).
+/// L1/L2 request/response, and full-duplex long-lived L1 push subscription streams).
 pub async fn serve_client_stream<S>(engine: Arc<TmatedEngine>, mut stream: S)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     #[derive(serde::Deserialize)]
     struct PlanePeek {
@@ -10566,39 +10917,260 @@ where
             }
         };
 
-        if let ClientRequest::SubscribeEvents { since_seq } = env.request {
-            let mut rx = engine.events_tx.subscribe();
-            let replay: Vec<DaemonEvent> = {
-                let hist = engine.event_history.lock().expect("event_history lock");
-                hist.iter().filter(|e| e.seq > since_seq).cloned().collect()
-            };
-            for ev in replay {
-                if write_frame(&mut stream, &ClientResponse::Event(ev))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if write_frame(&mut stream, &ClientResponse::Event(ev))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return,
-                }
-            }
+        if let ClientRequest::Subscribe {
+            since_revision,
+            expected_instance_id,
+            visible_panes,
+        } = env.request
+        {
+            serve_l1_subscription_stream(
+                engine,
+                stream,
+                since_revision,
+                expected_instance_id,
+                visible_panes,
+            )
+            .await;
+            return;
         }
 
         let resp = engine.handle_request(env).await;
         if write_frame(&mut stream, &resp).await.is_err() {
             break;
+        }
+    }
+}
+
+struct L1SubscriberGuard {
+    sub_id: u64,
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    visible_map: Arc<Mutex<std::collections::HashMap<u64, std::collections::HashSet<String>>>>,
+}
+
+impl Drop for L1SubscriberGuard {
+    fn drop(&mut self) {
+        self.visible_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.sub_id);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn serve_l1_subscription_stream<S>(
+    engine: Arc<TmatedEngine>,
+    stream: S,
+    since_revision: u64,
+    expected_instance_id: Option<String>,
+    initial_visible_panes: Vec<String>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Register broadcast receivers BEFORE snapshotting history so zero events can be missed
+    // between replay and live delivery.
+    let mut events_rx = engine.events_tx.subscribe();
+    let mut pane_output_rx = engine.pane_output_tx.subscribe();
+    let mut shutdown_rx = engine.subscribe_shutdown();
+
+    let sub_id = engine.next_l1_subscriber_id.fetch_add(1, Ordering::SeqCst);
+    let mut visible_set: std::collections::HashSet<String> =
+        initial_visible_panes.into_iter().collect();
+    engine
+        .l1_subscriber_visible
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(sub_id, visible_set.clone());
+    engine.active_l1_subscribers.fetch_add(1, Ordering::SeqCst);
+    let _guard = L1SubscriberGuard {
+        sub_id,
+        counter: Arc::clone(&engine.active_l1_subscribers),
+        visible_map: Arc::clone(&engine.l1_subscriber_visible),
+    };
+
+    let mut dirty_notified: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Decide initial replay vs. explicit Resync atomically under the history lock.
+    let (resync_reason, replay, current_rev): (Option<&'static str>, Vec<DaemonEvent>, u64) = {
+        let hist = engine.event_history.lock().expect("event_history lock");
+        let cur = engine.current_revision();
+        let instance_mismatch = expected_instance_id
+            .as_deref()
+            .is_some_and(|exp| !exp.is_empty() && exp != engine.instance_id);
+        if instance_mismatch {
+            (Some("daemon_restarted"), Vec::new(), cur)
+        } else if since_revision > cur {
+            (Some("revision_ahead_of_daemon"), Vec::new(), cur)
+        } else if since_revision < cur
+            && hist
+                .first()
+                .map(|first| first.seq > since_revision + 1)
+                .unwrap_or(true)
+        {
+            (Some("revision_evicted_from_buffer"), Vec::new(), cur)
+        } else {
+            let items = hist
+                .iter()
+                .filter(|e| e.seq > since_revision)
+                .cloned()
+                .collect();
+            (None, items, cur)
+        }
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    // Dedicated cancel-safe reader task for dynamic `UpdateSubscription` frames & EOF detection.
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Vec<String>>(16);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(raw) = read_raw_frame(&mut reader).await {
+            if let Ok(env) = serde_json::from_slice::<ClientEnvelope>(&raw)
+                && let ClientRequest::UpdateSubscription { visible_panes } = env.request
+                && cmd_tx.send(visible_panes).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _reader_abort = AbortOnDrop(reader_task);
+
+    let mut last_sent_rev: u64 = since_revision;
+    if let Some(reason) = resync_reason {
+        let frame = ClientResponse::Resync {
+            current_revision: current_rev,
+            instance_id: engine.instance_id.clone(),
+            reason: reason.to_string(),
+        };
+        if write_frame(&mut writer, &frame).await.is_err() {
+            return;
+        }
+        last_sent_rev = current_rev;
+    } else {
+        for ev in replay {
+            last_sent_rev = ev.seq;
+            if write_frame(&mut writer, &ClientResponse::Event(ev))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    engine.ensure_pane_output_pumps();
+
+    loop {
+        tokio::select! {
+            ev_res = events_rx.recv() => {
+                match ev_res {
+                    Ok(ev) => {
+                        if ev.seq <= last_sent_rev {
+                            continue;
+                        }
+                        if ev.seq > last_sent_rev + 1 {
+                            let frame = ClientResponse::Resync {
+                                current_revision: ev.seq,
+                                instance_id: engine.instance_id.clone(),
+                                reason: "revision_gap_detected".to_string(),
+                            };
+                            last_sent_rev = ev.seq;
+                            if write_frame(&mut writer, &frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        last_sent_rev = ev.seq;
+                        if write_frame(&mut writer, &ClientResponse::Event(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let cur = engine.current_revision();
+                        last_sent_rev = cur;
+                        let frame = ClientResponse::Resync {
+                            current_revision: cur,
+                            instance_id: engine.instance_id.clone(),
+                            reason: "event_stream_lagged".to_string(),
+                        };
+                        if write_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            out_res = pane_output_rx.recv() => {
+                match out_res {
+                    Ok(chunk) => {
+                        if visible_set.contains(&chunk.pane_id) {
+                            dirty_notified.remove(&chunk.pane_id);
+                            if write_frame(&mut writer, &ClientResponse::PaneOutput(chunk))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if chunk.exited || dirty_notified.insert(chunk.pane_id.clone()) {
+                            let dirty = ClientResponse::PaneOutputAvailable {
+                                pane_id: chunk.pane_id,
+                                next_offset: chunk.next_offset,
+                                exited: chunk.exited,
+                            };
+                            if write_frame(&mut writer, &dirty).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Notify the client to perform a lossless catch-up read for every
+                        // visible pane rather than silently skipping dropped PTY bytes.
+                        let mut write_failed = false;
+                        for pid in &visible_set {
+                            let dirty = ClientResponse::PaneOutputAvailable {
+                                pane_id: pid.clone(),
+                                next_offset: 0,
+                                exited: false,
+                            };
+                            if write_frame(&mut writer, &dirty).await.is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if write_failed {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(new_visible) => {
+                        visible_set = new_visible.into_iter().collect();
+                        engine
+                            .l1_subscriber_visible
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(sub_id, visible_set.clone());
+                        for pid in &visible_set {
+                            dirty_notified.remove(pid);
+                        }
+                        engine.ensure_pane_output_pumps();
+                    }
+                    // Client closed its write side / disconnected.
+                    None => break,
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -11297,5 +11869,661 @@ mod env_sync_tests {
             validate_local_self_evolve_ownership(local_node, &local_ws, &[local_pane, remote_pane])
                 .unwrap_err();
         assert!(err.contains("p-remote"));
+    }
+
+    async fn test_daemon_engine(tag: &str) -> (Arc<TmatedEngine>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("cfg"),
+            ipc_endpoint: {
+                #[cfg(windows)]
+                {
+                    format!(r"\\.\pipe\tmate-p0-2-{tag}-{}", new_id("pipe"))
+                }
+                #[cfg(unix)]
+                {
+                    dir.path()
+                        .join(format!("tmate-p0-2-{tag}.sock"))
+                        .to_string_lossy()
+                        .to_string()
+                }
+            },
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some(format!("test-{tag}")),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let eng = TmatedEngine::initialize(cfg).await.expect("init daemon");
+        (eng, dir)
+    }
+
+    #[tokio::test]
+    async fn p0_2_l1_subscription_monotonic_push_and_reconnect_resume() {
+        let (engine, _dir) = test_daemon_engine("resume").await;
+        let inst_id = engine.instance_id().to_string();
+
+        // Emit initial event before subscribing.
+        engine.emit_event(
+            "workspace.created",
+            "ws-1",
+            "Created ws-1",
+            serde_json::json!({}),
+        );
+        let rev1 = engine.current_revision();
+
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(serve_client_stream(Arc::clone(&engine), server_io));
+
+        let sub_env = ClientEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "sub-1".into(),
+            idempotency_key: None,
+            request: ClientRequest::Subscribe {
+                since_revision: 0,
+                expected_instance_id: Some(inst_id.clone()),
+                visible_panes: vec![],
+            },
+        };
+        write_frame(&mut client_io, &sub_env).await.unwrap();
+
+        // Receive replayed rev1.
+        let f1: ClientResponse = read_frame(&mut client_io).await.unwrap();
+        match f1 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.seq, rev1);
+                assert_eq!(ev.event_type, "workspace.created");
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        // Emit live events (credentials + update status) and assert monotonic push.
+        engine.emit_event(
+            "credentials.updated",
+            "gh",
+            "gh changed",
+            serde_json::json!({}),
+        );
+        engine.emit_event("update.checked", "local", "checked", serde_json::json!({}));
+
+        let f2: ClientResponse = read_frame(&mut client_io).await.unwrap();
+        let f3: ClientResponse = read_frame(&mut client_io).await.unwrap();
+        let rev2 = match f2 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "credentials.updated");
+                ev.seq
+            }
+            other => panic!("expected credentials.updated, got {other:?}"),
+        };
+        let rev3 = match f3 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "update.checked");
+                ev.seq
+            }
+            other => panic!("expected update.checked, got {other:?}"),
+        };
+        assert_eq!(rev2, rev1 + 1);
+        assert_eq!(rev3, rev2 + 1);
+
+        // Disconnect at rev3.
+        drop(client_io);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+
+        // Emit 2 more events while disconnected.
+        engine.emit_event(
+            "update.progress",
+            "local",
+            "starting",
+            serde_json::json!({}),
+        );
+        engine.emit_event("pane.updated", "p-1", "updated", serde_json::json!({}));
+
+        // Reconnect from rev3 with same instance_id -> exact replay without Resync or duplicates.
+        let (mut client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+        let server2 = tokio::spawn(serve_client_stream(Arc::clone(&engine), server_io2));
+        let sub_env2 = ClientEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "sub-2".into(),
+            idempotency_key: None,
+            request: ClientRequest::Subscribe {
+                since_revision: rev3,
+                expected_instance_id: Some(inst_id),
+                visible_panes: vec![],
+            },
+        };
+        write_frame(&mut client_io2, &sub_env2).await.unwrap();
+
+        let f4: ClientResponse = read_frame(&mut client_io2).await.unwrap();
+        let f5: ClientResponse = read_frame(&mut client_io2).await.unwrap();
+        match (f4, f5) {
+            (ClientResponse::Event(e4), ClientResponse::Event(e5)) => {
+                assert_eq!(e4.seq, rev3 + 1);
+                assert_eq!(e4.event_type, "update.progress");
+                assert_eq!(e5.seq, rev3 + 2);
+                assert_eq!(e5.event_type, "pane.updated");
+            }
+            other => panic!("expected replayed events without Resync, got {other:?}"),
+        }
+        drop(client_io2);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server2).await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_l1_subscription_resync_on_restart_eviction_ahead_and_lag() {
+        let (engine, _dir) = test_daemon_engine("resync").await;
+        engine.set_event_history_capacity_for_test(3);
+        for i in 0..6 {
+            engine.emit_event(
+                "pane.updated",
+                &format!("p-{i}"),
+                "upd",
+                serde_json::json!({}),
+            );
+        }
+        let cur = engine.current_revision();
+
+        // 1. Daemon restarted (instance_id mismatch even though since_revision <= cur).
+        {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let h = tokio::spawn(serve_client_stream(Arc::clone(&engine), s));
+            write_frame(
+                &mut c,
+                &ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "r1".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::Subscribe {
+                        since_revision: cur,
+                        expected_instance_id: Some("inst-old-daemon".into()),
+                        visible_panes: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let resp: ClientResponse = read_frame(&mut c).await.unwrap();
+            match resp {
+                ClientResponse::Resync {
+                    current_revision,
+                    instance_id,
+                    reason,
+                } => {
+                    assert_eq!(current_revision, cur);
+                    assert_eq!(instance_id, engine.instance_id());
+                    assert_eq!(reason, "daemon_restarted");
+                }
+                other => panic!("expected Resync(daemon_restarted), got {other:?}"),
+            }
+            drop(c);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+        }
+
+        // 2. Client revision ahead of daemon.
+        {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let h = tokio::spawn(serve_client_stream(Arc::clone(&engine), s));
+            write_frame(
+                &mut c,
+                &ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "r2".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::Subscribe {
+                        since_revision: cur + 50,
+                        expected_instance_id: None,
+                        visible_panes: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let resp: ClientResponse = read_frame(&mut c).await.unwrap();
+            match resp {
+                ClientResponse::Resync { reason, .. } => {
+                    assert_eq!(reason, "revision_ahead_of_daemon");
+                }
+                other => panic!("expected Resync(revision_ahead_of_daemon), got {other:?}"),
+            }
+            drop(c);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+        }
+
+        // 3. Evicted from bounded ring buffer (cap=3, emitted 6, asking from rev 1).
+        {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let h = tokio::spawn(serve_client_stream(Arc::clone(&engine), s));
+            write_frame(
+                &mut c,
+                &ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "r3".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::Subscribe {
+                        since_revision: 1,
+                        expected_instance_id: Some(engine.instance_id().to_string()),
+                        visible_panes: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let resp: ClientResponse = read_frame(&mut c).await.unwrap();
+            match resp {
+                ClientResponse::Resync { reason, .. } => {
+                    assert_eq!(reason, "revision_evicted_from_buffer");
+                }
+                other => panic!("expected Resync(revision_evicted_from_buffer), got {other:?}"),
+            }
+            drop(c);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+        }
+
+        // 4. Broadcast lag on slow live subscriber emits Resync instead of silently dropping.
+        {
+            let (mut c, s) = tokio::io::duplex(256);
+            let h = tokio::spawn(serve_client_stream(Arc::clone(&engine), s));
+            write_frame(
+                &mut c,
+                &ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "r4".into(),
+                    idempotency_key: None,
+                    request: ClientRequest::Subscribe {
+                        since_revision: cur,
+                        expected_instance_id: Some(engine.instance_id().to_string()),
+                        visible_panes: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            // Flood >512 events so the slow subscriber's broadcast receiver overflows.
+            for i in 0..700 {
+                engine.emit_event(
+                    "pane.updated",
+                    &format!("lag-{i}"),
+                    "flood",
+                    serde_json::json!({}),
+                );
+            }
+            let mut saw_lag_resync = false;
+            for _ in 0..20 {
+                let resp: ClientResponse =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut c))
+                        .await
+                        .expect("read timeout")
+                        .unwrap();
+                if let ClientResponse::Resync { reason, .. } = resp
+                    && (reason == "event_stream_lagged" || reason == "revision_gap_detected")
+                {
+                    saw_lag_resync = true;
+                    break;
+                }
+            }
+            assert!(saw_lag_resync, "slow subscriber must receive Resync on lag");
+            drop(c);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_2_l1_subscription_visible_vs_hidden_and_concurrent_desktops() {
+        let (engine, _dir) = test_daemon_engine("vis").await;
+        let cur = engine.current_revision();
+
+        let (mut sub_a, srv_a) = tokio::io::duplex(64 * 1024);
+        let (mut sub_b, srv_b) = tokio::io::duplex(64 * 1024);
+        let ha = tokio::spawn(serve_client_stream(Arc::clone(&engine), srv_a));
+        let hb = tokio::spawn(serve_client_stream(Arc::clone(&engine), srv_b));
+
+        // Desktop A watches p1; Desktop B watches p2.
+        write_frame(
+            &mut sub_a,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "a1".into(),
+                idempotency_key: None,
+                request: ClientRequest::Subscribe {
+                    since_revision: cur,
+                    expected_instance_id: None,
+                    visible_panes: vec!["p1".into()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut sub_b,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "b1".into(),
+                idempotency_key: None,
+                request: ClientRequest::Subscribe {
+                    since_revision: cur,
+                    expected_instance_id: None,
+                    visible_panes: vec!["p2".into()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Broadcast two chunks on p1 and two chunks on p2.
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p1".into(),
+            next_offset: 5,
+            data: b"hello".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p1".into(),
+            next_offset: 10,
+            data: b"world".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p2".into(),
+            next_offset: 3,
+            data: b"foo".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p2".into(),
+            next_offset: 6,
+            data: b"bar".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+
+        // Desktop A should receive 2 full PaneOutput for p1 + 1 coalesced PaneOutputAvailable for p2.
+        let a1: ClientResponse = read_frame(&mut sub_a).await.unwrap();
+        let a2: ClientResponse = read_frame(&mut sub_a).await.unwrap();
+        let a3: ClientResponse = read_frame(&mut sub_a).await.unwrap();
+        assert!(
+            matches!(a1, ClientResponse::PaneOutput(ref c) if c.pane_id == "p1" && c.data == b"hello")
+        );
+        assert!(
+            matches!(a2, ClientResponse::PaneOutput(ref c) if c.pane_id == "p1" && c.data == b"world")
+        );
+        assert!(
+            matches!(a3, ClientResponse::PaneOutputAvailable { ref pane_id, .. } if pane_id == "p2")
+        );
+
+        // Desktop B should receive 1 coalesced PaneOutputAvailable for p1 + 2 full PaneOutput for p2.
+        let b1: ClientResponse = read_frame(&mut sub_b).await.unwrap();
+        let b2: ClientResponse = read_frame(&mut sub_b).await.unwrap();
+        let b3: ClientResponse = read_frame(&mut sub_b).await.unwrap();
+        assert!(
+            matches!(b1, ClientResponse::PaneOutputAvailable { ref pane_id, .. } if pane_id == "p1")
+        );
+        assert!(
+            matches!(b2, ClientResponse::PaneOutput(ref c) if c.pane_id == "p2" && c.data == b"foo")
+        );
+        assert!(
+            matches!(b3, ClientResponse::PaneOutput(ref c) if c.pane_id == "p2" && c.data == b"bar")
+        );
+
+        // Now Desktop A dynamically switches visible pane from p1 -> p2 over the SAME stream!
+        write_frame(
+            &mut sub_a,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "a-vis".into(),
+                idempotency_key: None,
+                request: ClientRequest::UpdateSubscription {
+                    visible_panes: vec!["p2".into()],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p1".into(),
+            next_offset: 13,
+            data: b"bye".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+        engine.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p2".into(),
+            next_offset: 9,
+            data: b"baz".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+
+        let a4: ClientResponse = read_frame(&mut sub_a).await.unwrap();
+        let a5: ClientResponse = read_frame(&mut sub_a).await.unwrap();
+        assert!(
+            matches!(a4, ClientResponse::PaneOutputAvailable { ref pane_id, .. } if pane_id == "p1")
+        );
+        assert!(
+            matches!(a5, ClientResponse::PaneOutput(ref c) if c.pane_id == "p2" && c.data == b"baz")
+        );
+
+        drop(sub_a);
+        drop(sub_b);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ha).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), hb).await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_l1_subscription_real_os_ipc_full_duplex_and_daemon_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ipc_endpoint = {
+            #[cfg(windows)]
+            {
+                format!(r"\\.\pipe\tmate-p0-2-osipc-{}", new_id("pipe"))
+            }
+            #[cfg(unix)]
+            {
+                dir.path()
+                    .join("tmate-p0-2-osipc.sock")
+                    .to_string_lossy()
+                    .to_string()
+            }
+        };
+
+        let make_cfg = || DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("cfg"),
+            ipc_endpoint: ipc_endpoint.clone(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("test-osipc".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+
+        let engine1 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+        let inst1 = engine1.instance_id().to_string();
+        let srv1_handle = tokio::spawn(run_daemon(Arc::clone(&engine1)));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let client = tmate_client::TmateClient::new(tmate_client::ClientOptions {
+            ipc_endpoint: ipc_endpoint.clone(),
+            auto_spawn: false,
+            ..Default::default()
+        });
+
+        let mut sub = client
+            .subscribe(0, Some(inst1.clone()), vec![])
+            .await
+            .expect("subscribe over OS IPC");
+
+        // Dynamically switch visible panes over the real OS IPC full-duplex stream.
+        sub.set_visible_panes(vec!["p-os".into()])
+            .await
+            .expect("set_visible_panes");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        engine1.broadcast_pane_output_for_test(TerminalChunk {
+            pane_id: "p-os".into(),
+            next_offset: 4,
+            data: b"ping".to_vec(),
+            exited: false,
+            exit_code: None,
+        });
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
+            .await
+            .expect("timeout waiting for PaneOutput")
+            .expect("stream closed early");
+        assert!(matches!(
+            msg,
+            tmate_client::SubscriptionMessage::PaneOutput(ref c) if c.pane_id == "p-os" && c.data == b"ping"
+        ));
+
+        // Emit one event and record its revision.
+        engine1.emit_event(
+            "workspace.created",
+            "ws-os",
+            "created",
+            serde_json::json!({}),
+        );
+        let ev_msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
+            .await
+            .expect("timeout waiting for Event")
+            .expect("stream closed early");
+        let last_rev = match ev_msg {
+            tmate_client::SubscriptionMessage::Event(ev) => ev.seq,
+            other => panic!("expected Event, got {other:?}"),
+        };
+
+        // Simulate tmated restart: shut down engine1 -> subscriber must see immediate EOF!
+        let _ = engine1.shutdown_tx.send(true);
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
+            .await
+            .expect("timeout waiting for EOF on daemon shutdown");
+        assert!(
+            eof.is_none(),
+            "subscriber must observe EOF on tmated restart"
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), srv1_handle).await;
+        drop(engine1);
+
+        // Start fresh engine2 on the same OS IPC endpoint.
+        let engine2 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+        let inst2 = engine2.instance_id().to_string();
+        assert_ne!(inst1, inst2);
+        let srv2_handle = tokio::spawn(run_daemon(Arc::clone(&engine2)));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Reconnect with old (last_rev, inst1) -> must receive explicit Resync(daemon_restarted)!
+        let mut sub2 = client
+            .subscribe(last_rev, Some(inst1), vec!["p-os".into()])
+            .await
+            .expect("reconnect over OS IPC");
+        let resync = tokio::time::timeout(std::time::Duration::from_secs(3), sub2.next())
+            .await
+            .expect("timeout waiting for Resync")
+            .expect("stream closed early");
+        match resync {
+            tmate_client::SubscriptionMessage::Resync {
+                instance_id,
+                reason,
+                ..
+            } => {
+                assert_eq!(instance_id, inst2);
+                assert_eq!(reason, "daemon_restarted");
+            }
+            other => panic!("expected Resync after daemon restart, got {other:?}"),
+        }
+
+        let _ = engine2.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), srv2_handle).await;
+    }
+
+    /// Regression guard: concurrent `emit_event` calls from multiple tasks must preserve
+    /// strict monotonic ordering across `event_seq`, `event_history`, and `events_tx`
+    /// without spurious `Resync("revision_gap_detected")` or dropped events.
+    #[tokio::test]
+    async fn p0_2_concurrent_emit_event_never_reorders_or_false_resyncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("p0-2-concurrent".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let base_rev = engine.current_revision();
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let srv_engine = Arc::clone(&engine);
+        let srv = tokio::spawn(async move {
+            serve_client_stream(srv_engine, server).await;
+        });
+
+        write_frame(
+            &mut client,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "sub-concurrent".into(),
+                idempotency_key: None,
+                request: ClientRequest::Subscribe {
+                    since_revision: base_rev,
+                    expected_instance_id: Some(engine.instance_id().to_string()),
+                    visible_panes: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let eng = Arc::clone(&engine);
+            handles.push(tokio::spawn(async move {
+                for i in 0..10usize {
+                    eng.emit_event(
+                        "pane.updated",
+                        &format!("p-{t}-{i}"),
+                        "concurrent",
+                        serde_json::json!({}),
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let mut prev = base_rev;
+        for _ in 0..80 {
+            let resp: ClientResponse =
+                tokio::time::timeout(std::time::Duration::from_secs(3), read_frame(&mut client))
+                    .await
+                    .expect("timeout waiting for concurrent event")
+                    .unwrap();
+            match resp {
+                ClientResponse::Event(ev) => {
+                    assert_eq!(
+                        ev.seq,
+                        prev + 1,
+                        "expected strictly monotonic seq {}, got {}",
+                        prev + 1,
+                        ev.seq
+                    );
+                    prev = ev.seq;
+                }
+                other => panic!("unexpected non-Event frame (false Resync?): {other:?}"),
+            }
+        }
+
+        drop(client);
+        let _ = srv.await;
     }
 }

@@ -1773,53 +1773,211 @@ impl TmateClient {
         .await
     }
 
-    /// Stream live Mesh/daemon events (`tmate events --json` & desktop live view updates).
-    pub async fn stream_events<F>(&self, since_seq: u64, mut on_event: F) -> Result<(), ClientError>
-    where
-        F: FnMut(DaemonEvent) -> bool,
-    {
+    /// Open a full-duplex long-lived L1 push subscription stream to the local `tmated`.
+    /// Works identically over Unix Domain Sockets and Windows Named Pipes.
+    pub async fn subscribe(
+        &self,
+        since_revision: u64,
+        expected_instance_id: Option<String>,
+        visible_panes: Vec<String>,
+    ) -> Result<L1Subscription, ClientError> {
         self.ensure_connected().await?;
         let env = ClientEnvelope {
             protocol_version: PROTOCOL_VERSION,
             request_id: Uuid::new_v4().simple().to_string(),
             idempotency_key: None,
-            request: ClientRequest::SubscribeEvents { since_seq },
+            request: ClientRequest::Subscribe {
+                since_revision,
+                expected_instance_id,
+                visible_panes,
+            },
         };
 
         #[cfg(unix)]
         {
-            let mut stream = tokio::net::UnixStream::connect(&self.options.ipc_endpoint).await?;
-            write_frame(&mut stream, &env).await?;
-            loop {
-                match read_frame::<_, ClientResponse>(&mut stream).await {
-                    Ok(ClientResponse::Event(ev)) => {
-                        if !on_event(ev) {
-                            break;
-                        }
-                    }
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            }
-            Ok(())
+            let stream = tokio::net::UnixStream::connect(&self.options.ipc_endpoint).await?;
+            L1Subscription::start(stream, env).await
         }
         #[cfg(windows)]
         {
-            let mut stream = open_windows_named_pipe(&self.options.ipc_endpoint).await?;
-            write_frame(&mut stream, &env).await?;
+            let stream = open_windows_named_pipe(&self.options.ipc_endpoint).await?;
+            L1Subscription::start(stream, env).await
+        }
+    }
+
+    /// Stream live Mesh/daemon events (`tmate events --json`).
+    pub async fn stream_events<F>(&self, since_seq: u64, mut on_event: F) -> Result<(), ClientError>
+    where
+        F: FnMut(DaemonEvent) -> bool,
+    {
+        let mut sub = self.subscribe(since_seq, None, Vec::new()).await?;
+        while let Some(msg) = sub.next().await {
+            match msg {
+                SubscriptionMessage::Event(ev) => {
+                    if !on_event(ev) {
+                        break;
+                    }
+                }
+                SubscriptionMessage::Error { code, message } => {
+                    return Err(ClientError::Remote { code, message });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pushed message delivered over an open L1 subscription stream.
+#[derive(Debug, Clone)]
+pub enum SubscriptionMessage {
+    Event(DaemonEvent),
+    Resync {
+        current_revision: u64,
+        instance_id: String,
+        reason: String,
+    },
+    PaneOutput(TerminalChunk),
+    PaneOutputAvailable {
+        pane_id: String,
+        next_offset: u64,
+        exited: bool,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Full-duplex handle for a long-lived L1 push subscription stream.
+pub struct L1Subscription {
+    rx: tokio::sync::mpsc::Receiver<SubscriptionMessage>,
+    vis_tx: tokio::sync::mpsc::Sender<Vec<String>>,
+    reader_handle: tokio::task::JoinHandle<()>,
+    writer_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for L1Subscription {
+    fn drop(&mut self) {
+        self.reader_handle.abort();
+        self.writer_handle.abort();
+    }
+}
+
+impl L1Subscription {
+    async fn start<S>(mut stream: S, initial_env: ClientEnvelope) -> Result<Self, ClientError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        write_frame(&mut stream, &initial_env).await?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (msg_tx, msg_rx) = tokio::sync::mpsc::channel::<SubscriptionMessage>(256);
+        let (vis_tx, mut vis_rx) = tokio::sync::mpsc::channel::<Vec<String>>(32);
+
+        let reader_handle = tokio::spawn(async move {
             loop {
-                match read_frame::<_, ClientResponse>(&mut stream).await {
+                match read_frame::<_, ClientResponse>(&mut reader).await {
                     Ok(ClientResponse::Event(ev)) => {
-                        if !on_event(ev) {
+                        if msg_tx.send(SubscriptionMessage::Event(ev)).await.is_err() {
                             break;
                         }
+                    }
+                    Ok(ClientResponse::Resync {
+                        current_revision,
+                        instance_id,
+                        reason,
+                    }) => {
+                        if msg_tx
+                            .send(SubscriptionMessage::Resync {
+                                current_revision,
+                                instance_id,
+                                reason,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ClientResponse::PaneOutput(chunk)) => {
+                        if msg_tx
+                            .send(SubscriptionMessage::PaneOutput(chunk))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ClientResponse::PaneOutputAvailable {
+                        pane_id,
+                        next_offset,
+                        exited,
+                    }) => {
+                        if msg_tx
+                            .send(SubscriptionMessage::PaneOutputAvailable {
+                                pane_id,
+                                next_offset,
+                                exited,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ClientResponse::Error { code, message }) => {
+                        let _ = msg_tx
+                            .send(SubscriptionMessage::Error { code, message })
+                            .await;
+                        break;
                     }
                     Ok(_) => continue,
                     Err(_) => break,
                 }
             }
-            Ok(())
-        }
+        });
+
+        let writer_handle = tokio::spawn(async move {
+            while let Some(visible_panes) = vis_rx.recv().await {
+                let env = ClientEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: Uuid::new_v4().simple().to_string(),
+                    idempotency_key: None,
+                    request: ClientRequest::UpdateSubscription { visible_panes },
+                };
+                if write_frame(&mut writer, &env).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            rx: msg_rx,
+            vis_tx,
+            reader_handle,
+            writer_handle,
+        })
+    }
+
+    /// Receive the next pushed frame, or `None` when the daemon connection closes.
+    pub async fn next(&mut self) -> Option<SubscriptionMessage> {
+        self.rx.recv().await
+    }
+
+    /// Dynamically update the visible pane set on this live subscription stream.
+    pub async fn set_visible_panes(&self, visible_panes: Vec<String>) -> Result<(), ClientError> {
+        self.vis_tx
+            .send(visible_panes)
+            .await
+            .map_err(|_| ClientError::Remote {
+                code: "subscription_closed".into(),
+                message: "L1 subscription stream closed".into(),
+            })
+    }
+
+    /// Non-blocking visibility update helper for UI-thread callers.
+    pub fn try_set_visible_panes(&self, visible_panes: Vec<String>) -> bool {
+        self.vis_tx.try_send(visible_panes).is_ok()
     }
 }
 
