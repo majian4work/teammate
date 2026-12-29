@@ -328,6 +328,28 @@ fn binary_prev_path(dst: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Capture `std::env::current_exe()` once before any in-place binary upgrade can rename the
+/// running executable. On Linux, `/proc/self/exe` dynamically follows `rename("tmated", "tmated.prev")`,
+/// which would otherwise make post-swap `is_real_daemon` and `resolve_install_bin_dir` checks fail
+/// (whereas Windows' `GetModuleFileNameW` keeps the original launch path).
+fn initial_current_exe() -> Option<&'static Path> {
+    static INITIAL_EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    INITIAL_EXE
+        .get_or_init(|| std::env::current_exe().ok())
+        .as_deref()
+}
+
+fn is_real_daemon_process() -> bool {
+    let daemon_name = if cfg!(windows) {
+        "tmated.exe"
+    } else {
+        "tmated"
+    };
+    initial_current_exe()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+        .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
+}
+
 fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -1378,6 +1400,8 @@ impl TmatedEngine {
         let (events_tx, _) = broadcast::channel(512);
         let (pane_output_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = watch::channel(false);
+        // Eagerly capture the original executable path before any in-place upgrade renames it.
+        let _ = initial_current_exe();
 
         let engine = Arc::new(Self {
             config,
@@ -5074,17 +5098,8 @@ impl TmatedEngine {
     }
 
     fn resolve_install_bin_dir(&self) -> PathBuf {
-        let daemon_name = if cfg!(windows) {
-            "tmated.exe"
-        } else {
-            "tmated"
-        };
-        if let Ok(exe) = std::env::current_exe()
-            && exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
-            && let Some(parent) = exe.parent()
+        if is_real_daemon_process()
+            && let Some(parent) = initial_current_exe().and_then(Path::parent)
         {
             let parent_str = parent.to_string_lossy();
             let is_cargo_target = parent_str.ends_with("/target/debug")
@@ -5337,10 +5352,7 @@ impl TmatedEngine {
         } else {
             "tmated"
         };
-        let is_real_daemon = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+        let is_real_daemon = is_real_daemon_process();
 
         let now = Utc::now().to_rfc3339();
         if is_real_daemon {
@@ -5685,20 +5697,17 @@ impl TmatedEngine {
         } else {
             "tmated"
         };
-        if let Ok(exe) = std::env::current_exe()
-            && exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
+        if is_real_daemon_process()
+            && let Some(exe) = initial_current_exe()
             && exe.is_file()
         {
-            return Ok(exe);
+            return Ok(exe.to_path_buf());
         }
         let installed = self.resolve_install_bin_dir().join(daemon_name);
         if installed.is_file() {
             return Ok(installed);
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = initial_current_exe() {
             for dir in [
                 exe.parent().map(Path::to_path_buf),
                 exe.parent().and_then(Path::parent).map(Path::to_path_buf),
@@ -5718,15 +5727,7 @@ impl TmatedEngine {
     }
 
     fn build_self_restart_args(&self) -> Vec<std::ffi::OsString> {
-        let daemon_name = if cfg!(windows) {
-            "tmated.exe"
-        } else {
-            "tmated"
-        };
-        let is_real_daemon = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
+        let is_real_daemon = is_real_daemon_process();
 
         let mut args: Vec<std::ffi::OsString> = if is_real_daemon {
             std::env::args_os().skip(1).collect()
@@ -5779,18 +5780,9 @@ impl TmatedEngine {
     }
 
     fn schedule_detached_self_restart(&self, new_tmated_bin: PathBuf) {
-        let daemon_name = if cfg!(windows) {
-            "tmated.exe"
-        } else {
-            "tmated"
-        };
-        let is_real_daemon = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
         // Never spawn a detached restart helper when running inside an in-process `cargo test`
         // binary (where `current_exe()` is the test harness, not `tmated`).
-        if !is_real_daemon {
+        if !is_real_daemon_process() {
             return;
         }
         let shutdown_tx = self.shutdown_tx.clone();
@@ -5884,16 +5876,7 @@ impl TmatedEngine {
             swapped_binaries: swapped_bins.clone(),
         });
 
-        let daemon_name = if cfg!(windows) {
-            "tmated.exe"
-        } else {
-            "tmated"
-        };
-        let is_real_daemon = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-            .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name));
-        if !is_real_daemon {
+        if !is_real_daemon_process() {
             return;
         }
 
