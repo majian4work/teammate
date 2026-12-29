@@ -41,6 +41,8 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Model weights and Python venvs live strictly on each server's own local disk and are never synced. Use **Server-Local Path Aliases** (`.tm/<alias>` symlinks / Windows NTFS Junctions, `$TM_<ALIAS>`, container `/tm/<alias>:ro`) and **Server-Local Venvs**.
 - **Read-Only `~/.ssh/config`**:
   - `crates/ssh-bootstrap` MUST NEVER modify `~/.ssh/config`. Manually added servers are saved exclusively in Teammate's own `servers.toml`.
+- **Per-Launch Agent Wiring Only (Zero User-Global Agent Config Writes)**:
+  - Teammate MUST NEVER write user-global agent configuration or shell rc files (`~/.copilot`, `~/.claude`, `CODEX_HOME`, `~/.gemini`, `~/.bashrc`, `~/.zshrc`, PowerShell `$PROFILE`). All agent hooks and MCP configs are materialized strictly per-pane under `<data_dir>/agent-hooks/<pane_id>/` and passed per-launch (Copilot `--plugin-dir` + `--additional-mcp-config`, Claude `--settings` + `--mcp-config`, Codex `-c` overrides, Gemini `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`), both for direct agent launches and via Teammate's pane-scoped Login Shell wrappers (`ensure_shell_env_hooks`).
 - **Environment & Dynamic Credentials**:
   - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
   - User environment variables live in the `Environment` `.env` configuration (global + per-server overrides) with live Login Shell refresh.

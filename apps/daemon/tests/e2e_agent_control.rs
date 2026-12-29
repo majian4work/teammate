@@ -1134,23 +1134,284 @@ fn f2_merge_loopback_no_proxy_merges_and_dedupes_only_when_proxy_active() {
 }
 
 #[test]
-fn f3_sandbox_and_custom_data_dir_never_install_global_copilot_hook() {
+fn f3_shell_wrappers_generated_for_pwsh_bash_and_zsh() {
     let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let hooks = tmated::ensure_shell_env_hooks(&data_dir).unwrap();
 
-    // Production default config -> allowed.
-    let prod = DaemonConfig::default_paths(false);
-    assert!(prod.should_install_global_copilot_hook());
+    // Every generated file must stay strictly inside `data_dir`.
+    assert!(hooks.zsh_dir.starts_with(&data_dir));
+    assert!(hooks.bash_init.starts_with(&data_dir));
+    assert!(hooks.pwsh_init.starts_with(&data_dir));
 
-    // Sandbox config (even with default sandbox path or default prod path) -> forbidden.
-    let sandbox_default = DaemonConfig::default_paths(true);
-    assert!(!sandbox_default.should_install_global_copilot_hook());
+    let zsh_rc = std::fs::read_to_string(hooks.zsh_dir.join(".zshrc")).unwrap();
+    let bash_rc = std::fs::read_to_string(&hooks.bash_init).unwrap();
+    let pwsh_rc = std::fs::read_to_string(&hooks.pwsh_init).unwrap();
 
-    let mut sandbox_on_prod_dir = DaemonConfig::default_paths(false);
-    sandbox_on_prod_dir.sandbox_mode = true;
-    assert!(!sandbox_on_prod_dir.should_install_global_copilot_hook());
+    for (label, content) in [("zsh", &zsh_rc), ("bash", &bash_rc)] {
+        for needle in [
+            "TMATE_NO_AGENT_WRAP",
+            "TMATE_AGENT_WIRING_DIR",
+            "TMATE_HOOK_URL",
+            "copilot()",
+            "command copilot",
+            "--plugin-dir",
+            "--additional-mcp-config",
+            "claude()",
+            "command claude",
+            "--settings",
+            "--mcp-config",
+            "codex()",
+            "command codex",
+            "codex-args.txt",
+            "gemini()",
+            "command gemini",
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+        ] {
+            assert!(
+                content.contains(needle),
+                "{label} shell init missing expected wrapper token '{needle}'"
+            );
+        }
+    }
 
-    // Non-sandbox with custom/temp data_dir -> forbidden.
-    let mut custom_dir = DaemonConfig::default_paths(false);
-    custom_dir.data_dir = tmp.path().join("custom-data");
-    assert!(!custom_dir.should_install_global_copilot_hook());
+    for needle in [
+        "TMATE_NO_AGENT_WRAP",
+        "TMATE_AGENT_WIRING_DIR",
+        "TMATE_HOOK_URL",
+        "Get-Command -Name $Name -CommandType Application",
+        "function global:copilot",
+        "'--plugin-dir'",
+        "'--additional-mcp-config'",
+        "function global:claude",
+        "'--settings'",
+        "'--mcp-config'",
+        "function global:codex",
+        "codex-args.txt",
+        "function global:gemini",
+        "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+    ] {
+        assert!(
+            pwsh_rc.contains(needle),
+            "pwsh shell init missing expected wrapper token '{needle}'"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn f3_pwsh_shell_wrappers_execute_end_to_end() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let state_dir = tmp.path().join("pane-wiring");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let hooks = tmated::ensure_shell_env_hooks(&data_dir).unwrap();
+    let ep = tmate_agent_adapters::AgentControlEndpoints {
+        hook_url: "http://127.0.0.1:43210/hook".to_string(),
+        mcp_url: "http://127.0.0.1:43210/mcp".to_string(),
+        token: "tok-shell-e2e".to_string(),
+        pane_id: "pane-shell-1".to_string(),
+        runner_bin: Some(r"C:\tmate\tmate-runner.exe".to_string()),
+        state_dir: state_dir.clone(),
+    };
+    let wiring =
+        tmate_agent_adapters::materialize_agent_wiring(tmate_domain::RuntimeKind::LoginShell, &ep)
+            .unwrap();
+    assert_eq!(
+        wiring.env.get("TMATE_AGENT_WIRING_DIR").map(String::as_str),
+        Some(state_dir.to_string_lossy().as_ref())
+    );
+
+    // Create stub `.cmd` applications for each agent that echo their received args and env.
+    for name in ["copilot", "claude", "codex", "gemini"] {
+        let stub = bin_dir.join(format!("{name}.cmd"));
+        std::fs::write(
+            &stub,
+            format!(
+                "@echo off\r\necho BIN={name} GEMINI_DEFAULTS=%GEMINI_CLI_SYSTEM_DEFAULTS_PATH% ARGS=%*\r\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let shell_exe = if std::process::Command::new("pwsh")
+        .arg("-Version")
+        .output()
+        .is_ok()
+    {
+        "pwsh"
+    } else {
+        "powershell"
+    };
+
+    let ps_init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        ". '{ps_init}'; \
+         Write-Output ('COPILOT_WRAPPED:' + (copilot --plugin-dir C:\\user\\extra --version)); \
+         Write-Output ('CLAUDE_WRAPPED:' + (claude --version)); \
+         Write-Output ('CODEX_WRAPPED:' + (codex --version)); \
+         Write-Output ('GEMINI_WRAPPED:' + (gemini --version)); \
+         $env:TMATE_NO_AGENT_WRAP = '1'; \
+         Write-Output ('COPILOT_OPT_OUT:' + (copilot --version)); \
+         Remove-Item Env:TMATE_NO_AGENT_WRAP; \
+         Remove-Item Env:TMATE_AGENT_WIRING_DIR; \
+         Write-Output ('COPILOT_NO_ENV:' + (copilot --version))"
+    );
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{};{}", bin_dir.display(), orig_path);
+    let output = std::process::Command::new(shell_exe)
+        .args(["-NoLogo", "-NoProfile", "-Command", &script])
+        .env("PATH", test_path)
+        .env("TMATE_AGENT_WIRING_DIR", &state_dir)
+        .env("TMATE_HOOK_URL", "http://127.0.0.1:43210/hook")
+        .env("TMATE_HOOK_TOKEN", "tok-shell-e2e")
+        .env_remove("TMATE_NO_AGENT_WRAP")
+        .output()
+        .expect("run powershell wrapper test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "powershell wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let copilot_wrapped = stdout
+        .lines()
+        .find(|l| l.starts_with("COPILOT_WRAPPED:"))
+        .expect("COPILOT_WRAPPED line");
+    assert!(copilot_wrapped.contains("--plugin-dir"));
+    assert!(copilot_wrapped.contains("copilot-plugin"));
+    assert!(copilot_wrapped.contains("--additional-mcp-config"));
+    assert!(copilot_wrapped.contains("mcp-config.json"));
+    assert!(copilot_wrapped.contains(r"C:\user\extra"));
+    assert!(copilot_wrapped.contains("--version"));
+
+    let claude_wrapped = stdout
+        .lines()
+        .find(|l| l.starts_with("CLAUDE_WRAPPED:"))
+        .expect("CLAUDE_WRAPPED line");
+    assert!(claude_wrapped.contains("--settings"));
+    assert!(claude_wrapped.contains("claude-settings.json"));
+    assert!(claude_wrapped.contains("--mcp-config"));
+    assert!(claude_wrapped.contains("mcp-config.json"));
+    assert!(claude_wrapped.contains("--version"));
+
+    let codex_wrapped = stdout
+        .lines()
+        .find(|l| l.starts_with("CODEX_WRAPPED:"))
+        .expect("CODEX_WRAPPED line");
+    assert!(codex_wrapped.contains("mcp_servers.teammate.url="));
+    assert!(codex_wrapped.contains("hooks.PreToolUse="));
+    assert!(codex_wrapped.contains("--version"));
+
+    let gemini_wrapped = stdout
+        .lines()
+        .find(|l| l.starts_with("GEMINI_WRAPPED:"))
+        .expect("GEMINI_WRAPPED line");
+    assert!(gemini_wrapped.contains("gemini-settings.json"));
+    assert!(gemini_wrapped.contains("--version"));
+
+    let copilot_opt_out = stdout
+        .lines()
+        .find(|l| l.starts_with("COPILOT_OPT_OUT:"))
+        .expect("COPILOT_OPT_OUT line");
+    assert!(!copilot_opt_out.contains("--plugin-dir"));
+    assert!(!copilot_opt_out.contains("--additional-mcp-config"));
+    assert!(copilot_opt_out.contains("--version"));
+
+    let copilot_no_env = stdout
+        .lines()
+        .find(|l| l.starts_with("COPILOT_NO_ENV:"))
+        .expect("COPILOT_NO_ENV line");
+    assert!(!copilot_no_env.contains("--plugin-dir"));
+    assert!(!copilot_no_env.contains("--additional-mcp-config"));
+    assert!(copilot_no_env.contains("--version"));
+}
+
+#[cfg(unix)]
+#[test]
+fn f3_bash_shell_wrappers_execute_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let state_dir = tmp.path().join("pane-wiring");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let hooks = tmated::ensure_shell_env_hooks(&data_dir).unwrap();
+    let ep = tmate_agent_adapters::AgentControlEndpoints {
+        hook_url: "http://127.0.0.1:43210/hook".to_string(),
+        mcp_url: "http://127.0.0.1:43210/mcp".to_string(),
+        token: "tok-shell-e2e".to_string(),
+        pane_id: "pane-shell-1".to_string(),
+        runner_bin: Some("/usr/local/bin/tmate-runner".to_string()),
+        state_dir: state_dir.clone(),
+    };
+    tmate_agent_adapters::materialize_agent_wiring(tmate_domain::RuntimeKind::LoginShell, &ep)
+        .unwrap();
+
+    for name in ["copilot", "claude", "codex", "gemini"] {
+        let stub = bin_dir.join(name);
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho \"BIN={name} GEMINI_DEFAULTS=${{GEMINI_CLI_SYSTEM_DEFAULTS_PATH:-}} ARGS=$*\"\n"
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+    }
+
+    let script = format!(
+        "source '{}'; \
+         echo \"COPILOT_WRAPPED:$(copilot --plugin-dir /user/extra --version)\"; \
+         echo \"CLAUDE_WRAPPED:$(claude --version)\"; \
+         echo \"CODEX_WRAPPED:$(codex --version)\"; \
+         echo \"GEMINI_WRAPPED:$(gemini --version)\"; \
+         TMATE_NO_AGENT_WRAP=1; echo \"COPILOT_OPT_OUT:$(copilot --version)\"; \
+         unset TMATE_NO_AGENT_WRAP TMATE_AGENT_WIRING_DIR; echo \"COPILOT_NO_ENV:$(copilot --version)\"",
+        hooks.bash_init.display()
+    );
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let output = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("PATH", test_path)
+        .env("HOME", tmp.path())
+        .env("TMATE_AGENT_WIRING_DIR", &state_dir)
+        .env("TMATE_HOOK_URL", "http://127.0.0.1:43210/hook")
+        .env("TMATE_HOOK_TOKEN", "tok-shell-e2e")
+        .env_remove("TMATE_NO_AGENT_WRAP")
+        .output()
+        .expect("run bash wrapper test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "bash wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("--plugin-dir"));
+    assert!(stdout.contains("--additional-mcp-config"));
+    assert!(stdout.contains("/user/extra"));
+    assert!(stdout.contains("--settings"));
+    assert!(stdout.contains("hooks.PreToolUse="));
+    assert!(stdout.contains("gemini-settings.json"));
+    let opt_out = stdout
+        .lines()
+        .find(|l| l.starts_with("COPILOT_OPT_OUT:"))
+        .unwrap();
+    assert!(!opt_out.contains("--plugin-dir"));
+    let no_env = stdout
+        .lines()
+        .find(|l| l.starts_with("COPILOT_NO_ENV:"))
+        .unwrap();
+    assert!(!no_env.contains("--plugin-dir"));
 }

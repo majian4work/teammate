@@ -136,36 +136,6 @@ impl DaemonConfig {
             repo_root_hint: std::env::current_dir().ok(),
         }
     }
-
-    /// Only the default (non-sandbox, default `data_dir`) `tmated` instance may write to
-    /// user-global hook files such as `~/.copilot/hooks/teammate.json`.
-    pub fn should_install_global_copilot_hook(&self) -> bool {
-        if self.sandbox_mode {
-            return false;
-        }
-        let prod_data_dir = Self::default_paths(false).data_dir;
-        paths_equivalent(&self.data_dir, &prod_data_dir)
-    }
-}
-
-fn paths_equivalent(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    #[cfg(windows)]
-    {
-        let na = a.to_string_lossy().replace('/', "\\");
-        let nb = b.to_string_lossy().replace('/', "\\");
-        na.trim_end_matches('\\')
-            .eq_ignore_ascii_case(nb.trim_end_matches('\\'))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 /// When any proxy environment variable (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, either case)
@@ -8196,36 +8166,37 @@ fi
             }
             (guard.dotenv_generation, guard.dotenv_token.clone())
         };
-        // Attach zero-fork dynamic env shell hook for plain Login Shells whenever the loopback
-        // proxy is active so later `.env` edits or forwarded dynamic credentials apply live.
+        // Attach Teammate's pane-scoped Login Shell integration (per-launch agent wrappers for
+        // copilot/claude/codex/gemini + zero-fork live `.env` refresh when the proxy is active).
         if runtime == tmate_domain::RuntimeKind::LoginShell
             && extra_args.is_empty()
-            && let Some(proxy) = &self.cred_proxy
             && let Ok(hooks) = ensure_shell_env_hooks(&self.config.data_dir)
         {
-            let gen_file = dotenv_gen_file_path(&self.config.data_dir);
-            let _ = write_dotenv_gen_file(&self.config.data_dir, dotenv_gen);
-            env_vars.insert(
-                "TMATE_ENV_GEN_FILE".to_string(),
-                gen_file.to_string_lossy().to_string(),
-            );
-            env_vars.insert("TMATE_ENV_GEN".to_string(), dotenv_gen.to_string());
-            env_vars.insert("TMATE_ENV_TOKEN".to_string(), dotenv_token);
-
             let prog_stem = Path::new(&launch.program)
                 .file_stem()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let is_pwsh = matches!(prog_stem.as_str(), "pwsh" | "powershell");
-            env_vars.insert(
-                "TMATE_ENV_URL".to_string(),
-                format!(
-                    "{}/_tmate/{}",
-                    proxy.proxy_url(),
-                    if is_pwsh { "env.ps1" } else { "env.sh" }
-                ),
-            );
+
+            if let Some(proxy) = &self.cred_proxy {
+                let gen_file = dotenv_gen_file_path(&self.config.data_dir);
+                let _ = write_dotenv_gen_file(&self.config.data_dir, dotenv_gen);
+                env_vars.insert(
+                    "TMATE_ENV_GEN_FILE".to_string(),
+                    gen_file.to_string_lossy().to_string(),
+                );
+                env_vars.insert("TMATE_ENV_GEN".to_string(), dotenv_gen.to_string());
+                env_vars.insert("TMATE_ENV_TOKEN".to_string(), dotenv_token);
+                env_vars.insert(
+                    "TMATE_ENV_URL".to_string(),
+                    format!(
+                        "{}/_tmate/{}",
+                        proxy.proxy_url(),
+                        if is_pwsh { "env.ps1" } else { "env.sh" }
+                    ),
+                );
+            }
 
             if prog_stem == "zsh" {
                 if let Ok(orig) = std::env::var("ZDOTDIR")
@@ -8335,12 +8306,6 @@ fi
             };
             if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
             {
-                if runtime == tmate_domain::RuntimeKind::CopilotCli
-                    && self.config.should_install_global_copilot_hook()
-                {
-                    let _ =
-                        tmate_agent_adapters::ensure_copilot_user_hook_installed(&runner_bin_str);
-                }
                 if !wiring.prepend_args.is_empty() {
                     let mut combined = wiring.prepend_args;
                     combined.extend(launch_args);
@@ -10104,10 +10069,10 @@ fn runner_ipc_endpoint(data_dir: &Path, runner_id: &str) -> String {
     }
 }
 
-struct ShellEnvHookPaths {
-    zsh_dir: PathBuf,
-    bash_init: PathBuf,
-    pwsh_init: PathBuf,
+pub struct ShellEnvHookPaths {
+    pub zsh_dir: PathBuf,
+    pub bash_init: PathBuf,
+    pub pwsh_init: PathBuf,
 }
 
 fn dotenv_gen_file_path(data_dir: &Path) -> PathBuf {
@@ -10230,7 +10195,10 @@ fn rebuild_windows_registry_path() -> Option<String> {
 /// - Hot path (no dotenv change): pure shell/in-process file read (< 0.1ms, zero fork).
 /// - Cold path (dotenv edited): single loopback request to `/_tmate/env.sh` or `/_tmate/env.ps1`.
 /// - Preserves every existing user hook (`precmd_functions` / `PROMPT_COMMAND` / `prompt`).
-fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths> {
+/// - Defines Teammate-pane-only per-launch wrappers for `copilot`, `claude`, `codex`, and `gemini`
+///   so manually invoked agents inside a LoginShell pane receive this pane's runner MCP and hooks
+///   without ever modifying user rc files or user-global agent configs.
+pub fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths> {
     let base = data_dir.join("env-sync");
     let zsh_dir = base.join("zsh");
     let bash_dir = base.join("bash");
@@ -10250,6 +10218,50 @@ fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths>
 }
 "#;
 
+    let posix_agent_wrappers = r#"__tmate_agent_wrap_enabled() {
+  [ "${TMATE_NO_AGENT_WRAP:-}" != "1" ] && [ -n "${TMATE_AGENT_WIRING_DIR:-}" ] && [ -n "${TMATE_HOOK_URL:-}" ]
+}
+unalias copilot claude codex gemini 2>/dev/null || true
+copilot() {
+  if __tmate_agent_wrap_enabled && [ -d "$TMATE_AGENT_WIRING_DIR/copilot-plugin" ] && [ -r "$TMATE_AGENT_WIRING_DIR/mcp-config.json" ]; then
+    COPILOT_HOOK_ALLOW_LOCALHOST=1 COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS=1 command copilot \
+      --plugin-dir "$TMATE_AGENT_WIRING_DIR/copilot-plugin" \
+      --additional-mcp-config "@$TMATE_AGENT_WIRING_DIR/mcp-config.json" \
+      "$@"
+  else
+    command copilot "$@"
+  fi
+}
+claude() {
+  if __tmate_agent_wrap_enabled && [ -r "$TMATE_AGENT_WIRING_DIR/claude-settings.json" ] && [ -r "$TMATE_AGENT_WIRING_DIR/mcp-config.json" ]; then
+    command claude \
+      --settings "$TMATE_AGENT_WIRING_DIR/claude-settings.json" \
+      --mcp-config "$TMATE_AGENT_WIRING_DIR/mcp-config.json" \
+      "$@"
+  else
+    command claude "$@"
+  fi
+}
+codex() {
+  if __tmate_agent_wrap_enabled && [ -r "$TMATE_AGENT_WIRING_DIR/codex-args.txt" ]; then
+    local __args=() __line=""
+    while IFS= read -r __line; do
+      [ -n "$__line" ] && __args+=("$__line")
+    done < "$TMATE_AGENT_WIRING_DIR/codex-args.txt"
+    command codex "${__args[@]}" "$@"
+  else
+    command codex "$@"
+  fi
+}
+gemini() {
+  if __tmate_agent_wrap_enabled && [ -r "$TMATE_AGENT_WIRING_DIR/gemini-settings.json" ]; then
+    GEMINI_CLI_SYSTEM_DEFAULTS_PATH="$TMATE_AGENT_WIRING_DIR/gemini-settings.json" command gemini "$@"
+  else
+    command gemini "$@"
+  fi
+}
+"#;
+
     std::fs::write(
         zsh_dir.join(".zshenv"),
         "__tmate_orig=\"${TMATE_ORIG_ZDOTDIR:-$HOME}\"\n[ -r \"$__tmate_orig/.zshenv\" ] && source \"$__tmate_orig/.zshenv\"\n",
@@ -10265,6 +10277,7 @@ fn ensure_shell_env_hooks(data_dir: &Path) -> std::io::Result<ShellEnvHookPaths>
 if [ -n \"${{TMATE_ORIG_ZDOTDIR:-}}\" ]; then\n  export ZDOTDIR=\"$TMATE_ORIG_ZDOTDIR\"\nelse\n  unset ZDOTDIR\nfi\n\
 [ -r \"$__tmate_orig/.zshrc\" ] && source \"$__tmate_orig/.zshrc\"\n\
 {sync_fn}\
+{posix_agent_wrappers}\
 autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __tmate_env_sync\n\
 unset __tmate_orig\n"
         ),
@@ -10285,6 +10298,7 @@ elif [ -r \"$HOME/.profile\" ]; then\n  source \"$HOME/.profile\"\n\
 elif [ -r \"$HOME/.bashrc\" ]; then\n  source \"$HOME/.bashrc\"\n\
 fi\n\
 {sync_fn}\
+{posix_agent_wrappers}\
 if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n  PROMPT_COMMAND+=(__tmate_env_sync)\n\
 elif [ -n \"${{PROMPT_COMMAND:-}}\" ]; then\n  PROMPT_COMMAND=\"__tmate_env_sync; ${{PROMPT_COMMAND}}\"\n\
 else\n  PROMPT_COMMAND=\"__tmate_env_sync\"\n\
@@ -10323,6 +10337,82 @@ fi\n"
     } catch {
         # Best-effort live refresh; never disrupt the user's prompt.
     }
+}
+function global:__tmate_resolve_real_bin([string]$Name) {
+    $bin = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $bin) {
+        $bin = Get-Command -Name $Name -CommandType ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    return $bin
+}
+function global:__tmate_agent_wrap_enabled {
+    return ($env:TMATE_NO_AGENT_WRAP -ne '1') -and (-not [string]::IsNullOrEmpty($env:TMATE_AGENT_WIRING_DIR)) -and (-not [string]::IsNullOrEmpty($env:TMATE_HOOK_URL))
+}
+function global:copilot {
+    $bin = __tmate_resolve_real_bin 'copilot'
+    if (-not $bin) { Write-Error "copilot: command not found"; return }
+    if (__tmate_agent_wrap_enabled) {
+        $pluginDir = Join-Path $env:TMATE_AGENT_WIRING_DIR 'copilot-plugin'
+        $mcpPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'mcp-config.json'
+        if ((Test-Path -LiteralPath $pluginDir -PathType Container) -and (Test-Path -LiteralPath $mcpPath -PathType Leaf)) {
+            $prevLocal = $env:COPILOT_HOOK_ALLOW_LOCALHOST
+            $prevAuth = $env:COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS
+            $env:COPILOT_HOOK_ALLOW_LOCALHOST = '1'
+            $env:COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS = '1'
+            try {
+                & $bin.Source '--plugin-dir' $pluginDir '--additional-mcp-config' "@$mcpPath" @args
+            } finally {
+                if ($null -eq $prevLocal) { Remove-Item Env:COPILOT_HOOK_ALLOW_LOCALHOST -ErrorAction SilentlyContinue } else { $env:COPILOT_HOOK_ALLOW_LOCALHOST = $prevLocal }
+                if ($null -eq $prevAuth) { Remove-Item Env:COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS -ErrorAction SilentlyContinue } else { $env:COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS = $prevAuth }
+            }
+            return
+        }
+    }
+    & $bin.Source @args
+}
+function global:claude {
+    $bin = __tmate_resolve_real_bin 'claude'
+    if (-not $bin) { Write-Error "claude: command not found"; return }
+    if (__tmate_agent_wrap_enabled) {
+        $settingsPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'claude-settings.json'
+        $mcpPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'mcp-config.json'
+        if ((Test-Path -LiteralPath $settingsPath -PathType Leaf) -and (Test-Path -LiteralPath $mcpPath -PathType Leaf)) {
+            & $bin.Source '--settings' $settingsPath '--mcp-config' $mcpPath @args
+            return
+        }
+    }
+    & $bin.Source @args
+}
+function global:codex {
+    $bin = __tmate_resolve_real_bin 'codex'
+    if (-not $bin) { Write-Error "codex: command not found"; return }
+    if (__tmate_agent_wrap_enabled) {
+        $argsPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'codex-args.txt'
+        if (Test-Path -LiteralPath $argsPath -PathType Leaf) {
+            $prefix = [System.IO.File]::ReadAllLines($argsPath) | Where-Object { -not [string]::IsNullOrEmpty($_) }
+            & $bin.Source @prefix @args
+            return
+        }
+    }
+    & $bin.Source @args
+}
+function global:gemini {
+    $bin = __tmate_resolve_real_bin 'gemini'
+    if (-not $bin) { Write-Error "gemini: command not found"; return }
+    if (__tmate_agent_wrap_enabled) {
+        $settingsPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'gemini-settings.json'
+        if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
+            $prev = $env:GEMINI_CLI_SYSTEM_DEFAULTS_PATH
+            $env:GEMINI_CLI_SYSTEM_DEFAULTS_PATH = $settingsPath
+            try {
+                & $bin.Source @args
+            } finally {
+                if ($null -eq $prev) { Remove-Item Env:GEMINI_CLI_SYSTEM_DEFAULTS_PATH -ErrorAction SilentlyContinue } else { $env:GEMINI_CLI_SYSTEM_DEFAULTS_PATH = $prev }
+            }
+            return
+        }
+    }
+    & $bin.Source @args
 }
 $global:__tmate_env_prev_prompt = $function:prompt
 function global:prompt {

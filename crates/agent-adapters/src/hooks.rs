@@ -52,15 +52,22 @@ pub fn agent_kind_slug(runtime: RuntimeKind) -> &'static str {
     }
 }
 
-/// Materialize non-invasive per-pane Hook & MCP configs under `endpoints.state_dir`.
-/// Never modifies user repositories, `~/.ssh/config`, or `CODEX_HOME`.
+/// Materialize non-invasive per-pane Hook & MCP configs strictly under `endpoints.state_dir`.
+/// Never writes user-global agent config (`~/.copilot`, `~/.claude`, `CODEX_HOME`, `~/.gemini`),
+/// user repositories, or user shell rc files.
 pub fn materialize_agent_wiring(
     runtime: RuntimeKind,
     endpoints: &AgentControlEndpoints,
 ) -> std::io::Result<AgentControlWiring> {
     let mut wiring = AgentControlWiring::default();
     let slug = agent_kind_slug(runtime);
-    let pane_hook_url = format!("{}?agent={}", endpoints.hook_url, slug);
+    // For LoginShell/DevContainer, keep `TMATE_HOOK_URL` bare so `hook-emit --agent <name>`
+    // appends the actual agent slug when the user manually launches an agent inside the shell.
+    let pane_hook_url = if matches!(runtime, RuntimeKind::LoginShell | RuntimeKind::DevContainer) {
+        endpoints.hook_url.clone()
+    } else {
+        format!("{}?agent={}", endpoints.hook_url, slug)
+    };
 
     // Always expose loopback control env vars so both native adapters and agents manually
     // started inside a Login Shell can call `tmate-runner hook-emit` or reach the MCP endpoint.
@@ -74,27 +81,16 @@ pub fn materialize_agent_wiring(
         .env
         .insert("TMATE_HOOK_TOKEN".to_string(), endpoints.token.clone());
 
-    if matches!(runtime, RuntimeKind::LoginShell | RuntimeKind::DevContainer) {
+    if matches!(runtime, RuntimeKind::DevContainer) {
         return Ok(wiring);
     }
 
     std::fs::create_dir_all(&endpoints.state_dir)?;
     let runner_cmd = endpoints.runner_bin.as_deref().unwrap_or("tmate-runner");
 
-    // Shared HTTP MCP config JSON (used by Copilot CLI, Claude Code, Gemini CLI, OpenCode).
+    // Shared HTTP MCP config JSON (used by Copilot CLI, Claude Code, OpenCode, and shell wrappers).
     // Pane identity is bound cryptographically to the runner's port + per-runner token (no X-Tmate-Pane-Id).
-    let mcp_json = json!({
-        "mcpServers": {
-            "teammate": {
-                "type": "http",
-                "url": endpoints.mcp_url,
-                "tools": ["*"],
-                "headers": {
-                    "Authorization": format!("Bearer {}", endpoints.token),
-                }
-            }
-        }
-    });
+    let mcp_json = build_mcp_config_json(&endpoints.mcp_url, &endpoints.token);
     let mcp_path = endpoints.state_dir.join("mcp-config.json");
     std::fs::write(&mcp_path, serde_json::to_vec_pretty(&mcp_json)?)?;
     wiring.written_files.push(mcp_path.clone());
@@ -104,10 +100,39 @@ pub fn materialize_agent_wiring(
     );
 
     match runtime {
+        RuntimeKind::LoginShell => {
+            // Shell panes are the primary path: materialize per-pane wiring for all supported
+            // agents under `state_dir` so Teammate's pane-scoped shell wrappers (`copilot`,
+            // `claude`, `codex`, `gemini`) attach this pane's runner MCP & hooks per-launch.
+            let plugin_dir = endpoints.state_dir.join("copilot-plugin");
+            let plugin_files = materialize_copilot_plugin_dir(&plugin_dir, runner_cmd)?;
+            wiring.written_files.extend(plugin_files);
+
+            let claude_hook_url = format!("{}?agent=claude", endpoints.hook_url);
+            let claude_settings = build_claude_settings_json(&claude_hook_url, &endpoints.token);
+            let claude_path = endpoints.state_dir.join("claude-settings.json");
+            std::fs::write(&claude_path, serde_json::to_vec_pretty(&claude_settings)?)?;
+            wiring.written_files.push(claude_path);
+
+            let codex_args = build_codex_prepend_args(&endpoints.mcp_url, runner_cmd)?;
+            let codex_args_path = endpoints.state_dir.join("codex-args.txt");
+            std::fs::write(&codex_args_path, format!("{}\n", codex_args.join("\n")))?;
+            wiring.written_files.push(codex_args_path);
+
+            let gemini_settings =
+                build_gemini_settings_json(&endpoints.mcp_url, &endpoints.token, runner_cmd);
+            let gemini_path = endpoints.state_dir.join("gemini-settings.json");
+            std::fs::write(&gemini_path, serde_json::to_vec_pretty(&gemini_settings)?)?;
+            wiring.written_files.push(gemini_path);
+
+            wiring.env.insert(
+                "TMATE_AGENT_WIRING_DIR".to_string(),
+                endpoints.state_dir.to_string_lossy().to_string(),
+            );
+        }
         RuntimeKind::CopilotCli => {
-            // Copilot CLI requires explicit opt-in for loopback HTTP hooks & auth hooks,
-            // loads per-pane MCP via `--additional-mcp-config @<path>`, and reads command
-            // hooks from `$COPILOT_HOME/hooks/*.json` (`version: 1`).
+            // Copilot CLI loads per-launch hooks via `--plugin-dir <dir>` (never persisted to
+            // `~/.copilot`) and per-launch MCP via `--additional-mcp-config @<path>`.
             wiring
                 .env
                 .insert("COPILOT_HOOK_ALLOW_LOCALHOST".to_string(), "1".to_string());
@@ -115,14 +140,22 @@ pub fn materialize_agent_wiring(
                 "COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS".to_string(),
                 "1".to_string(),
             );
-            let hooks_json = build_copilot_hooks_json(runner_cmd);
-            let hooks_path = endpoints.state_dir.join("copilot-hooks.json");
-            std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
-            wiring.written_files.push(hooks_path.clone());
+            let plugin_dir = endpoints.state_dir.join("copilot-plugin");
+            let plugin_files = materialize_copilot_plugin_dir(&plugin_dir, runner_cmd)?;
+            let hooks_path = plugin_dir.join("hooks").join("hooks.json");
+            wiring.written_files.extend(plugin_files);
+            wiring.env.insert(
+                "TMATE_COPILOT_PLUGIN_DIR".to_string(),
+                plugin_dir.to_string_lossy().to_string(),
+            );
             wiring.env.insert(
                 "TMATE_HOOK_CONFIG_PATH".to_string(),
                 hooks_path.to_string_lossy().to_string(),
             );
+            wiring.prepend_args.push("--plugin-dir".to_string());
+            wiring
+                .prepend_args
+                .push(plugin_dir.to_string_lossy().to_string());
             wiring
                 .prepend_args
                 .push("--additional-mcp-config".to_string());
@@ -133,19 +166,7 @@ pub fn materialize_agent_wiring(
         RuntimeKind::ClaudeCode => {
             // Claude Code supports non-invasive per-launch `--settings <file>` + `--mcp-config <file>`.
             // IMPORTANT: Never pass `--bare` when hooks are needed (disables hooks even via `--settings`).
-            let settings_json = build_http_hooks_json(
-                &pane_hook_url,
-                &endpoints.token,
-                &[
-                    "SessionStart",
-                    "UserPromptSubmit",
-                    "PreToolUse",
-                    "PermissionRequest",
-                    "PostToolUse",
-                    "Notification",
-                    "Stop",
-                ],
-            );
+            let settings_json = build_claude_settings_json(&pane_hook_url, &endpoints.token);
             let settings_path = endpoints.state_dir.join("claude-settings.json");
             std::fs::write(&settings_path, serde_json::to_vec_pretty(&settings_json)?)?;
             wiring.written_files.push(settings_path.clone());
@@ -163,68 +184,180 @@ pub fn materialize_agent_wiring(
                 .push(mcp_path.to_string_lossy().to_string());
         }
         RuntimeKind::CodexCli => {
-            // Codex CLI uses command hooks (`tmate-runner hook-emit --agent codex`) and `-c` per-run
-            // overrides so we never touch `CODEX_HOME` (which also stores auth/state).
-            let hook_cmd = format!("{} hook-emit --agent codex", quote_cmd_arg(runner_cmd));
-            let hooks_json = build_command_hooks_json(
-                &hook_cmd,
-                &[
-                    "SessionStart",
-                    "UserPromptSubmit",
-                    "PreToolUse",
-                    "PermissionRequest",
-                    "PostToolUse",
-                    "Stop",
-                ],
-            );
-            let hooks_path = endpoints.state_dir.join("codex-hooks.json");
-            std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
-            wiring.written_files.push(hooks_path.clone());
+            // Codex CLI discovers TOML hooks and MCP servers from the `SessionFlags` (`-c`)
+            // config layer so we never touch `CODEX_HOME` (which also stores auth/state).
+            let codex_args = build_codex_prepend_args(&endpoints.mcp_url, runner_cmd)?;
+            let codex_args_path = endpoints.state_dir.join("codex-args.txt");
+            std::fs::write(&codex_args_path, format!("{}\n", codex_args.join("\n")))?;
+            wiring.written_files.push(codex_args_path.clone());
             wiring.env.insert(
                 "TMATE_HOOK_CONFIG_PATH".to_string(),
-                hooks_path.to_string_lossy().to_string(),
+                codex_args_path.to_string_lossy().to_string(),
             );
-            wiring.prepend_args.push("-c".to_string());
-            wiring.prepend_args.push(format!(
-                "mcp_servers.teammate.url={}",
-                serde_json::to_string(&endpoints.mcp_url)?
-            ));
-            wiring.prepend_args.push("-c".to_string());
-            wiring
-                .prepend_args
-                .push("mcp_servers.teammate.bearer_token_env_var=\"TMATE_HOOK_TOKEN\"".to_string());
+            wiring.prepend_args.extend(codex_args);
         }
         RuntimeKind::GeminiCli => {
-            // Gemini CLI uses command hooks (`BeforeAgent` / `AfterAgent` / `BeforeTool` / `AfterTool`).
-            // Note: we deliberately avoid injecting context on `SessionStart` because Gemini inserts
-            // `SessionStart` context as a visible first history turn rather than hidden developer context.
-            let hook_cmd = format!("{} hook-emit --agent gemini", quote_cmd_arg(runner_cmd));
-            let hooks_json = build_command_hooks_json(
-                &hook_cmd,
-                &[
-                    "SessionStart",
-                    "BeforeAgent",
-                    "AfterAgent",
-                    "BeforeTool",
-                    "AfterTool",
-                    "Notification",
-                ],
+            // Gemini CLI merges `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` as its lowest-precedence
+            // settings layer (`hooks.*` uses CONCAT; `mcpServers` uses SHALLOW_MERGE), so
+            // per-launch hooks and MCP load cleanly without touching `~/.gemini` or clobbering
+            // user/workspace/system settings.
+            // Note: we deliberately avoid injecting context on `SessionStart` because Gemini
+            // inserts `SessionStart` context as a visible first history turn.
+            let settings_json =
+                build_gemini_settings_json(&endpoints.mcp_url, &endpoints.token, runner_cmd);
+            let settings_path = endpoints.state_dir.join("gemini-settings.json");
+            std::fs::write(&settings_path, serde_json::to_vec_pretty(&settings_json)?)?;
+            wiring.written_files.push(settings_path.clone());
+            wiring.env.insert(
+                "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".to_string(),
+                settings_path.to_string_lossy().to_string(),
             );
-            let hooks_path = endpoints.state_dir.join("gemini-hooks.json");
-            std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
-            wiring.written_files.push(hooks_path.clone());
             wiring.env.insert(
                 "TMATE_HOOK_CONFIG_PATH".to_string(),
-                hooks_path.to_string_lossy().to_string(),
+                settings_path.to_string_lossy().to_string(),
             );
         }
         RuntimeKind::OpenCode => {
             // OpenCode consumes MCP config and optional server plugins; expose env pointers cleanly.
         }
-        RuntimeKind::LoginShell | RuntimeKind::DevContainer => unreachable!(),
+        RuntimeKind::DevContainer => unreachable!(),
     }
 
     Ok(wiring)
+}
+
+fn build_mcp_config_json(mcp_url: &str, token: &str) -> Value {
+    json!({
+        "mcpServers": {
+            "teammate": {
+                "type": "http",
+                "url": mcp_url,
+                "tools": ["*"],
+                "headers": {
+                    "Authorization": format!("Bearer {token}"),
+                }
+            }
+        }
+    })
+}
+
+fn build_claude_settings_json(hook_url: &str, token: &str) -> Value {
+    build_http_hooks_json(
+        hook_url,
+        token,
+        &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "Notification",
+            "Stop",
+        ],
+    )
+}
+
+/// Materialize a per-launch Copilot CLI plugin directory (`--plugin-dir <plugin_dir>`) containing
+/// `.claude-plugin/plugin.json` and `hooks/hooks.json`.
+pub fn materialize_copilot_plugin_dir(
+    plugin_dir: &std::path::Path,
+    runner_cmd: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let manifest_dir = plugin_dir.join(".claude-plugin");
+    let hooks_dir = plugin_dir.join("hooks");
+    std::fs::create_dir_all(&manifest_dir)?;
+    std::fs::create_dir_all(&hooks_dir)?;
+
+    let manifest = json!({
+        "name": "teammate",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Teammate per-launch agent lifecycle hooks"
+    });
+    let manifest_path = manifest_dir.join("plugin.json");
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+    let hooks_json = build_copilot_hooks_json(runner_cmd);
+    let hooks_path = hooks_dir.join("hooks.json");
+    std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
+
+    Ok(vec![manifest_path, hooks_path])
+}
+
+/// Build per-launch Codex CLI `-c` overrides for both MCP (`mcp_servers.teammate.*`) and
+/// lifecycle command hooks (`hooks.<Event>`) via Codex's `SessionFlags` TOML layer.
+pub fn build_codex_prepend_args(mcp_url: &str, runner_cmd: &str) -> std::io::Result<Vec<String>> {
+    let mut args = vec![
+        "-c".to_string(),
+        format!(
+            "mcp_servers.teammate.url={}",
+            serde_json::to_string(mcp_url)?
+        ),
+        "-c".to_string(),
+        "mcp_servers.teammate.bearer_token_env_var=\"TMATE_HOOK_TOKEN\"".to_string(),
+    ];
+
+    let quoted_runner = quote_cmd_arg(runner_cmd);
+    for ev in [
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+        "Stop",
+    ] {
+        let cmd = format!("{quoted_runner} hook-emit --agent codex --event {ev}");
+        let cmd_toml = serde_json::to_string(&cmd)?;
+        args.push("-c".to_string());
+        args.push(format!(
+            "hooks.{ev}=[{{hooks=[{{type=\"command\",command={cmd_toml},timeout=15}}]}}]"
+        ));
+    }
+
+    Ok(args)
+}
+
+/// Build a Gemini CLI `system-defaults.json` payload combining `mcpServers.teammate` and
+/// command `hooks` (`GEMINI_CLI_SYSTEM_DEFAULTS_PATH`).
+fn build_gemini_settings_json(mcp_url: &str, token: &str, runner_cmd: &str) -> Value {
+    let quoted_runner = quote_cmd_arg(runner_cmd);
+    let mut hooks_map = serde_json::Map::new();
+    for ev in [
+        "SessionStart",
+        "BeforeAgent",
+        "AfterAgent",
+        "BeforeTool",
+        "AfterTool",
+        "Notification",
+    ] {
+        let cmd = format!("{quoted_runner} hook-emit --agent gemini --event {ev}");
+        hooks_map.insert(
+            ev.to_string(),
+            json!([
+                {
+                    "hooks": [
+                        {
+                            "name": format!("teammate-{ev}"),
+                            "type": "command",
+                            "command": cmd,
+                            "timeout": 15000
+                        }
+                    ]
+                }
+            ]),
+        );
+    }
+    json!({
+        "mcpServers": {
+            "teammate": {
+                "httpUrl": mcp_url,
+                "headers": {
+                    "Authorization": format!("Bearer {token}")
+                }
+            }
+        },
+        "hooks": Value::Object(hooks_map)
+    })
 }
 
 fn build_http_hooks_json(url: &str, token: &str, events: &[&str]) -> Value {
@@ -278,58 +411,6 @@ fn build_copilot_hooks_json(tmate_cmd: &str) -> Value {
         "version": 1,
         "hooks": Value::Object(hooks_map)
     })
-}
-
-/// Ensure `$COPILOT_HOME/hooks/teammate.json` (default `~/.copilot/hooks/teammate.json`) is
-/// installed so Copilot CLI sessions spawned inside Teammate emit lifecycle hooks.
-/// Outside Teammate (`TMATE_HOOK_URL` unset), `tmate hook-emit` immediately exits 0 with `{}`.
-pub fn ensure_copilot_user_hook_installed(tmate_cmd: &str) -> std::io::Result<Option<PathBuf>> {
-    if std::env::var("TMATE_SKIP_USER_HOOK_INSTALL")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true"))
-    {
-        return Ok(None);
-    }
-    let copilot_home = std::env::var_os("COPILOT_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .map(|h| PathBuf::from(h).join(".copilot"))
-        });
-    let Some(home) = copilot_home else {
-        return Ok(None);
-    };
-    let hooks_dir = home.join("hooks");
-    std::fs::create_dir_all(&hooks_dir)?;
-    let hook_file = hooks_dir.join("teammate.json");
-    let content = serde_json::to_vec_pretty(&build_copilot_hooks_json(tmate_cmd))?;
-    if std::fs::read(&hook_file).ok().as_deref() != Some(content.as_slice()) {
-        std::fs::write(&hook_file, content)?;
-    }
-    Ok(Some(hook_file))
-}
-
-fn build_command_hooks_json(command: &str, events: &[&str]) -> Value {
-    let mut hooks_map = serde_json::Map::new();
-    for ev in events {
-        hooks_map.insert(
-            (*ev).to_string(),
-            json!([
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": command,
-                            "timeout": 5
-                        }
-                    ]
-                }
-            ]),
-        );
-    }
-    json!({ "hooks": Value::Object(hooks_map) })
 }
 
 fn quote_cmd_arg(s: &str) -> String {
@@ -579,7 +660,7 @@ mod tests {
     fn materialize_wiring_for_all_five_agents() {
         let tmp = tempdir().unwrap();
 
-        // 1. Copilot CLI
+        // 1. Copilot CLI: per-launch `--plugin-dir` + `--additional-mcp-config`, strictly in state_dir
         let ep = sample_endpoints(tmp.path().join("copilot"));
         let w = materialize_agent_wiring(RuntimeKind::CopilotCli, &ep).unwrap();
         assert_eq!(
@@ -594,16 +675,40 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
-        assert!(
-            w.written_files
-                .iter()
-                .any(|p| p.ends_with("copilot-hooks.json"))
+        let expected_plugin_dir = ep.state_dir.join("copilot-plugin");
+        let plugin_pos = w
+            .prepend_args
+            .iter()
+            .position(|a| a == "--plugin-dir")
+            .expect("Copilot CLI must pass --plugin-dir");
+        assert_eq!(
+            w.prepend_args.get(plugin_pos + 1).map(String::as_str),
+            Some(expected_plugin_dir.to_string_lossy().as_ref())
         );
         assert!(
-            w.written_files
-                .iter()
-                .any(|p| p.ends_with("mcp-config.json"))
+            w.prepend_args
+                .contains(&"--additional-mcp-config".to_string())
         );
+        let manifest_path = expected_plugin_dir
+            .join(".claude-plugin")
+            .join("plugin.json");
+        let hooks_path = expected_plugin_dir.join("hooks").join("hooks.json");
+        assert!(manifest_path.is_file());
+        assert!(hooks_path.is_file());
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "teammate");
+        let hooks_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(hooks_val["version"], 1);
+        assert!(hooks_val["hooks"]["sessionStart"].is_array());
+        assert!(
+            hooks_val["hooks"]["preToolUse"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook-emit --agent copilot --event preToolUse")
+        );
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
 
         // 2. Claude Code (must pass --settings & --mcp-config and NEVER --bare)
         let ep = sample_endpoints(tmp.path().join("claude"));
@@ -611,8 +716,9 @@ mod tests {
         assert!(w.prepend_args.contains(&"--settings".to_string()));
         assert!(w.prepend_args.contains(&"--mcp-config".to_string()));
         assert!(!w.prepend_args.contains(&"--bare".to_string()));
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
 
-        // 3. Codex CLI (must use -c MCP overrides, never override CODEX_HOME)
+        // 3. Codex CLI (must use -c MCP & hooks overrides, never override CODEX_HOME)
         let ep = sample_endpoints(tmp.path().join("codex"));
         let w = materialize_agent_wiring(RuntimeKind::CodexCli, &ep).unwrap();
         assert!(!w.env.contains_key("CODEX_HOME"));
@@ -622,22 +728,51 @@ mod tests {
                 .any(|a| a.contains("mcp_servers.teammate.url"))
         );
         assert!(
-            w.written_files
+            w.prepend_args
                 .iter()
-                .any(|p| p.ends_with("codex-hooks.json"))
+                .any(|a| a.starts_with("hooks.SessionStart=")
+                    && a.contains("hook-emit --agent codex --event SessionStart"))
         );
-
-        // 4. Gemini CLI
-        let ep = sample_endpoints(tmp.path().join("gemini"));
-        let w = materialize_agent_wiring(RuntimeKind::GeminiCli, &ep).unwrap();
+        assert!(
+            w.prepend_args
+                .iter()
+                .any(|a| a.starts_with("hooks.PreToolUse=")
+                    && a.contains("hook-emit --agent codex --event PreToolUse"))
+        );
+        assert!(
+            w.prepend_args.iter().any(|a| a.starts_with("hooks.Stop=")
+                && a.contains("hook-emit --agent codex --event Stop"))
+        );
         assert!(
             w.written_files
                 .iter()
-                .any(|p| p.ends_with("gemini-hooks.json"))
+                .any(|p| p.ends_with("codex-args.txt"))
         );
-        let hooks_txt = std::fs::read_to_string(ep.state_dir.join("gemini-hooks.json")).unwrap();
-        assert!(hooks_txt.contains("BeforeAgent"));
-        assert!(hooks_txt.contains("tmate-runner hook-emit --agent gemini"));
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
+
+        // 4. Gemini CLI (must wire per-launch GEMINI_CLI_SYSTEM_DEFAULTS_PATH with MCP + hooks)
+        let ep = sample_endpoints(tmp.path().join("gemini"));
+        let w = materialize_agent_wiring(RuntimeKind::GeminiCli, &ep).unwrap();
+        let gemini_settings_path = ep.state_dir.join("gemini-settings.json");
+        assert_eq!(
+            w.env
+                .get("GEMINI_CLI_SYSTEM_DEFAULTS_PATH")
+                .map(String::as_str),
+            Some(gemini_settings_path.to_string_lossy().as_ref())
+        );
+        let gemini_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&gemini_settings_path).unwrap()).unwrap();
+        assert_eq!(
+            gemini_val["mcpServers"]["teammate"]["httpUrl"],
+            "http://127.0.0.1:41234/mcp"
+        );
+        assert!(
+            gemini_val["hooks"]["BeforeAgent"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook-emit --agent gemini --event BeforeAgent")
+        );
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
 
         // 5. OpenCode (also verify mcp-config.json never emits X-Tmate-Pane-Id)
         let ep = sample_endpoints(tmp.path().join("opencode"));
@@ -650,6 +785,43 @@ mod tests {
         let mcp_txt = std::fs::read_to_string(ep.state_dir.join("mcp-config.json")).unwrap();
         assert!(!mcp_txt.contains("X-Tmate-Pane-Id"));
         assert!(mcp_txt.contains("Bearer tok-secret-123"));
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
+
+        // 6. LoginShell (primary path: per-pane wiring for copilot, claude, codex, gemini)
+        let ep = sample_endpoints(tmp.path().join("shell"));
+        let w = materialize_agent_wiring(RuntimeKind::LoginShell, &ep).unwrap();
+        assert!(w.prepend_args.is_empty());
+        assert_eq!(
+            w.env.get("TMATE_HOOK_URL").map(String::as_str),
+            Some("http://127.0.0.1:41234/hook"),
+            "LoginShell TMATE_HOOK_URL must stay bare so hook-emit --agent <name> tags the actual agent"
+        );
+        assert_eq!(
+            w.env.get("TMATE_AGENT_WIRING_DIR").map(String::as_str),
+            Some(ep.state_dir.to_string_lossy().as_ref())
+        );
+        assert!(ep.state_dir.join("mcp-config.json").is_file());
+        assert!(
+            ep.state_dir
+                .join("copilot-plugin")
+                .join(".claude-plugin")
+                .join("plugin.json")
+                .is_file()
+        );
+        assert!(
+            ep.state_dir
+                .join("copilot-plugin")
+                .join("hooks")
+                .join("hooks.json")
+                .is_file()
+        );
+        assert!(ep.state_dir.join("claude-settings.json").is_file());
+        assert!(ep.state_dir.join("codex-args.txt").is_file());
+        assert!(ep.state_dir.join("gemini-settings.json").is_file());
+        let claude_txt =
+            std::fs::read_to_string(ep.state_dir.join("claude-settings.json")).unwrap();
+        assert!(claude_txt.contains("http://127.0.0.1:41234/hook?agent=claude"));
+        assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
     }
 
     #[test]

@@ -7,9 +7,10 @@
 pub mod hooks;
 
 pub use hooks::{
-    AgentControlEndpoints, AgentControlWiring, agent_kind_slug, ensure_copilot_user_hook_installed,
+    AgentControlEndpoints, AgentControlWiring, agent_kind_slug, build_codex_prepend_args,
     format_agent_hook_response, map_vendor_event_name, materialize_agent_wiring,
-    parse_raw_agent_hook_payload, supports_hidden_context_injection,
+    materialize_copilot_plugin_dir, parse_raw_agent_hook_payload,
+    supports_hidden_context_injection,
 };
 
 use std::collections::BTreeMap;

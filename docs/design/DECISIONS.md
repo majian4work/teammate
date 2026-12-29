@@ -70,3 +70,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Ad-hoc local dev sync scripts and GitHub Release downloads only, with no shared Mesh artifact cache or rolling `dev` channel.
 - **Reason**: Source (a) works offline inside private LAN/Mesh clusters with zero external dependency, while source (c) provides zero-manual-effort cross-platform builds from CI.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Agent Hooks Are Always Per-Launch; Never Write User-Global Agent Config
+
+- **Decision**: Remove `ensure_copilot_user_hook_installed` completely so Teammate never writes user-global agent configuration (`~/.copilot`, `~/.claude`, `CODEX_HOME`, `~/.gemini`) or user shell rc files. All agent hooks and MCP configs are materialized strictly per-pane under `<data_dir>/agent-hooks/<pane_id>/` and injected per-launch: Copilot CLI via `--plugin-dir` + `--additional-mcp-config`, Claude Code via `--settings` + `--mcp-config`, Codex CLI via `-c` overrides (`SessionFlags` TOML layer for both MCP and hooks), and Gemini CLI via `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` (`systemDefaults` merge layer). For Login Shell panes (the primary user path), `materialize_agent_wiring` materializes all four agents' per-pane files and exposes `TMATE_AGENT_WIRING_DIR`, while Teammate's pane-scoped shell integration (`pwsh`, `bash`, `zsh`) defines `copilot`, `claude`, `codex`, and `gemini` wrappers (bypassable via `TMATE_NO_AGENT_WRAP=1`).
+- **Previous design**: `tmated` wrote `~/.copilot/hooks/teammate.json` globally for Copilot CLI, Login Shell panes received no MCP wiring, and Codex/Gemini wrote unused `*-hooks.json` files without a CLI loading mechanism.
+- **Reason**: Sandbox/dev instances could corrupt global Copilot hooks for unrelated sessions on the machine, manually typed agents in Login Shell panes lacked Teammate MCP, and Codex/Gemini hooks were never loaded. Per-launch wiring isolates every pane cleanly and leaves user-global configs untouched.
+- **Approver**: `@majian4work` (user)
