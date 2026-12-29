@@ -1959,17 +1959,30 @@ impl TmatedEngine {
     ///
     /// Purely a presentation transform: the underlying stored records are left untouched.
     fn dedupe_local_servers(&self, servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
-        let local_hostname = servers
-            .iter()
-            .find(|s| s.source == ServerSource::Local)
+        let local_srv = servers.iter().find(|s| s.source == ServerSource::Local);
+        let local_hostname = local_srv
             .map(|s| s.capabilities.hostname.clone())
+            .unwrap_or_default();
+        let local_slug = local_srv
+            .filter(|s| s.server_slug_claimed)
+            .and_then(|s| s.server_slug.clone())
             .unwrap_or_default();
 
         let is_self_ghost = |srv: &ServerRecord| -> bool {
             if srv.source == ServerSource::Local {
                 return false;
             }
-            srv.node_id.as_deref() == Some(self.node_id.as_str())
+            if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
+                return true;
+            }
+            srv.source == ServerSource::MeshPeer
+                && !local_slug.is_empty()
+                && local_slug != "local"
+                && (srv.id.eq_ignore_ascii_case(&local_slug)
+                    || srv
+                        .server_slug
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&local_slug)))
         };
 
         let is_loopback_alias = |srv: &ServerRecord| -> bool {

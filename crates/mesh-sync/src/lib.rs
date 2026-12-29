@@ -493,8 +493,51 @@ impl MeshSyncEngine {
             local_srv.name_updated_at_ms = name_updated_at_ms;
         }
         self.store.upsert_server(&local_srv)?;
-        self.set_local_server_slug(clean, local_srv.server_slug_claimed);
+        self.set_local_server_slug(clean.clone(), local_srv.server_slug_claimed);
+        // Prune any stale MeshPeer record that now collides with our canonical local slug
+        // (e.g. a pre-reinstall record for this machine synced before HelloAck assigned our slug).
+        if let Ok(existing) = self.store.list_servers() {
+            for srv in existing {
+                if srv.source == ServerSource::MeshPeer
+                    && srv.id != "local"
+                    && (srv.id.eq_ignore_ascii_case(&clean)
+                        || srv
+                            .server_slug
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&clean)))
+                {
+                    let _ = self.store.remove_server(&srv.id);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Return `true` if `srv` refers to this local daemon itself — by `"local"` id,
+    /// by `node_id == local_node_id`, or by matching this daemon's current canonical
+    /// `local_server_slug` (e.g. a pre-reinstall `MeshPeer` record for this same server
+    /// synced back from Mesh peers).
+    fn is_self_server_record(&self, srv: &ServerRecord) -> bool {
+        if srv.id == "local" || srv.node_id.as_deref() == Some(self.local_node_id.as_str()) {
+            return true;
+        }
+        if !self.is_local_server_slug_claimed() {
+            return false;
+        }
+        let local_slug = self.local_server_slug();
+        if !local_slug.is_empty() && local_slug != "local" {
+            if srv.id.eq_ignore_ascii_case(&local_slug) {
+                return true;
+            }
+            if srv
+                .server_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&local_slug))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn known_peer_node_id(&self, peer_addr: &str) -> Option<String> {
@@ -838,7 +881,7 @@ impl MeshSyncEngine {
         reclaim_by_id: bool,
     ) -> Result<ServerRecord, MeshSyncError> {
         peer.id = tmate_domain::normalize_server_id(&peer.id);
-        if self.is_peer_forgotten(&peer) {
+        if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
             return Ok(peer);
         }
         let existing_servers = self.store.list_servers()?;
@@ -1435,7 +1478,7 @@ impl MeshSyncEngine {
                         }
                         continue;
                     }
-                    if peer.id == "local" || self.is_peer_forgotten(&peer) {
+                    if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
                         continue;
                     }
                     peer.source = ServerSource::MeshPeer;
@@ -1680,8 +1723,7 @@ impl MeshSyncEngine {
                 let mut merged = 0usize;
                 let mut direct_peer_id: Option<String> = None;
                 for mut p in peers {
-                    if p.node_id.as_deref() == Some(self.local_node_id.as_str()) || p.id == "local"
-                    {
+                    if self.is_self_server_record(&p) {
                         continue;
                     }
                     p.source = ServerSource::MeshPeer;
@@ -1986,9 +2028,7 @@ impl MeshSyncEngine {
             ))) => {
                 self.record_peer_success(&peer_addr);
                 for mut rp in remote_peers {
-                    if rp.node_id.as_deref() == Some(self.local_node_id.as_str())
-                        || rp.id == "local"
-                    {
+                    if self.is_self_server_record(&rp) {
                         continue;
                     }
                     rp.source = ServerSource::MeshPeer;
@@ -2141,7 +2181,9 @@ impl MeshSyncEngine {
                                 if srv.source == ServerSource::Local {
                                     srv.source = ServerSource::MeshPeer;
                                 }
-                                let _ = self.upsert_remote_peer(srv);
+                                if !self.is_self_server_record(&srv) {
+                                    let _ = self.upsert_remote_peer(srv);
+                                }
                             }
                         }
                     }
@@ -2858,6 +2900,85 @@ mod tests {
             ),
             "a100-prod"
         );
+    }
+
+    #[test]
+    fn self_deduplication_ignores_and_prunes_stale_mesh_peer_matching_local_slug() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let local_node_id = id.node_id.clone();
+        store
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(local_node_id.clone()),
+                display_name: "foreign-024".into(),
+                server_slug: Some("foreign-024".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "foreign-024".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // 1. GossipPeers carrying a pre-reinstall Offline MeshPeer with the same slug
+        //    but an old node_id MUST be ignored.
+        let stale_self = ServerRecord {
+            id: "foreign-024".into(),
+            node_id: Some("node-old-pre-reinstall".into()),
+            display_name: "foreign-024".into(),
+            server_slug: Some("foreign-024".into()),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            mesh_addr: Some("172.18.0.2:9876".into()),
+            ..Default::default()
+        };
+        engine
+            .handle_incoming(MeshFrame::GossipPeers {
+                peers: vec![stale_self.clone()],
+            })
+            .unwrap();
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "GossipPeers must not store a MeshPeer row matching local_server_slug"
+        );
+
+        // 2. SyncBatch replaying a server event for the same stale self record MUST also be ignored.
+        let ev = tmate_domain::CausalEvent {
+            origin_node_id: "node-initiator".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 1_700_000_000_000,
+                logical: 0,
+                node_id: "node-initiator".into(),
+            },
+            entity_type: "server".into(),
+            entity_id: "foreign-024".into(),
+            payload_json: serde_json::to_string(&stale_self).unwrap(),
+        };
+        engine
+            .handle_incoming(MeshFrame::SyncBatch { events: vec![ev] })
+            .unwrap();
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "SyncBatch must not materialize a MeshPeer row matching local_server_slug"
+        );
+
+        // 3. Even if a stale MeshPeer row was stored before our local slug was assigned,
+        //    apply_local_server_name prunes it immediately.
+        store.upsert_server(&stale_self).unwrap();
+        assert!(store.get_server("foreign-024").unwrap().is_some());
+        engine
+            .apply_local_server_name("foreign-024", true, 1_700_000_000_500)
+            .unwrap();
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "apply_local_server_name must prune stale MeshPeer colliding with local slug"
+        );
+        let remaining = store.list_servers().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "local");
     }
 
     #[test]
