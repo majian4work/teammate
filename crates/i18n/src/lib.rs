@@ -208,6 +208,8 @@ pub enum TextKey {
     UpdatesLatestReleaseLabel,
     UpdatesCheckNowAction,
     UpdatesCheckingStatus,
+    UpdatesCheckFailedStatus,
+    UpdatesRateLimitedStatus,
     UpdatesDevSyncSectionTitle,
     UpdatesDevSyncAction,
     UpdatesDevSyncAllAction,
@@ -967,6 +969,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::UpdatesCheckNowAction) => "检查更新",
         (Locale::En, TextKey::UpdatesCheckingStatus) => "Checking…",
         (Locale::ZhCn, TextKey::UpdatesCheckingStatus) => "检查中…",
+        (Locale::En, TextKey::UpdatesCheckFailedStatus) => "Couldn't check for updates",
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedStatus) => "检查更新失败",
+        (Locale::En, TextKey::UpdatesRateLimitedStatus) => {
+            "Update check rate limited — try again later"
+        }
+        (Locale::ZhCn, TextKey::UpdatesRateLimitedStatus) => "检查更新触发限流，请稍后再试",
         (Locale::En, TextKey::UpdatesDevSyncSectionTitle) => "Dev Build Sync (Local)",
         (Locale::ZhCn, TextKey::UpdatesDevSyncSectionTitle) => "开发版同步（本地构建）",
         (Locale::En, TextKey::UpdatesDevSyncAction) => "Sync Build",

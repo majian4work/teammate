@@ -2981,16 +2981,26 @@ impl TmateApp {
                         .items_center()
                         .gap_2()
                         .when(!release_summary.is_empty(), |el| {
+                            let full_err = check_error.map(str::to_string);
                             el.child(
                                 div()
+                                    .id("srv-release-summary")
                                     .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .max_w(px(260.))
+                                    .when(check_error.is_none(), |d| {
+                                        d.font_family(cx.theme().mono_font_family.clone())
+                                    })
+                                    .max_w(px(280.))
                                     .truncate()
                                     .text_color(if check_error.is_some() {
                                         cx.theme().danger
                                     } else {
                                         cx.theme().muted_foreground
+                                    })
+                                    .when_some(full_err, |d, tip| {
+                                        d.tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                                .build(window, cx)
+                                        })
                                     })
                                     .child(release_summary),
                             )
@@ -5812,6 +5822,15 @@ pub(crate) fn format_workspace_row_tooltip(
     }
 }
 
+fn is_update_check_rate_limited(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("forbidden")
+}
+
 pub(crate) fn format_release_summary(
     checking_updates: bool,
     latest_release_tag: Option<&str>,
@@ -5823,7 +5842,11 @@ pub(crate) fn format_release_summary(
     } else if let Some(tag) = latest_release_tag {
         format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
     } else if let Some(err) = check_error {
-        err.to_string()
+        if is_update_check_rate_limited(err) {
+            t(loc, TextKey::UpdatesRateLimitedStatus).to_string()
+        } else {
+            t(loc, TextKey::UpdatesCheckFailedStatus).to_string()
+        }
     } else {
         String::new()
     }

@@ -8926,7 +8926,25 @@ mod tests {
                 Some("DNS lookup failed"),
                 Locale::En
             ),
-            "DNS lookup failed"
+            t(Locale::En, TextKey::UpdatesCheckFailedStatus)
+        );
+        assert_eq!(
+            super::views::format_release_summary(
+                false,
+                None,
+                Some("Failed to check GitHub Releases: Invoke-RestMethod : (403) Forbidden"),
+                Locale::En
+            ),
+            t(Locale::En, TextKey::UpdatesRateLimitedStatus)
+        );
+        assert_eq!(
+            super::views::format_release_summary(
+                false,
+                None,
+                Some("HTTP 429 Too Many Requests"),
+                Locale::ZhCn
+            ),
+            t(Locale::ZhCn, TextKey::UpdatesRateLimitedStatus)
         );
         assert!(super::views::format_release_summary(false, None, None, Locale::En).is_empty());
     }
