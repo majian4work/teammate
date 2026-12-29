@@ -509,6 +509,50 @@ impl Store {
         Ok((ws_ids.len(), sess_ids.len()))
     }
 
+    /// Delete a single workspace, all panes belonging to it, and its `next_num:t:*` / `next_num:p:*`
+    /// hierarchy counters. Returns the number of panes removed.
+    pub fn delete_workspace_and_panes(&self, workspace_id: &str) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut pane_ids = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, payload_json FROM panes")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, json) = row?;
+                if let Ok(pane) = serde_json::from_str::<PaneRecord>(&json)
+                    && pane.workspace_id == workspace_id
+                {
+                    pane_ids.push(id);
+                }
+            }
+        }
+        for pid in &pane_ids {
+            conn.execute("DELETE FROM panes WHERE id = ?1", params![pid])?;
+        }
+        conn.execute(
+            "DELETE FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+        )?;
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1 OR key LIKE ?2",
+            params![
+                format!("next_num:t:{workspace_id}"),
+                format!("next_num:p:{workspace_id}:%"),
+            ],
+        )?;
+        drop(conn);
+        let mut recent = self
+            .recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned");
+        recent.remove(&format!("t:{workspace_id}"));
+        let p_prefix = format!("p:{workspace_id}:");
+        recent.retain(|k, _| !k.starts_with(&p_prefix));
+        Ok(pane_ids.len())
+    }
+
     /// Clear all workspaces, sessions, and `next_num:*` hierarchy counters in this store
     /// (used when a remote node receives `ClientRequest::TeardownNode`).
     /// Returns `(workspaces_deleted, panes_deleted)`.

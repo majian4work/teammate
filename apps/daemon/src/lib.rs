@@ -51,7 +51,10 @@ use tmate_protocol::{
     is_compatible_version, is_version_newer, negotiate_l0_version, read_frame, read_raw_frame,
     send_runner_request, write_frame,
 };
-use tmate_self_evolve::{build_self_evolve_plan, materialize_worktree};
+use tmate_self_evolve::{
+    build_self_evolve_plan, materialize_worktree, remove_worktree_and_branch,
+    validate_self_evolve_branch, validate_self_evolve_worktree_path,
+};
 use tmate_ssh_bootstrap::{
     CustomServerEntry, build_github_release_plan, discover_ssh_config_hosts,
     execute_remote_existing_join, execute_remote_github_bootstrap,
@@ -3819,6 +3822,9 @@ impl TmatedEngine {
                 } => {
                     self.handle_launch_self_evolve(idea, agent, target_server_id, agent_profile)
                         .await
+                }
+                ClientRequest::DeleteSelfEvolveWorktree { workspace_id } => {
+                    self.handle_delete_self_evolve_worktree(workspace_id).await
                 }
                 ClientRequest::RememberNote {
                     workspace_name,
@@ -9375,6 +9381,106 @@ fi
             brief_path: prov.brief_path.to_string_lossy().to_string(),
             pane: session,
         }))
+    }
+
+    async fn handle_delete_self_evolve_worktree(&self, workspace_id: String) -> ClientResponse {
+        let workspace_id = workspace_id.trim().to_string();
+        if workspace_id.is_empty() {
+            return ClientResponse::Error {
+                code: "invalid_request".into(),
+                message: "workspace_id is required".into(),
+            };
+        }
+
+        let ws = match self.store.get_workspace(&workspace_id) {
+            Ok(Some(ws)) => ws,
+            Ok(None) => {
+                return ClientResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("workspace {workspace_id} not found"),
+                };
+            }
+            Err(e) => return err_resp("store_error", e),
+        };
+
+        let Some(slug) = ws.name.strip_prefix("self-evolve-") else {
+            return ClientResponse::Error {
+                code: "invalid_workspace".into(),
+                message: format!("workspace '{}' is not a Self-Evolve workspace", ws.name),
+            };
+        };
+        let branch = format!("self-evolve/{slug}");
+        if let Err(e) = validate_self_evolve_branch(&branch) {
+            return err_resp("invalid_branch", e);
+        }
+
+        let worktrees_root = self.config.data_dir.join("self-evolve-worktrees");
+        let worktree_path = PathBuf::from(&ws.root_path);
+        if let Err(e) = validate_self_evolve_worktree_path(&worktrees_root, &worktree_path) {
+            return err_resp("invalid_worktree_path", e);
+        }
+
+        // Stop any live panes inside this worktree first so Windows/Unix processes release
+        // open directory handles before `git worktree remove --force`.
+        let panes_in_ws: Vec<PaneRecord> = match self.store.list_panes() {
+            Ok(panes) => panes
+                .into_iter()
+                .filter(|p| p.workspace_id == workspace_id)
+                .collect(),
+            Err(e) => return err_resp("store_error", e),
+        };
+        let mut stopped_any = false;
+        for pane in &panes_in_ws {
+            if pane.status == tmate_domain::PaneStatus::Running {
+                let _ = self.handle_stop_pane(pane.id.clone(), false).await;
+                stopped_any = true;
+            }
+        }
+        if stopped_any {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        }
+
+        let repo_root = self.resolve_self_evolve_repo_root();
+        let branch_for_git = branch.clone();
+        let worktree_for_git = worktree_path.clone();
+        let git_res = tokio::task::spawn_blocking(move || {
+            remove_worktree_and_branch(
+                &repo_root,
+                &worktrees_root,
+                &worktree_for_git,
+                &branch_for_git,
+            )
+        })
+        .await;
+
+        match git_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return err_resp("self_evolve_delete", e),
+            Err(e) => return err_resp("self_evolve_join", e),
+        }
+
+        if let Err(e) = self.store.delete_workspace_and_panes(&workspace_id) {
+            return err_resp("store_error", e);
+        }
+
+        let worktree_str = worktree_path.to_string_lossy().to_string();
+        self.emit_event(
+            "self_evolve.deleted",
+            slug,
+            format!(
+                "Deleted Self-Evolve worktree {} and branch '{}'",
+                worktree_str, branch
+            ),
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "branch": branch,
+                "worktree_path": worktree_str,
+            }),
+        );
+
+        ClientResponse::Ok {
+            message: format!("Deleted worktree & branch {branch}"),
+        }
     }
 
     fn load_hindsight_config(&self) -> HindsightConfig {

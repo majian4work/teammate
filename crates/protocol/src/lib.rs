@@ -418,6 +418,12 @@ pub enum ClientRequest {
         #[serde(default)]
         agent_profile: Option<String>,
     },
+    /// Remove a Self-Evolve workspace's git worktree, `self-evolve/<slug>` branch, and
+    /// daemon records. Enforces strict path/branch guards on `tmated`.
+    DeleteSelfEvolveWorktree {
+        #[serde(default)]
+        workspace_id: WorkspaceId,
+    },
     RememberNote {
         workspace_name: String,
         kind: MemoryKind,
@@ -1521,5 +1527,28 @@ mod tests {
             ),
             CompatibilityState::Incompatible
         );
+    }
+
+    #[test]
+    fn delete_self_evolve_worktree_request_serde_roundtrip() {
+        let req = ClientRequest::DeleteSelfEvolveWorktree {
+            workspace_id: "ws-evolve-1".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let decoded: ClientRequest = serde_json::from_str(&json).unwrap();
+        match decoded {
+            ClientRequest::DeleteSelfEvolveWorktree { workspace_id } => {
+                assert_eq!(workspace_id, "ws-evolve-1");
+            }
+            other => panic!("unexpected decoded variant: {other:?}"),
+        }
+
+        // Backwards-compatible default when `workspace_id` is omitted.
+        let defaulted: ClientRequest =
+            serde_json::from_str(r#"{"type":"delete_self_evolve_worktree"}"#).unwrap();
+        assert!(matches!(
+            defaulted,
+            ClientRequest::DeleteSelfEvolveWorktree { workspace_id } if workspace_id.is_empty()
+        ));
     }
 }

@@ -176,6 +176,9 @@ pub enum TextKey {
     SelfImproveSwitchSessionTooltip,
     SelfImproveSessionRunning,
     SelfImproveSessionStopped,
+    SelfImproveDeleteWorktreeAction,
+    SelfImproveConfirmDeleteWorktree,
+    SelfImproveDeletingWorktreeStatus,
     StartIsolatedShell,
     DaemonNotConnected,
     ActionRemember,
@@ -873,6 +876,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::SelfImproveSessionRunning) => "运行中",
         (Locale::En, TextKey::SelfImproveSessionStopped) => "Stopped",
         (Locale::ZhCn, TextKey::SelfImproveSessionStopped) => "已停止",
+        (Locale::En, TextKey::SelfImproveDeleteWorktreeAction) => "Delete worktree & branch",
+        (Locale::ZhCn, TextKey::SelfImproveDeleteWorktreeAction) => "删除 Worktree 与分支",
+        (Locale::En, TextKey::SelfImproveConfirmDeleteWorktree) => {
+            "Confirm delete worktree & branch"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveConfirmDeleteWorktree) => "确认删除 Worktree 与分支",
+        (Locale::En, TextKey::SelfImproveDeletingWorktreeStatus) => "Deleting worktree…",
+        (Locale::ZhCn, TextKey::SelfImproveDeletingWorktreeStatus) => "正在删除 Worktree…",
         (Locale::En, TextKey::StartIsolatedShell) => "Start isolated shell",
         (Locale::ZhCn, TextKey::StartIsolatedShell) => "启动隔离终端",
         (Locale::En, TextKey::DaemonNotConnected) => "tmated: not connected",

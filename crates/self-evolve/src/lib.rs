@@ -17,6 +17,10 @@ pub enum SelfEvolveError {
     NotAGitRepo(String),
     #[error("git command failed: {0}")]
     GitFailed(String),
+    #[error("refusing to touch path outside self-evolve worktrees root: {0}")]
+    InvalidWorktreePath(String),
+    #[error("refusing to delete non-self-evolve branch: {0}")]
+    InvalidBranch(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +250,170 @@ pub fn classify_worktree_trial_mode(worktree_path: &Path) -> Result<TrialMode, S
     Ok(classify_trial_mode(&refs))
 }
 
+/// Validate that `branch` is strictly a `self-evolve/<slug>` branch name.
+pub fn validate_self_evolve_branch(branch: &str) -> Result<(), SelfEvolveError> {
+    let Some(slug) = branch.strip_prefix("self-evolve/") else {
+        return Err(SelfEvolveError::InvalidBranch(branch.to_string()));
+    };
+    if slug.is_empty()
+        || slug.contains("..")
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.chars().any(char::is_whitespace)
+    {
+        return Err(SelfEvolveError::InvalidBranch(branch.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate that `candidate` resolves strictly to a direct child inside `worktrees_root`
+/// (never `worktrees_root` itself, any parent/sibling directory, or an unrelated repo).
+pub fn validate_self_evolve_worktree_path(
+    worktrees_root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, SelfEvolveError> {
+    let canon_root = std::fs::canonicalize(worktrees_root).map_err(|_| {
+        SelfEvolveError::InvalidWorktreePath(format!(
+            "worktrees root does not exist: {}",
+            worktrees_root.display()
+        ))
+    })?;
+
+    if candidate.exists() {
+        let canon_candidate = std::fs::canonicalize(candidate)
+            .map_err(|_| SelfEvolveError::InvalidWorktreePath(candidate.display().to_string()))?;
+        if canon_candidate == canon_root
+            || !canon_candidate.starts_with(&canon_root)
+            || canon_candidate.parent() != Some(canon_root.as_path())
+        {
+            return Err(SelfEvolveError::InvalidWorktreePath(
+                candidate.display().to_string(),
+            ));
+        }
+        return Ok(canon_candidate);
+    }
+
+    // If the directory was already removed on disk, still require its parent to be
+    // `canon_root`, reject any `..` traversal, and require the `tmate--` naming convention.
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    }
+    let Some(parent) = candidate.parent() else {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    };
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|_| SelfEvolveError::InvalidWorktreePath(candidate.display().to_string()))?;
+    if canon_parent != canon_root {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    }
+    let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    };
+    if !name.starts_with("tmate--") {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    }
+    Ok(canon_parent.join(name))
+}
+
+fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Safely remove a Self-Evolve worktree and its `self-evolve/<slug>` git branch.
+///
+/// Enforces both [`validate_self_evolve_branch`] and [`validate_self_evolve_worktree_path`]
+/// and additionally verifies that the target path is neither the main repository root nor
+/// an ancestor of it before invoking `git worktree remove --force` and `git branch -D`.
+pub fn remove_worktree_and_branch(
+    repo_root: &Path,
+    worktrees_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<(), SelfEvolveError> {
+    validate_self_evolve_branch(branch)?;
+    let validated_path = validate_self_evolve_worktree_path(worktrees_root, worktree_path)?;
+
+    let top = git_cmd()
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if !top.status.success() {
+        return Err(SelfEvolveError::NotAGitRepo(
+            repo_root.display().to_string(),
+        ));
+    }
+    let git_root_raw = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let canon_git_root = std::fs::canonicalize(&git_root_raw).unwrap_or(git_root_raw);
+    if validated_path == canon_git_root || canon_git_root.starts_with(&validated_path) {
+        return Err(SelfEvolveError::InvalidWorktreePath(format!(
+            "refusing to delete main repository root {}",
+            validated_path.display()
+        )));
+    }
+
+    if validated_path.exists() {
+        let rm = git_cmd()
+            .arg("-C")
+            .arg(&canon_git_root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&validated_path)
+            .output()?;
+        if !rm.status.success() {
+            return Err(SelfEvolveError::GitFailed(
+                String::from_utf8_lossy(&rm.stderr).trim().to_string(),
+            ));
+        }
+    }
+
+    let _ = git_cmd()
+        .arg("-C")
+        .arg(&canon_git_root)
+        .args(["worktree", "prune"])
+        .output();
+
+    let branch_ref = format!("refs/heads/{branch}");
+    let has_branch = git_cmd()
+        .arg("-C")
+        .arg(&canon_git_root)
+        .args(["show-ref", "--verify", "--quiet", &branch_ref])
+        .status()?
+        .success();
+    if has_branch {
+        let del = git_cmd()
+            .arg("-C")
+            .arg(&canon_git_root)
+            .args(["branch", "-D", branch])
+            .output()?;
+        if !del.status.success() {
+            return Err(SelfEvolveError::GitFailed(
+                String::from_utf8_lossy(&del.stderr).trim().to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +506,60 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&main_branch.stdout).trim(), "main");
+
+        // Remove the isolated worktree and its self-evolve/* branch cleanly.
+        remove_worktree_and_branch(&repo, &worktrees, &provisioned.worktree_path, &plan.branch)
+            .unwrap();
+        assert!(!provisioned.worktree_path.exists());
+        let branch_exists = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}", plan.branch),
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!branch_exists, "self-evolve branch should be deleted");
+        assert!(repo.join(".git").exists(), "main repo must remain intact");
+    }
+
+    #[test]
+    fn path_guard_rejects_outside_root_and_main_repo() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("self-evolve-worktrees");
+        let outside = tmp.path().join("other-repo");
+        let valid_child = root.join("tmate--polish-ui");
+        let nested_child = valid_child.join("nested");
+        std::fs::create_dir_all(&nested_child).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(validate_self_evolve_worktree_path(&root, &valid_child).is_ok());
+        assert!(validate_self_evolve_worktree_path(&root, &root).is_err());
+        assert!(validate_self_evolve_worktree_path(&root, &outside).is_err());
+        assert!(validate_self_evolve_worktree_path(&root, tmp.path()).is_err());
+        assert!(validate_self_evolve_worktree_path(&root, &nested_child).is_err());
+
+        // Non-existent child under root with `tmate--` prefix is allowed (for cleanup after manual rm),
+        // while traversal or arbitrary names are rejected.
+        assert!(validate_self_evolve_worktree_path(&root, &root.join("tmate--gone")).is_ok());
+        assert!(validate_self_evolve_worktree_path(&root, &root.join("not-tmate")).is_err());
+        assert!(
+            validate_self_evolve_worktree_path(&root, &root.join("..").join("other-repo")).is_err()
+        );
+    }
+
+    #[test]
+    fn branch_guard_accepts_only_self_evolve_prefix() {
+        assert!(validate_self_evolve_branch("self-evolve/fix-1").is_ok());
+        assert!(validate_self_evolve_branch("main").is_err());
+        assert!(validate_self_evolve_branch("feat/foo").is_err());
+        assert!(validate_self_evolve_branch("self-evolve/").is_err());
+        assert!(validate_self_evolve_branch("self-evolve/a/b").is_err());
+        assert!(validate_self_evolve_branch("self-evolve/..").is_err());
+        assert!(validate_self_evolve_branch("self-evolve/has space").is_err());
     }
 }

@@ -24,3 +24,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Standalone `tmate-supervisor` binary shipped in server and desktop bundles for both online upgrades and self-evolve trials.
 - **Reason**: Once `tmated` owns its own lifecycle, a separate resident supervisor binary is redundant packaging and architectural surface; self-evolve trials belong naturally in `tmate evolve`.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12 — `tmated` Owns Self-Evolve Worktree & Branch Deletion (`ClientRequest::DeleteSelfEvolveWorktree`)
+
+- **Decision**: Add `ClientRequest::DeleteSelfEvolveWorktree { workspace_id }` (returning `ClientResponse::Ok`) in `crates/protocol` so `tmated` exclusively owns terminating panes, validating the worktree path strictly inside `<data_dir>/self-evolve-worktrees/` and branch prefix `self-evolve/*`, running `git worktree remove --force` + `git branch -D`, and deleting the workspace and pane records from SQLite.
+- **Previous design**: No wire request existed for Self-Evolve worktree cleanup; desktop had no way to delete a Self-Evolve worktree without either executing `git` directly in `apps/desktop` or leaving stale daemon records.
+- **Reason**: Preserves `tmated` as the single owner of workspace/pane lifecycle and filesystem mutations, keeps `apps/desktop` strictly a thin `tmate-client` consumer, and centralizes strict path/branch safety guards inside `crates/self-evolve` + `tmated`.
+- **Approver**: `@majian4work` (user)

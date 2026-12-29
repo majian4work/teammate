@@ -863,6 +863,9 @@ pub struct TmateApp {
     pub(crate) self_improve_tab: SelfImproveSubTab,
     pub(crate) settings_sub_tab: SettingsSubTab,
     pub(crate) self_improve_switcher_open: bool,
+    pub(crate) self_improve_menu_open: bool,
+    pub(crate) self_improve_confirm_delete: bool,
+    pub(crate) self_improve_deleting_ws_id: Option<String>,
     pub(crate) self_evolve_pane_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
     pub(crate) self_evolve_launching: bool,
@@ -1823,8 +1826,10 @@ impl TmateApp {
                         this.row_overflow_menu = None;
                         cx.notify();
                         true
-                    } else if this.self_improve_switcher_open {
+                    } else if this.self_improve_switcher_open || this.self_improve_menu_open {
                         this.self_improve_switcher_open = false;
+                        this.self_improve_menu_open = false;
+                        this.self_improve_confirm_delete = false;
                         cx.notify();
                         true
                     } else if this.notifications_open {
@@ -1952,6 +1957,9 @@ impl TmateApp {
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             settings_sub_tab: SettingsSubTab::General,
             self_improve_switcher_open: false,
+            self_improve_menu_open: false,
+            self_improve_confirm_delete: false,
+            self_improve_deleting_ws_id: None,
             self_evolve_pane_id: None,
             self_evolve_agent_id: "copilot".to_string(),
             self_evolve_launching: false,
@@ -5833,6 +5841,64 @@ impl TmateApp {
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Self-Improve launch failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_self_evolve_worktree(
+        &mut self,
+        workspace_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.self_improve_deleting_ws_id.is_some() {
+            return;
+        }
+        self.self_improve_menu_open = false;
+        self.self_improve_confirm_delete = false;
+        self.self_improve_switcher_open = false;
+        self.self_improve_deleting_ws_id = Some(workspace_id.clone());
+        cx.notify();
+
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            let res = bg
+                .spawn(async move {
+                    rt.block_on(async move {
+                        let msg = client
+                            .delete_self_evolve_worktree(workspace_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let snap = fetch_snapshot(client).await.ok();
+                        Ok::<(String, Option<WorkbenchSnapshot>), String>((msg, snap))
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.self_improve_deleting_ws_id = None;
+                match res {
+                    Ok((msg, maybe_snap)) => {
+                        this.banner_message = Some(msg);
+                        this.self_evolve_pane_id = None;
+                        if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                        }
+                        // Automatically focus another running Self-Improve session if one exists.
+                        if let Some(next_pane) = this.active_self_evolve_pane() {
+                            this.self_evolve_pane_id = Some(next_pane.id.clone());
+                        }
+                        this.poll_boost
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        this.banner_message =
+                            Some(format!("Delete Self-Improve worktree failed: {e}"));
                     }
                 }
                 cx.notify();

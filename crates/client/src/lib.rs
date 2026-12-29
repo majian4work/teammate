@@ -1286,6 +1286,20 @@ impl TmateClient {
         }
     }
 
+    pub async fn delete_self_evolve_worktree(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<String, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::DeleteSelfEvolveWorktree { workspace_id })
+            .await?
+        {
+            ClientResponse::Ok { message } => Ok(message),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn remember_note(
         &self,
         workspace_name: String,
