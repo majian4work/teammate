@@ -3216,7 +3216,7 @@ impl TmateApp {
                                 .disabled_servers
                                 .iter()
                                 .any(|d| d == &srv.id);
-                        let mut right = h_flex().gap_2().items_center();
+                        let mut right = h_flex().gap_2().items_center().flex_shrink_0();
 
                         let node_ver_opt: Option<&str> = if srv.id == "local" {
                             Some(local_daemon_ver.as_str())
@@ -3239,10 +3239,28 @@ impl TmateApp {
                             && same_plat
                             && node_ver_opt != Some(local_dev_ver.as_str());
 
+                        let updating_source = match self.node_update_status.get(&srv.id) {
+                            Some(crate::NodeUpdateUiStatus::Updating(src)) => Some(*src),
+                            _ => None,
+                        };
+                        let is_rel_updating = matches!(
+                            updating_source,
+                            Some(tmate_protocol::UpdateSource::GithubRelease)
+                        );
+                        let is_dev_updating = matches!(
+                            updating_source,
+                            Some(tmate_protocol::UpdateSource::LocalCopy)
+                        );
+                        let update_shown_on_button = (needs_rel_update && is_rel_updating)
+                            || (needs_dev_sync && is_dev_updating);
+
                         match self.node_update_status.get(&srv.id) {
-                            Some(crate::NodeUpdateUiStatus::Updating) => {
+                            Some(crate::NodeUpdateUiStatus::Updating(_))
+                                if !update_shown_on_button =>
+                            {
                                 right = right.child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
                                         .child(
@@ -3256,9 +3274,11 @@ impl TmateApp {
                                         ),
                                 );
                             }
+                            Some(crate::NodeUpdateUiStatus::Updating(_)) => {}
                             Some(crate::NodeUpdateUiStatus::Restarting) => {
                                 right = right.child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
                                         .child(
@@ -3301,14 +3321,20 @@ impl TmateApp {
                             None => {}
                         }
 
-                        if needs_rel_update && !node_is_updating {
+                        if needs_rel_update {
                             let target_id = srv.id.clone();
                             let tag_clone = latest_release_tag.clone();
                             right = right.child(
                                 row_action_button(("srv-rel-update", idx))
                                     .primary()
                                     .min_w(px(NODE_ACTION_MIN_W))
-                                    .label(t(loc, TextKey::UpdateNodeAction))
+                                    .loading(is_rel_updating)
+                                    .disabled(node_is_updating)
+                                    .label(if is_rel_updating {
+                                        t(loc, TextKey::UpdateStatusUpdating)
+                                    } else {
+                                        t(loc, TextKey::UpdateNodeAction)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
                                             target_id.clone(),
@@ -3321,14 +3347,20 @@ impl TmateApp {
                             );
                         }
 
-                        if needs_dev_sync && !node_is_updating {
+                        if needs_dev_sync {
                             let target_id = srv.id.clone();
                             let dir_clone = local_dev_dir.clone();
                             right = right.child(
                                 row_action_button(("srv-dev-sync", idx))
                                     .outline()
                                     .min_w(px(NODE_ACTION_MIN_W))
-                                    .label(t(loc, TextKey::UpdatesDevSyncAction))
+                                    .loading(is_dev_updating)
+                                    .disabled(node_is_updating)
+                                    .label(if is_dev_updating {
+                                        t(loc, TextKey::UpdateStatusUpdating)
+                                    } else {
+                                        t(loc, TextKey::UpdatesDevSyncAction)
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_upgrade_node(
                                             target_id.clone(),
@@ -3347,46 +3379,25 @@ impl TmateApp {
                                 if server_id == &srv.id
                         );
                         if srv.status != ServerStatus::Online {
-                            if is_connecting {
-                                right = right.child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2()
-                                        .text_xs()
-                                        .text_color(cx.theme().primary)
-                                        .child(
-                                            gpui_kit::component::spinner::Spinner::new()
-                                                .xsmall()
-                                                .color(cx.theme().primary),
-                                        )
-                                        .child(t(loc, TextKey::ConnectingToServer)),
-                                );
-                            } else if srv.status == ServerStatus::Foreign {
-                                right = right.child(
-                                    row_action_button(("srv-setup", idx))
-                                        .primary()
-                                        .min_w(px(NODE_ACTION_MIN_W))
-                                        .label(t(loc, TextKey::ActionReinstallServer))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.connect_server(sid.clone(), cx);
-                                        })),
-                                );
-                            } else {
-                                right = right.child(
-                                    row_action_button(("srv-setup", idx))
-                                        .primary()
-                                        .min_w(px(NODE_ACTION_MIN_W))
-                                        .label(if srv.status == ServerStatus::Offline {
-                                            t(loc, TextKey::ActionReconnectServer)
-                                        } else {
-                                            t(loc, TextKey::SetupServer)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.connect_server(sid.clone(), cx);
-                                        })),
-                                );
-                            }
+                            right = right.child(
+                                row_action_button(("srv-setup", idx))
+                                    .primary()
+                                    .min_w(px(NODE_ACTION_MIN_W))
+                                    .loading(is_connecting)
+                                    .disabled(is_connecting)
+                                    .label(if is_connecting {
+                                        t(loc, TextKey::ConnectingStatus)
+                                    } else if srv.status == ServerStatus::Foreign {
+                                        t(loc, TextKey::ActionReinstallServer)
+                                    } else if srv.status == ServerStatus::Offline {
+                                        t(loc, TextKey::ActionReconnectServer)
+                                    } else {
+                                        t(loc, TextKey::SetupServer)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.connect_server(sid.clone(), cx);
+                                    })),
+                            );
                         }
 
                         let matched_incompat_node_id = self
@@ -3480,29 +3491,40 @@ impl TmateApp {
                             );
 
                         col = col.child(
-                            row.child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().size_2().rounded_full().bg(dot_color))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child(srv_label.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(detail),
-                                            ),
-                                    ),
-                            )
-                            .child(right),
+                            row.gap_3()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .size_2()
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .truncate()
+                                                        .child(srv_label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(detail),
+                                                ),
+                                        ),
+                                )
+                                .child(right),
                         );
                         child_idx += 1;
                     }
@@ -3535,7 +3557,12 @@ impl TmateApp {
                         "remote".to_string()
                     };
                     let peer_target = peer.server_id.clone();
-                    let is_updating = self.is_node_updating(&peer_target);
+                    let peer_status = self.node_update_status.get(&peer_target);
+                    let is_rel_updating =
+                        matches!(peer_status, Some(crate::NodeUpdateUiStatus::Updating(_)));
+                    let is_restarting =
+                        matches!(peer_status, Some(crate::NodeUpdateUiStatus::Restarting));
+                    let is_busy = is_rel_updating || is_restarting;
                     let report = &self.snapshot.incompatible;
                     let proto_ver = if report.local_protocol_version > 0 {
                         report.local_protocol_version
@@ -3635,6 +3662,7 @@ impl TmateApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .child({
                                         let peer_restart_target = peer_target.clone();
                                         row_action_button(SharedString::from(format!(
@@ -3642,8 +3670,13 @@ impl TmateApp {
                                             peer.node_id
                                         )))
                                         .outline()
-                                        .disabled(is_updating)
-                                        .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                                        .loading(is_restarting)
+                                        .disabled(is_busy)
+                                        .label(if is_restarting {
+                                            t(loc, TextKey::RestartStatusRestarting)
+                                        } else {
+                                            t(loc, TextKey::ProtocolMismatchRestartDaemon)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.restart_server_daemon(
                                                 peer_restart_target.clone(),
@@ -3675,11 +3708,9 @@ impl TmateApp {
                                                 )))
                                                 .primary()
                                                 .min_w(px(88.0))
-                                                .loading(is_updating)
-                                                .disabled(
-                                                    is_updating || !latest_release_compatible,
-                                                )
-                                                .label(if is_updating {
+                                                .loading(is_rel_updating)
+                                                .disabled(is_busy || !latest_release_compatible)
+                                                .label(if is_rel_updating {
                                                     t(loc, TextKey::UpdateStatusUpdating)
                                                 } else {
                                                     t(loc, TextKey::UpdateNodeAction)

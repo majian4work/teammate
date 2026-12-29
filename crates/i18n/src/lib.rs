@@ -105,8 +105,7 @@ pub enum TextKey {
     ActionReconnectServer,
     ActionReinstallServer,
     ServerStatusIncompatibleVersion,
-    ConnectingToServer,
-    ConnectedToServer,
+    ConnectingStatus,
     ConnectFailed,
     SwitchingToServer,
     SwitchedToServer,
@@ -642,11 +641,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ServerStatusIncompatibleVersion) => "Incompatible version",
         (Locale::ZhCn, TextKey::ServerStatusIncompatibleVersion) => "版本不兼容",
 
-        (Locale::En, TextKey::ConnectingToServer) => "Connecting to",
-        (Locale::ZhCn, TextKey::ConnectingToServer) => "正在连接",
-
-        (Locale::En, TextKey::ConnectedToServer) => "Connected to",
-        (Locale::ZhCn, TextKey::ConnectedToServer) => "已连接",
+        (Locale::En, TextKey::ConnectingStatus) => "Connecting…",
+        (Locale::ZhCn, TextKey::ConnectingStatus) => "连接中…",
 
         (Locale::En, TextKey::ConnectFailed) => "Failed to connect",
         (Locale::ZhCn, TextKey::ConnectFailed) => "连接失败",

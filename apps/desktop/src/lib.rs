@@ -21,7 +21,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
-    spinner::Spinner,
     theme::{Theme, ThemeMode},
     v_flex,
 };
@@ -402,7 +401,6 @@ pub(crate) fn detect_agent_from_title(title: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServerConnectNotice {
     Connecting { server_id: String },
-    Connected { server_id: String },
     Failed { server_id: String, detail: String },
 }
 
@@ -738,7 +736,7 @@ pub struct WorkbenchSnapshot {
 
 #[derive(Debug, Clone)]
 pub(crate) enum NodeUpdateUiStatus {
-    Updating,
+    Updating(UpdateSource),
     Restarting,
     Done(String),
     Failed(String),
@@ -3594,7 +3592,7 @@ impl TmateApp {
     pub(crate) fn is_node_updating(&self, server_id: &str) -> bool {
         matches!(
             self.node_update_status.get(server_id),
-            Some(NodeUpdateUiStatus::Updating | NodeUpdateUiStatus::Restarting)
+            Some(NodeUpdateUiStatus::Updating(_) | NodeUpdateUiStatus::Restarting)
         )
     }
 
@@ -3659,10 +3657,8 @@ impl TmateApp {
         if self.is_node_updating(&server_id) {
             return;
         }
-        let label = self.server_display_label(&server_id);
         self.node_update_status
-            .insert(server_id.clone(), NodeUpdateUiStatus::Updating);
-        self.banner_message = Some(format!("Updating {label}…"));
+            .insert(server_id.clone(), NodeUpdateUiStatus::Updating(source));
         cx.notify();
 
         let client = Arc::clone(&self.client);
@@ -3825,17 +3821,12 @@ impl TmateApp {
 
         if local_needs_update {
             self.node_update_status
-                .insert("local".to_string(), NodeUpdateUiStatus::Updating);
+                .insert("local".to_string(), NodeUpdateUiStatus::Updating(source));
         }
         for id in &remote_ids {
             self.node_update_status
-                .insert(id.clone(), NodeUpdateUiStatus::Updating);
+                .insert(id.clone(), NodeUpdateUiStatus::Updating(source));
         }
-        self.banner_message = Some(match (remote_ids.len(), local_needs_update) {
-            (0, true) => "Updating local node…".to_string(),
-            (n, false) => format!("Updating {n} remote node(s)…"),
-            (n, true) => format!("Updating {n} remote node(s) + local…"),
-        });
         cx.notify();
 
         let client = Arc::clone(&self.client);
@@ -5780,7 +5771,6 @@ impl TmateApp {
                 })
                 .await;
 
-            let mut succeeded_sid: Option<String> = None;
             let _ = weak.update(cx, |this, cx| {
                 let (probe, os, arch, plan, became_foreign, outcome_res) = result;
                 this.bootstrap_busy = None;
@@ -5802,19 +5792,13 @@ impl TmateApp {
 
                 match outcome_res {
                     Ok(None) => {
+                        this.connect_notice = None;
                         this.refresh_async(cx);
-                        this.connect_notice = Some(ServerConnectNotice::Connected {
-                            server_id: server_id.clone(),
-                        });
-                        succeeded_sid = Some(server_id.clone());
                     }
                     Ok(Some(outcome)) if outcome.succeeded => {
                         this.bootstrap_outcome = Some(outcome);
+                        this.connect_notice = None;
                         this.refresh_async(cx);
-                        this.connect_notice = Some(ServerConnectNotice::Connected {
-                            server_id: server_id.clone(),
-                        });
-                        succeeded_sid = Some(server_id.clone());
                     }
                     Ok(Some(outcome)) => {
                         let first_err = outcome
@@ -5863,19 +5847,6 @@ impl TmateApp {
                 }
                 cx.notify();
             });
-
-            if let Some(done_sid) = succeeded_sid {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = weak.update(cx, |this, cx| {
-                    if matches!(
-                        &this.connect_notice,
-                        Some(ServerConnectNotice::Connected { server_id }) if server_id == &done_sid
-                    ) {
-                        this.connect_notice = None;
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -6678,7 +6649,6 @@ impl TmateApp {
         let label = self.server_display_label(&server_id);
         self.node_update_status
             .insert(server_id.clone(), NodeUpdateUiStatus::Restarting);
-        self.banner_message = Some(format!("Restarting daemon on {label}…"));
         self.snapshot.last_error = None;
         cx.notify();
 
@@ -7481,50 +7451,29 @@ impl TmateApp {
     }
 
     fn render_connect_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let notice = self.connect_notice.as_ref()?;
+        let ServerConnectNotice::Failed { server_id, detail } = self.connect_notice.as_ref()?
+        else {
+            return None;
+        };
         let loc = self.locale;
-
-        let card = match notice {
-            ServerConnectNotice::Connecting { server_id } => {
-                let label = self.server_display_label(server_id);
-                h_flex()
-                    .items_center()
-                    .gap_2p5()
-                    .px_3()
-                    .py_2p5()
-                    .w(px(320.0))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius_lg)
-                    .shadow_md()
-                    .child(Spinner::new().small().color(cx.theme().primary))
-                    .child(
-                        v_flex().flex_1().min_w_0().child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(cx.theme().foreground)
-                                .truncate()
-                                .child(format!("{} {label}", t(loc, TextKey::ConnectingToServer))),
-                        ),
-                    )
-                    .into_any_element()
-            }
-            ServerConnectNotice::Connected { server_id } => {
-                let label = self.server_display_label(server_id);
+        let label = self.server_display_label(server_id);
+        let sid_retry = server_id.clone();
+        let sid_manual = server_id.clone();
+        let card = v_flex()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .w(px(360.0))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().red)
+            .rounded(cx.theme().radius_lg)
+            .shadow_md()
+            .child(
                 h_flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .w(px(320.0))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().green)
-                    .rounded(cx.theme().radius_lg)
-                    .shadow_md()
                     .child(
                         h_flex()
                             .flex_1()
@@ -7532,9 +7481,9 @@ impl TmateApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Icon::new(IconName::CircleCheck)
+                                Icon::new(IconName::TriangleAlert)
                                     .small()
-                                    .text_color(cx.theme().green),
+                                    .text_color(cx.theme().red),
                             )
                             .child(
                                 div()
@@ -7542,14 +7491,11 @@ impl TmateApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
                                     .truncate()
-                                    .child(format!(
-                                        "{} {label}",
-                                        t(loc, TextKey::ConnectedToServer)
-                                    )),
+                                    .child(format!("{}: {label}", t(loc, TextKey::ConnectFailed))),
                             ),
                     )
                     .child(
-                        Button::new("toast-connect-dismiss")
+                        Button::new("toast-connect-err-dismiss")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
@@ -7557,93 +7503,37 @@ impl TmateApp {
                                 this.connect_notice = None;
                                 cx.notify();
                             })),
-                    )
-                    .into_any_element()
-            }
-            ServerConnectNotice::Failed { server_id, detail } => {
-                let label = self.server_display_label(server_id);
-                let sid_retry = server_id.clone();
-                let sid_manual = server_id.clone();
-                v_flex()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .w(px(360.0))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().red)
-                    .rounded(cx.theme().radius_lg)
-                    .shadow_md()
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail.clone()),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1p5()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .small()
-                                            .text_color(cx.theme().red),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().foreground)
-                                            .truncate()
-                                            .child(format!(
-                                                "{}: {label}",
-                                                t(loc, TextKey::ConnectFailed)
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Button::new("toast-connect-err-dismiss")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.connect_notice = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                        views::row_action_button("toast-connect-retry")
+                            .outline()
+                            .label(t(loc, TextKey::RetryAction))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connect_server(sid_retry.clone(), cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_1p5()
-                            .child(
-                                views::row_action_button("toast-connect-retry")
-                                    .outline()
-                                    .label(t(loc, TextKey::RetryAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.connect_server(sid_retry.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                views::row_action_button("toast-connect-manual")
-                                    .primary()
-                                    .label(t(loc, TextKey::ManualSetupAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.connect_notice = None;
-                                        this.open_setup_server_modal(sid_manual.clone(), cx);
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            }
-        };
+                        views::row_action_button("toast-connect-manual")
+                            .primary()
+                            .label(t(loc, TextKey::ManualSetupAction))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connect_notice = None;
+                                this.open_setup_server_modal(sid_manual.clone(), cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
 
         Some(
             div()
