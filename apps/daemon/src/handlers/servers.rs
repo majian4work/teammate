@@ -1293,6 +1293,14 @@ impl TmatedEngine {
         // and silently reinstall the same incompatible binary onto a Foreign peer). Pin to the
         // local daemon's own SemVer tag when no explicit release tag is provided.
         let tag = resolve_bootstrap_release_tag(release_tag.clone(), env!("CARGO_PKG_VERSION"));
+        // For local artifact cache lookup, match the exact normalized `DAEMON_VERSION` (including
+        // `+hash` on dev builds) unless an explicit release tag was requested, so a stale
+        // `0.4.0+OLD` cache never shadows a newer build.
+        let cache_version = if explicit_version_pin {
+            tag.clone()
+        } else {
+            crate::artifacts::normalize_version_tag(DAEMON_VERSION)
+        };
         let local_bins = find_local_server_binaries();
         let is_foreign_peer = srv_record
             .as_ref()
@@ -1440,11 +1448,11 @@ impl TmatedEngine {
         if early_outcome.is_none() {
             let known_local_artifact = {
                 let data_dir = self.config.data_dir.clone();
-                let tag_lookup = tag.clone();
+                let ver_lookup = cache_version.clone();
                 let os_lookup = known_os.clone();
                 let arch_lookup = known_arch.clone();
                 tokio::task::spawn_blocking(move || {
-                    lookup_local_artifact_dir(&data_dir, &tag_lookup, &os_lookup, &arch_lookup)
+                    lookup_local_artifact_dir(&data_dir, &ver_lookup, &os_lookup, &arch_lookup)
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("local artifact lookup task failed: {e}")))
@@ -1639,14 +1647,14 @@ impl TmatedEngine {
                     // ③ GitHub Release fallback
                     let artifact_source = {
                         let data_dir = self.config.data_dir.clone();
-                        let tag_resolve = tag.clone();
+                        let ver_resolve = cache_version.clone();
                         let os_resolve = effective_os.clone();
                         let arch_resolve = effective_arch.clone();
                         let bins_resolve = local_bins.clone();
                         tokio::task::spawn_blocking(move || {
                             resolve_bootstrap_artifact_source(
                                 &data_dir,
-                                &tag_resolve,
+                                &ver_resolve,
                                 &os_resolve,
                                 &arch_resolve,
                                 std::env::consts::OS,

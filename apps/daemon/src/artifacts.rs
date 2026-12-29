@@ -129,16 +129,28 @@ fn artifact_version_candidates(version: &str) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let mut out = vec![trimmed.to_string()];
-    if let Some(stripped) = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-    {
-        if !stripped.is_empty() {
-            out.push(stripped.to_string());
+    let mut out = Vec::with_capacity(4);
+    let mut push_pair = |v: &str| {
+        if v.is_empty() {
+            return;
         }
-    } else {
-        out.push(format!("v{trimmed}"));
+        if !out.iter().any(|x| x == v) {
+            out.push(v.to_string());
+        }
+        let alt = if let Some(stripped) = v.strip_prefix('v').or_else(|| v.strip_prefix('V')) {
+            stripped.to_string()
+        } else {
+            format!("v{v}")
+        };
+        if !alt.is_empty() && !out.iter().any(|x| x == &alt) {
+            out.push(alt);
+        }
+    };
+    push_pair(trimmed);
+    // Allow falling back from a `+hash` dev version to an unhashed official release directory
+    // (`0.4.0` / `v0.4.0`), while NEVER matching a different `+hash` build directory.
+    if let Some((core, _)) = trimmed.split_once('+') {
+        push_pair(core);
     }
     out
 }
@@ -253,7 +265,8 @@ pub(crate) fn lookup_local_artifact_dir(
     let triple_dir = format!("{target_os}-{target_arch}");
     let artifacts_root = data_dir.join("artifacts");
     let mut matched: Option<(String, PathBuf)> = None;
-    for ver in artifact_version_candidates(version) {
+    let normalized = normalize_version_tag(version);
+    for ver in artifact_version_candidates(&normalized) {
         if !is_safe_artifact_segment(&ver) {
             continue;
         }
@@ -261,45 +274,6 @@ pub(crate) fn lookup_local_artifact_dir(
         if candidate.is_dir() {
             matched = Some((ver, candidate));
             break;
-        }
-    }
-    // Fallback: match cached SemVer+build directories (e.g. `0.4.0+80c07d0` when `version` is `v0.4.0`).
-    if matched.is_none()
-        && let Ok(entries) = std::fs::read_dir(&artifacts_root)
-    {
-        let mut best: Option<(std::time::SystemTime, String, PathBuf)> = None;
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let dir_name = entry.file_name().to_string_lossy().into_owned();
-            if !is_safe_artifact_segment(&dir_name)
-                || !versions_match_filter(&dir_name, Some(version))
-            {
-                continue;
-            }
-            let candidate = entry.path().join(&triple_dir);
-            if !candidate.is_dir() {
-                continue;
-            }
-            let mtime = std::fs::metadata(&candidate)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let is_better = match &best {
-                None => true,
-                Some((best_mtime, best_ver, _)) => {
-                    mtime > *best_mtime || (mtime == *best_mtime && dir_name > *best_ver)
-                }
-            };
-            if is_better {
-                best = Some((mtime, dir_name, candidate));
-            }
-        }
-        if let Some((_, ver, dir)) = best {
-            matched = Some((ver, dir));
         }
     }
 
@@ -1204,12 +1178,25 @@ mod tests {
         assert_eq!(persisted.version, "0.4.0+e8ecbb5");
         assert_eq!(persisted.binaries.len(), 3);
 
-        // Subsequent bootstrap requesting `v0.4.0` must reuse the cached `0.4.0+e8ecbb5` bundle
-        // directly without re-fetching over L0.
-        let reused = lookup_local_artifact_dir(cache_tmp.path(), "v0.4.0", host_os, host_arch)
-            .expect("cache lookup should succeed")
-            .expect("cached 0.4.0+e8ecbb5 bundle must match v0.4.0 request");
-        assert_eq!(reused.version, "0.4.0+e8ecbb5");
-        assert_eq!(reused.binaries.len(), 3);
+        // Exact SemVer+build hash hits the local cache directly.
+        let exact =
+            lookup_local_artifact_dir(cache_tmp.path(), "0.4.0+e8ecbb5", host_os, host_arch)
+                .expect("exact cache lookup should succeed")
+                .expect("exact build hash must hit local cache");
+        assert_eq!(exact.version, "0.4.0+e8ecbb5");
+        assert_eq!(exact.binaries.len(), 3);
+
+        // Different build hash or unhashed release tag (`v0.4.0`) MUST NOT match a stale `+hash`
+        // dev build directory, so newer builds are fetched via L0 instead of pushing stale binaries.
+        assert!(
+            lookup_local_artifact_dir(cache_tmp.path(), "0.4.0+deadbee", host_os, host_arch)
+                .expect("different hash lookup should succeed")
+                .is_none()
+        );
+        assert!(
+            lookup_local_artifact_dir(cache_tmp.path(), "v0.4.0", host_os, host_arch)
+                .expect("unhashed release lookup should succeed")
+                .is_none()
+        );
     }
 }
