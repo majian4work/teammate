@@ -3704,19 +3704,17 @@ impl TmateApp {
                         let has_idle_dev_targets = (dev_local_needs
                             && !self.is_node_updating("local"))
                             || dev_remotes.iter().any(|id| !self.is_node_updating(id));
-                        let dev_disp = format_version_for_display(&local_dev_ver);
-                        let dev_sub = match &local_dev_dir {
-                            Some(dir) => format!(
-                                "v{dev_disp} ({}/{}) · {dir}",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
-                            ),
-                            None => format!(
-                                "v{dev_disp} ({}/{})",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
-                            ),
-                        };
+                        let dev_sub = format_dev_sync_subtitle(
+                            &local_dev_ver,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            local_dev_dir.as_deref(),
+                        );
+                        let dev_dir_tooltip = local_dev_dir
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
                         let dir_for_all = local_dev_dir.clone();
                         col = col.child(
                             h_flex()
@@ -3743,10 +3741,19 @@ impl TmateApp {
                                         )
                                         .child(
                                             div()
+                                                .id("dev-sync-subtitle")
                                                 .text_xs()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_color(cx.theme().muted_foreground)
                                                 .truncate()
+                                                .when_some(dev_dir_tooltip, |el, tip| {
+                                                    el.tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                })
                                                 .child(dev_sub),
                                         ),
                                 )
@@ -5981,6 +5988,28 @@ fn is_update_check_rate_limited(err: &str) -> bool {
         || lower.contains("rate limit")
         || lower.contains("too many requests")
         || lower.contains("forbidden")
+}
+
+pub(crate) fn extract_dev_build_profile_label(dir: Option<&str>) -> Option<&str> {
+    let trimmed = dir?.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.rsplit(['/', '\\']).next()?;
+    (!last.is_empty()).then_some(last)
+}
+
+pub(crate) fn format_dev_sync_subtitle(
+    version: &str,
+    os: &str,
+    arch: &str,
+    build_dir: Option<&str>,
+) -> String {
+    let dev_disp = format_version_for_display(version);
+    match extract_dev_build_profile_label(build_dir) {
+        Some(profile) => format!("v{dev_disp} ({os}/{arch}) · {profile}"),
+        None => format!("v{dev_disp} ({os}/{arch})"),
+    }
 }
 
 pub(crate) fn format_release_summary(

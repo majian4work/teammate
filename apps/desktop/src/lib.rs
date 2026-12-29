@@ -9030,6 +9030,44 @@ mod tests {
     }
 
     #[test]
+    fn dev_sync_subtitle_shows_only_profile_label_without_absolute_path() {
+        assert_eq!(
+            super::views::extract_dev_build_profile_label(Some(
+                r"C:\Users\alice\code\teammate\target\debug"
+            )),
+            Some("debug")
+        );
+        assert_eq!(
+            super::views::extract_dev_build_profile_label(Some(
+                "/home/alice/teammate/target/release/"
+            )),
+            Some("release")
+        );
+        assert_eq!(
+            super::views::extract_dev_build_profile_label(Some(r"C:\Users\alice\target\debug\")),
+            Some("debug")
+        );
+        assert_eq!(super::views::extract_dev_build_profile_label(None), None);
+        assert_eq!(
+            super::views::extract_dev_build_profile_label(Some("   ")),
+            None
+        );
+
+        let sub = super::views::format_dev_sync_subtitle(
+            "0.4.0+bb1db0d",
+            "windows",
+            "x86_64",
+            Some(r"C:\Users\alice\code\teammate\target\debug"),
+        );
+        assert_eq!(sub, "v0.4.0+bb1db0d (windows/x86_64) · debug");
+        assert!(!sub.contains("alice"));
+
+        let sub_none =
+            super::views::format_dev_sync_subtitle("0.4.0+bb1db0d", "linux", "x86_64", None);
+        assert_eq!(sub_none, "v0.4.0+bb1db0d (linux/x86_64)");
+    }
+
+    #[test]
     fn workspace_row_tooltip_surfaces_lock_status_and_real_root_path() {
         assert_eq!(
             super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::En),
