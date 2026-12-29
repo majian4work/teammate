@@ -1,0 +1,1515 @@
+use super::*;
+
+impl TmateApp {
+    pub(crate) fn render_pane_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
+        let Some(buf) = self.terminal_buffers.get(sid) else {
+            return v_flex().flex_1().size_full();
+        };
+        let negotiated_size = (buf.negotiated_cols as usize, buf.negotiated_rows as usize);
+        let key_sid = sid.to_string();
+        let down_sid = sid.to_string();
+        let up_sid = sid.to_string();
+        let move_sid = sid.to_string();
+        let scroll_sid = sid.to_string();
+        let resize_sid = sid.to_string();
+        let drop_sid = sid.to_string();
+
+        let search_matches = if self.term_search_open {
+            self.term_search_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let active_search_match = if self.term_search_open && !self.term_search_matches.is_empty() {
+            Some(self.term_search_active_idx)
+        } else {
+            None
+        };
+
+        let opts = crate::term::TerminalRenderOptions {
+            font: self.terminal_font.clone(),
+            font_size: px(self.terminal_font_size),
+            bg: cx.theme().background,
+            accent: cx.theme().primary,
+            negotiated_size,
+            layout: std::rc::Rc::clone(&buf.layout),
+            selection: buf.selection,
+            search_matches,
+            active_search_match,
+            hovered_link: buf.hovered_link.clone(),
+        };
+
+        let callbacks = crate::term::TerminalCallbacks {
+            on_key_down: Box::new(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                this.handle_terminal_key_down(&key_sid, ev, window, cx);
+            })),
+            on_mouse_down: Box::new(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.handle_terminal_mouse_down(&down_sid, ev, window, cx);
+            })),
+            on_mouse_up: Box::new(cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                this.handle_terminal_mouse_up(&up_sid, ev, cx);
+            })),
+            on_mouse_move: Box::new(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_terminal_mouse_move(&move_sid, ev, cx);
+            })),
+            on_scroll: Box::new(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                this.handle_terminal_scroll(&scroll_sid, ev, cx);
+            })),
+            on_measured: Box::new(cx.processor(move |this, (cols, rows), _, cx| {
+                this.handle_terminal_resize(&resize_sid, cols, rows, cx);
+            })),
+        };
+
+        let mut container = v_flex()
+            .relative()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |this, paths: &ExternalPaths, window, cx| {
+                    this.handle_terminal_external_paths_drop(&drop_sid, paths, window, cx);
+                },
+            ))
+            .child(crate::term::render_terminal(
+                &buf.grid,
+                opts,
+                self.term_focus_handle.clone(),
+                callbacks,
+            ));
+
+        if self.term_search_open {
+            let total = self.term_search_matches.len();
+            let count_label = if total == 0 {
+                let q = self.term_search_input.read(cx).value();
+                if q.trim().is_empty() {
+                    String::new()
+                } else {
+                    t(self.locale, TextKey::NoMatches).to_string()
+                }
+            } else {
+                format!("{}/{}", self.term_search_active_idx + 1, total)
+            };
+
+            container = container.child(
+                h_flex()
+                    .absolute()
+                    .top_2()
+                    .right_3()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w(px(200.0))
+                            .child(Input::new(&self.term_search_input).small()),
+                    )
+                    .when(!count_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(count_label),
+                        )
+                    })
+                    .child(
+                        Button::new("term-search-prev")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronUp)
+                            .tooltip(t(self.locale, TextKey::PreviousMatch))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_terminal_search(-1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-next")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .tooltip(t(self.locale, TextKey::NextMatch))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_terminal_search(1, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_terminal_search(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        container
+    }
+
+    pub(crate) fn render_panes_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+
+        // 1. Left Session Sidebar — shows active sessions aligned with the top terminal tabs.
+        let active_panes: Vec<(usize, &tmate_domain::PaneRecord)> = self
+            .snapshot
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !Self::is_self_evolve_pane(s)
+            })
+            .collect();
+
+        let mut session_list = v_flex()
+            .flex_1()
+            .min_h_0()
+            .pr_3()
+            .gap_1()
+            .overflow_y_scrollbar();
+
+        // Build per-server workspace rows (Teams live in their own dedicated Teams view).
+        {
+            // Layer 1: Servers (local pinned at top, online servers next, then offline/needs-update peers).
+            let mut server_ids: Vec<String> = self
+                .snapshot
+                .servers
+                .iter()
+                .filter(|s| {
+                    s.status == ServerStatus::Online
+                        || s.status == ServerStatus::Foreign
+                        || (s.source == tmate_domain::ServerSource::MeshPeer
+                            && s.status == ServerStatus::Offline)
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            for &(_, sess) in &active_panes {
+                let bucket_id = if self.is_local_server_id(&sess.server_id) {
+                    "local".to_string()
+                } else {
+                    sess.server_id.clone()
+                };
+                if !server_ids.iter().any(|id| id == &bucket_id) {
+                    server_ids.push(bucket_id);
+                }
+            }
+            server_ids.sort_by(|a, b| {
+                let a_rec = self.snapshot.servers.iter().find(|s| &s.id == a);
+                let b_rec = self.snapshot.servers.iter().find(|s| &s.id == b);
+                let a_local = a == "local" || a_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let b_local = b == "local" || b_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let a_rank = match a_rec.map(|s| s.status) {
+                    Some(ServerStatus::Online) => 2u8,
+                    Some(
+                        ServerStatus::Offline
+                        | ServerStatus::Upgrading
+                        | ServerStatus::NotInitialized,
+                    ) => 1u8,
+                    Some(ServerStatus::Foreign) => 0u8,
+                    None => u8::from(a == "local") * 2,
+                };
+                let b_rank = match b_rec.map(|s| s.status) {
+                    Some(ServerStatus::Online) => 2u8,
+                    Some(
+                        ServerStatus::Offline
+                        | ServerStatus::Upgrading
+                        | ServerStatus::NotInitialized,
+                    ) => 1u8,
+                    Some(ServerStatus::Foreign) => 0u8,
+                    None => u8::from(b == "local") * 2,
+                };
+                let a_name = a_rec
+                    .map(|s| s.display_name.to_lowercase())
+                    .unwrap_or_else(|| a.to_lowercase());
+                let b_name = b_rec
+                    .map(|s| s.display_name.to_lowercase())
+                    .unwrap_or_else(|| b.to_lowercase());
+                b_local
+                    .cmp(&a_local)
+                    .then_with(|| b_rank.cmp(&a_rank))
+                    .then_with(|| a_name.cmp(&b_name))
+                    .then_with(|| a.cmp(b))
+            });
+
+            let active_group_id = self.active_pane_group_id();
+
+            for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
+                let srv_rec = self.snapshot.servers.iter().find(|s| {
+                    s.id == server_id
+                        || s.server_slug.as_deref() == Some(server_id.as_str())
+                        || s.node_id.as_deref() == Some(server_id.as_str())
+                });
+                let is_local = self.is_local_server_id(&server_id)
+                    || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let srv_foreign = srv_rec
+                    .map(|s| s.status == ServerStatus::Foreign)
+                    .unwrap_or(false);
+                let srv_online = srv_rec
+                    .map(|s| s.status == ServerStatus::Online)
+                    .unwrap_or(is_local);
+                let srv_label = self.server_display_label(&server_id);
+                let srv_icon = if is_local {
+                    gpui_kit::assets::IconName::Laptop
+                } else {
+                    gpui_kit::assets::IconName::Server
+                };
+                let add_server_id = server_id.clone();
+                let reconnect_server_id = server_id.clone();
+                let is_reconnecting = matches!(
+                    &self.connect_notice,
+                    Some(crate::ServerConnectNotice::Connecting { server_id: cur, .. })
+                        if cur == &server_id
+                );
+
+                if srv_foreign {
+                    let foreign_ver = srv_rec
+                        .and_then(|s| s.daemon_version.as_deref())
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| {
+                            self.snapshot
+                                .incompatible
+                                .peers
+                                .iter()
+                                .find(|p| {
+                                    srv_rec
+                                        .and_then(|s| s.node_id.as_deref())
+                                        .is_some_and(|nid| nid == p.node_id)
+                                        || p.server_id == server_id
+                                })
+                                .map(|p| p.app_version.as_str())
+                                .filter(|v| !v.trim().is_empty())
+                        });
+                    let peer_is_newer =
+                        peer_version_direction_is_newer(foreign_ver, env!("CARGO_PKG_VERSION"));
+                    let tip_text: SharedString = if peer_is_newer {
+                        t(loc, TextKey::ServerStatusNewerVersion).into()
+                    } else {
+                        t(loc, TextKey::ServerStatusIncompatibleVersion).into()
+                    };
+                    let nav_server_id = server_id.clone();
+                    session_list = session_list.child(
+                        h_flex()
+                            .id(("srv-group-needs-update", srv_idx))
+                            .px_2()
+                            .py_1()
+                            .mt_1()
+                            .rounded(cx.theme().radius)
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_to_server_card(nav_server_id.clone(), cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(
+                                        Icon::new(srv_icon)
+                                            .size(px(13.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(srv_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(cx.theme().warning),
+                            ),
+                    );
+                    continue;
+                }
+
+                session_list = session_list.child(
+                    h_flex()
+                        .px_2()
+                        .pt_2()
+                        .pb_0p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(
+                                    Icon::new(srv_icon)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if srv_online {
+                                            cx.theme().foreground
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .truncate()
+                                        .child(srv_label.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(if srv_online {
+                                    Button::new(("srv-group-add", srv_idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip(format!(
+                                            "{} ({srv_label})",
+                                            t(loc, TextKey::NewWorkspace)
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.create_new_pane_on_server(
+                                                add_server_id.clone(),
+                                                cx,
+                                            );
+                                            window.focus(&this.term_focus_handle, cx);
+                                        }))
+                                        .into_any_element()
+                                } else if is_reconnecting {
+                                    gpui_kit::component::spinner::Spinner::new()
+                                        .xsmall()
+                                        .color(cx.theme().primary)
+                                        .into_any_element()
+                                } else {
+                                    Button::new(("srv-group-reconnect", srv_idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip(format!(
+                                            "{} ({srv_label})",
+                                            t(loc, TextKey::ActionReconnectServer)
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.connect_server(reconnect_server_id.clone(), cx);
+                                        }))
+                                        .into_any_element()
+                                })
+                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                                    if srv_online {
+                                        cx.theme().green
+                                    } else {
+                                        cx.theme().red
+                                    },
+                                )),
+                        ),
+                );
+
+                // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
+                // Every workspace always stays visible under its Server even when linked across servers.
+                let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::PaneRecord)>)> =
+                    Vec::new();
+                for &(idx, sess) in &active_panes {
+                    let matches_server = if is_local {
+                        self.is_local_server_id(&sess.server_id)
+                    } else {
+                        sess.server_id == server_id
+                    };
+                    if !matches_server {
+                        continue;
+                    }
+                    let gid = sess.workspace_key().to_string();
+                    if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == &gid) {
+                        list.push((idx, sess));
+                    } else {
+                        grouped.push((gid, vec![(idx, sess)]));
+                    }
+                }
+                for (_, tabs) in &mut grouped {
+                    tabs.sort_by_key(|(_, s)| s.created_at);
+                }
+                // Order sessions chronologically (oldest first) so newly created sessions append at the bottom.
+                grouped.sort_by_key(|(_, tabs)| tabs[0].1.created_at);
+
+                for (gid, tabs) in grouped {
+                    let (first_idx, first_tab) = tabs[0];
+                    let selected = active_group_id.as_deref() == Some(gid.as_str());
+                    let target_sid = if selected {
+                        self.selected_pane_id
+                            .clone()
+                            .unwrap_or_else(|| first_tab.id.clone())
+                    } else {
+                        first_tab.id.clone()
+                    };
+                    let has_agents = tabs
+                        .iter()
+                        .any(|(_, s)| self.pane_detected_agent(s).is_some());
+                    let term_icon_color = if tabs.iter().any(|(_, s)| {
+                        matches!(
+                            s.status,
+                            PaneStatus::NeedsApproval | PaneStatus::WaitingCredential
+                        )
+                    }) {
+                        cx.theme().yellow
+                    } else if tabs.iter().any(|(_, s)| s.status == PaneStatus::Failed) {
+                        cx.theme().red
+                    } else if has_agents {
+                        cx.theme().primary
+                    } else if selected {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    };
+                    let session_name = self.pane_group_display_name(first_tab);
+                    let is_name_locked = self.is_workspace_name_locked(first_tab.workspace_key());
+                    let ws_root_path =
+                        self.workspace_root_dir(first_tab.workspace_key(), first_tab);
+                    let ws_row_tooltip =
+                        format_workspace_row_tooltip(is_name_locked, &ws_root_path, loc);
+                    let ws_num_label = first_tab.workspace_label();
+                    let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
+                        .iter()
+                        .any(|(_, s)| s.status == PaneStatus::NeedsApproval)
+                    {
+                        Some((
+                            cx.theme().warning,
+                            Some(t(loc, TextKey::NeedsYouJump).to_string()),
+                        ))
+                    } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
+                        s.active_tool.as_deref().filter(|t| !t.trim().is_empty())
+                    }) {
+                        Some((cx.theme().info, Some(crate::format_short_tool_label(tool))))
+                    } else if tabs.iter().any(|(_, s)| s.unread_completed) {
+                        Some((cx.theme().primary, None))
+                    } else {
+                        None
+                    };
+                    let ctx_group_id = first_tab.workspace_key().to_string();
+
+                    let session_block = v_flex().pl_3().gap(px(2.0)).child(
+                        div()
+                            .w_full()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session_context_menu = Some(crate::PaneContextMenu {
+                                        group_id: ctx_group_id.clone(),
+                                        position: ev.position,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                Button::new(("pane-row", first_idx))
+                                    .ghost()
+                                    .small()
+                                    .w_full()
+                                    .selected(selected)
+                                    .tooltip(ws_row_tooltip)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1p5()
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .overflow_hidden()
+                                                    .child(if has_agents {
+                                                        Icon::new(IconName::Bot)
+                                                            .size(px(12.0))
+                                                            .text_color(term_icon_color)
+                                                            .into_any_element()
+                                                    } else {
+                                                        Icon::new(
+                                                            gpui_kit::assets::IconName::Terminal,
+                                                        )
+                                                        .size(px(12.0))
+                                                        .text_color(term_icon_color)
+                                                        .into_any_element()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(session_name),
+                                                    )
+                                                    .when(is_name_locked, |el| {
+                                                        el.child(
+                                                            Icon::new(
+                                                                gpui_kit::assets::IconName::Lock,
+                                                            )
+                                                            .size(px(10.0))
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            ),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when_some(
+                                                        ws_attention_badge,
+                                                        |el, (dot_color, micro_label)| {
+                                                            el.child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(dot_color),
+                                                                    )
+                                                                    .when_some(
+                                                                        micro_label,
+                                                                        |inner, lbl| {
+                                                                            inner.child(
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        10.0,
+                                                                                    ))
+                                                                                    .text_color(
+                                                                                        dot_color,
+                                                                                    )
+                                                                                    .child(lbl),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(render_addr_chip(
+                                                        ws_num_label,
+                                                        cx.theme().blue,
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.session_context_menu = None;
+                                        this.select_pane(target_sid.clone(), cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    })),
+                            ),
+                    );
+
+                    session_list = session_list.child(session_block);
+                }
+            }
+        }
+
+        let needs_approval_count = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.status == PaneStatus::NeedsApproval)
+            .count();
+        let attention_count = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.status == PaneStatus::NeedsApproval || s.unread_completed)
+            .count();
+
+        let sidebar = v_flex()
+            .w_64()
+            .min_w_64()
+            .flex_shrink_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px_3()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::SidebarWorkspaces)),
+                    )
+                    .child(
+                        Button::new("sidebar-add-machine")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(t(loc, TextKey::AddWorkspace))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_add_machine_modal(cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .gap_1()
+                    .when(attention_count > 0, |el| {
+                        let pill_tint = if needs_approval_count > 0 {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().primary
+                        };
+                        el.child(
+                            Button::new("sidebar-needs-you-jump")
+                                .ghost()
+                                .small()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_1()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(pill_tint),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(pill_tint)
+                                                        .child(t(loc, TextKey::NeedsYouJump)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(pill_tint)
+                                                .child(format!("{attention_count}")),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(sid) = crate::next_attention_pane_id(
+                                        &this.snapshot.sessions,
+                                        this.selected_pane_id.as_deref(),
+                                    ) {
+                                        this.select_pane(sid, cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(session_list),
+            );
+
+        // 2. Center Workbench: Terminal Tab Strip + Primary Session Stream + Optional Preview Split
+        let stream_placeholder = t(loc, TextKey::WorkspaceNoneSelectedHint);
+
+        // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
+        // colors/cursor and real-time keyboard capture — no separate bordered input box or
+        // "Send" button; typing goes straight to the PTY like any native terminal emulator.
+        let primary_pane = match self
+            .selected_pane_id
+            .clone()
+            .and_then(|sid| self.terminal_buffers.get(&sid).map(|_| sid))
+        {
+            Some(sid) => self.render_pane_terminal(&sid, cx),
+            None => v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(stream_placeholder),
+                ),
+        };
+
+        let preview_split = self.render_preview_split(cx);
+
+        let center = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .child(primary_pane)
+                    .children(preview_split),
+            );
+
+        // 3. Right Unified Workspace Inspector (`Files` / `Changes` / `Env`) — collapsed by default,
+        // toggled via the `btn-toggle-inspector` button in the unified title bar.
+        let right_panel = self
+            .right_panel_open
+            .then(|| self.render_right_inspector(cx).into_any_element());
+
+        h_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(sidebar)
+            .child(center)
+            .children(right_panel)
+    }
+
+    fn render_preview_split(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let loc = self.locale;
+        let preview = self.preview.as_ref()?;
+
+        let (title, body_el): (String, AnyElement) = match preview {
+            PreviewContent::Markdown { path, content, .. } => {
+                let view_id = SharedString::from(format!("preview-md-{path}"));
+                (
+                    format!("Markdown · {path}"),
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-md-scroll")
+                                .size_full()
+                                .p_3()
+                                .pr_4()
+                                .overflow_x_hidden()
+                                .overflow_y_scrollbar()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(TextView::markdown(view_id, content.clone())),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            PreviewContent::Html { path, content, .. } => {
+                let view_id = SharedString::from(format!("preview-html-{path}"));
+                (
+                    format!("HTML · {path}"),
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-html-scroll")
+                                .size_full()
+                                .p_3()
+                                .pr_4()
+                                .overflow_x_hidden()
+                                .overflow_y_scrollbar()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(TextView::html(view_id, content.clone())),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            PreviewContent::Code {
+                path,
+                content,
+                truncated,
+            } => {
+                let mut lines_col = v_flex().gap_0p5();
+                for (i, line) in content.lines().take(500).enumerate() {
+                    lines_col = lines_col.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_8()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{:>4}", i + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().foreground)
+                                    .child(line.to_string()),
+                            ),
+                    );
+                }
+                if *truncated {
+                    lines_col = lines_col.child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(cx.theme().yellow)
+                            .child(t(loc, TextKey::PreviewTruncatedNotice)),
+                    );
+                }
+                (
+                    format!("File · {path}"),
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("preview-code-scroll")
+                                .size_full()
+                                .p_3()
+                                .overflow_scrollbar()
+                                .child(lines_col),
+                        )
+                        .into_any_element(),
+                )
+            }
+            PreviewContent::Diff {
+                repo,
+                path,
+                diff_text,
+            } => {
+                let mut diff_col = v_flex().gap_0p5();
+                for line in diff_text.lines().take(500) {
+                    let color = if line.starts_with('+') && !line.starts_with("+++") {
+                        cx.theme().green
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        cx.theme().red
+                    } else if line.starts_with("@@") {
+                        cx.theme().accent_foreground
+                    } else {
+                        cx.theme().foreground
+                    };
+                    diff_col = diff_col.child(
+                        div()
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(color)
+                            .child(line.to_string()),
+                    );
+                }
+
+                let repo_clone = repo.clone();
+                let path_clone = path.clone();
+
+                (
+                    format!("Diff · {repo}/{path}"),
+                    v_flex()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("preview-diff-scroll")
+                                        .size_full()
+                                        .p_3()
+                                        .overflow_scrollbar()
+                                        .child(diff_col),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .p_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.diff_comment_input).xsmall()),
+                                )
+                                .child(
+                                    row_action_button("diff-comment-send")
+                                        .primary()
+                                        .label(t(loc, TextKey::SendReviewNote))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.send_diff_comment(
+                                                &repo_clone,
+                                                &path_clone,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+        };
+
+        Some(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_center()
+                        .bg(cx.theme().secondary)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_semibold()
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            Button::new("preview-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip(t(loc, TextKey::ActionClose))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(body_el)
+                .into_any_element(),
+        )
+    }
+
+    fn render_right_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loc = self.locale;
+        let changes_count = self.workspace_diffs.len();
+        let changes_label = if changes_count > 0 {
+            format!("{} ({changes_count})", t(loc, TextKey::TabChanges))
+        } else {
+            t(loc, TextKey::TabChanges).to_string()
+        };
+
+        let active_preview_path = match &self.preview {
+            Some(
+                PreviewContent::Markdown { path, .. }
+                | PreviewContent::Html { path, .. }
+                | PreviewContent::Code { path, .. },
+            ) => Some(path.as_str()),
+            _ => None,
+        };
+
+        let body = match self.right_tab {
+            RightInspectorTab::Files => {
+                let filter_query = self.files_filter_input.read(cx).value().to_string();
+                let filter_active = !filter_query.trim().is_empty();
+
+                let filter_bar = h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.files_filter_input).xsmall()),
+                    )
+                    .when(filter_active, |el| {
+                        el.child(
+                            Button::new("ws-files-filter-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.files_filter_input.update(cx, |inp, cx| {
+                                        inp.set_value(String::new(), window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    });
+
+                // Only show breadcrumb bar when inside a subdirectory (no lone `/` at root, no `//`).
+                let crumbs = if self.current_files_dir.is_empty() {
+                    None
+                } else {
+                    let mut bar = h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .py_0p5()
+                        .bg(cx.theme().secondary)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            Button::new("ws-crumb-root")
+                                .ghost()
+                                .xsmall()
+                                .label("~")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.enter_workspace_dir_clearing_filter(
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    let mut accum = String::new();
+                    for (seg_idx, seg) in self.current_files_dir.split('/').enumerate() {
+                        if !accum.is_empty() {
+                            accum.push('/');
+                        }
+                        accum.push_str(seg);
+                        let target_dir = accum.clone();
+                        let is_last = target_dir == self.current_files_dir;
+                        bar = bar
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("/"),
+                            )
+                            .child(
+                                Button::new(("ws-crumb", seg_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(is_last)
+                                    .label(seg.to_string())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_workspace_dir_clearing_filter(
+                                            target_dir.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                    }
+                    Some(bar)
+                };
+
+                let mut list = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .pr_3()
+                    .gap_0p5()
+                    .overflow_y_scrollbar();
+
+                if !self.current_files_dir.is_empty() && !filter_active {
+                    list = list.child(
+                        Button::new("ws-dir-up")
+                            .ghost()
+                            .xsmall()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(Icon::new(IconName::ArrowLeft).xsmall())
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(".."),
+                                    ),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate_workspace_dir_up(window, cx);
+                            })),
+                    );
+                }
+
+                let visible_entries = self.filtered_workspace_files(cx);
+                if self.workspace_files.is_empty() {
+                    list = list.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoFiles)),
+                    );
+                } else if visible_entries.is_empty() {
+                    list = list.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoMatchingFiles)),
+                    );
+                } else {
+                    for (idx, entry) in visible_entries.into_iter().enumerate() {
+                        let display_name = entry
+                            .relative_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.relative_path)
+                            .to_string();
+                        let is_top_match = filter_active && idx == 0;
+
+                        if entry.is_dir {
+                            let target_dir = entry.relative_path.clone();
+                            list = list.child(
+                                Button::new(("ws-dir", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .w_full()
+                                    .selected(is_top_match)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(Icon::new(IconName::Folder).xsmall())
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .truncate()
+                                                            .child(display_name),
+                                                    ),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::ChevronRight)
+                                                    .xsmall()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_workspace_dir_clearing_filter(
+                                            target_dir.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        } else {
+                            let rel = entry.relative_path.clone();
+                            let is_open = active_preview_path == Some(entry.relative_path.as_str());
+                            list = list.child(
+                                Button::new(("ws-file", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .w_full()
+                                    .selected(is_open || is_top_match)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(Icon::new(IconName::FileText).xsmall())
+                                            .child(div().text_xs().truncate().child(display_name)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_workspace_file_preview(rel.clone(), cx);
+                                    })),
+                            );
+                        }
+                    }
+                }
+
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(filter_bar)
+                    .when_some(crumbs, |el, bar| el.child(bar))
+                    .child(list)
+                    .into_any_element()
+            }
+            RightInspectorTab::Changes => {
+                let mut col = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .pr_3()
+                    .gap_1()
+                    .overflow_y_scrollbar();
+                if self.workspace_diffs.is_empty() {
+                    col = col.child(
+                        div()
+                            .p_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t(loc, TextKey::EmptyNoChanges)),
+                    );
+                } else {
+                    let active_diff = match &self.preview {
+                        Some(PreviewContent::Diff { repo, path, .. }) => {
+                            Some((repo.as_str(), path.as_str()))
+                        }
+                        _ => None,
+                    };
+                    for (idx, diff) in self.workspace_diffs.iter().enumerate() {
+                        let d = diff.clone();
+                        let is_open =
+                            active_diff == Some((diff.repo.as_str(), diff.relative_path.as_str()));
+                        col = col.child(
+                            Button::new(("ws-diff", idx))
+                                .ghost()
+                                .xsmall()
+                                .w_full()
+                                .selected(is_open)
+                                .child(h_flex().w_full().min_w_0().child(
+                                    div().text_xs().truncate().child(format!(
+                                        "[{}] {}/{}",
+                                        diff.status, diff.repo, diff.relative_path
+                                    )),
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview = Some(PreviewContent::Diff {
+                                        repo: d.repo.clone(),
+                                        path: d.relative_path.clone(),
+                                        diff_text: d.diff_text.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                col.into_any_element()
+            }
+        };
+
+        let is_files = self.right_tab == RightInspectorTab::Files;
+        let is_changes = self.right_tab == RightInspectorTab::Changes;
+
+        v_flex()
+            .w_72()
+            .min_w_72()
+            .flex_shrink_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .pr_2()
+                    .justify_between()
+                    .items_center()
+                    .bg(cx.theme().tab_bar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("rp-files")
+                                    .h_full()
+                                    .px_3()
+                                    .items_center()
+                                    .text_xs()
+                                    .border_b_2()
+                                    .when(is_files, |el| {
+                                        el.bg(cx.theme().sidebar)
+                                            .border_color(cx.theme().primary)
+                                            .text_color(cx.theme().foreground)
+                                            .font_semibold()
+                                    })
+                                    .when(!is_files, |el| {
+                                        el.border_color(gpui::transparent_black())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(cx.theme().secondary)
+                                                    .text_color(cx.theme().foreground)
+                                            })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if this.right_tab != RightInspectorTab::Files {
+                                                this.right_tab = RightInspectorTab::Files;
+                                                this.preview = None;
+                                                this.current_files_dir.clear();
+                                                this.files_filter_input.update(cx, |inp, cx| {
+                                                    if !inp.value().is_empty() {
+                                                        inp.set_value(String::new(), window, cx);
+                                                    }
+                                                });
+                                            }
+                                            this.refresh_workspace_inspector(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(t(loc, TextKey::TabFiles)),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("rp-changes")
+                                    .h_full()
+                                    .px_3()
+                                    .items_center()
+                                    .text_xs()
+                                    .border_b_2()
+                                    .when(is_changes, |el| {
+                                        el.bg(cx.theme().sidebar)
+                                            .border_color(cx.theme().primary)
+                                            .text_color(cx.theme().foreground)
+                                            .font_semibold()
+                                    })
+                                    .when(!is_changes, |el| {
+                                        el.border_color(gpui::transparent_black())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .hover(|s| {
+                                                s.bg(cx.theme().secondary)
+                                                    .text_color(cx.theme().foreground)
+                                            })
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if this.right_tab != RightInspectorTab::Changes {
+                                                this.right_tab = RightInspectorTab::Changes;
+                                                this.preview = None;
+                                                this.current_files_dir.clear();
+                                                this.files_filter_input.update(cx, |inp, cx| {
+                                                    if !inp.value().is_empty() {
+                                                        inp.set_value(String::new(), window, cx);
+                                                    }
+                                                });
+                                            }
+                                            this.refresh_workspace_inspector(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(changes_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("rp-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip(t(loc, TextKey::ActionRefresh))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_workspace_inspector(cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_2()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(body),
+            )
+    }
+}
+
+pub(crate) fn format_workspace_row_tooltip(
+    is_name_locked: bool,
+    root_path: &str,
+    loc: tmate_i18n::Locale,
+) -> String {
+    let trimmed = root_path.trim();
+    if is_name_locked {
+        if trimmed.is_empty() {
+            t(loc, TextKey::WorkspaceNameLockedTooltip).to_string()
+        } else {
+            format!(
+                "{} · {trimmed}",
+                t(loc, TextKey::WorkspaceNameLockedTooltip)
+            )
+        }
+    } else {
+        trimmed.to_string()
+    }
+}

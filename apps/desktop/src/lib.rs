@@ -9831,10 +9831,15 @@ mod tests {
                 .find(sig)
                 .unwrap_or_else(|| panic!("missing {sig} in desktop views"));
             let rest = &views_src[start + sig.len()..];
-            let end = rest
-                .find("\n    pub(crate) fn ")
-                .or_else(|| rest.find("\n    fn "))
-                .unwrap_or(rest.len());
+            let end = [
+                rest.find("\n    pub(crate) fn "),
+                rest.find("\n    fn "),
+                rest.find("\n}\n"),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
             let body = &rest[..end];
             assert!(
                 !body.contains(".text_base()"),

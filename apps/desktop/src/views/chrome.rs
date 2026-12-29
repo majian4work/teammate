@@ -1,0 +1,1184 @@
+use super::*;
+
+impl TmateApp {
+    /// Compact unified TitleBar (Herdr / Chrome style): combines window dragging &
+    /// native minimize/maximize/close controls with the active session's terminal tab strip
+    /// on a single 36px top row.
+    pub(crate) fn render_pane_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.session_context_menu.clone()?;
+        let loc = self.locale;
+        let rename_gid = menu.group_id.clone();
+        let reset_gid = menu.group_id.clone();
+        let close_gid = menu.group_id.clone();
+        let is_locked = self.is_workspace_name_locked(&menu.group_id);
+
+        Some(
+            div()
+                .id("session-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.session_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.session_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("session-ctx-menu")
+                        .absolute()
+                        .left(menu.position.x)
+                        .top(menu.position.y)
+                        .w(px(204.0))
+                        .p_1()
+                        .gap(px(2.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .id("ctx-pane-rename")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .hover(|h| h.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_rename_pane_modal(rename_gid.clone(), window, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(t(loc, TextKey::RenamePane)),
+                        )
+                        .when(is_locked, |el| {
+                            el.child(
+                                h_flex()
+                                    .id("ctx-pane-reset-name")
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().list_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reset_workspace_auto_name(reset_gid.clone(), cx);
+                                    }))
+                                    .child(
+                                        Icon::new(gpui_kit::assets::IconName::RotateCcw)
+                                            .size(px(13.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(t(loc, TextKey::ResetWorkspaceAutoName)),
+                            )
+                        })
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-pane-close")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .hover(|h| h.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_pane_group(close_gid.clone(), cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(px(13.0))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(t(loc, TextKey::CloseWorkspace)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn render_title_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let title_bar_left_pad = if cfg!(target_os = "macos") {
+            80.0
+        } else {
+            12.0
+        };
+        // Activity bar (`w_12` = 48px) + Sessions sidebar (`w_64` = 256px) = 304px.
+        let sessions_left_offset = (48.0 + 256.0) - title_bar_left_pad;
+
+        let brand_logo = || {
+            img("icons/teammate.png")
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+        };
+        let brand_slot = if self.active_view == ActiveView::Sessions {
+            h_flex()
+                .flex_shrink_0()
+                .w(px(sessions_left_offset))
+                .h_full()
+                .gap(px(6.0))
+                .items_center()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(brand_logo())
+                .child("Teammate")
+        } else {
+            h_flex()
+                .flex_shrink_0()
+                .h_full()
+                .pr(px(10.0))
+                .gap(px(6.0))
+                .items_center()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(brand_logo())
+                .child("Teammate")
+        };
+
+        let mut bar = TitleBar::new().h(px(36.0)).child(brand_slot);
+
+        if self.active_view == ActiveView::Sessions {
+            // Compute an explicit pixel ceiling for the tab region because `gpui-component`'s
+            // `TitleBar` wraps its children in a `flex_shrink_0()` container without `min_w_0()`.
+            // Reserving brand slot (304px = activity bar 48 + sidebar 256) + inspector toggle (40px)
+            // + OS window controls (108px on Windows/Linux) + 24px draggable breathing room
+            // guarantees Minimize/Maximize/Close can never be pushed off-screen.
+            let viewport_w = f32::from(window.viewport_size().width);
+            let os_controls_w = if cfg!(target_os = "macos") {
+                0.0
+            } else {
+                108.0
+            };
+            let avail_tabs_w =
+                (viewport_w - (48.0 + 256.0) - 40.0 - os_controls_w - 24.0).max(160.0);
+
+            let max_scroll_x = f32::from(self.tab_scroll_handle.max_offset().x).max(0.0);
+            let cur_scroll_x = f32::from(self.tab_scroll_handle.offset().x);
+            let is_tabs_overflowing = max_scroll_x > 1.0;
+            let can_scroll_left = cur_scroll_x < -1.0;
+            let can_scroll_right = -cur_scroll_x < max_scroll_x - 1.0;
+            let scroll_btns_w = if is_tabs_overflowing { 52.0 } else { 0.0 };
+            let max_strip_w = (avail_tabs_w - 36.0 - scroll_btns_w).max(112.0);
+
+            let mut terminal_tabs = h_flex()
+                .id("term-tabs-strip")
+                .min_w_0()
+                .max_w(px(max_strip_w))
+                .flex_shrink(1.0)
+                .h_full()
+                .overflow_x_scroll()
+                .track_scroll(&self.tab_scroll_handle)
+                .gap(px(2.0))
+                .items_end()
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y,
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    if dy > 0.0 {
+                        this.cycle_terminal_tab(-1, cx);
+                        window.focus(&this.term_focus_handle, cx);
+                    } else if dy < 0.0 {
+                        this.cycle_terminal_tab(1, cx);
+                        window.focus(&this.term_focus_handle, cx);
+                    }
+                }));
+
+            let active_group_id = self.active_pane_group_id();
+            let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
+            for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
+                let Some(sess) = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == tab_sid && !Self::is_self_evolve_pane(s))
+                else {
+                    continue;
+                };
+                if let Some(ref cur_group) = active_group_id
+                    && sess.workspace_key() != cur_group
+                {
+                    continue;
+                }
+                let is_active = self.selected_pane_id.as_deref() == Some(tab_sid.as_str());
+                let select_sid = tab_sid.clone();
+                let close_sid = tab_sid.clone();
+                let tab_agent = self.pane_detected_agent(sess);
+                let agent_color = tab_agent.as_deref().map(|agent| {
+                    let count = seen_tab_agents.entry(agent.to_string()).or_insert(0);
+                    let dup_idx = *count;
+                    *count += 1;
+                    agent_tab_color(agent, dup_idx, cx.theme())
+                });
+                let tab_icon_color = match sess.status {
+                    PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
+                    PaneStatus::Failed => cx.theme().danger,
+                    _ => match agent_color {
+                        Some(c) => c,
+                        None if is_active => cx.theme().foreground,
+                        None => cx.theme().muted_foreground,
+                    },
+                };
+                let tab_agent_icon = tab_agent.is_some().then(|| {
+                    Icon::new(IconName::Bot)
+                        .size(px(13.0))
+                        .text_color(tab_icon_color)
+                        .into_any_element()
+                });
+                let is_lead_tab = self.is_workspace_lead_pane(sess.workspace_key(), &sess.id);
+                let dir_label = self.pane_display_title(sess);
+
+                let pref_tab_w = if tab_agent.is_some() {
+                    px(200.0)
+                } else {
+                    px(168.0)
+                };
+                let mut tab = h_flex()
+                    .id(("term-tab", idx))
+                    .flex_shrink(1.0)
+                    .w(pref_tab_w)
+                    .min_w(px(112.0))
+                    .max_w(pref_tab_w)
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .gap(px(6.0))
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_pane(select_sid.clone(), cx);
+                        window.focus(&this.term_focus_handle, cx);
+                    }));
+
+                tab = if is_active {
+                    tab.h(px(30.0))
+                        .mb(px(-1.0))
+                        .rounded_t(px(7.0))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .text_color(cx.theme().foreground)
+                } else {
+                    tab.h(px(27.0))
+                        .mb(px(2.0))
+                        .rounded(px(6.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                };
+
+                let title_el = if let Some(agent) = tab_agent {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(agent_color.unwrap_or(cx.theme().primary))
+                                .child(agent),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("·"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if is_active {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .truncate()
+                                .child(dir_label),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_medium()
+                        .truncate()
+                        .child(dir_label)
+                        .into_any_element()
+                };
+
+                let attention_indicator =
+                    crate::pane_attention_dot_kind(sess).map(|kind| match kind {
+                        crate::AttentionDotKind::NeedsApproval => (
+                            cx.theme().warning,
+                            t(self.locale, TextKey::AgentWaitingApproval).to_string(),
+                        ),
+                        crate::AttentionDotKind::UnreadCompleted => (
+                            cx.theme().primary,
+                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
+                        ),
+                        crate::AttentionDotKind::ActiveTool => {
+                            let tool = sess.active_tool.as_deref().unwrap_or("");
+                            (
+                                cx.theme().info,
+                                format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool),
+                            )
+                        }
+                    });
+                let tab_num_label = sess.tab_label();
+                let tab_chip_tint = if is_active {
+                    cx.theme().cyan
+                } else {
+                    cx.theme().muted_foreground
+                };
+                let lead_tip = t(self.locale, TextKey::LeadTabTooltip).to_string();
+                tab = tab
+                    .when(is_lead_tab, |el| {
+                        el.child(
+                            div()
+                                .id(("term-tab-lead-icon", idx))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::House)
+                                        .size(px(12.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(lead_tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
+                    .when_some(tab_agent_icon, |el, icon| el.child(icon))
+                    .child(render_addr_chip(
+                        tab_num_label,
+                        tab_chip_tint,
+                        cx.theme().mono_font_family.clone(),
+                    ))
+                    .child(title_el)
+                    .when_some(attention_indicator, |el, (dot_color, tip)| {
+                        el.child(
+                            div()
+                                .id(("term-tab-attn-dot", idx))
+                                .flex_shrink_0()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("term-tab-close", idx))
+                            .size(px(18.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_terminal_tab(close_sid.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::Close).size(px(11.0))),
+                    );
+
+                terminal_tabs = terminal_tabs.child(tab);
+            }
+
+            let new_tab_btn = div()
+                .id("btn-new-terminal")
+                .size(px(26.0))
+                .mb(px(3.0))
+                .ml(px(2.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .text_color(cx.theme().muted_foreground)
+                .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.quick_new_terminal(cx);
+                    window.focus(&this.term_focus_handle, cx);
+                }))
+                .child(Icon::new(IconName::Plus).size(px(13.0)));
+
+            let tabs_area = h_flex()
+                .w(px(avail_tabs_w))
+                .max_w(px(avail_tabs_w))
+                .flex_shrink(1.0)
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .pl(px(6.0))
+                .pr(px(4.0))
+                .pt(px(4.0))
+                .gap(px(2.0))
+                .items_end()
+                .when(is_tabs_overflowing, |el| {
+                    el.child(
+                        div()
+                            .id("btn-tabs-scroll-left")
+                            .size(px(22.0))
+                            .mb(px(5.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(if can_scroll_left {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground.opacity(0.35)
+                            })
+                            .when(can_scroll_left, |b| b.hover(|s| s.bg(cx.theme().secondary)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if can_scroll_left {
+                                    let cur = f32::from(this.tab_scroll_handle.offset().x);
+                                    let next = (cur + 160.0).min(0.0);
+                                    this.tab_scroll_handle.set_offset(point(px(next), px(0.0)));
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Icon::new(IconName::ChevronLeft).size(px(12.0))),
+                    )
+                })
+                .child(terminal_tabs)
+                .when(is_tabs_overflowing, |el| {
+                    el.child(
+                        div()
+                            .id("btn-tabs-scroll-right")
+                            .size(px(22.0))
+                            .mb(px(5.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_color(if can_scroll_right {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground.opacity(0.35)
+                            })
+                            .when(can_scroll_right, |b| {
+                                b.hover(|s| s.bg(cx.theme().secondary))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if can_scroll_right {
+                                    let cur = f32::from(this.tab_scroll_handle.offset().x);
+                                    let max_x =
+                                        f32::from(this.tab_scroll_handle.max_offset().x).max(0.0);
+                                    let next = (cur - 160.0).max(-max_x);
+                                    this.tab_scroll_handle.set_offset(point(px(next), px(0.0)));
+                                    cx.notify();
+                                }
+                            }))
+                            .child(Icon::new(IconName::ChevronRight).size(px(12.0))),
+                    )
+                })
+                .child(new_tab_btn)
+                .child(div().flex_1().min_w_0());
+
+            let header_actions = h_flex()
+                .flex_shrink_0()
+                .pr(px(6.0))
+                .gap(px(6.0))
+                .items_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    Button::new("btn-toggle-inspector")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.right_panel_open)
+                        .icon(IconName::PanelRight)
+                        .tooltip(t(loc, TextKey::ToggleInspector))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.right_panel_open = !this.right_panel_open;
+                            if this.right_panel_open {
+                                this.refresh_workspace_inspector(cx);
+                            } else {
+                                this.preview = None;
+                            }
+                            cx.notify();
+                        })),
+                );
+
+            bar = bar.child(tabs_area).child(header_actions);
+        } else {
+            bar = bar.child(div().flex_1());
+        }
+
+        bar
+    }
+
+    pub(crate) fn render_notifications_popover(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.notifications_open {
+            return None;
+        }
+        let loc = self.locale;
+        let pending_count = self
+            .snapshot
+            .approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count();
+        let has_error = self.snapshot.last_error.is_some();
+        let pending_banner = self
+            .banner_message
+            .as_ref()
+            .filter(|_| self.banner_message != self.last_recorded_banner)
+            .cloned();
+        let has_history = !self.notification_history.is_empty() || pending_banner.is_some();
+        let total_badge = pending_count
+            + usize::from(has_error)
+            + self.notification_history.len()
+            + usize::from(pending_banner.is_some());
+
+        let is_empty = self.snapshot.approvals.is_empty() && !has_error && !has_history;
+
+        let body = if is_empty {
+            div()
+                .px_4()
+                .py_4()
+                .text_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(t(loc, TextKey::EmptyNoApprovals))
+                .into_any_element()
+        } else {
+            let mut list = v_flex()
+                .max_h(px(276.0))
+                .p_3()
+                .pr_4()
+                .gap_2()
+                .overflow_y_scrollbar();
+
+            if let Some(err) = &self.snapshot.last_error {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().red)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().red)
+                                .child(err.clone()),
+                        )
+                        .child(
+                            Button::new("notif-clear-err")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.snapshot.last_error = None;
+                                    this.status_notice_last = None;
+                                    this.status_notice_shown_at = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            if let Some(msg) = pending_banner {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg),
+                        )
+                        .child(
+                            Button::new("notif-clear-pending-banner")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.banner_message = None;
+                                    this.last_recorded_banner = None;
+                                    this.status_notice_shown_at = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            for (notif_id, msg) in self.notification_history.clone() {
+                list = list.child(
+                    h_flex()
+                        .p_2p5()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .child(msg.clone()),
+                        )
+                        .child(
+                            Button::new(("notif-clear-item", notif_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.notification_history.retain(|(id, _)| *id != notif_id);
+                                    if this.banner_message.as_deref() == Some(msg.as_str()) {
+                                        this.banner_message = None;
+                                        this.last_recorded_banner = None;
+                                        this.status_notice_shown_at = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            for (idx, item) in self.snapshot.approvals.iter().enumerate() {
+                let id_ok = item.id.clone();
+                let id_no = item.id.clone();
+                let ver = item.version;
+                let pending = item.status == ApprovalStatus::Pending;
+                let srv_label = if self.is_local_server_id(&item.server_id) {
+                    "Local".to_string()
+                } else {
+                    self.server_display_label(&item.server_id)
+                };
+
+                let mut row = v_flex()
+                    .p_2p5()
+                    .gap_2()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(div().text_xs().font_semibold().child(item.summary.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{srv_label} · {} · {:?} (v{})",
+                                        item.kind, item.status, item.version
+                                    )),
+                            ),
+                    );
+
+                if pending {
+                    row = row.child(
+                        h_flex()
+                            .justify_end()
+                            .gap_1p5()
+                            .child(
+                                row_action_button(("apr-no", idx))
+                                    .danger()
+                                    .label(t(loc, TextKey::ActionReject))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_approval_item(id_no.clone(), false, ver, cx);
+                                    })),
+                            )
+                            .child(
+                                row_action_button(("apr-ok", idx))
+                                    .primary()
+                                    .label(t(loc, TextKey::ActionApprove))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_approval_item(id_ok.clone(), true, ver, cx);
+                                    })),
+                            ),
+                    );
+                }
+                list = list.child(row);
+            }
+            list.into_any_element()
+        };
+
+        let header = h_flex()
+            .px_3()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Bell)
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(t(loc, TextKey::NavNeedsYou)),
+                    )
+                    .when(total_badge > 0, |el| {
+                        el.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(if has_error {
+                                    cx.theme().red
+                                } else {
+                                    cx.theme().primary
+                                })
+                                .text_color(cx.theme().primary_foreground)
+                                .text_xs()
+                                .child(format!("{total_badge}")),
+                        )
+                    }),
+            )
+            .child(
+                Button::new("notif-popover-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notifications_open = false;
+                        cx.notify();
+                    })),
+            );
+
+        Some(
+            div()
+                .id("notifications-popover-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.notifications_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("notifications-popover-card")
+                        .absolute()
+                        .bottom(px(34.0))
+                        .right(px(12.0))
+                        .w(px(380.0))
+                        .max_h(px(320.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(header)
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn render_row_overflow_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.row_overflow_menu.as_ref()?;
+        let loc = self.locale;
+        let target = menu.target.clone();
+        let confirming = menu.confirming;
+        let pos = menu.position;
+        let menu_w = if matches!(&target, crate::RowOverflowTarget::ServerActions { .. }) {
+            px(210.0)
+        } else {
+            px(180.0)
+        };
+        let left_x = if menu.align_right {
+            (pos.x - menu_w + px(12.0)).max(px(8.0))
+        } else {
+            pos.x
+        };
+
+        let env_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                env_action: Some((srv_label, env_on)),
+                ..
+            } => {
+                let sid = server_id.clone();
+                let label_arg = srv_label.clone();
+                let env_on = *env_on;
+                Some(
+                    h_flex()
+                        .id("row-overflow-server-env")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(if env_on {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .hover(|h| h.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.row_overflow_menu = None;
+                            this.open_server_env_modal(sid.clone(), label_arg.clone(), window, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::Settings)
+                                .size(px(12.0))
+                                .text_color(if env_on {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        )
+                        .child(if env_on {
+                            t(loc, TextKey::EnvVariablesMenuActionEnabled)
+                        } else {
+                            t(loc, TextKey::EnvVariablesMenuAction)
+                        }),
+                )
+            }
+            _ => None,
+        };
+
+        let rename_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                can_rename: true,
+                ..
+            } => {
+                let sid = server_id.clone();
+                Some(
+                    h_flex()
+                        .id("row-overflow-server-rename")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .hover(|h| h.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.row_overflow_menu = None;
+                            this.open_rename_server_modal(sid.clone(), window, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(t(loc, TextKey::RenamePane)),
+                )
+            }
+            _ => None,
+        };
+
+        let restart_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                allow_restart: true,
+                ..
+            } => {
+                let sid = server_id.clone();
+                let busy = self.is_node_updating(&sid);
+                Some(
+                    h_flex()
+                        .id("row-overflow-restart-daemon")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(if busy {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .when(!busy, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.row_overflow_menu = None;
+                            if !this.is_node_updating(&sid) {
+                                this.restart_server_daemon(sid.clone(), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::RefreshCw)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(t(loc, TextKey::ProtocolMismatchRestartDaemon)),
+                )
+            }
+            _ => None,
+        };
+
+        let show_destructive = !matches!(
+            &target,
+            crate::RowOverflowTarget::ServerActions {
+                removable: false,
+                ..
+            }
+        );
+
+        let label = match (&target, confirming) {
+            (crate::RowOverflowTarget::ServerActions { .. }, false) => {
+                t(loc, TextKey::ActionRemoveServer)
+            }
+            (crate::RowOverflowTarget::ServerActions { .. }, true) => {
+                t(loc, TextKey::ConfirmRemoveAction)
+            }
+            (crate::RowOverflowTarget::DeleteBotRule(_), false) => t(loc, TextKey::ActionDelete),
+            (crate::RowOverflowTarget::DeleteBotRule(_), true) => {
+                t(loc, TextKey::ConfirmDeleteAction)
+            }
+            (crate::RowOverflowTarget::RemoveGlobalEnv(_), false) => t(loc, TextKey::ActionRemove),
+            (crate::RowOverflowTarget::RemoveGlobalEnv(_), true) => {
+                t(loc, TextKey::ConfirmRemoveAction)
+            }
+            (crate::RowOverflowTarget::RemoveTeamMember { .. }, false) => {
+                t(loc, TextKey::ActionRemove)
+            }
+            (crate::RowOverflowTarget::RemoveTeamMember { .. }, true) => {
+                t(loc, TextKey::ConfirmRemoveAction)
+            }
+            (crate::RowOverflowTarget::StopDebugPane(_), false) => t(loc, TextKey::ActionStop),
+            (crate::RowOverflowTarget::StopDebugPane(_), true) => {
+                t(loc, TextKey::ConfirmStopAction)
+            }
+            (crate::RowOverflowTarget::DeleteTeam(_), false) => t(loc, TextKey::TeamDelete),
+            (crate::RowOverflowTarget::DeleteTeam(_), true) => t(loc, TextKey::TeamConfirmDelete),
+        };
+
+        let destructive_item = show_destructive.then(|| {
+            h_flex()
+                .id("row-overflow-destructive")
+                .w_full()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .rounded_sm()
+                .text_xs()
+                .text_color(if confirming {
+                    cx.theme().danger_foreground
+                } else {
+                    cx.theme().danger
+                })
+                .when(confirming, |s| s.bg(cx.theme().danger))
+                .when(!confirming, |s| s.hover(|h| h.bg(cx.theme().list_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if confirming {
+                        this.row_overflow_menu = None;
+                        match &target {
+                            crate::RowOverflowTarget::ServerActions {
+                                server_id,
+                                incompatible_node_id,
+                                ..
+                            } => {
+                                if let Some(nid) = incompatible_node_id {
+                                    this.forget_incompatible_peer_action(nid.clone(), cx);
+                                } else {
+                                    this.remove_server(server_id.clone(), cx);
+                                }
+                            }
+                            crate::RowOverflowTarget::DeleteBotRule(rid) => {
+                                this.delete_bot_rule_by_id(rid.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::RemoveGlobalEnv(key) => {
+                                this.remove_global_env_var(key.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::RemoveTeamMember {
+                                workspace_id,
+                                pane_id,
+                            } => {
+                                this.remove_member_from_active_team(
+                                    workspace_id.clone(),
+                                    pane_id.clone(),
+                                    cx,
+                                );
+                            }
+                            crate::RowOverflowTarget::StopDebugPane(sid) => {
+                                this.close_terminal_tab(sid.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::DeleteTeam(tid) => {
+                                this.delete_team_by_id(tid.clone(), cx);
+                            }
+                        }
+                    } else if let Some(m) = this.row_overflow_menu.as_mut() {
+                        m.confirming = true;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(IconName::Close)
+                        .size(px(12.0))
+                        .text_color(if confirming {
+                            cx.theme().danger_foreground
+                        } else {
+                            cx.theme().danger
+                        }),
+                )
+                .child(label)
+        });
+
+        Some(
+            div()
+                .id("row-overflow-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.row_overflow_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.row_overflow_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .absolute()
+                        .left(left_x)
+                        .top(pos.y)
+                        .w(menu_w)
+                        .p_1()
+                        .gap_0p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .children(env_server_item)
+                        .children(rename_server_item)
+                        .children(restart_server_item)
+                        .children(destructive_item),
+                )
+                .into_any_element(),
+        )
+    }
+}
