@@ -565,14 +565,22 @@ impl MeshSyncEngine {
         }
     }
 
+    /// Returns `true` if `s` represents a paired remote Mesh peer — either a pure `MeshPeer`
+    /// or a user-managed `Custom` server that has completed Mesh pairing (`node_id.is_some()`).
+    fn is_paired_mesh_record(s: &ServerRecord) -> bool {
+        match s.source {
+            ServerSource::MeshPeer => true,
+            ServerSource::Custom => s.node_id.is_some(),
+            ServerSource::Local | ServerSource::SshConfig => false,
+        }
+    }
+
     fn known_peer_node_id(&self, peer_addr: &str) -> Option<String> {
         self.store
             .list_servers()
             .ok()?
             .into_iter()
-            .find(|s| {
-                s.source == ServerSource::MeshPeer && s.mesh_addr.as_deref() == Some(peer_addr)
-            })
+            .find(|s| Self::is_paired_mesh_record(s) && s.mesh_addr.as_deref() == Some(peer_addr))
             .and_then(|s| s.node_id)
     }
 
@@ -583,7 +591,7 @@ impl MeshSyncEngine {
             .ok()
             .map(|list| {
                 list.into_iter().any(|s| {
-                    s.source == ServerSource::MeshPeer && s.node_id.as_deref() == Some(node_id)
+                    Self::is_paired_mesh_record(&s) && s.node_id.as_deref() == Some(node_id)
                 })
             })
             .unwrap_or(false)
@@ -1722,6 +1730,10 @@ impl MeshSyncEngine {
                     out.push(srv);
                 }
                 ServerSource::MeshPeer => out.push(srv),
+                ServerSource::Custom if srv.node_id.is_some() => {
+                    srv.source = ServerSource::MeshPeer;
+                    out.push(srv);
+                }
                 ServerSource::SshConfig | ServerSource::Custom => {}
             }
         }
@@ -1948,7 +1960,7 @@ impl MeshSyncEngine {
             .list_servers()?
             .into_iter()
             .filter(|s| {
-                s.source == ServerSource::MeshPeer
+                Self::is_paired_mesh_record(s)
                     && s.mesh_addr
                         .as_deref()
                         .map(|a| !a.trim().is_empty())
@@ -3136,6 +3148,145 @@ mod tests {
         assert!(
             store.get_server("foreign-024").unwrap().is_some(),
             "apply_local_server_name must never remove an Online/paired peer with a different node_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_server_pairs_and_re_pairs_after_reset_over_mtls() {
+        let store_init = Store::open_in_memory().unwrap();
+        let id_init = NodeIdentity::generate_ephemeral().unwrap();
+        let init_node_id = id_init.node_id.clone();
+        store_init
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(init_node_id.clone()),
+                display_name: "majian-mobl".into(),
+                server_slug: Some("majian-mobl".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        // Pre-add target as a manual Custom server on non-default SSH port 2224.
+        store_init
+            .upsert_server(&ServerRecord {
+                id: "foreign-024".into(),
+                display_name: "foreign-024".into(),
+                source: ServerSource::Custom,
+                status: ServerStatus::NotInitialized,
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "foreign-024".into(),
+                    hostname: "10.238.4.56".into(),
+                    user: Some("tmtest".into()),
+                    port: Some(2224),
+                    identity_file: None,
+                    proxy_jump: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (listener_init, addr_init) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_init)
+                .await
+                .unwrap();
+        let engine_init = MeshSyncEngine::new(
+            id_init,
+            "majian-mobl".into(),
+            "0.4.0".into(),
+            store_init.clone(),
+        )
+        .unwrap();
+        engine_init.set_mesh_addr(addr_init.to_string());
+
+        let eng_srv = engine_init.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, peer_node_id)) = listener_init.accept().await else {
+                    break;
+                };
+                let eng_srv = eng_srv.clone();
+                tokio::spawn(async move {
+                    while let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                        if let Ok(reply) =
+                            eng_srv.handle_incoming_authenticated(frame, Some(&peer_node_id))
+                        {
+                            let _ = write_frame(&mut sock, &reply).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Fresh target pairs with Custom server record using a bound one-time join token.
+        let store_t1 = Store::open_in_memory().unwrap();
+        let id_t1 = NodeIdentity::generate_ephemeral().unwrap();
+        let t1_node_id = id_t1.node_id.clone();
+        let engine_t1 = MeshSyncEngine::new(
+            id_t1,
+            "foreign-024".into(),
+            "0.4.0".into(),
+            store_t1.clone(),
+        )
+        .unwrap();
+        let tok1 = engine_init.create_join_token_for(Some("foreign-024".into()));
+        engine_t1
+            .join_peer(&addr_init.to_string(), &tok1, Default::default())
+            .await
+            .expect("initial join against Custom server record must succeed");
+
+        let saved_1 = store_init.get_server("foreign-024").unwrap().unwrap();
+        assert_eq!(saved_1.source, ServerSource::Custom);
+        assert_eq!(saved_1.status, ServerStatus::Online);
+        assert_eq!(saved_1.node_id.as_deref(), Some(t1_node_id.as_str()));
+        assert_eq!(saved_1.ssh.as_ref().and_then(|s| s.port), Some(2224));
+        assert!(engine_init.is_paired_peer_node(&t1_node_id));
+        assert!(
+            store_t1
+                .list_servers()
+                .unwrap()
+                .iter()
+                .any(|s| s.node_id.as_deref() == Some(init_node_id.as_str())),
+            "target must receive Welcome and record initiator as paired peer"
+        );
+
+        // 2. Target resets with a fresh DB + brand-new NodeIdentity and re-joins in-place.
+        let store_t2 = Store::open_in_memory().unwrap();
+        let id_t2 = NodeIdentity::generate_ephemeral().unwrap();
+        let t2_node_id = id_t2.node_id.clone();
+        assert_ne!(t1_node_id, t2_node_id);
+        let engine_t2 = MeshSyncEngine::new(
+            id_t2,
+            "foreign-024".into(),
+            "0.4.0".into(),
+            store_t2.clone(),
+        )
+        .unwrap();
+        let tok2 = engine_init.create_join_token_for(Some("foreign-024".into()));
+        engine_t2
+            .join_peer(&addr_init.to_string(), &tok2, Default::default())
+            .await
+            .expect("re-join after reset against paired Custom server must succeed in-place");
+
+        server_task.abort();
+
+        let saved_2 = store_init.get_server("foreign-024").unwrap().unwrap();
+        assert_eq!(saved_2.source, ServerSource::Custom);
+        assert_eq!(saved_2.status, ServerStatus::Online);
+        assert_eq!(saved_2.node_id.as_deref(), Some(t2_node_id.as_str()));
+        assert_eq!(saved_2.ssh.as_ref().and_then(|s| s.port), Some(2224));
+        assert!(
+            store_init.get_server("foreign-024-2").unwrap().is_none(),
+            "in-place reconcile must not create foreign-024-2 duplicate"
+        );
+        assert!(
+            store_t2
+                .list_servers()
+                .unwrap()
+                .iter()
+                .any(|s| s.node_id.as_deref() == Some(init_node_id.as_str())),
+            "reset target must receive Welcome and record initiator as paired peer"
         );
     }
 
