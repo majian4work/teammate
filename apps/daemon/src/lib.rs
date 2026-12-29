@@ -290,9 +290,15 @@ pub(crate) fn ssh_matches_peer(
     ep: &tmate_domain::SshEndpoint,
     peer_host: Option<&str>,
     peer_hostname: &str,
+    peer_ssh_port: Option<u16>,
 ) -> bool {
     let ssh_host = ep.hostname.trim();
     if ssh_host.is_empty() {
+        return false;
+    }
+    let candidate_port = ep.port.unwrap_or(22);
+    let expected_port = peer_ssh_port.unwrap_or(22);
+    if candidate_port != expected_port {
         return false;
     }
     if let Some(ph) = peer_host
@@ -313,18 +319,15 @@ pub(crate) fn ssh_matches_peer(
     false
 }
 
-/// Link paired `MeshPeer` records with matching `~/.ssh/config` or custom SSH entries:
+/// Link paired `MeshPeer` records with matching `~/.ssh/config` entries:
 /// - Prefer the SSH alias (e.g. `aifw02`) as `display_name` when an alias exists.
-/// - For direct `ssh user@ip` custom entries (where `host_alias == hostname`), default to the
-///   remote machine's `hostname` (e.g. `JFCRIx8SMCAIFW0`).
-/// - Hide duplicate non-online `SshConfig`/`Custom` rows already represented by the `MeshPeer`.
+/// - Match both host and SSH port (default 22) so hosts sharing an IP on different ports
+///   (e.g. containers / port-forwarded targets) are never conflated.
+/// - Never hide or delete user-added `ServerSource::Custom` (`servers.toml`) records.
 pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
     let candidates: Vec<(String, ServerSource, tmate_domain::SshEndpoint)> = servers
         .iter()
-        .filter(|s| {
-            matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
-                && s.status != ServerStatus::Online
-        })
+        .filter(|s| s.source == ServerSource::SshConfig && s.status != ServerStatus::Online)
         .filter_map(|s| s.ssh.clone().map(|ep| (s.id.clone(), s.source, ep)))
         .collect();
 
@@ -339,6 +342,7 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
             continue;
         }
         let peer_host = srv.mesh_addr.as_deref().and_then(extract_mesh_host);
+        let peer_ssh_port = srv.ssh.as_ref().and_then(|s| s.port);
         let peer_hostname = if !srv.capabilities.hostname.trim().is_empty() {
             srv.capabilities.hostname.trim().to_string()
         } else {
@@ -347,32 +351,23 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
 
         let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
             .iter()
-            .filter(|(_, _, ep)| ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname))
+            .filter(|(_, _, ep)| {
+                ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname, peer_ssh_port)
+            })
             .collect();
 
         if matched.is_empty() {
             continue;
         }
 
-        // Prefer SshConfig aliases over Custom entries, then deterministic by id.
-        matched.sort_by(|a, b| {
-            let rank = |src: ServerSource| match src {
-                ServerSource::SshConfig => 0u8,
-                _ => 1u8,
-            };
-            rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
-        });
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (id, _, _) in &matched {
             hidden_ids.insert(id.clone());
         }
 
-        let (_, best_src, best_ep) = matched[0];
-        let has_explicit_alias = !best_ep.host_alias.trim().is_empty()
-            && (*best_src == ServerSource::SshConfig
-                || !best_ep.host_alias.eq_ignore_ascii_case(&best_ep.hostname));
-
-        if has_explicit_alias {
+        let (_, _, best_ep) = matched[0];
+        if !best_ep.host_alias.trim().is_empty() {
             srv.display_name = best_ep.host_alias.clone();
         } else {
             srv.display_name = peer_hostname;
@@ -384,7 +379,7 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
 
     if !hidden_ids.is_empty() {
         servers.retain(|s| {
-            !(matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
+            !(s.source == ServerSource::SshConfig
                 && s.status != ServerStatus::Online
                 && hidden_ids.contains(&s.id))
         });
@@ -1243,10 +1238,7 @@ impl TmatedEngine {
         let servers = self.store.list_servers()?;
         let candidates: Vec<(String, ServerSource, tmate_domain::SshEndpoint)> = servers
             .iter()
-            .filter(|s| {
-                matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
-                    && s.status != ServerStatus::Online
-            })
+            .filter(|s| s.source == ServerSource::SshConfig && s.status != ServerStatus::Online)
             .filter_map(|s| s.ssh.clone().map(|ep| (s.id.clone(), s.source, ep)))
             .collect();
 
@@ -1271,6 +1263,7 @@ impl TmatedEngine {
             if peer_host.is_none() {
                 continue;
             }
+            let peer_ssh_port = srv.ssh.as_ref().and_then(|s| s.port);
             let peer_hostname = if !srv.capabilities.hostname.trim().is_empty() {
                 srv.capabilities.hostname.trim().to_string()
             } else {
@@ -1279,30 +1272,31 @@ impl TmatedEngine {
 
             let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
                 .iter()
-                .filter(|(_, _, ep)| ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname))
+                .filter(|(_, _, ep)| {
+                    ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname, peer_ssh_port)
+                })
                 .collect();
             if matched.is_empty() {
                 continue;
             }
 
-            matched.sort_by(|a, b| {
-                let rank = |src: ServerSource| match src {
-                    ServerSource::SshConfig => 0u8,
-                    _ => 1u8,
-                };
-                rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
-            });
+            matched.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let (_, best_src, best_ep) = matched[0];
-            let has_explicit_alias = !best_ep.host_alias.trim().is_empty()
-                && (*best_src == ServerSource::SshConfig
-                    || !best_ep.host_alias.eq_ignore_ascii_case(&best_ep.hostname));
-            if !has_explicit_alias {
+            let (_, _, best_ep) = matched[0];
+            if best_ep.host_alias.trim().is_empty() {
                 continue;
             }
 
             let canonical_id = tmate_domain::normalize_server_id(&best_ep.host_alias);
             if canonical_id.is_empty() || canonical_id == "local" {
+                continue;
+            }
+            // Never overwrite or delete a user-added Custom (`servers.toml`) record.
+            if self
+                .store
+                .get_server(&canonical_id)?
+                .is_some_and(|existing| existing.source == ServerSource::Custom)
+            {
                 continue;
             }
 
@@ -5923,5 +5917,149 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         );
         assert_eq!(res, ReleaseAssetProbe::NotFound);
         assert!(fallback_called);
+    }
+
+    #[test]
+    fn ssh_peer_alias_matching_checks_port_and_preserves_custom_servers() {
+        let ep_port_2224 = tmate_domain::SshEndpoint {
+            host_alias: "foreign-024".to_string(),
+            hostname: "10.238.4.56".to_string(),
+            user: Some("tmtest".to_string()),
+            port: Some(2224),
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let ep_default_port = tmate_domain::SshEndpoint {
+            host_alias: "bmg-dev".to_string(),
+            hostname: "10.238.4.56".to_string(),
+            user: Some("majian".to_string()),
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        };
+
+        // Different SSH ports on the same IP must NEVER match.
+        assert!(!ssh_matches_peer(
+            &ep_port_2224,
+            Some("10.238.4.56"),
+            "majian-desk",
+            None
+        ));
+        assert!(!ssh_matches_peer(
+            &ep_port_2224,
+            Some("10.238.4.56"),
+            "majian-desk",
+            Some(22)
+        ));
+        // Same port (default 22 or explicit matching port) matches.
+        assert!(ssh_matches_peer(
+            &ep_default_port,
+            Some("10.238.4.56"),
+            "majian-desk",
+            Some(22)
+        ));
+        assert!(ssh_matches_peer(
+            &ep_port_2224,
+            Some("10.238.4.56"),
+            "foreign-024",
+            Some(2224)
+        ));
+
+        // link_mesh_peer_aliases must preserve Custom servers (even on the same IP/port) and
+        // never merge SshConfig entries on a different port.
+        let now = Utc::now();
+        let make_srv = |id: &str,
+                        source: ServerSource,
+                        status: ServerStatus,
+                        mesh_addr: Option<&str>,
+                        ssh: Option<tmate_domain::SshEndpoint>,
+                        hostname: &str| ServerRecord {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            source,
+            status,
+            node_id: (source == ServerSource::MeshPeer).then(|| format!("node-{id}")),
+            mesh_addr: mesh_addr.map(str::to_string),
+            daemon_version: (source == ServerSource::MeshPeer).then(|| "0.4.0".to_string()),
+            ssh,
+            default_workspace_root: None,
+            path_aliases: vec![],
+            local_venvs: vec![],
+            capabilities: tmate_domain::ServerCapabilities {
+                hostname: hostname.to_string(),
+                ..Default::default()
+            },
+            last_seen_at: Some(now),
+            server_slug: None,
+            server_slug_claimed: false,
+            name_updated_at_ms: 0,
+            is_local_alias: false,
+        };
+        let mesh_peer = make_srv(
+            "majian-desk",
+            ServerSource::MeshPeer,
+            ServerStatus::Online,
+            Some("10.238.4.56:9876"),
+            None,
+            "majian-desk",
+        );
+        let custom_2224 = make_srv(
+            "foreign-024",
+            ServerSource::Custom,
+            ServerStatus::NotInitialized,
+            None,
+            Some(ep_port_2224.clone()),
+            "",
+        );
+        let custom_same_port = make_srv(
+            "manual-bmg",
+            ServerSource::Custom,
+            ServerStatus::NotInitialized,
+            None,
+            Some(ep_default_port.clone()),
+            "",
+        );
+        let ssh_cfg_same_port = make_srv(
+            "bmg-dev",
+            ServerSource::SshConfig,
+            ServerStatus::NotInitialized,
+            None,
+            Some(ep_default_port),
+            "",
+        );
+        let ssh_cfg_diff_port = make_srv(
+            "bmg-container",
+            ServerSource::SshConfig,
+            ServerStatus::NotInitialized,
+            None,
+            Some(ep_port_2224),
+            "",
+        );
+
+        let linked = link_mesh_peer_aliases(vec![
+            mesh_peer,
+            custom_2224,
+            custom_same_port,
+            ssh_cfg_same_port,
+            ssh_cfg_diff_port,
+        ]);
+        let ids: Vec<&str> = linked.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"majian-desk"));
+        assert!(
+            ids.contains(&"foreign-024"),
+            "custom 2224 server must survive"
+        );
+        assert!(
+            ids.contains(&"manual-bmg"),
+            "custom same-port server must never be hidden/deleted by alias linking"
+        );
+        assert!(
+            ids.contains(&"bmg-container"),
+            "ssh_config entry on port 2224 must not merge into port-22 peer"
+        );
+        assert!(
+            !ids.contains(&"bmg-dev"),
+            "ssh_config entry on same IP+port should still link as alias"
+        );
     }
 }
