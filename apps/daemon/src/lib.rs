@@ -729,11 +729,92 @@ fn fetch_latest_github_release_via_rest() -> Result<(String, Option<String>), St
     Ok((tag, html_url))
 }
 
-fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
-    if let Ok(res) = fetch_latest_github_release_via_redirect() {
+fn parse_gh_release_jq_output(raw: &str) -> Result<(String, Option<String>), String> {
+    let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+    let tag = lines
+        .next()
+        .filter(|s| *s != "null")
+        .ok_or_else(|| "gh api output missing tag_name".to_string())?
+        .to_string();
+    let html_url = lines
+        .next()
+        .filter(|s| *s != "null" && (s.starts_with("https://") || s.starts_with("http://")))
+        .map(str::to_string);
+    Ok((tag, html_url))
+}
+
+fn fetch_latest_github_release_via_gh() -> Result<(String, Option<String>), String> {
+    let mut child = hidden_command("gh")
+        .args([
+            "api",
+            "repos/majian4work/teammate/releases/latest",
+            "--jq",
+            ".tag_name,.html_url",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn gh api: {e}"))?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("gh api timed out after 15s".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for gh api: {e}"));
+            }
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to collect gh api output: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("gh api failed: {err}"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_gh_release_jq_output(&stdout)
+}
+
+fn fetch_latest_github_release_with_providers<FRedirect, FGh, FRest>(
+    allow_gh: bool,
+    redirect: FRedirect,
+    gh_api: FGh,
+    rest: FRest,
+) -> Result<(String, Option<String>), String>
+where
+    FRedirect: FnOnce() -> Result<(String, Option<String>), String>,
+    FGh: FnOnce() -> Result<(String, Option<String>), String>,
+    FRest: FnOnce() -> Result<(String, Option<String>), String>,
+{
+    if let Ok(res) = redirect() {
         return Ok(res);
     }
-    fetch_latest_github_release_via_rest()
+    if allow_gh && let Ok(res) = gh_api() {
+        return Ok(res);
+    }
+    rest()
+}
+
+fn fetch_latest_github_release(allow_gh: bool) -> Result<(String, Option<String>), String> {
+    fetch_latest_github_release_with_providers(
+        allow_gh,
+        fetch_latest_github_release_via_redirect,
+        fetch_latest_github_release_via_gh,
+        fetch_latest_github_release_via_rest,
+    )
 }
 
 fn download_and_extract_github_release(
@@ -6126,6 +6207,16 @@ fi
         }
     }
 
+    fn is_github_cli_fallback_allowed(&self) -> bool {
+        self.store
+            .list_dynamic_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.kind == tmate_domain::DynamicCredentialKind::GithubCli)
+            .map(|c| c.detected_locally && c.enabled)
+            .unwrap_or(false)
+    }
+
     async fn handle_check_updates(&self, force_refresh: bool) -> ClientResponse {
         const RELEASE_CACHE_TTL_SECS: u64 = 600;
         let mut report = if !force_refresh {
@@ -6140,9 +6231,11 @@ fi
         };
 
         if report.is_none() {
-            let fetched = tokio::task::spawn_blocking(fetch_latest_github_release)
-                .await
-                .unwrap_or_else(|e| Err(format!("release check task failed: {e}")));
+            let allow_gh = self.is_github_cli_fallback_allowed();
+            let fetched =
+                tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("release check task failed: {e}")));
             let now = Utc::now();
             let rep = match fetched {
                 Ok((tag, html_url)) => {
@@ -6801,7 +6894,8 @@ fi
         // R1: Resolve "latest" to a concrete release tag before downloading (when not using an
         // explicit artifact_url).
         let resolved_tag = if raw_tag.eq_ignore_ascii_case("latest") && explicit_url.is_none() {
-            match tokio::task::spawn_blocking(fetch_latest_github_release).await {
+            let allow_gh = self.is_github_cli_fallback_allowed();
+            match tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh)).await {
                 Ok(Ok((tag, _))) => tag,
                 Ok(Err(e)) => {
                     return NodeUpgradeOutcome {
@@ -10539,5 +10633,95 @@ mod env_sync_tests {
             .is_err()
         );
         assert!(parse_github_release_redirect_url("").is_err());
+    }
+
+    #[test]
+    fn release_fetch_provider_order_respects_redirect_gh_and_rest_fallbacks() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let res = fetch_latest_github_release_with_providers(
+            true,
+            || {
+                calls.borrow_mut().push("redirect");
+                Ok(("v0.4.0".into(), Some("https://example.com/v0.4.0".into())))
+            },
+            || {
+                calls.borrow_mut().push("gh");
+                Ok(("v0.3.9".into(), None))
+            },
+            || {
+                calls.borrow_mut().push("rest");
+                Ok(("v0.3.8".into(), None))
+            },
+        );
+        assert_eq!(res.expect("redirect wins").0, "v0.4.0");
+        assert_eq!(*calls.borrow(), vec!["redirect"]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let res = fetch_latest_github_release_with_providers(
+            true,
+            || {
+                calls.borrow_mut().push("redirect");
+                Err("redirect failed".into())
+            },
+            || {
+                calls.borrow_mut().push("gh");
+                Ok(("v0.4.1".into(), Some("https://example.com/v0.4.1".into())))
+            },
+            || {
+                calls.borrow_mut().push("rest");
+                Ok(("v0.3.8".into(), None))
+            },
+        );
+        assert_eq!(res.expect("gh fallback wins").0, "v0.4.1");
+        assert_eq!(*calls.borrow(), vec!["redirect", "gh"]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let res = fetch_latest_github_release_with_providers(
+            false,
+            || {
+                calls.borrow_mut().push("redirect");
+                Err("redirect failed".into())
+            },
+            || {
+                calls.borrow_mut().push("gh");
+                Ok(("v0.4.1".into(), None))
+            },
+            || {
+                calls.borrow_mut().push("rest");
+                Ok(("v0.4.2".into(), None))
+            },
+        );
+        assert_eq!(res.expect("rest fallback when gh disabled").0, "v0.4.2");
+        assert_eq!(*calls.borrow(), vec!["redirect", "rest"]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let res = fetch_latest_github_release_with_providers(
+            true,
+            || {
+                calls.borrow_mut().push("redirect");
+                Err("redirect failed".into())
+            },
+            || {
+                calls.borrow_mut().push("gh");
+                Err("gh failed".into())
+            },
+            || {
+                calls.borrow_mut().push("rest");
+                Ok(("v0.4.3".into(), None))
+            },
+        );
+        assert_eq!(res.expect("rest fallback after gh fails").0, "v0.4.3");
+        assert_eq!(*calls.borrow(), vec!["redirect", "gh", "rest"]);
+
+        let (tag, url) = parse_gh_release_jq_output(
+            "v0.4.0\nhttps://github.com/majian4work/teammate/releases/tag/v0.4.0\n",
+        )
+        .expect("parse gh jq output");
+        assert_eq!(tag, "v0.4.0");
+        assert_eq!(
+            url.as_deref(),
+            Some("https://github.com/majian4work/teammate/releases/tag/v0.4.0")
+        );
+        assert!(parse_gh_release_jq_output("null\n").is_err());
     }
 }
