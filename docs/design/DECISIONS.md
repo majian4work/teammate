@@ -91,3 +91,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Terminal emulator (`grid`, `element`, `glyphs`, `keys`, `palette`) lived inline inside `apps/desktop/src/term/` with `alacritty_terminal` as a direct dependency of `apps/desktop`.
 - **Reason**: Clearer crate boundaries (`alacritty_terminal` isolated in `tmate-term`) and a standalone term test loop (`cargo test -p tmate-term` without building desktop); measured `tmate-desktop` incremental build on Linux unchanged (~1.7 s before and after, fresh edit per run).
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Delegate Foreign SSH Bootstrap to Same-Platform Epoch-1 Peer First, Fallback to L0 Artifact Fetch
+
+- **Decision**: When updating a Foreign (pre-Epoch-1) target over SSH, the initiator first delegates `ExecuteRemoteBootstrap` over Mesh (L3 owner-forwarding style, capability-negotiated with `#[serde(default)]` fields) to an online Epoch-1 peer matching the target's `os/arch`, so that peer pushes its own binaries directly over its own SSH credentials. If no matching peer is available or delegation fails (unreachable, missing SSH credentials, or SSH failure), the initiator falls back to fetching the target-platform binaries from that peer via L0 `ListArtifacts`/`FetchArtifactChunk` (chunked, SHA-256 verified) and pushing them over the initiator's own SSH connection. CLI and Desktop surface the actual executor (e.g. `Updated via bmg-dev` / `由 bmg-dev 更新`).
+- **Previous design**: Only the initiator ran SSH bootstrap directly, pulling cross-platform artifacts exclusively from GitHub Releases.
+- **Reason**: Shortest path with direct same-platform P2P delivery and no unnecessary coordinator relay, while preserving a reliable L0 artifact-fetch fallback when the peer lacks SSH access to the target.
+- **Approver**: `@majian4work` (user)
