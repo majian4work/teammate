@@ -74,10 +74,18 @@ const OFFLINE_BACKOFF_BASE_SECS: u64 = 15;
 const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
 
 /// Produce a wire-safe `ServerRecord` copy for L3 Mesh replication (`GossipPeers`, `Welcome`,
-/// and `"server"` causal events). Machine-local SSH endpoints (`hostname`, `user`, `port`,
-/// `identity_file`, `proxy_jump`, local alias) and server-local paths (`path_aliases`,
-/// `local_venvs`, `default_workspace_root`, `is_local_alias`) must never appear on L3 wire.
-pub fn sanitize_server_for_wire(mut srv: ServerRecord) -> ServerRecord {
+/// and `"server"` causal events).
+///
+/// - Machine-local SSH endpoints (`hostname`, `user`, `port`, `identity_file`, `proxy_jump`,
+///   local alias) are ALWAYS stripped (`ssh = None`, `id` normalized to `server_slug`).
+/// - Server-local paths (`path_aliases`, `local_venvs`, `default_workspace_root`) are preserved
+///   ONLY when `preserve_server_local_paths` is `true` (i.e. the record describes the sender /
+///   causal event origin itself, so remote Desktop UIs can pick that server's aliases/venvs/cwd).
+///   For records describing other servers (local overlays), those fields are cleared.
+pub fn sanitize_server_for_wire(
+    mut srv: ServerRecord,
+    preserve_server_local_paths: bool,
+) -> ServerRecord {
     if srv.id != "local"
         && let Some(slug) = srv
             .server_slug
@@ -89,15 +97,19 @@ pub fn sanitize_server_for_wire(mut srv: ServerRecord) -> ServerRecord {
     }
     srv.source = ServerSource::MeshPeer;
     srv.ssh = None;
-    srv.path_aliases.clear();
-    srv.local_venvs.clear();
-    srv.default_workspace_root = None;
+    if !preserve_server_local_paths {
+        srv.path_aliases.clear();
+        srv.local_venvs.clear();
+        srv.default_workspace_root = None;
+    }
     srv.is_local_alias = false;
     srv
 }
 
 /// Sanitize a `"server"` `CausalEvent` payload so local SSH endpoints and `Custom`/`SshConfig`
 /// sources are stripped before persisting to `causal_events` or relaying over `SyncBatch`.
+/// Preserves `path_aliases` / `local_venvs` / `default_workspace_root` only when the record
+/// describes the event's `origin_node_id` itself.
 fn sanitize_causal_event_for_wire(ev: &CausalEvent) -> CausalEvent {
     if ev.entity_type != "server" {
         return ev.clone();
@@ -105,7 +117,9 @@ fn sanitize_causal_event_for_wire(ev: &CausalEvent) -> CausalEvent {
     let Ok(srv) = serde_json::from_str::<ServerRecord>(&ev.payload_json) else {
         return ev.clone();
     };
-    let wire_srv = sanitize_server_for_wire(srv);
+    let is_origin_self =
+        srv.id == "local" || srv.node_id.as_deref() == Some(ev.origin_node_id.as_str());
+    let wire_srv = sanitize_server_for_wire(srv, is_origin_self);
     let mut sanitized = ev.clone();
     if wire_srv.id != "local" {
         sanitized.entity_id = wire_srv.id.clone();
@@ -1567,7 +1581,7 @@ impl MeshSyncEngine {
                 if compat == CompatibilityState::CompatibleUpgradeAvailable {
                     self.queue_upgrade_candidate(peer.id.clone());
                 }
-                let wire_peer = sanitize_server_for_wire(peer.clone());
+                let wire_peer = sanitize_server_for_wire(peer.clone(), false);
                 let _ = self.store.append_local_causal_event(
                     &self.local_node_id,
                     "server",
@@ -1664,7 +1678,9 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
                         continue;
                     }
-                    peer = sanitize_server_for_wire(peer);
+                    let is_sender_self = authenticated_peer_node_id.is_some()
+                        && peer.node_id.as_deref() == authenticated_peer_node_id;
+                    peer = sanitize_server_for_wire(peer, is_sender_self);
                     let prev = peer
                         .node_id
                         .as_deref()
@@ -1775,11 +1791,11 @@ impl MeshSyncEngine {
                     srv.server_slug = Some(local_slug.clone());
                     srv.server_slug_claimed = local_claimed || srv.server_slug_claimed;
                     srv.mesh_addr = self.advertised_mesh_addr();
-                    out.push(sanitize_server_for_wire(srv));
+                    out.push(sanitize_server_for_wire(srv, true));
                 }
-                ServerSource::MeshPeer => out.push(sanitize_server_for_wire(srv)),
+                ServerSource::MeshPeer => out.push(sanitize_server_for_wire(srv, false)),
                 ServerSource::Custom if srv.node_id.is_some() => {
-                    out.push(sanitize_server_for_wire(srv));
+                    out.push(sanitize_server_for_wire(srv, false));
                 }
                 ServerSource::SshConfig | ServerSource::Custom => {}
             }
@@ -1916,9 +1932,9 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&p) {
                         continue;
                     }
-                    p = sanitize_server_for_wire(p);
                     let is_direct_peer =
                         p.node_id.as_deref() == Some(verified_peer_node_id.as_str());
+                    p = sanitize_server_for_wire(p, is_direct_peer);
                     if p.mesh_addr.is_none()
                         || (is_direct_peer
                             && p.mesh_addr
@@ -2221,7 +2237,9 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&rp) {
                         continue;
                     }
-                    rp = sanitize_server_for_wire(rp);
+                    let is_direct_peer =
+                        peer.node_id.is_some() && rp.node_id.as_deref() == peer.node_id.as_deref();
+                    rp = sanitize_server_for_wire(rp, is_direct_peer);
                     if rp.id == peer.id && rp.mesh_addr.is_none() {
                         rp.mesh_addr = Some(peer_addr.clone());
                     }
@@ -2373,6 +2391,9 @@ impl MeshSyncEngine {
                                     );
                                 }
                             } else {
+                                let is_origin_self = srv.id == "local"
+                                    || srv.node_id.as_deref()
+                                        == Some(stored_ev.origin_node_id.as_str());
                                 if srv.id == "local" {
                                     srv.id = srv
                                         .server_slug
@@ -2380,7 +2401,7 @@ impl MeshSyncEngine {
                                         .unwrap_or_else(|| stored_ev.origin_node_id.clone());
                                 }
                                 if is_remote {
-                                    srv = sanitize_server_for_wire(srv);
+                                    srv = sanitize_server_for_wire(srv, is_origin_self);
                                     // Historical causal events do not prove current liveness;
                                     // live status comes from Hello/Welcome/GossipPeers. Keep
                                     // Online only if we already know this exact node_id is Online,
@@ -3481,12 +3502,23 @@ mod tests {
                 server_slug_claimed: true,
                 source: ServerSource::Local,
                 status: ServerStatus::Online,
-                default_workspace_root: Some("/secret/local/workspaces".into()),
+                default_workspace_root: Some("/srv/hub/workspaces".into()),
+                path_aliases: vec![tmate_domain::PathAlias {
+                    name: "models".into(),
+                    local_path: "/data/models".into(),
+                    read_only: true,
+                    description: String::new(),
+                }],
+                local_venvs: vec![tmate_domain::LocalVenv {
+                    name: "pt24".into(),
+                    local_path: "/opt/venvs/pt24".into(),
+                    python_version: None,
+                }],
                 ..Default::default()
             })
             .unwrap();
 
-        // Linked MeshPeer carrying ~/.ssh/config endpoint + local alias id.
+        // Linked MeshPeer carrying ~/.ssh/config endpoint + local alias id + overlay paths.
         store
             .upsert_server(&ServerRecord {
                 id: "corp-secret-alias".into(),
@@ -3497,6 +3529,18 @@ mod tests {
                 source: ServerSource::MeshPeer,
                 status: ServerStatus::Online,
                 mesh_addr: Some("10.0.0.10:9876".into()),
+                default_workspace_root: Some("/overlay/gpu01/ws".into()),
+                path_aliases: vec![tmate_domain::PathAlias {
+                    name: "overlay-alias".into(),
+                    local_path: "/overlay/models".into(),
+                    read_only: true,
+                    description: String::new(),
+                }],
+                local_venvs: vec![tmate_domain::LocalVenv {
+                    name: "overlay-venv".into(),
+                    local_path: "/overlay/venv".into(),
+                    python_version: None,
+                }],
                 ssh: Some(tmate_domain::SshEndpoint {
                     host_alias: "corp-secret-alias".into(),
                     hostname: "10.0.0.10".into(),
@@ -3558,7 +3602,9 @@ mod tests {
                 "jump.local",
                 "corp-secret-alias",
                 "custom-alias",
-                "/secret/local/workspaces",
+                "/overlay/gpu01/ws",
+                "overlay-alias",
+                "overlay-venv",
                 "identity_file",
                 "proxy_jump",
                 "host_alias",
@@ -3571,9 +3617,63 @@ mod tests {
             }
         };
 
-        // 1. GossipPeers / Welcome exportable list.
-        let gossip_json = serde_json::to_string(&engine.exportable_mesh_peers().unwrap()).unwrap();
+        // 1. GossipPeers / Welcome exportable list:
+        //    - Sender's own Local record MUST preserve its path_aliases/local_venvs/default_workspace_root.
+        //    - Other servers' overlay paths and ALL SSH endpoints MUST be stripped.
+        let exported = engine.exportable_mesh_peers().unwrap();
+        let gossip_json = serde_json::to_string(&exported).unwrap();
         assert_no_ssh_leak("exportable_mesh_peers", &gossip_json);
+        let self_exported = exported
+            .iter()
+            .find(|s| s.node_id.as_deref() == Some(local_nid.as_str()))
+            .expect("sender's own record must be exported");
+        assert_eq!(
+            self_exported.default_workspace_root.as_deref(),
+            Some("/srv/hub/workspaces")
+        );
+        assert_eq!(self_exported.path_aliases.len(), 1);
+        assert_eq!(self_exported.path_aliases[0].name, "models");
+        assert_eq!(self_exported.local_venvs.len(), 1);
+        assert_eq!(self_exported.local_venvs[0].name, "pt24");
+
+        // 1b. Remote receiver Y receives X's GossipPeers: Y keeps X's own paths, strips overlays/ssh.
+        let store_y = Store::open_in_memory().unwrap();
+        let id_y = NodeIdentity::generate_ephemeral().unwrap();
+        store_y
+            .upsert_server(&ServerRecord {
+                id: "hub".into(),
+                node_id: Some(local_nid.clone()),
+                display_name: "hub".into(),
+                server_slug: Some("hub".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine_y =
+            MeshSyncEngine::new(id_y, "peer-y".into(), "0.4.0".into(), store_y.clone()).unwrap();
+        engine_y.mark_peer_compatible(&local_nid);
+        let gossip_reply = engine_y
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers { peers: exported },
+                Some(&local_nid),
+            )
+            .unwrap();
+        assert!(matches!(gossip_reply, MeshFrame::GossipPeers { .. }));
+        let x_on_y = store_y.get_server("hub").unwrap().unwrap();
+        assert_eq!(
+            x_on_y.default_workspace_root.as_deref(),
+            Some("/srv/hub/workspaces")
+        );
+        assert_eq!(x_on_y.path_aliases.len(), 1);
+        assert_eq!(x_on_y.local_venvs.len(), 1);
+        assert!(x_on_y.ssh.is_none());
+        let gpu_on_y = store_y.get_server("gpu-01").unwrap().unwrap();
+        assert!(gpu_on_y.default_workspace_root.is_none());
+        assert!(gpu_on_y.path_aliases.is_empty());
+        assert!(gpu_on_y.local_venvs.is_empty());
+        assert!(gpu_on_y.ssh.is_none());
 
         // 2. Hello accept against Custom server must emit a sanitized causal event.
         let tok = engine.create_join_token_for(Some("custom-alias".into()));

@@ -96,7 +96,8 @@ impl TmatedEngine {
         if srv.id == "local" {
             self.mesh.set_local_server_slug(valid.clone(), true);
         }
-        let wire_srv = tmate_mesh_sync::sanitize_server_for_wire(srv.clone());
+        let is_self = srv.id == "local" || srv.node_id.as_deref() == Some(self.node_id.as_str());
+        let wire_srv = tmate_mesh_sync::sanitize_server_for_wire(srv.clone(), is_self);
         if let Ok(json) = serde_json::to_string(&wire_srv) {
             let _ =
                 self.store
