@@ -1598,40 +1598,52 @@ impl TmateApp {
     fn render_incompatible_entities_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let report = &self.snapshot.incompatible;
+        let proto_ver = if report.local_protocol_version > 0 {
+            report.local_protocol_version
+        } else {
+            tmate_protocol::PROTOCOL_VERSION
+        };
+        let min_proto = if report.min_supported_protocol > 0 {
+            report.min_supported_protocol
+        } else {
+            tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION
+        };
 
         let mut list = v_flex()
             .gap_1p5()
             .max_h(px(260.))
             .pr_3()
             .overflow_y_scrollbar();
-        for peer in &report.peers {
+        for (idx, peer) in report.peers.iter().enumerate() {
+            let title = super::views::format_incompatible_peer_title(peer);
+            let summary =
+                super::views::format_incompatible_peer_summary(peer, min_proto, proto_ver, loc);
+            let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
             list = list.child(
                 v_flex()
+                    .id(("compat-modal-peer", idx))
                     .p_2()
                     .gap_0p5()
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().secondary)
+                    .when_some(raw_reason, |el, tip| {
+                        el.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        })
+                    })
                     .child(
                         div()
                             .text_xs()
                             .font_medium()
                             .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "{} (protocol v{}, app {})",
-                                peer.display_name,
-                                peer.protocol_version,
-                                if peer.app_version.is_empty() {
-                                    "unknown"
-                                } else {
-                                    &peer.app_version
-                                }
-                            )),
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(peer.reason.clone()),
+                            .child(summary),
                     ),
             );
         }

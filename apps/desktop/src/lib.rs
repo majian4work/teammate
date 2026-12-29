@@ -8950,6 +8950,62 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_peer_copy_localizes_legacy_and_protocol_mismatch_without_unknown_or_bare_v() {
+        let legacy = tmate_protocol::IncompatiblePeerInfo {
+            server_id: "dvt02".into(),
+            display_name: "dvt02".into(),
+            node_id: "node-1".into(),
+            mesh_addr: "10.23.218.107:47200".into(),
+            protocol_version: 0,
+            min_supported_protocol: 0,
+            app_version: String::new(),
+            reason: "peer predates L0 (unexpected EOF); manual/SSH reinstall required".into(),
+            detected_at_ms: 0,
+        };
+        assert_eq!(
+            super::views::format_incompatible_peer_title(&legacy),
+            "dvt02"
+        );
+        assert_eq!(
+            super::views::format_incompatible_peer_summary(&legacy, 2, 2, Locale::En),
+            t(Locale::En, TextKey::CompatPeerLegacyReason)
+        );
+        assert_eq!(
+            super::views::format_incompatible_peer_summary(&legacy, 2, 2, Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::CompatPeerLegacyReason)
+        );
+        let row_zh = super::views::format_incompatible_peer_row_detail(&legacy, 2, 2, Locale::ZhCn);
+        assert!(!row_zh.contains("v "));
+        assert!(!row_zh.contains("unknown"));
+        assert!(row_zh.contains("10.23.218.107:47200"));
+        assert!(row_zh.contains(t(Locale::ZhCn, TextKey::CompatPeerLegacyReason)));
+
+        let mismatch = tmate_protocol::IncompatiblePeerInfo {
+            server_id: "gpu01".into(),
+            display_name: "gpu01".into(),
+            node_id: "node-2".into(),
+            mesh_addr: "10.0.0.5:47200".into(),
+            protocol_version: 1,
+            min_supported_protocol: 1,
+            app_version: "0.3.1".into(),
+            reason: "protocol mismatch".into(),
+            detected_at_ms: 0,
+        };
+        assert_eq!(
+            super::views::format_incompatible_peer_title(&mismatch),
+            "gpu01 · v0.3.1"
+        );
+        assert_eq!(
+            super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::En),
+            "protocol v1, needs v2–v3"
+        );
+        assert_eq!(
+            super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::ZhCn),
+            "协议 v1，需要 v2–v3"
+        );
+    }
+
+    #[test]
     fn workspace_row_tooltip_surfaces_lock_status_and_real_root_path() {
         assert_eq!(
             super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::En),
@@ -9236,7 +9292,12 @@ mod tests {
                     }
                 }
             }
-            // Also catch `.child(format!("<English word> ..."))` (single-line or multi-line).
+            // Also catch `.child(format!("..."))` containing any hardcoded English word
+            // (including format strings starting with `{}` like `"{} (protocol v{}, app {})"`).
+            const FMT_WORD_ALLOWLIST: &[&str] = &[
+                "PID", "SSH", "URL", "MCP", "IPC", "PR", "Git", "GitHub", "Teammate", "tmated",
+                "tmate", "px", "ms", "v", "hop", "KB", "MB", "GB",
+            ];
             let mut rest = prod;
             let mut offset = 0usize;
             while let Some(pos) = rest.find(".child(") {
@@ -9248,14 +9309,27 @@ mod tests {
                         && let Some(end) = after_quote.find('"')
                     {
                         let fmt_lit = &after_quote[..end];
-                        let leading_word: String = fmt_lit
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphabetic())
-                            .collect();
-                        if leading_word.len() >= 2 && !ALLOWLIST.contains(&fmt_lit) {
-                            let line_no = prod[..abs].lines().count() + 1;
-                            violations
-                                .push(format!("{rel}:{line_no}: .child(format!(\"{fmt_lit}\"))"));
+                        if !ALLOWLIST.contains(&fmt_lit) {
+                            // Strip `{...}` format placeholders before scanning words.
+                            let mut stripped = String::with_capacity(fmt_lit.len());
+                            let mut depth = 0usize;
+                            for ch in fmt_lit.chars() {
+                                match ch {
+                                    '{' => depth += 1,
+                                    '}' => depth = depth.saturating_sub(1),
+                                    _ if depth == 0 => stripped.push(ch),
+                                    _ => {}
+                                }
+                            }
+                            let bad_word = stripped
+                                .split(|c: char| !c.is_ascii_alphabetic())
+                                .find(|w| w.len() >= 3 && !FMT_WORD_ALLOWLIST.contains(w));
+                            if let Some(word) = bad_word {
+                                let line_no = prod[..abs].lines().count() + 1;
+                                violations.push(format!(
+                                    "{rel}:{line_no}: .child(format!(\"{fmt_lit}\")) (word `{word}`)"
+                                ));
+                            }
                         }
                     }
                 }

@@ -375,6 +375,8 @@ pub enum TextKey {
     TeamHideOutput,
     ThisDeviceBadge,
     RenameServerAction,
+    CompatPeerLegacyReason,
+    CompatNeedsProtocolLabel,
     CompatModalTitle,
     CompatModalDesc,
     CompatActionExit,
@@ -392,6 +394,9 @@ pub enum TextKey {
     SelfImproveIsolatedLabel,
     DebugBinaryLabel,
     DebugBuildLabel,
+    DebugDaemonLabel,
+    DebugMeshLabel,
+    BotPrecheckLabel,
     DebugViewportLabel,
     DebugBuffersLabel,
     DebugOpenTabsLabel,
@@ -1527,6 +1532,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::CompatRunnerLabel) => "Runner",
         (Locale::ZhCn, TextKey::CompatRunnerLabel) => "运行器",
+        (Locale::En, TextKey::CompatPeerLegacyReason) => {
+            "Version too old (pre-0.4) — update over SSH"
+        }
+        (Locale::ZhCn, TextKey::CompatPeerLegacyReason) => "版本过旧（0.4 之前），需通过 SSH 更新",
+        (Locale::En, TextKey::CompatNeedsProtocolLabel) => "needs",
+        (Locale::ZhCn, TextKey::CompatNeedsProtocolLabel) => "需要",
 
         (Locale::En, TextKey::ProtocolLabel) => "protocol",
         (Locale::ZhCn, TextKey::ProtocolLabel) => "协议",
@@ -1542,6 +1553,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::DebugBuildLabel) => "Build",
         (Locale::ZhCn, TextKey::DebugBuildLabel) => "构建时间",
+        (Locale::En, TextKey::DebugDaemonLabel) => "Daemon",
+        (Locale::ZhCn, TextKey::DebugDaemonLabel) => "守护进程",
+        (Locale::En, TextKey::DebugMeshLabel) => "Mesh",
+        (Locale::ZhCn, TextKey::DebugMeshLabel) => "Mesh",
+        (Locale::En, TextKey::BotPrecheckLabel) => "Precheck",
+        (Locale::ZhCn, TextKey::BotPrecheckLabel) => "预检",
 
         (Locale::En, TextKey::DebugViewportLabel) => "Viewport",
         (Locale::ZhCn, TextKey::DebugViewportLabel) => "视口",

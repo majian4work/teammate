@@ -2741,9 +2741,11 @@ impl TmateApp {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "{trigger_label} · Server: {} · Precheck: {}",
+                                            "{trigger_label} · {}: {} · {}: {}",
+                                            t(loc, TextKey::ServerLabel),
                                             rule.target_server_id,
-                                            rule.precheck_command.as_deref().unwrap_or("(none)")
+                                            t(loc, TextKey::BotPrecheckLabel),
+                                            rule.precheck_command.as_deref().unwrap_or("-")
                                         )),
                                 ),
                         )
@@ -3473,10 +3475,20 @@ impl TmateApp {
                     };
                     let peer_target = peer.server_id.clone();
                     let is_updating = self.is_node_updating(&peer_target);
-                    let detail = format!(
-                        "v{} (protocol v{}) · {}",
-                        peer.app_version, peer.protocol_version, peer.mesh_addr
-                    );
+                    let report = &self.snapshot.incompatible;
+                    let proto_ver = if report.local_protocol_version > 0 {
+                        report.local_protocol_version
+                    } else {
+                        tmate_protocol::PROTOCOL_VERSION
+                    };
+                    let min_proto = if report.min_supported_protocol > 0 {
+                        report.min_supported_protocol
+                    } else {
+                        tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION
+                    };
+                    let detail =
+                        format_incompatible_peer_row_detail(peer, min_proto, proto_ver, loc);
+                    let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
                     let rel_tag = latest_release_tag.clone();
                     col = col.child(
                         h_flex()
@@ -3493,6 +3505,12 @@ impl TmateApp {
                             .border_color(cx.theme().border)
                             .rounded(cx.theme().radius)
                             .bg(cx.theme().secondary)
+                            .when_some(raw_reason, |el, tip| {
+                                el.tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                })
+                            })
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -3919,8 +3937,12 @@ impl TmateApp {
             );
             for (idx, peer) in report.peers.iter().enumerate() {
                 let nid = peer.node_id.clone();
+                let title = format_incompatible_peer_title(peer);
+                let summary = format_incompatible_peer_summary(peer, min_proto, proto_ver, loc);
+                let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
                 peers_col = peers_col.child(
                     h_flex()
+                        .id(("compat-peer-card", idx))
                         .px_2p5()
                         .py_1p5()
                         .justify_between()
@@ -3928,6 +3950,12 @@ impl TmateApp {
                         .gap_2()
                         .rounded(cx.theme().radius)
                         .bg(cx.theme().secondary)
+                        .when_some(raw_reason, |el, tip| {
+                            el.tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                        })
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -3936,16 +3964,13 @@ impl TmateApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(cx.theme().foreground)
-                                        .child(format!(
-                                            "{} · proto v{}",
-                                            peer.display_name, peer.protocol_version
-                                        )),
+                                        .child(title),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(peer.reason.clone()),
+                                        .child(summary),
                                 ),
                         )
                         .child(
@@ -3990,8 +4015,11 @@ impl TmateApp {
                                         .font_medium()
                                         .text_color(cx.theme().foreground)
                                         .child(format!(
-                                            "{} · PID {} · proto v{}",
-                                            runner.runner_id, runner.pid, runner.protocol_version
+                                            "{} · PID {} · {} v{}",
+                                            runner.runner_id,
+                                            runner.pid,
+                                            t(loc, TextKey::ProtocolLabel),
+                                            runner.protocol_version
                                         )),
                                 )
                                 .child(
@@ -5141,8 +5169,9 @@ impl TmateApp {
                                     .font_family(mono.clone())
                                     .text_color(cx.theme().primary)
                                     .child(format!(
-                                        "v{} · proto v{} · pid {}",
+                                        "v{} · {} v{} · PID {}",
                                         format_version_for_display(tmate_domain::FULL_VERSION),
+                                        t(loc, TextKey::ProtocolLabel),
                                         tmate_protocol::PROTOCOL_VERSION,
                                         std::process::id()
                                     )),
@@ -5229,8 +5258,9 @@ impl TmateApp {
                                             .font_family(mono.clone())
                                             .text_color(cx.theme().green)
                                             .child(format!(
-                                                "v{} · proto v{} · pid {}",
+                                                "v{} · {} v{} · PID {}",
                                                 format_version_for_display(&st.daemon_version),
+                                                t(loc, TextKey::ProtocolLabel),
                                                 st.protocol_version,
                                                 st.pid
                                             )),
@@ -5355,9 +5385,11 @@ impl TmateApp {
                                 .font_family(mono.clone())
                                 .text_color(status_color)
                                 .child(format!(
-                                    "{:?} · daemon {} · mesh {}",
+                                    "{:?} · {} {} · {} {}",
                                     srv.status,
+                                    t(loc, TextKey::DebugDaemonLabel),
                                     srv.daemon_version.as_deref().unwrap_or("-"),
+                                    t(loc, TextKey::DebugMeshLabel),
                                     srv.mesh_addr.as_deref().unwrap_or("-")
                                 )),
                         ),
@@ -5709,10 +5741,12 @@ impl TmateApp {
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
                                         .child(format!(
-                                            "{} · runner {} (v{}, build {}, pid {}) · {}",
+                                            "{} · {} {} (v{}, {} {}, PID {}) · {}",
                                             sess.id,
+                                            t(loc, TextKey::CompatRunnerLabel),
                                             sess.runner_id.as_deref().unwrap_or("-"),
                                             runner_ver,
+                                            t(loc, TextKey::DebugBuildLabel),
                                             build_str,
                                             runner_pid,
                                             buf_info
@@ -5820,6 +5854,72 @@ pub(crate) fn format_workspace_row_tooltip(
     } else {
         trimmed.to_string()
     }
+}
+
+pub(crate) fn is_legacy_incompatible_peer(peer: &tmate_protocol::IncompatiblePeerInfo) -> bool {
+    peer.protocol_version == 0 || peer.app_version.trim().is_empty()
+}
+
+pub(crate) fn format_incompatible_peer_title(
+    peer: &tmate_protocol::IncompatiblePeerInfo,
+) -> String {
+    let ver = peer.app_version.trim();
+    if ver.is_empty() {
+        peer.display_name.clone()
+    } else {
+        format!(
+            "{} · v{}",
+            peer.display_name,
+            format_version_for_display(ver)
+        )
+    }
+}
+
+pub(crate) fn format_incompatible_peer_summary(
+    peer: &tmate_protocol::IncompatiblePeerInfo,
+    min_proto: u32,
+    max_proto: u32,
+    loc: tmate_i18n::Locale,
+) -> String {
+    if is_legacy_incompatible_peer(peer) {
+        return t(loc, TextKey::CompatPeerLegacyReason).to_string();
+    }
+    let range = if min_proto == max_proto {
+        format!("v{min_proto}")
+    } else {
+        format!("v{min_proto}–v{max_proto}")
+    };
+    let sep = match loc {
+        tmate_i18n::Locale::ZhCn => "，",
+        tmate_i18n::Locale::En => ", ",
+    };
+    format!(
+        "{} v{}{sep}{} {range}",
+        t(loc, TextKey::ProtocolLabel),
+        peer.protocol_version,
+        t(loc, TextKey::CompatNeedsProtocolLabel),
+    )
+}
+
+pub(crate) fn format_incompatible_peer_row_detail(
+    peer: &tmate_protocol::IncompatiblePeerInfo,
+    min_proto: u32,
+    max_proto: u32,
+    loc: tmate_i18n::Locale,
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let ver = peer.app_version.trim();
+    if !ver.is_empty() {
+        parts.push(format!("v{}", format_version_for_display(ver)));
+    }
+    parts.push(format_incompatible_peer_summary(
+        peer, min_proto, max_proto, loc,
+    ));
+    let addr = peer.mesh_addr.trim();
+    if !addr.is_empty() {
+        parts.push(addr.to_string());
+    }
+    parts.join(" · ")
 }
 
 fn is_update_check_rate_limited(err: &str) -> bool {
