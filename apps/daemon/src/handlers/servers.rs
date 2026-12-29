@@ -1,5 +1,16 @@
 use crate::*;
 
+pub(crate) struct ExecuteRemoteBootstrapArgs {
+    pub(crate) server_id: String,
+    pub(crate) target_os: String,
+    pub(crate) target_arch: String,
+    pub(crate) release_tag: Option<String>,
+    pub(crate) target_host: Option<String>,
+    pub(crate) target_user: Option<String>,
+    pub(crate) target_port: Option<u16>,
+    pub(crate) delegated: bool,
+}
+
 impl TmatedEngine {
     pub(crate) fn handle_list_servers(&self) -> ClientResponse {
         let _ = self.sync_ssh_config_servers();
@@ -712,7 +723,7 @@ impl TmatedEngine {
                 Some((s.last_seen_at, s.id, addr))
             })
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         candidates
             .into_iter()
             .map(|(_, slug, addr)| (slug, addr))
@@ -726,22 +737,8 @@ impl TmatedEngine {
         &self,
         peer_slug: &str,
         peer_mesh_addr: &str,
-        server_id: &str,
-        target_os: &str,
-        target_arch: &str,
-        release_tag: Option<String>,
-        ssh: Option<&tmate_domain::SshEndpoint>,
+        req: ClientRequest,
     ) -> Result<RemoteBootstrapOutcome, String> {
-        let req = ClientRequest::ExecuteRemoteBootstrap {
-            server_id: server_id.to_string(),
-            target_os: target_os.to_string(),
-            target_arch: target_arch.to_string(),
-            release_tag,
-            target_host: ssh.map(|s| s.hostname.clone()),
-            target_user: ssh.and_then(|s| s.user.clone()),
-            target_port: ssh.and_then(|s| s.port),
-            delegated: true,
-        };
         let frame = MeshFrame::ForwardRequest {
             origin_node_id: self.node_id.clone(),
             request: Box::new(req),
@@ -974,15 +971,18 @@ impl TmatedEngine {
 
     pub(crate) async fn handle_execute_remote_bootstrap(
         &self,
-        server_id: String,
-        target_os: String,
-        target_arch: String,
-        release_tag: Option<String>,
-        target_host: Option<String>,
-        target_user: Option<String>,
-        target_port: Option<u16>,
-        delegated: bool,
+        args: ExecuteRemoteBootstrapArgs,
     ) -> ClientResponse {
+        let ExecuteRemoteBootstrapArgs {
+            server_id,
+            target_os,
+            target_arch,
+            release_tag,
+            target_host,
+            target_user,
+            target_port,
+            delegated,
+        } = args;
         let total_started = std::time::Instant::now();
         let srv_record = self.store.get_server(&server_id).ok().flatten();
         let ssh = srv_record.as_ref().and_then(|s| s.ssh.clone()).or_else(|| {
@@ -1053,16 +1053,18 @@ impl TmatedEngine {
                     known_arch = %known_arch,
                     "attempting delegated SSH bootstrap via same-platform Epoch-1 peer"
                 );
+                let delegated_req = ClientRequest::ExecuteRemoteBootstrap {
+                    server_id: server_id.clone(),
+                    target_os: known_os.clone(),
+                    target_arch: known_arch.clone(),
+                    release_tag: release_tag.clone(),
+                    target_host: ssh.as_ref().map(|s| s.hostname.clone()),
+                    target_user: ssh.as_ref().and_then(|s| s.user.clone()),
+                    target_port: ssh.as_ref().and_then(|s| s.port),
+                    delegated: true,
+                };
                 match self
-                    .try_delegate_bootstrap_to_peer(
-                        peer_slug,
-                        peer_mesh_addr,
-                        &server_id,
-                        &known_os,
-                        &known_arch,
-                        release_tag.clone(),
-                        ssh.as_ref(),
-                    )
+                    .try_delegate_bootstrap_to_peer(peer_slug, peer_mesh_addr, delegated_req)
                     .await
                 {
                     Ok(delegated_outcome) => {

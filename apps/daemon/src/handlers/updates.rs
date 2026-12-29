@@ -2071,14 +2071,16 @@ fi
             };
             let resp = self
                 .handle_execute_remote_bootstrap(
-                    server_id.clone(),
-                    target_os,
-                    target_arch,
-                    release_tag,
-                    None,
-                    None,
-                    None,
-                    false,
+                    crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                        server_id: server_id.clone(),
+                        target_os,
+                        target_arch,
+                        release_tag,
+                        target_host: None,
+                        target_user: None,
+                        target_port: None,
+                        delegated: false,
+                    },
                 )
                 .await;
             return match resp {

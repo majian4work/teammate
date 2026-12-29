@@ -2407,14 +2407,16 @@ impl TmatedEngine {
                     delegated,
                 } => {
                     self.handle_execute_remote_bootstrap(
-                        server_id,
-                        target_os,
-                        target_arch,
-                        release_tag,
-                        target_host,
-                        target_user,
-                        target_port,
-                        delegated,
+                        crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                            server_id,
+                            target_os,
+                            target_arch,
+                            release_tag,
+                            target_host,
+                            target_user,
+                            target_port,
+                            delegated,
+                        },
                     )
                     .await
                 }
@@ -5697,16 +5699,16 @@ mod env_sync_tests {
         };
         let engine = TmatedEngine::initialize(cfg).await.expect("start engine");
         let resp = engine
-            .handle_execute_remote_bootstrap(
-                "nonexistent-host".into(),
-                "linux".into(),
-                "aarch64".into(),
-                None,
-                None,
-                None,
-                None,
-                false,
-            )
+            .handle_execute_remote_bootstrap(crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                server_id: "nonexistent-host".into(),
+                target_os: "linux".into(),
+                target_arch: "aarch64".into(),
+                release_tag: None,
+                target_host: None,
+                target_user: None,
+                target_port: None,
+                delegated: false,
+            })
             .await;
         match resp {
             ClientResponse::BootstrapOutcome(out) => {
