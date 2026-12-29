@@ -2976,6 +2976,17 @@ mod tests {
         let src_dir = manifest_dir.join("src");
         let mut files = Vec::new();
         walk(&manifest_dir, &src_dir, &mut files);
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("apps/desktop sits two levels below workspace root");
+        let term_src_dir = workspace_root.join("crates").join("term").join("src");
+        assert!(
+            term_src_dir.is_dir(),
+            "expected crates/term/src at {}",
+            term_src_dir.display()
+        );
+        walk(workspace_root, &term_src_dir, &mut files);
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files
     }
@@ -3018,6 +3029,8 @@ mod tests {
         let mut saw_views_mod = false;
         let mut saw_views_servers = false;
         let mut saw_views_workspaces = false;
+        let mut saw_term_element = false;
+        let mut saw_term_grid = false;
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
@@ -3068,6 +3081,24 @@ mod tests {
                     );
                     saw_views_workspaces = true;
                 }
+                "crates/term/src/element.rs" => {
+                    assert!(
+                        prod.contains("pub fn render_terminal("),
+                        "strip_cfg_test_mod truncated crates/term/src/element.rs before production code ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_term_element = true;
+                }
+                "crates/term/src/grid.rs" => {
+                    assert!(
+                        prod.contains("pub struct TermGrid"),
+                        "strip_cfg_test_mod truncated crates/term/src/grid.rs before production code ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_term_grid = true;
+                }
                 _ => {
                     if !content.contains("#[cfg(test)]\nmod ")
                         && !content.contains("#[cfg(test)]\r\nmod ")
@@ -3083,8 +3114,13 @@ mod tests {
             }
         }
         assert!(
-            saw_lib && saw_views_mod && saw_views_servers && saw_views_workspaces,
-            "missing expected desktop source files in static guard scan"
+            saw_lib
+                && saw_views_mod
+                && saw_views_servers
+                && saw_views_workspaces
+                && saw_term_element
+                && saw_term_grid,
+            "missing expected desktop/term source files in static guard scan"
         );
     }
 
