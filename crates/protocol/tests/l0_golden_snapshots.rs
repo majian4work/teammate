@@ -528,6 +528,9 @@ fn l0_runner_golden_snapshots_match() {
             data: b"hi\r\n".to_vec(),
             exited: false,
             exit_code: None,
+            working_dir: None,
+            detected_agent: None,
+            detected_agent_checked: false,
         },
     );
     assert_golden("runner_ok", &RunnerResponse::Ok);

@@ -906,6 +906,33 @@ impl MeshSyncEngine {
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
     ) -> Result<MeshFrame, MeshSyncError> {
+        self.handle_incoming_authenticated_with_applied(frame, authenticated_peer_node_id)
+            .map(|(reply, _)| reply)
+    }
+
+    /// Handle an incoming peer `MeshFrame` and also return the count of newly applied inbound
+    /// state mutations (`SyncBatch` causal events or `GossipPeers` updates) so `tmated` can
+    /// immediately push L1 subscription events without polling.
+    pub fn handle_incoming_authenticated_with_applied(
+        &self,
+        frame: MeshFrame,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> Result<(MeshFrame, usize), MeshSyncError> {
+        let mut applied = 0usize;
+        let reply = self.handle_incoming_authenticated_inner(
+            frame,
+            authenticated_peer_node_id,
+            &mut applied,
+        )?;
+        Ok((reply, applied))
+    }
+
+    fn handle_incoming_authenticated_inner(
+        &self,
+        frame: MeshFrame,
+        authenticated_peer_node_id: Option<&str>,
+        applied: &mut usize,
+    ) -> Result<MeshFrame, MeshSyncError> {
         // F7: Enforce pairing & per-identity `control_only` across ALL connections (new or pooled).
         if let Some(auth_id) = authenticated_peer_node_id
             && !frame.is_l0_control_frame()
@@ -1169,16 +1196,55 @@ impl MeshSyncEngine {
                             && let Some(slug) = peer.server_slug.as_deref()
                             && !slug.trim().is_empty()
                         {
+                            let before_slug = self
+                                .store
+                                .get_server("local")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.server_slug);
                             let _ =
                                 self.apply_local_server_name(slug, true, peer.name_updated_at_ms);
+                            let after_slug = self
+                                .store
+                                .get_server("local")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.server_slug);
+                            if after_slug != before_slug {
+                                *applied += 1;
+                            }
                         }
                         continue;
                     }
-                    if peer.id == "local" {
+                    if peer.id == "local" || self.is_peer_forgotten(&peer) {
                         continue;
                     }
                     peer.source = ServerSource::MeshPeer;
-                    self.upsert_remote_peer(peer)?;
+                    let prev = peer
+                        .node_id
+                        .as_deref()
+                        .and_then(|nid| {
+                            self.store
+                                .list_servers()
+                                .ok()?
+                                .into_iter()
+                                .find(|s| s.node_id.as_deref() == Some(nid))
+                        })
+                        .or_else(|| self.store.get_server(&peer.id).ok().flatten());
+                    let resolved = self.upsert_remote_peer(peer)?;
+                    let changed = match prev {
+                        None => true,
+                        Some(ref old) => {
+                            old.display_name != resolved.display_name
+                                || old.server_slug != resolved.server_slug
+                                || old.mesh_addr != resolved.mesh_addr
+                                || old.status != resolved.status
+                                || old.daemon_version != resolved.daemon_version
+                        }
+                    };
+                    if changed {
+                        *applied += 1;
+                    }
                 }
                 Ok(MeshFrame::GossipPeers {
                     peers: self.exportable_mesh_peers()?,
@@ -1189,7 +1255,7 @@ impl MeshSyncEngine {
                 Ok(MeshFrame::SyncBatch { events })
             }
             MeshFrame::SyncBatch { events } => {
-                self.apply_causal_batch(&events)?;
+                *applied += self.apply_causal_batch(&events)?;
                 Ok(MeshFrame::Heartbeat {
                     node_id: self.local_node_id.clone(),
                     timestamp: Utc::now(),

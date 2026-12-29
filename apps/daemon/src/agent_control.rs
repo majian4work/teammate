@@ -795,7 +795,14 @@ impl TmatedEngine {
                     self.agent_control.notify_turn_completed(&event.pane_id);
                 }
                 Some(AgentHookEventKind::SessionEnded) => {
-                    sess.status = PaneStatus::Completed;
+                    if sess.runtime == tmate_domain::RuntimeKind::LoginShell {
+                        // A manually launched agent exited back to the Login Shell; keep the
+                        // shell pane running and clear `detected_agent`.
+                        sess.detected_agent = None;
+                        sess.status = PaneStatus::Running;
+                    } else {
+                        sess.status = PaneStatus::Completed;
+                    }
                     sess.active_tool = None;
                     changed = true;
                     self.agent_control.notify_turn_completed(&event.pane_id);

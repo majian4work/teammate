@@ -1538,6 +1538,17 @@ pub enum RunnerResponse {
         data: Vec<u8>,
         exited: bool,
         exit_code: Option<i32>,
+        /// Live working directory observed by `tmate-runner` (from OSC 7 / OSC 9;9 or OS cwd)
+        /// piggybacked on non-empty output or exit frames to avoid periodic `GetInfo` polling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
+        /// Live child agent detected by `tmate-runner` when `detected_agent_checked` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detected_agent: Option<String>,
+        /// True when `detected_agent` was evaluated on this frame (distinguishes "cleared to
+        /// None" from "omitted by an older runner").
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        detected_agent_checked: bool,
     },
     Ok,
     Unsupported {

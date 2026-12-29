@@ -1273,7 +1273,6 @@ pub struct TmatedEngine {
     l1_subscriber_visible:
         Arc<Mutex<std::collections::HashMap<u64, std::collections::HashSet<String>>>>,
     pane_output_pumps: Arc<Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
-    pane_metadata_watcher: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
@@ -1402,7 +1401,6 @@ impl TmatedEngine {
             next_l1_subscriber_id: AtomicU64::new(1),
             l1_subscriber_visible: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pane_output_pumps: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            pane_metadata_watcher: Arc::new(Mutex::new(None)),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
@@ -1461,21 +1459,13 @@ impl TmatedEngine {
         self.shutdown_subscription_pumps();
     }
 
-    /// Abort all active L1 subscription PTY output pumps and metadata watcher.
+    /// Abort all active L1 subscription PTY output pumps.
     pub fn shutdown_subscription_pumps(&self) {
         let mut pumps = self
             .pane_output_pumps
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (_, handle) in pumps.drain() {
-            handle.abort();
-        }
-        if let Some(handle) = self
-            .pane_metadata_watcher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
             handle.abort();
         }
     }
@@ -1532,7 +1522,6 @@ impl TmatedEngine {
                 engine.spawn_pane_output_pump(pane.id);
             }
         }
-        engine.ensure_pane_metadata_watcher();
     }
 
     fn spawn_pane_output_pump(self: &Arc<Self>, pane_id: String) {
@@ -1647,102 +1636,66 @@ impl TmatedEngine {
         pumps.insert(pid_key, handle);
     }
 
-    fn ensure_pane_metadata_watcher(self: &Arc<Self>) {
-        let mut slot = self
-            .pane_metadata_watcher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+    /// Apply live metadata piggybacked on an L2 `RunnerResponse::Output` frame (CWD, child
+    /// agent, exit status) and emit `pane.updated` / `pane.exited` directly without polling.
+    fn apply_runner_output_metadata(
+        &self,
+        pane_id: &str,
+        working_dir: Option<String>,
+        detected_agent: Option<String>,
+        detected_agent_checked: bool,
+        exited: bool,
+        exit_code: Option<i32>,
+    ) {
+        let Ok(Some(mut sess)) = self.store.get_pane(pane_id) else {
             return;
+        };
+        let mut dirty = false;
+        let mut exited_now = false;
+        if let Some(dir) = working_dir
+            && !dir.is_empty()
+            && dir != sess.working_dir
+        {
+            sess.working_dir = dir;
+            dirty = true;
         }
-        let engine = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            let mut shutdown_rx = engine.subscribe_shutdown();
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(2500));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-                if engine.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
-                let Ok(panes) = engine.store.list_panes() else {
-                    continue;
-                };
-                for mut sess in panes {
-                    if !matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
-                        continue;
-                    }
-                    if engine.peer_mesh_addr(&sess.server_id).is_some() {
-                        continue;
-                    }
-                    let Some(endpoint) = sess.runner_socket.clone() else {
-                        continue;
-                    };
-                    if let Ok(RunnerResponse::Info(info)) =
-                        send_runner_request(&endpoint, &RunnerRequest::GetInfo).await
-                    {
-                        let mut dirty = false;
-                        if !info.working_dir.is_empty() && info.working_dir != sess.working_dir {
-                            sess.working_dir = info.working_dir;
-                            dirty = true;
-                        }
-                        #[allow(unused_mut)]
-                        let mut detected = info.detected_agent;
-                        #[cfg(target_os = "windows")]
-                        if detected.is_none() && info.running && info.pid > 0 {
-                            detected = detect_live_agent_windows(info.pid);
-                        }
-                        if detected != sess.detected_agent {
-                            sess.detected_agent = detected;
-                            dirty = true;
-                        }
-                        let mut exited_now = false;
-                        if !info.running {
-                            sess.status = if info.exit_code == Some(0) {
-                                PaneStatus::Completed
-                            } else {
-                                PaneStatus::Failed
-                            };
-                            sess.updated_at = Utc::now();
-                            dirty = true;
-                            exited_now = true;
-                            engine.prune_closed_pane_from_teams(&sess.id);
-                        }
-                        if dirty {
-                            let _ = engine.store.upsert_pane(&sess);
-                            engine.emit_event(
-                                if exited_now {
-                                    "pane.exited"
-                                } else {
-                                    "pane.updated"
-                                },
-                                &sess.id,
-                                format!("Pane {} updated", sess.title),
-                                serde_json::json!({
-                                    "working_dir": sess.working_dir,
-                                    "detected_agent": sess.detected_agent,
-                                    "status": sess.status,
-                                }),
-                            );
-                        }
-                    }
-                }
-            }
-            let mut guard = engine
-                .pane_metadata_watcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *guard = None;
-        });
-        *slot = Some(handle);
+        if detected_agent_checked && detected_agent != sess.detected_agent {
+            sess.detected_agent = detected_agent;
+            dirty = true;
+        }
+        if exited && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
+            sess.status = if exit_code == Some(0) {
+                PaneStatus::Completed
+            } else {
+                PaneStatus::Failed
+            };
+            sess.active_tool = None;
+            sess.detected_agent = None;
+            sess.updated_at = Utc::now();
+            dirty = true;
+            exited_now = true;
+            self.prune_closed_pane_from_teams(&sess.id);
+        }
+        if dirty {
+            sess.updated_at = Utc::now();
+            sess.version = sess.version.saturating_add(1);
+            let _ = self.store.upsert_pane(&sess);
+            self.emit_event(
+                if exited_now {
+                    "pane.exited"
+                } else {
+                    "pane.updated"
+                },
+                &sess.id,
+                format!("Pane {} updated", sess.title),
+                serde_json::json!({
+                    "working_dir": sess.working_dir,
+                    "detected_agent": sess.detected_agent,
+                    "status": sess.status,
+                    "exit_code": exit_code,
+                }),
+            );
+        }
     }
 
     pub fn has_active_runner_bridge(&self) -> bool {
@@ -3018,9 +2971,20 @@ impl TmatedEngine {
             }
             other => match self
                 .mesh
-                .handle_incoming_authenticated(other, authenticated_peer_node_id)
+                .handle_incoming_authenticated_with_applied(other, authenticated_peer_node_id)
             {
-                Ok(reply) => reply,
+                Ok((reply, applied)) => {
+                    if applied > 0 {
+                        let peer_id = authenticated_peer_node_id.unwrap_or("mesh");
+                        self.emit_event(
+                            "mesh.synced",
+                            peer_id,
+                            format!("Applied {applied} inbound Mesh update(s)"),
+                            serde_json::json!({ "applied": applied }),
+                        );
+                    }
+                    reply
+                }
                 Err(e) => MeshFrame::Reject {
                     reason: e.to_string(),
                 },
@@ -8806,9 +8770,14 @@ fi
                         data,
                         exited,
                         exit_code,
+                        working_dir,
+                        detected_agent,
+                        detected_agent_checked,
                     }) => {
                         if data.is_empty()
                             && !exited
+                            && !detected_agent_checked
+                            && working_dir.is_none()
                             && let Some(deadline) = wait_deadline
                         {
                             let now = std::time::Instant::now();
@@ -8827,6 +8796,20 @@ fi
                                 legacy_backoff_ms = (legacy_backoff_ms * 2).min(120);
                                 continue;
                             }
+                        }
+                        if !data.is_empty()
+                            || exited
+                            || detected_agent_checked
+                            || working_dir.is_some()
+                        {
+                            self.apply_runner_output_metadata(
+                                &pane_id,
+                                working_dir,
+                                detected_agent,
+                                detected_agent_checked,
+                                exited,
+                                exit_code,
+                            );
                         }
                         self.auto_link_prs_from_terminal_output(&sess, &data);
                         return ClientResponse::Terminal(TerminalChunk {
@@ -12522,6 +12505,285 @@ mod env_sync_tests {
                 other => panic!("unexpected non-Event frame (false Resync?): {other:?}"),
             }
         }
+
+        drop(client);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_r1_inbound_mesh_sync_batch_and_gossip_pushes_to_l1_subscriber() {
+        use tmate_domain::{
+            CausalEvent, HlcTimestamp, RuntimeKind, ServerCapabilities, ServerRecord, ServerSource,
+            ServerStatus,
+        };
+        use tmate_protocol::MeshFrame;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("peer-b".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let base_rev = engine.current_revision();
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let srv_engine = Arc::clone(&engine);
+        let srv = tokio::spawn(async move {
+            serve_client_stream(srv_engine, server).await;
+        });
+
+        write_frame(
+            &mut client,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "sub-r1".into(),
+                idempotency_key: None,
+                request: ClientRequest::Subscribe {
+                    since_revision: base_rev,
+                    expected_instance_id: Some(engine.instance_id().to_string()),
+                    visible_panes: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 1. Peer A pushes a SyncBatch with a new remote Pane snapshot to Peer B.
+        let remote_pane = PaneRecord {
+            id: "pane-remote-r1".into(),
+            title: "remote-shell".into(),
+            workspace_id: "ws-remote-r1".into(),
+            workspace_name: "remote-ws".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "peer-a".into(),
+            working_dir: "/tmp/remote".into(),
+            runtime: RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let sync_batch = MeshFrame::SyncBatch {
+            events: vec![CausalEvent {
+                origin_node_id: "node-peer-a".into(),
+                origin_seq: 1,
+                hlc: HlcTimestamp {
+                    wall_ms: Utc::now().timestamp_millis(),
+                    logical: 0,
+                    node_id: "node-peer-a".into(),
+                },
+                entity_type: "pane".into(),
+                entity_id: remote_pane.id.clone(),
+                payload_json: serde_json::to_string(&remote_pane).unwrap(),
+            }],
+        };
+
+        let ack = engine.handle_mesh_frame(sync_batch.clone(), None).await;
+        assert!(matches!(ack, MeshFrame::Heartbeat { .. }));
+
+        // Peer B's L1 subscriber must immediately receive `mesh.synced`.
+        let resp: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for inbound SyncBatch L1 push")
+                .unwrap();
+        match resp {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "mesh.synced");
+                assert_eq!(ev.payload["applied"].as_u64(), Some(1));
+            }
+            other => panic!("expected mesh.synced Event, got {other:?}"),
+        }
+
+        // 2. Re-sending the exact same SyncBatch applies 0 events -> must NOT emit a duplicate push.
+        let ack2 = engine.handle_mesh_frame(sync_batch, None).await;
+        assert!(matches!(ack2, MeshFrame::Heartbeat { .. }));
+        let no_dup = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            read_frame::<_, ClientResponse>(&mut client),
+        )
+        .await;
+        assert!(
+            no_dup.is_err(),
+            "duplicate SyncBatch with applied==0 must not emit spurious L1 events"
+        );
+
+        // 3. Peer A pushes GossipPeers with a newly discovered peer -> must emit `mesh.synced`.
+        let gossip = MeshFrame::GossipPeers {
+            peers: vec![ServerRecord {
+                id: "peer-c".into(),
+                node_id: Some("node-peer-c".into()),
+                server_slug: Some("peer-c".into()),
+                server_slug_claimed: true,
+                name_updated_at_ms: 0,
+                display_name: "peer-c".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ssh: None,
+                mesh_addr: Some("10.0.0.3:7443".into()),
+                daemon_version: Some(DAEMON_VERSION.into()),
+                default_workspace_root: None,
+                capabilities: ServerCapabilities::default(),
+                path_aliases: vec![],
+                local_venvs: vec![],
+                last_seen_at: Some(Utc::now()),
+                is_local_alias: false,
+            }],
+        };
+        let ack3 = engine.handle_mesh_frame(gossip, None).await;
+        assert!(matches!(ack3, MeshFrame::GossipPeers { .. }));
+
+        let resp3: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for inbound GossipPeers L1 push")
+                .unwrap();
+        match resp3 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "mesh.synced");
+                assert_eq!(ev.payload["applied"].as_u64(), Some(1));
+            }
+            other => panic!("expected mesh.synced Event for gossip, got {other:?}"),
+        }
+
+        drop(client);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_r3_runner_output_metadata_updates_pane_and_emits_l1_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("p0-2-r3".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let ws_root = dir.path().join("ws-r3");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let ws = tmate_domain::WorkspaceRecord {
+            id: "ws-r3".into(),
+            primary_server_id: "local".into(),
+            workspace_num: 1,
+            name: "ws-r3".into(),
+            root_path: ws_root.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        engine.store.upsert_workspace(&ws).unwrap();
+
+        let pane = PaneRecord {
+            id: "pane-r3".into(),
+            title: "shell".into(),
+            workspace_id: "ws-r3".into(),
+            workspace_name: "ws-r3".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            working_dir: ws.root_path.clone(),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).unwrap();
+
+        let base_rev = engine.current_revision();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let srv_engine = Arc::clone(&engine);
+        let srv = tokio::spawn(async move {
+            serve_client_stream(srv_engine, server).await;
+        });
+
+        write_frame(
+            &mut client,
+            &ClientEnvelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "sub-r3".into(),
+                idempotency_key: None,
+                request: ClientRequest::Subscribe {
+                    since_revision: base_rev,
+                    expected_instance_id: Some(engine.instance_id().to_string()),
+                    visible_panes: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // 1. Runner reports updated CWD + detected_agent="copilot" via L2 Output piggyback.
+        let next_dir = ws_root.join("sub");
+        std::fs::create_dir_all(&next_dir).unwrap();
+        let next_dir_str = next_dir.to_string_lossy().to_string();
+        engine.apply_runner_output_metadata(
+            "pane-r3",
+            Some(next_dir_str.clone()),
+            Some("copilot".to_string()),
+            true,
+            false,
+            None,
+        );
+
+        let ev1: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for pane.updated")
+                .unwrap();
+        match ev1 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "pane.updated");
+                assert_eq!(ev.entity_id, "pane-r3");
+            }
+            other => panic!("expected pane.updated, got {other:?}"),
+        }
+        let stored = engine.store.get_pane("pane-r3").unwrap().unwrap();
+        assert_eq!(stored.working_dir, next_dir_str);
+        assert_eq!(stored.detected_agent.as_deref(), Some("copilot"));
+
+        // 2. Runner reports detected_agent cleared (checked=true, agent=None).
+        engine.apply_runner_output_metadata("pane-r3", None, None, true, false, None);
+        let ev2: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for pane.updated (agent cleared)")
+                .unwrap();
+        match ev2 {
+            ClientResponse::Event(ev) => assert_eq!(ev.event_type, "pane.updated"),
+            other => panic!("expected pane.updated, got {other:?}"),
+        }
+        let stored2 = engine.store.get_pane("pane-r3").unwrap().unwrap();
+        assert_eq!(stored2.detected_agent, None);
+
+        // 3. Runner reports exited=true, exit_code=Some(0) -> pane.exited emitted immediately.
+        engine.apply_runner_output_metadata("pane-r3", None, None, false, true, Some(0));
+        let ev3: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for pane.exited")
+                .unwrap();
+        match ev3 {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "pane.exited");
+                assert_eq!(ev.entity_id, "pane-r3");
+                assert_eq!(ev.payload["exit_code"].as_i64(), Some(0));
+            }
+            other => panic!("expected pane.exited, got {other:?}"),
+        }
+        let stored3 = engine.store.get_pane("pane-r3").unwrap().unwrap();
+        assert_eq!(stored3.status, PaneStatus::Completed);
 
         drop(client);
         let _ = srv.await;

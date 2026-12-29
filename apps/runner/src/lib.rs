@@ -119,6 +119,116 @@ pub struct SpawnSpec {
     pub rows: u16,
 }
 
+/// Incremental OSC 7 (`\x1b]7;file://host/path`) and Windows OSC 9;9 (`\x1b]9;9;path`)
+/// working-directory scanner for raw PTY byte streams (handles chunk-split sequences).
+#[derive(Default)]
+struct OscCwdScanner {
+    state: u8, // 0=ground, 1=saw ESC, 2=in OSC, 3=in OSC saw ESC
+    buf: Vec<u8>,
+}
+
+impl OscCwdScanner {
+    fn feed(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut latest: Option<String> = None;
+        for &b in bytes {
+            match self.state {
+                0 => {
+                    if b == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = 2;
+                    } else if b == 0x1b {
+                        self.state = 1;
+                    } else {
+                        self.state = 0;
+                    }
+                }
+                2 => {
+                    if b == 0x07 {
+                        if let Some(cwd) = Self::parse_osc(&self.buf) {
+                            latest = Some(cwd);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else if b == 0x1b {
+                        self.state = 3;
+                    } else if self.buf.len() < 4096 {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = 0;
+                    }
+                }
+                3 => {
+                    if b == b'\\' {
+                        if let Some(cwd) = Self::parse_osc(&self.buf) {
+                            latest = Some(cwd);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else {
+                        self.buf.clear();
+                        self.state = if b == 0x1b { 1 } else { 0 };
+                    }
+                }
+                _ => self.state = 0,
+            }
+        }
+        latest
+    }
+
+    fn parse_osc(raw: &[u8]) -> Option<String> {
+        let s = std::str::from_utf8(raw).ok()?;
+        if let Some(rest) = s.strip_prefix("9;9;") {
+            let trimmed = rest.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(rest) = s.strip_prefix("7;") {
+            let uri = rest.trim();
+            let after_scheme = uri.strip_prefix("file://")?;
+            let slash_idx = after_scheme.find('/')?;
+            let mut path = Self::percent_decode(&after_scheme[slash_idx..]);
+            // Windows file:///C:/foo -> C:/foo
+            if path.len() >= 3
+                && path.as_bytes()[0] == b'/'
+                && path.as_bytes()[1].is_ascii_alphabetic()
+                && path.as_bytes()[2] == b':'
+            {
+                path.remove(0);
+            }
+            let trimmed = path.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        None
+    }
+
+    fn percent_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
 struct SharedPtyState {
     command_display: String,
     working_dir: String,
@@ -126,6 +236,9 @@ struct SharedPtyState {
     pty_started: bool,
     ring: OutputRingBuffer,
     vt: RunnerVtScreen,
+    osc_cwd: OscCwdScanner,
+    last_os_probe: Option<std::time::Instant>,
+    trailing_probe_due: Option<std::time::Instant>,
     running: bool,
     exit_code: Option<i32>,
 }
@@ -164,6 +277,9 @@ impl PtyPaneHost {
             pty_started: false,
             ring: OutputRingBuffer::new(DEFAULT_RING_CAPACITY),
             vt: RunnerVtScreen::new(init_cols, init_rows),
+            osc_cwd: OscCwdScanner::default(),
+            last_os_probe: None,
+            trailing_probe_due: None,
             running: true,
             exit_code: None,
         }));
@@ -289,6 +405,9 @@ impl PtyPaneHost {
                                 let mut st = reader_state.lock().expect("pty state lock");
                                 st.ring.push(&buf[..n]);
                                 st.vt.feed(&buf[..n]);
+                                if let Some(cwd) = st.osc_cwd.feed(&buf[..n]) {
+                                    st.working_dir = cwd;
+                                }
                                 st.vt.take_pty_writes()
                             };
                             reader_notify.notify_waiters();
@@ -368,7 +487,7 @@ impl PtyPaneHost {
     }
 
     pub fn read_output(&self, since_offset: u64) -> RunnerResponse {
-        let st = self.state.lock().expect("pty state lock");
+        let mut st = self.state.lock().expect("pty state lock");
         let end = st.ring.end_offset();
         let (data, next_offset) = if end == 0 {
             (Vec::new(), 0)
@@ -379,11 +498,53 @@ impl PtyPaneHost {
         } else {
             st.ring.read_since(since_offset)
         };
+        let exited = !st.running;
+        let now = std::time::Instant::now();
+        let trailing_due_now = st.trailing_probe_due.is_some_and(|due| now >= due);
+        let (working_dir, detected_agent, detected_agent_checked) =
+            if !data.is_empty() || exited || trailing_due_now {
+                let probe_cooldown = std::time::Duration::from_millis(500);
+                let should_probe_os = exited
+                    || trailing_due_now
+                    || st
+                        .last_os_probe
+                        .is_none_or(|t| now.saturating_duration_since(t) >= probe_cooldown);
+                if should_probe_os {
+                    st.last_os_probe = Some(now);
+                    st.trailing_probe_due = None;
+                    if st.running
+                        && st.child_pid > 0
+                        && let Some(os_cwd) = live_process_cwd(st.child_pid)
+                    {
+                        st.working_dir = os_cwd;
+                    }
+                    let agent = if st.running && st.child_pid > 0 {
+                        detect_live_agent(st.child_pid)
+                    } else {
+                        None
+                    };
+                    let cwd = (!st.working_dir.is_empty()).then(|| st.working_dir.clone());
+                    (cwd, agent, true)
+                } else {
+                    if st.trailing_probe_due.is_none()
+                        && let Some(last) = st.last_os_probe
+                    {
+                        st.trailing_probe_due = Some(last + probe_cooldown);
+                    }
+                    let cwd = (!st.working_dir.is_empty()).then(|| st.working_dir.clone());
+                    (cwd, None, false)
+                }
+            } else {
+                (None, None, false)
+            };
         RunnerResponse::Output {
             next_offset,
             data,
-            exited: !st.running,
+            exited,
             exit_code: st.exit_code,
+            working_dir,
+            detected_agent,
+            detected_agent_checked,
         }
     }
 
@@ -840,12 +1001,26 @@ impl PtyPaneHost {
             return resp;
         }
         if let RunnerResponse::Output {
-            ref data, exited, ..
+            ref data,
+            exited,
+            detected_agent_checked,
+            ..
         } = resp
             && data.is_empty()
             && !exited
+            && !detected_agent_checked
         {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(budget), notified).await;
+            let mut wait_dur = std::time::Duration::from_millis(budget);
+            if let Some(due) = self
+                .state
+                .lock()
+                .expect("pty state lock")
+                .trailing_probe_due
+            {
+                let remaining = due.saturating_duration_since(std::time::Instant::now());
+                wait_dur = wait_dur.min(remaining);
+            }
+            let _ = tokio::time::timeout(wait_dur, notified).await;
             return self.read_output(since_offset);
         }
         resp
@@ -1251,5 +1426,32 @@ mod tests {
         assert!(matches!(err_resp, RunnerResponse::Error { .. }));
 
         host.terminate();
+    }
+
+    #[test]
+    fn p0_2_r3_osc_cwd_scanner_parses_osc7_osc99_and_split_chunks() {
+        let mut scanner = OscCwdScanner::default();
+
+        // Standard Unix OSC 7 with percent-encoded space, BEL-terminated.
+        assert_eq!(
+            scanner.feed(b"prompt \x1b]7;file://devbox/home/dev/my%20repo\x07$ "),
+            Some("/home/dev/my repo".to_string())
+        );
+
+        // Windows OSC 7 with leading slash before drive letter, ST-terminated across chunks.
+        assert_eq!(scanner.feed(b"\x1b]7;file://host/C:/Users/"), None);
+        assert_eq!(
+            scanner.feed(b"majian/code/teammate\x1b\\"),
+            Some("C:/Users/majian/code/teammate".to_string())
+        );
+
+        // Windows ConPTY / PowerShell OSC 9;9, ST-terminated.
+        assert_eq!(
+            scanner.feed(b"\x1b]9;9;C:\\Users\\majian\\proj\x1b\\"),
+            Some("C:\\Users\\majian\\proj".to_string())
+        );
+
+        // Unrelated OSC (window title OSC 0) does not emit a CWD.
+        assert_eq!(scanner.feed(b"\x1b]0;Window Title\x07"), None);
     }
 }

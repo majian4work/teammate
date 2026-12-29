@@ -77,3 +77,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `tmated` wrote `~/.copilot/hooks/teammate.json` globally for Copilot CLI, Login Shell panes received no MCP wiring, and Codex/Gemini wrote unused `*-hooks.json` files without a CLI loading mechanism.
 - **Reason**: Sandbox/dev instances could corrupt global Copilot hooks for unrelated sessions on the machine, manually typed agents in Login Shell panes lacked Teammate MCP, and Codex/Gemini hooks were never loaded. Per-launch wiring isolates every pane cleanly and leaves user-global configs untouched.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Piggyback Live Pane Metadata on L2 `RunnerResponse::Output`
+
+- **Decision**: Extend L2 `RunnerResponse::Output` with additive optional fields (`working_dir`, `detected_agent`, `detected_agent_checked`) populated on non-empty PTY output and exit frames, and remove `tmated`'s 2.5 s `pane_metadata_watcher` polling loop completely. `tmate-runner` tracks live OSC 7 / Windows OSC 9;9 CWD updates alongside OS CWD and child-agent detection so `tmated` emits `pane.updated` / `pane.exited` directly when L2 output/exit signals arrive.
+- **Previous design**: `tmated` spawned a 2.5 s `pane_metadata_watcher` loop calling `RunnerRequest::GetInfo` on every local pane to detect exits, CWD changes, and manually launched agents in Login Shell panes.
+- **Reason**: Eliminates periodic daemon-to-runner metadata polling (zero idle CPU / IPC wakeups) while keeping L2 backward/forward compatible via `#[serde(default, skip_serializing_if = ...)]`.
+- **Approver**: `@majian4work` (user)

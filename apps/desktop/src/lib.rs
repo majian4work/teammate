@@ -2475,9 +2475,16 @@ impl TmateApp {
     /// Replaces all periodic polling timers; reconnects with 50ms -> 1s exponential backoff
     /// and immediately surfaces a subtle "Reconnecting…" indicator while disconnected.
     fn start_l1_subscription(&mut self, cx: &mut Context<Self>) {
+        // Signal any prior subscription loop to stop before starting a fresh one
+        // (e.g. after recovering from a LocalProtocolMismatch restart).
+        let _ = self.sub_stop_tx.send(true);
+        let (fresh_stop_tx, _) = tokio::sync::watch::channel(false);
+        self.sub_stop_tx = fresh_stop_tx;
+
         enum DesktopSubSignal {
             Connected,
             Reconnecting,
+            ProtocolMismatch(LocalProtocolMismatch),
             Message(tmate_client::SubscriptionMessage),
         }
 
@@ -2504,7 +2511,7 @@ impl TmateApp {
             let mut last_instance_id = initial_inst;
             let mut backoff_ms: u64 = 50;
 
-            loop {
+            'outer: loop {
                 if *stop_rx.borrow() {
                     break;
                 }
@@ -2523,13 +2530,59 @@ impl TmateApp {
                             tokio::select! {
                                 maybe_msg = sub.next() => {
                                     match maybe_msg {
-                                        Some(tmate_client::SubscriptionMessage::Error {
-                                            code,
+                                        Some(tmate_client::SubscriptionMessage::ProtocolMismatch {
+                                            message,
                                             ..
                                         }) => {
-                                            if code == "protocol_mismatch" {
-                                                backoff_ms = backoff_ms.max(1000);
-                                            }
+                                            // AGENTS.md §6.8: never spin-retry on L1 protocol mismatch;
+                                            // surface explicit incompatible-daemon UI and exit loop.
+                                            let mismatch = match sub_client.status().await {
+                                                Ok(st) => LocalProtocolMismatch {
+                                                    daemon_version: st.daemon_version,
+                                                    protocol_version: st.protocol_version,
+                                                    min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                                    l0_overlap: true,
+                                                    legacy_daemon: false,
+                                                    pid: st.pid,
+                                                    busy: false,
+                                                    error: Some(message),
+                                                },
+                                                Err(tmate_client::ClientError::ProtocolMismatch {
+                                                    daemon_version,
+                                                    protocol_version,
+                                                    min_compat_version,
+                                                    l0_overlap,
+                                                    legacy_daemon,
+                                                    pid,
+                                                }) => LocalProtocolMismatch {
+                                                    daemon_version,
+                                                    protocol_version,
+                                                    min_compat_version,
+                                                    l0_overlap,
+                                                    legacy_daemon,
+                                                    pid,
+                                                    busy: false,
+                                                    error: Some(message),
+                                                },
+                                                Err(_) => LocalProtocolMismatch {
+                                                    daemon_version: "unknown".to_string(),
+                                                    protocol_version: 0,
+                                                    min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                                    l0_overlap: true,
+                                                    legacy_daemon: false,
+                                                    pid: 0,
+                                                    busy: false,
+                                                    error: Some(message),
+                                                },
+                                            };
+                                            let _ = sig_tx
+                                                .send(DesktopSubSignal::ProtocolMismatch(mismatch))
+                                                .await;
+                                            break 'outer;
+                                        }
+                                        Some(tmate_client::SubscriptionMessage::Error {
+                                            ..
+                                        }) => {
                                             break;
                                         }
                                         Some(msg) => {
@@ -2583,6 +2636,28 @@ impl TmateApp {
                                 }
                             }
                         }
+                    }
+                    Err(tmate_client::ClientError::ProtocolMismatch {
+                        daemon_version,
+                        protocol_version,
+                        min_compat_version,
+                        l0_overlap,
+                        legacy_daemon,
+                        pid,
+                    }) => {
+                        let _ = sig_tx
+                            .send(DesktopSubSignal::ProtocolMismatch(LocalProtocolMismatch {
+                                daemon_version,
+                                protocol_version,
+                                min_compat_version,
+                                l0_overlap,
+                                legacy_daemon,
+                                pid,
+                                busy: false,
+                                error: None,
+                            }))
+                            .await;
+                        break 'outer;
                     }
                     Err(_) => {}
                 }
@@ -2680,11 +2755,18 @@ impl TmateApp {
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
                 let mut conn_state_change: Option<bool> = None;
+                let mut protocol_mismatch_signal: Option<LocalProtocolMismatch> = None;
 
                 for sig in batch {
                     match sig {
                         DesktopSubSignal::Connected => conn_state_change = Some(false),
                         DesktopSubSignal::Reconnecting => conn_state_change = Some(true),
+                        DesktopSubSignal::ProtocolMismatch(mismatch) => {
+                            protocol_mismatch_signal = Some(mismatch);
+                            conn_state_change = None;
+                            need_snapshot_refresh = false;
+                            need_resync_catchup = false;
+                        }
                         DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Event(ev)) => {
                             need_snapshot_refresh = true;
                             if matches!(
@@ -2717,16 +2799,21 @@ impl TmateApp {
                         ) => {
                             dirty_panes.push((pane_id, exited));
                         }
-                        DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Error {
-                            ..
-                        }) => {}
+                        DesktopSubSignal::Message(
+                            tmate_client::SubscriptionMessage::ProtocolMismatch { .. }
+                            | tmate_client::SubscriptionMessage::Error { .. },
+                        ) => {}
                     }
                 }
 
                 let answerbacks_res = weak.update(cx, |this, cx| {
                     let mut changed = false;
                     let mut reconnected_from_drop = false;
-                    if let Some(reconnecting) = conn_state_change
+                    if let Some(mismatch) = protocol_mismatch_signal {
+                        this.daemon_reconnecting = false;
+                        this.local_protocol_mismatch = Some(mismatch);
+                        changed = true;
+                    } else if let Some(reconnecting) = conn_state_change
                         && this.daemon_reconnecting != reconnecting
                     {
                         if this.daemon_reconnecting && !reconnecting {
@@ -7851,6 +7938,7 @@ impl TmateApp {
                                         this.local_protocol_mismatch = None;
                                         this.sync_tabs_with_snapshot(&snap);
                                         this.snapshot = snap;
+                                        this.start_l1_subscription(cx);
                                     }
                                     Err(e) => {
                                         if let Some(m) = this.local_protocol_mismatch.as_mut() {

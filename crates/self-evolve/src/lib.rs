@@ -329,6 +329,7 @@ pub fn validate_self_evolve_worktree_path(
 }
 
 fn git_cmd() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new("git");
     #[cfg(windows)]
     {

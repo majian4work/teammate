@@ -1818,6 +1818,12 @@ impl TmateClient {
                         break;
                     }
                 }
+                SubscriptionMessage::ProtocolMismatch { message, .. } => {
+                    return Err(ClientError::Remote {
+                        code: "protocol_mismatch".into(),
+                        message,
+                    });
+                }
                 SubscriptionMessage::Error { code, message } => {
                     return Err(ClientError::Remote { code, message });
                 }
@@ -1826,6 +1832,15 @@ impl TmateClient {
         }
         Ok(())
     }
+}
+
+/// Returns true when a daemon `ClientResponse::Error` on `Subscribe` indicates an
+/// incompatible L1 protocol (e.g., an older `tmated` rejecting `Subscribe` as an
+/// unknown variant) rather than a transient transport error.
+pub fn is_subscription_protocol_mismatch(code: &str, message: &str) -> bool {
+    code == "protocol_mismatch"
+        || message.contains("unknown variant")
+        || message.contains("protocol_mismatch")
 }
 
 /// Pushed message delivered over an open L1 subscription stream.
@@ -1842,6 +1857,10 @@ pub enum SubscriptionMessage {
         pane_id: String,
         next_offset: u64,
         exited: bool,
+    },
+    ProtocolMismatch {
+        code: String,
+        message: String,
     },
     Error {
         code: String,
@@ -1926,9 +1945,12 @@ impl L1Subscription {
                         }
                     }
                     Ok(ClientResponse::Error { code, message }) => {
-                        let _ = msg_tx
-                            .send(SubscriptionMessage::Error { code, message })
-                            .await;
+                        let msg = if is_subscription_protocol_mismatch(&code, &message) {
+                            SubscriptionMessage::ProtocolMismatch { code, message }
+                        } else {
+                            SubscriptionMessage::Error { code, message }
+                        };
+                        let _ = msg_tx.send(msg).await;
                         break;
                     }
                     Ok(_) => continue,
@@ -2613,5 +2635,136 @@ mod tests {
         let seen = protos_rx.await.expect("server must observe v1 then v2");
         assert_eq!(seen, vec![1, 2]);
         server_task.await.expect("mock legacy v2 server");
+    }
+
+    #[tokio::test]
+    async fn p0_2_r2_subscription_protocol_mismatch_classified_and_stream_events_errors() {
+        assert!(is_subscription_protocol_mismatch(
+            "protocol_mismatch",
+            "any"
+        ));
+        assert!(is_subscription_protocol_mismatch(
+            "bad_request",
+            "unknown variant `subscribe`, expected one of ..."
+        ));
+        assert!(!is_subscription_protocol_mismatch(
+            "internal_error",
+            "database locked"
+        ));
+
+        let ep_guard = TestIpcEndpoint::new("r2-sub-mismatch");
+        let endpoint = ep_guard.endpoint();
+        let server_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&server_ep);
+            tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
+        };
+
+        // Mock an incompatible daemon whose L0 handshake succeeds but whose L1 handler
+        // rejects `Subscribe` with an unknown-variant error (served twice: once for
+        // client.subscribe(), once for client.stream_events()).
+        let server_task = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &server_ep;
+            for _ in 0..2 {
+                // 1. Answer L0 ControlHello from `ensure_connected()`.
+                {
+                    #[cfg(windows)]
+                    let mut stream = {
+                        use tokio::net::windows::named_pipe::ServerOptions;
+                        let srv = ServerOptions::new()
+                            .create(&server_ep)
+                            .expect("create named pipe (l0)");
+                        srv.connect().await.expect("accept client (l0)");
+                        srv
+                    };
+                    #[cfg(unix)]
+                    let mut stream = {
+                        let (s, _) = unix_listener.accept().await.expect("accept unix (l0)");
+                        s
+                    };
+                    let _hello: L0Envelope = read_frame(&mut stream).await.expect("read L0 hello");
+                    let ack = L0Response::ControlHelloAck {
+                        l0_version: tmate_protocol::L0_VERSION,
+                        l0_supported: tmate_protocol::L0_SUPPORTED,
+                        protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                        app_version: "0.4.0-old".into(),
+                        control_capabilities: tmate_protocol::default_control_capabilities(),
+                        pid: 1234,
+                        data_dir_kind: tmate_protocol::DataDirKind::Sandbox,
+                    };
+                    write_frame(&mut stream, &ack)
+                        .await
+                        .expect("write L0 hello ack");
+                }
+                // 2. Reject L1 Subscribe with unknown variant error frame.
+                {
+                    #[cfg(windows)]
+                    let mut stream = {
+                        use tokio::net::windows::named_pipe::ServerOptions;
+                        let srv = ServerOptions::new()
+                            .create(&server_ep)
+                            .expect("create named pipe (l1)");
+                        srv.connect().await.expect("accept client (l1)");
+                        srv
+                    };
+                    #[cfg(unix)]
+                    let mut stream = {
+                        let (s, _) = unix_listener.accept().await.expect("accept unix (l1)");
+                        s
+                    };
+                    let _req: ClientEnvelope =
+                        read_frame(&mut stream).await.expect("read subscribe");
+                    let err_resp = ClientResponse::Error {
+                        code: "bad_request".into(),
+                        message: "unknown variant `subscribe`, expected one of `status`".into(),
+                    };
+                    write_frame(&mut stream, &err_resp)
+                        .await
+                        .expect("write error frame");
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = TmateClient::new(ClientOptions {
+            ipc_endpoint: endpoint,
+            auto_spawn: false,
+            sandbox_mode: true,
+            data_dir: None,
+            daemon_binary: None,
+        });
+
+        // 1. Direct L1Subscription classifies the frame as ProtocolMismatch.
+        let mut sub = client
+            .subscribe(0, None, vec![])
+            .await
+            .expect("open mock subscription");
+        match sub.next().await {
+            Some(SubscriptionMessage::ProtocolMismatch { code, message }) => {
+                assert_eq!(code, "bad_request");
+                assert!(message.contains("unknown variant `subscribe`"));
+            }
+            other => panic!("expected SubscriptionMessage::ProtocolMismatch, got {other:?}"),
+        }
+        drop(sub);
+
+        // 2. stream_events (used by CLI `tmate events`) returns Err instead of silent Ok(()).
+        let err = client
+            .stream_events(0, |_| true)
+            .await
+            .expect_err("stream_events must fail on protocol mismatch error frame");
+        match err {
+            ClientError::Remote { code, message } => {
+                assert_eq!(code, "protocol_mismatch");
+                assert!(message.contains("unknown variant `subscribe`"));
+            }
+            other => panic!("expected ClientError::Remote, got {other:?}"),
+        }
+
+        server_task.await.expect("mock mismatch server");
     }
 }
