@@ -9068,6 +9068,50 @@ mod tests {
     }
 
     #[test]
+    fn release_compatibility_helper_enforces_pre_1_0_major_minor_floor() {
+        assert!(!super::views::is_release_compatible_with_local(
+            Some("0.2.4"),
+            "0.4.0+16c942f (debug)"
+        ));
+        assert!(!super::views::is_release_compatible_with_local(
+            Some("v0.3.9"),
+            "0.4.0"
+        ));
+        assert!(!super::views::is_release_compatible_with_local(
+            None, "0.4.0"
+        ));
+        assert!(super::views::is_release_compatible_with_local(
+            Some("v0.4.0"),
+            "0.4.0+16c942f"
+        ));
+        assert!(super::views::is_release_compatible_with_local(
+            Some("0.4.1"),
+            "0.4.0"
+        ));
+        assert!(super::views::is_release_compatible_with_local(
+            Some("1.0.0"),
+            "0.4.0"
+        ));
+
+        assert_eq!(
+            super::views::format_no_compatible_release_tooltip(Some("v0.2.4"), Locale::En),
+            "No compatible release available yet (latest v0.2.4)"
+        );
+        assert_eq!(
+            super::views::format_no_compatible_release_tooltip(Some("v0.2.4"), Locale::ZhCn),
+            "暂无兼容的发布版本（最新为 v0.2.4）"
+        );
+        assert_eq!(
+            super::views::format_no_compatible_release_tooltip(None, Locale::En),
+            "No compatible release available yet"
+        );
+        assert_eq!(
+            super::views::format_no_compatible_release_tooltip(None, Locale::ZhCn),
+            "暂无兼容的发布版本"
+        );
+    }
+
+    #[test]
     fn workspace_row_tooltip_surfaces_lock_status_and_real_root_path() {
         assert_eq!(
             super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::En),

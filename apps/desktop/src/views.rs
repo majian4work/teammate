@@ -2886,8 +2886,13 @@ impl TmateApp {
             check_error,
             loc,
         );
+        let latest_release_compatible =
+            is_release_compatible_with_local(latest_release_ver, &local_daemon_ver);
+        let incompat_release_tooltip = (!latest_release_compatible)
+            .then(|| format_no_compatible_release_tooltip(latest_release_tag.as_deref(), loc));
 
         let release_tag_for_all = latest_release_tag.clone();
+        let update_all_tooltip = incompat_release_tooltip.clone();
         let tab_bar = h_flex()
             .flex_shrink_0()
             .h(px(38.0))
@@ -3025,24 +3030,37 @@ impl TmateApp {
                         )
                         .when(has_outdated_node, |el| {
                             el.child(
-                                Button::new("srv-update-all-btn")
-                                    .primary()
-                                    .small()
-                                    .h(px(24.0))
-                                    .disabled(!has_idle_release_outdated)
-                                    .label(t(loc, TextKey::UpdateAllAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let (local_needs, remotes) =
-                                            this.outdated_release_targets();
-                                        this.trigger_upgrade_all_nodes(
-                                            tmate_protocol::UpdateSource::GithubRelease,
-                                            local_needs,
-                                            remotes,
-                                            None,
-                                            release_tag_for_all.clone(),
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .id("srv-update-all-wrap")
+                                    .when_some(update_all_tooltip.clone(), |w, tip| {
+                                        w.tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                                .build(window, cx)
+                                        })
+                                    })
+                                    .child(
+                                        Button::new("srv-update-all-btn")
+                                            .primary()
+                                            .small()
+                                            .h(px(24.0))
+                                            .disabled(
+                                                !has_idle_release_outdated
+                                                    || !latest_release_compatible,
+                                            )
+                                            .label(t(loc, TextKey::UpdateAllAction))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let (local_needs, remotes) =
+                                                    this.outdated_release_targets();
+                                                this.trigger_upgrade_all_nodes(
+                                                    tmate_protocol::UpdateSource::GithubRelease,
+                                                    local_needs,
+                                                    remotes,
+                                                    None,
+                                                    release_tag_for_all.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             )
                         }),
                 )
@@ -3624,31 +3642,46 @@ impl TmateApp {
                                         )
                                     })
                                     .child(
-                                        Button::new(SharedString::from(format!(
-                                            "srv-incompat-upd-{}",
-                                            peer.node_id
-                                        )))
-                                        .primary()
-                                        .small()
-                                        .h(px(24.0))
-                                        .loading(is_updating)
-                                        .disabled(is_updating)
-                                        .label(if is_updating {
-                                            t(loc, TextKey::UpdateStatusUpdating)
-                                        } else {
-                                            t(loc, TextKey::UpdateNodeAction)
-                                        })
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.trigger_upgrade_node(
-                                                    peer_target.clone(),
-                                                    tmate_protocol::UpdateSource::GithubRelease,
-                                                    None,
-                                                    rel_tag.clone(),
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "srv-incompat-upd-wrap-{}",
+                                                peer.node_id
+                                            )))
+                                            .when_some(incompat_release_tooltip.clone(), |w, tip| {
+                                                w.tooltip(move |window, cx| {
+                                                    gpui_kit::component::tooltip::Tooltip::new(
+                                                        tip.clone(),
+                                                    )
+                                                    .build(window, cx)
+                                                })
+                                            })
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "srv-incompat-upd-{}",
+                                                    peer.node_id
+                                                )))
+                                                .primary()
+                                                .small()
+                                                .h(px(24.0))
+                                                .loading(is_updating)
+                                                .disabled(
+                                                    is_updating || !latest_release_compatible,
+                                                )
+                                                .label(if is_updating {
+                                                    t(loc, TextKey::UpdateStatusUpdating)
+                                                } else {
+                                                    t(loc, TextKey::UpdateNodeAction)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_upgrade_node(
+                                                        peer_target.clone(),
+                                                        tmate_protocol::UpdateSource::GithubRelease,
+                                                        None,
+                                                        rel_tag.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
                                     )
                                     .child(
                                         Button::new(SharedString::from(format!(
@@ -6009,6 +6042,43 @@ pub(crate) fn format_dev_sync_subtitle(
     match extract_dev_build_profile_label(build_dir) {
         Some(profile) => format!("v{dev_disp} ({os}/{arch}) · {profile}"),
         None => format!("v{dev_disp} ({os}/{arch})"),
+    }
+}
+
+fn parse_major_minor(version: &str) -> Option<(u64, u64)> {
+    let clean = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+', ' '])
+        .next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor))
+}
+
+/// Pre-1.0 release compatibility rule: the latest GitHub Release is only compatible with the
+/// local daemon when its `(major, minor)` is at least the local daemon's `(major, minor)`.
+pub(crate) fn is_release_compatible_with_local(
+    latest_release_version: Option<&str>,
+    local_daemon_version: &str,
+) -> bool {
+    let Some(rel) = latest_release_version.and_then(parse_major_minor) else {
+        return false;
+    };
+    let Some(local) = parse_major_minor(local_daemon_version) else {
+        return false;
+    };
+    rel >= local
+}
+
+pub(crate) fn format_no_compatible_release_tooltip(
+    latest_release_tag: Option<&str>,
+    loc: tmate_i18n::Locale,
+) -> String {
+    match latest_release_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tag) => t(loc, TextKey::UpdatesNoCompatibleReleaseWithTag).replace("{tag}", tag),
+        None => t(loc, TextKey::UpdatesNoCompatibleRelease).to_string(),
     }
 }
 

@@ -210,6 +210,8 @@ pub enum TextKey {
     UpdatesCheckingStatus,
     UpdatesCheckFailedStatus,
     UpdatesRateLimitedStatus,
+    UpdatesNoCompatibleRelease,
+    UpdatesNoCompatibleReleaseWithTag,
     UpdatesDevSyncSectionTitle,
     UpdatesDevSyncAction,
     UpdatesDevSyncAllAction,
@@ -976,6 +978,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Update check rate limited — try again later"
         }
         (Locale::ZhCn, TextKey::UpdatesRateLimitedStatus) => "检查更新触发限流，请稍后再试",
+        (Locale::En, TextKey::UpdatesNoCompatibleRelease) => "No compatible release available yet",
+        (Locale::ZhCn, TextKey::UpdatesNoCompatibleRelease) => "暂无兼容的发布版本",
+        (Locale::En, TextKey::UpdatesNoCompatibleReleaseWithTag) => {
+            "No compatible release available yet (latest {tag})"
+        }
+        (Locale::ZhCn, TextKey::UpdatesNoCompatibleReleaseWithTag) => {
+            "暂无兼容的发布版本（最新为 {tag}）"
+        }
         (Locale::En, TextKey::UpdatesDevSyncSectionTitle) => "Dev Build Sync (Local)",
         (Locale::ZhCn, TextKey::UpdatesDevSyncSectionTitle) => "开发版同步（本地构建）",
         (Locale::En, TextKey::UpdatesDevSyncAction) => "Sync Build",
