@@ -858,6 +858,7 @@ impl TmatedEngine {
                     "peer `{peer_slug}` has no complete artifact manifest for {target_os}/{target_arch}"
                 )
             })?;
+        crate::artifacts::validate_artifact_manifest_for_cache(&chosen, target_os, target_arch)?;
 
         let tmp_dir =
             std::env::temp_dir().join(format!("tmate-peer-fetch-{}-{nonce}", std::process::id()));

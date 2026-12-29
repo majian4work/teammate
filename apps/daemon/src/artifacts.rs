@@ -348,12 +348,18 @@ pub(crate) fn resolve_bootstrap_artifact_source(
     Ok(BootstrapArtifactSource::GitHubRelease)
 }
 
-fn normalize_version_tag(version: &str) -> String {
+pub(crate) fn normalize_version_tag(version: &str) -> String {
     let trimmed = version.trim();
-    trimmed
+    let without_v = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed);
+    // Strip display-only suffixes after whitespace (e.g. "0.4.0+e8ecbb5 (2026-12-29 15:33Z)"
+    // -> "0.4.0+e8ecbb5") so manifest versions are canonical SemVer safe for cache paths.
+    without_v
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
         .to_string()
 }
 
@@ -364,7 +370,71 @@ fn versions_match_filter(candidate: &str, filter: Option<&str>) -> bool {
     else {
         return true;
     };
-    normalize_version_tag(candidate).eq_ignore_ascii_case(&normalize_version_tag(f))
+    let cand_norm = normalize_version_tag(candidate);
+    let filt_norm = normalize_version_tag(f);
+    if cand_norm.eq_ignore_ascii_case(&filt_norm) {
+        return true;
+    }
+    if !filt_norm.contains('+') {
+        let cand_core = cand_norm.split('+').next().unwrap_or(&cand_norm);
+        return cand_core.eq_ignore_ascii_case(&filt_norm);
+    }
+    false
+}
+
+/// Strictly validate a peer-advertised [`ArtifactManifest`] BEFORE fetching any chunks so
+/// invalid version/platform segments or malformed checksums fail fast instead of discarding
+/// tens of MiB after download.
+pub(crate) fn validate_artifact_manifest_for_cache(
+    manifest: &ArtifactManifest,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<(), String> {
+    let ver = manifest.version.trim();
+    if ver.is_empty() || ver != manifest.version || !is_safe_artifact_segment(ver) {
+        return Err(format!(
+            "peer manifest `{}` has non-canonical version `{}`",
+            manifest.manifest_id, manifest.version
+        ));
+    }
+    if !is_safe_artifact_segment(target_os) || !is_safe_artifact_segment(target_arch) {
+        return Err(format!(
+            "invalid target platform `{target_os}/{target_arch}` for artifact cache"
+        ));
+    }
+    if !manifest.os.eq_ignore_ascii_case(target_os)
+        || !manifest.arch.eq_ignore_ascii_case(target_arch)
+    {
+        return Err(format!(
+            "peer manifest `{}` platform `{}/{}` does not match `{target_os}/{target_arch}`",
+            manifest.manifest_id, manifest.os, manifest.arch
+        ));
+    }
+    let required = required_server_binary_names(target_os);
+    for bin_name in required {
+        let Some(file) = manifest.files.iter().find(|f| f.name == bin_name) else {
+            return Err(format!(
+                "peer manifest `{}` is missing required binary `{bin_name}`",
+                manifest.manifest_id
+            ));
+        };
+        if !is_allowed_artifact_file_name(&file.name) {
+            return Err(format!("disallowed artifact file `{}`", file.name));
+        }
+        if !is_valid_sha256_hex(&file.sha256) {
+            return Err(format!(
+                "peer manifest `{}` has invalid SHA-256 for `{bin_name}`",
+                manifest.manifest_id
+            ));
+        }
+        if file.size == 0 {
+            return Err(format!(
+                "peer manifest `{}` reports zero size for `{bin_name}`",
+                manifest.manifest_id
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_allowed_artifact_file_name(name: &str) -> bool {
@@ -399,6 +469,24 @@ pub(crate) fn list_available_artifacts(
     version_filter: Option<&str>,
     os_filter: Option<&str>,
     arch_filter: Option<&str>,
+) -> Vec<ArtifactManifest> {
+    list_available_artifacts_with_running_bins(
+        data_dir,
+        local_version,
+        version_filter,
+        os_filter,
+        arch_filter,
+        find_local_server_binaries(),
+    )
+}
+
+fn list_available_artifacts_with_running_bins(
+    data_dir: &Path,
+    local_version: &str,
+    version_filter: Option<&str>,
+    os_filter: Option<&str>,
+    arch_filter: Option<&str>,
+    running_bins: Vec<PathBuf>,
 ) -> Vec<ArtifactManifest> {
     let mut out = Vec::new();
     let artifacts_root = data_dir.join("artifacts");
@@ -476,7 +564,7 @@ pub(crate) fn list_available_artifacts(
         .filter(|s| !s.is_empty())
         .is_none_or(|f| host_arch.eq_ignore_ascii_case(f));
     if os_ok && arch_ok && versions_match_filter(local_version, version_filter) {
-        let bins = find_local_server_binaries();
+        let bins = running_bins;
         let required = required_server_binary_names(host_os);
         let named: Vec<(String, PathBuf)> = bins
             .into_iter()
@@ -508,10 +596,11 @@ pub(crate) fn list_available_artifacts(
     out
 }
 
-fn resolve_artifact_file_path(
+fn resolve_artifact_file_path_with_running_bins(
     data_dir: &Path,
     manifest_id: &str,
     file_name: &str,
+    running_bins: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if !is_allowed_artifact_file_name(file_name) {
         return Err(format!("disallowed artifact file name `{file_name}`"));
@@ -523,9 +612,10 @@ fn resolve_artifact_file_path(
                 "running artifact manifest `{manifest_id}` does not match host `{expected_plat}`"
             ));
         }
-        return find_local_server_binaries()
-            .into_iter()
+        return running_bins
+            .iter()
             .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .cloned()
             .ok_or_else(|| format!("running binary `{file_name}` not found on peer"));
     }
     if let Some(rest) = manifest_id.strip_prefix("cache:") {
@@ -557,7 +647,35 @@ pub(crate) fn read_artifact_chunk(
     offset: u64,
     max_len: u32,
 ) -> Result<(Vec<u8>, u64, String, bool), String> {
-    let path = resolve_artifact_file_path(data_dir, manifest_id, file_name)?;
+    let running_bins = if manifest_id.starts_with("running:") {
+        find_local_server_binaries()
+    } else {
+        Vec::new()
+    };
+    read_artifact_chunk_with_running_bins(
+        data_dir,
+        manifest_id,
+        file_name,
+        offset,
+        max_len,
+        &running_bins,
+    )
+}
+
+fn read_artifact_chunk_with_running_bins(
+    data_dir: &Path,
+    manifest_id: &str,
+    file_name: &str,
+    offset: u64,
+    max_len: u32,
+    running_bins: &[PathBuf],
+) -> Result<(Vec<u8>, u64, String, bool), String> {
+    let path = resolve_artifact_file_path_with_running_bins(
+        data_dir,
+        manifest_id,
+        file_name,
+        running_bins,
+    )?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("stat artifact `{file_name}`: {e}"))?;
     let total_size = meta.len();
     if offset > total_size {
@@ -952,5 +1070,99 @@ mod tests {
         std::fs::write(&tmated_path, b"modified-tmated-payload-longer").unwrap();
         let _ = cached_sha256_file(&tmated_path).unwrap();
         assert_eq!(sha256_compute_count_for(&tmated_path), 2);
+    }
+
+    #[test]
+    fn running_artifact_list_fetch_persist_normalizes_display_version_and_validates_early() {
+        let host_os = std::env::consts::OS;
+        let host_arch = std::env::consts::ARCH;
+        let src_tmp = tempfile::tempdir().unwrap();
+        let bin_dir = src_tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let required = required_server_binary_names(host_os);
+        let running_bins: Vec<PathBuf> = required
+            .iter()
+            .map(|name| {
+                let p = bin_dir.join(name);
+                std::fs::write(&p, format!("running-binary-{name}-payload")).unwrap();
+                p
+            })
+            .collect();
+
+        // Producer receives a DAEMON_VERSION containing a build timestamp suffix and must
+        // normalize it to canonical SemVer ("0.4.0+e8ecbb5") while matching a "0.4.0" filter.
+        let manifests = list_available_artifacts_with_running_bins(
+            src_tmp.path(),
+            "0.4.0+e8ecbb5 (2026-12-29 15:33Z)",
+            Some("v0.4.0"),
+            Some(host_os),
+            Some(host_arch),
+            running_bins.clone(),
+        );
+        let running = manifests
+            .iter()
+            .find(|m| m.source == "running_binaries")
+            .expect("running manifest should be listed");
+        assert_eq!(running.version, "0.4.0+e8ecbb5");
+        assert_eq!(
+            running.manifest_id,
+            format!("running:{host_os}-{host_arch}")
+        );
+        validate_artifact_manifest_for_cache(running, host_os, host_arch)
+            .expect("canonical running manifest must pass pre-fetch validation");
+
+        // Receiver must reject non-canonical version strings BEFORE downloading any chunks.
+        let mut dirty = running.clone();
+        dirty.version = "0.4.0+e8ecbb5 (2026-12-29 15:33Z)".to_string();
+        assert!(
+            validate_artifact_manifest_for_cache(&dirty, host_os, host_arch).is_err(),
+            "pre-fetch validation must reject display-suffixed versions"
+        );
+
+        // Full list -> chunked fetch -> persist pipeline for all 3 running binaries.
+        let fetch_tmp = tempfile::tempdir().unwrap();
+        let cache_tmp = tempfile::tempdir().unwrap();
+        let mut fetched = Vec::with_capacity(required.len());
+        for bin_name in required {
+            let meta = running
+                .files
+                .iter()
+                .find(|f| f.name == bin_name)
+                .expect("manifest must contain binary");
+            let mut assembled = Vec::new();
+            let mut offset = 0u64;
+            loop {
+                let (chunk, total, _sha, eof) = read_artifact_chunk_with_running_bins(
+                    src_tmp.path(),
+                    &running.manifest_id,
+                    bin_name,
+                    offset,
+                    7,
+                    &running_bins,
+                )
+                .expect("chunk read from running binary should succeed");
+                assert_eq!(total, meta.size);
+                assembled.extend_from_slice(&chunk);
+                offset += chunk.len() as u64;
+                if eof {
+                    break;
+                }
+            }
+            let tmp_path = fetch_tmp.path().join(bin_name);
+            std::fs::write(&tmp_path, &assembled).unwrap();
+            fetched.push((bin_name.to_string(), tmp_path, meta.sha256.clone()));
+        }
+
+        let persisted = persist_verified_artifact_bundle(
+            cache_tmp.path(),
+            &running.version,
+            host_os,
+            host_arch,
+            &fetched,
+        )
+        .expect("persisting fetched running binaries must succeed");
+        assert_eq!(persisted.version, "0.4.0+e8ecbb5");
+        assert_eq!(persisted.binaries.len(), 3);
     }
 }
