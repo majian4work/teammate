@@ -1975,14 +1975,30 @@ impl TmatedEngine {
             if srv.node_id.as_deref() == Some(self.node_id.as_str()) {
                 return true;
             }
-            srv.source == ServerSource::MeshPeer
-                && !local_slug.is_empty()
-                && local_slug != "local"
-                && (srv.id.eq_ignore_ascii_case(&local_slug)
-                    || srv
-                        .server_slug
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&local_slug)))
+            if srv.source != ServerSource::MeshPeer
+                || local_slug.is_empty()
+                || local_slug == "local"
+            {
+                return false;
+            }
+            let slug_matches = srv.id.eq_ignore_ascii_case(&local_slug)
+                || srv
+                    .server_slug
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&local_slug));
+            if !slug_matches {
+                return false;
+            }
+            // Never hide an Online or currently connected distinct peer — only hide an
+            // Offline/Foreign/nameless ghost with the same claimed canonical slug.
+            match srv.node_id.as_deref() {
+                None => srv.status != ServerStatus::Online,
+                Some(nid) => {
+                    let inactive =
+                        matches!(srv.status, ServerStatus::Offline | ServerStatus::Foreign);
+                    inactive && !self.mesh.is_peer_business_allowed(nid)
+                }
+            }
         };
 
         let is_loopback_alias = |srv: &ServerRecord| -> bool {
