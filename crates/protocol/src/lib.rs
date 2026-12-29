@@ -283,6 +283,14 @@ pub enum ClientRequest {
         /// Set to `true` when forwarded from another peer to prevent recursive delegation loops.
         #[serde(default)]
         delegated: bool,
+        /// Initiator's advertised Mesh address so a delegated peer can instruct the reinstalled
+        /// target to join the initiator directly using `initiator_join_token`.
+        #[serde(default)]
+        initiator_mesh_addr: Option<String>,
+        /// One-time join token issued by the initiator (bound to `server_id` in initiator memory)
+        /// so the target pairs directly with the initiator without changing the Mesh trust model.
+        #[serde(default)]
+        initiator_join_token: Option<String>,
     },
     /// Push local compiled binaries (`tmated`, `tmate-runner`, `tmate`) over SCP,
     /// start remote `tmated`, and join it to this Mesh (for dev/air-gapped workflows).

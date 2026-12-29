@@ -628,6 +628,8 @@ impl TmateClient {
                 target_user: None,
                 target_port: None,
                 delegated: false,
+                initiator_mesh_addr: None,
+                initiator_join_token: None,
             })
             .await?
         {

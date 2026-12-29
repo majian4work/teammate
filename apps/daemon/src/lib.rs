@@ -2399,6 +2399,8 @@ impl TmatedEngine {
                     target_user,
                     target_port,
                     delegated,
+                    initiator_mesh_addr,
+                    initiator_join_token,
                 } => {
                     self.handle_execute_remote_bootstrap(
                         crate::handlers::servers::ExecuteRemoteBootstrapArgs {
@@ -2410,6 +2412,8 @@ impl TmatedEngine {
                             target_user,
                             target_port,
                             delegated,
+                            initiator_mesh_addr,
+                            initiator_join_token,
                         },
                     )
                     .await

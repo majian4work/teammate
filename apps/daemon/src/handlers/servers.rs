@@ -95,6 +95,8 @@ pub(crate) struct ExecuteRemoteBootstrapArgs {
     pub(crate) target_user: Option<String>,
     pub(crate) target_port: Option<u16>,
     pub(crate) delegated: bool,
+    pub(crate) initiator_mesh_addr: Option<String>,
+    pub(crate) initiator_join_token: Option<String>,
 }
 
 impl TmatedEngine {
@@ -907,19 +909,21 @@ impl TmatedEngine {
         ssh: Option<tmate_domain::SshEndpoint>,
         plan: tmate_ssh_bootstrap::ReleaseBootstrapPlan,
         bin_paths: Vec<PathBuf>,
-        peer_addr: String,
-        token: String,
+        join_targets: (String, String, Option<(String, String)>),
         timeout_secs: u64,
     ) -> Result<tmate_ssh_bootstrap::RemoteBootstrapExecution, tokio::task::JoinError> {
         let server_id = plan.server_id.clone();
+        let (peer_addr, token, extra_join) = join_targets;
         let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let mut handle = tokio::task::spawn_blocking(move || {
-            tmate_ssh_bootstrap::execute_remote_local_binary_bootstrap_with_progress(
+            let extra_ref = extra_join.as_ref().map(|(a, t)| (a.as_str(), t.as_str()));
+            tmate_ssh_bootstrap::execute_remote_local_binary_bootstrap_with_options(
                 ssh.as_ref(),
                 plan,
                 &bin_paths,
                 &peer_addr,
                 &token,
+                extra_ref,
                 timeout_secs,
                 |stage| {
                     let _ = stage_tx.send(stage);
@@ -1195,6 +1199,8 @@ impl TmatedEngine {
             target_user,
             target_port,
             delegated,
+            initiator_mesh_addr,
+            initiator_join_token,
         } = args;
         let total_started = std::time::Instant::now();
         let srv_record = self.store.get_server(&server_id).ok().flatten();
@@ -1210,10 +1216,23 @@ impl TmatedEngine {
         });
         let prev_ver = srv_record.as_ref().and_then(|s| s.daemon_version.clone());
         let existing_mesh_peer = self.peer_mesh_addr(&server_id);
-        let token = self
+        let local_token = self
             .mesh
             .create_join_token_for(self.desired_slug_for_server(&server_id));
-        let peer_addr = self.advertise_mesh_addr();
+        let local_peer_addr = self.advertise_mesh_addr();
+        // When executing a delegated bootstrap on behalf of an initiator, have the target join
+        // the initiator directly with the initiator's own one-time token (no transitive trust),
+        // and best-effort also join this executor with our own token.
+        let (peer_addr, token, extra_join) = match (
+            delegated,
+            initiator_mesh_addr.filter(|s| !s.trim().is_empty()),
+            initiator_join_token.filter(|s| !s.trim().is_empty()),
+        ) {
+            (true, Some(init_addr), Some(init_tok)) => {
+                (init_addr, init_tok, Some((local_peer_addr, local_token)))
+            }
+            _ => (local_peer_addr, local_token, None),
+        };
         let explicit_version_pin = release_tag
             .as_deref()
             .is_some_and(|t| !t.is_empty() && t != "latest");
@@ -1269,6 +1288,9 @@ impl TmatedEngine {
                     "attempting delegated SSH bootstrap via same-platform Epoch-1 peer"
                 );
                 self.emit_bootstrap_progress(&server_id, "delegating", Some(peer_slug), None, None);
+                let delegated_token = self
+                    .mesh
+                    .create_join_token_for(self.desired_slug_for_server(&server_id));
                 let delegated_req = ClientRequest::ExecuteRemoteBootstrap {
                     server_id: server_id.clone(),
                     target_os: known_os.clone(),
@@ -1278,6 +1300,8 @@ impl TmatedEngine {
                     target_user: ssh.as_ref().and_then(|s| s.user.clone()),
                     target_port: ssh.as_ref().and_then(|s| s.port),
                     delegated: true,
+                    initiator_mesh_addr: Some(peer_addr.clone()),
+                    initiator_join_token: Some(delegated_token),
                 };
                 match self
                     .try_delegate_bootstrap_to_peer(peer_slug, peer_mesh_addr, delegated_req)
@@ -1636,8 +1660,7 @@ impl TmatedEngine {
                                         ssh.clone(),
                                         plan,
                                         bin_paths,
-                                        peer_addr.clone(),
-                                        token.clone(),
+                                        (peer_addr.clone(), token.clone(), extra_join.clone()),
                                         15,
                                     )
                                     .await
@@ -1713,8 +1736,7 @@ impl TmatedEngine {
                                         ssh.clone(),
                                         plan,
                                         bin_paths,
-                                        peer_addr.clone(),
-                                        token.clone(),
+                                        (peer_addr.clone(), token.clone(), extra_join.clone()),
                                         15,
                                     )
                                     .await
@@ -1797,8 +1819,7 @@ impl TmatedEngine {
                                         ssh.clone(),
                                         plan,
                                         bin_paths,
-                                        peer_addr.clone(),
-                                        token.clone(),
+                                        (peer_addr.clone(), token.clone(), extra_join.clone()),
                                         15,
                                     )
                                     .await

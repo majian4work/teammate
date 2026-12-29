@@ -415,10 +415,14 @@ impl MeshSyncEngine {
 
     /// Collect all canonical names currently occupied by servers other than `exclude_node_id` /
     /// `exclude_server_id` so new or joining servers never collide.
+    /// When `reclaim_existing_id` is `true` (a verified one-time join token bound to
+    /// `exclude_server_id`), an existing record with that ID/slug (such as a reinstalled Foreign
+    /// server whose `node_id` changed) is excluded so it can be updated in place without `-2`.
     fn occupied_server_names(
         &self,
         exclude_node_id: Option<&str>,
         exclude_server_id: Option<&str>,
+        reclaim_existing_id: bool,
     ) -> Vec<String> {
         let mut used = Vec::new();
         let local_slug = self.local_server_slug();
@@ -434,12 +438,18 @@ impl MeshSyncEngine {
                     s.node_id.as_deref() == Some(nid)
                         || (s.id == "local" && nid == self.local_node_id)
                 });
-                let same_unlinked_id = s.node_id.is_none()
-                    && exclude_server_id.is_some_and(|sid| {
-                        tmate_domain::normalize_server_id(&s.id)
-                            == tmate_domain::normalize_server_id(sid)
-                    });
-                if same_node || same_unlinked_id {
+                let matches_excluded_id = exclude_server_id.is_some_and(|sid| {
+                    let norm_sid = tmate_domain::normalize_server_id(sid);
+                    tmate_domain::normalize_server_id(&s.id) == norm_sid
+                        || s.server_slug
+                            .as_deref()
+                            .map(tmate_domain::normalize_server_id)
+                            .as_deref()
+                            == Some(norm_sid.as_str())
+                });
+                let same_unlinked_id = s.node_id.is_none() && matches_excluded_id;
+                let reclaimed_id = reclaim_existing_id && matches_excluded_id;
+                if same_node || same_unlinked_id || reclaimed_id {
                     continue;
                 }
                 if let Some(slug) = s.server_slug.filter(|v| !v.trim().is_empty()) {
@@ -814,7 +824,19 @@ impl MeshSyncEngine {
     /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
     /// Upsert a remote Mesh peer while preserving canonical lowercase `server_id` and any
     /// already-linked SSH alias (`id`, `display_name`, `ssh`, `path_aliases`, `local_venvs`).
-    fn upsert_remote_peer(&self, mut peer: ServerRecord) -> Result<ServerRecord, MeshSyncError> {
+    fn upsert_remote_peer(&self, peer: ServerRecord) -> Result<ServerRecord, MeshSyncError> {
+        self.upsert_remote_peer_with_reclaim(peer, false)
+    }
+
+    /// Same as [`upsert_remote_peer`], and when `reclaim_by_id` is `true` (verified one-time
+    /// join token bound to `peer.id`), reconciles in-place against an existing record with the
+    /// same `id`/`server_slug` even if its `node_id` changed (e.g. after reinstalling a Foreign
+    /// server with a fresh DB).
+    fn upsert_remote_peer_with_reclaim(
+        &self,
+        mut peer: ServerRecord,
+        reclaim_by_id: bool,
+    ) -> Result<ServerRecord, MeshSyncError> {
         peer.id = tmate_domain::normalize_server_id(&peer.id);
         if self.is_peer_forgotten(&peer) {
             return Ok(peer);
@@ -829,6 +851,21 @@ impl MeshSyncEngine {
                 existing_servers
                     .iter()
                     .find(|s| s.id != "local" && s.node_id.as_deref() == Some(nid))
+            })
+            // 1.5. Verified token-bound reinstall: reconcile in-place against the original record.
+            .or_else(|| {
+                if !reclaim_by_id {
+                    return None;
+                }
+                existing_servers.iter().find(|s| {
+                    s.id != "local"
+                        && (tmate_domain::normalize_server_id(&s.id) == peer.id
+                            || s.server_slug
+                                .as_deref()
+                                .map(tmate_domain::normalize_server_id)
+                                .as_deref()
+                                == Some(peer.id.as_str()))
+                })
             })
             // 2. Otherwise match an SshConfig/Custom entry by mesh host or remote hostname.
             .or_else(|| {
@@ -865,6 +902,11 @@ impl MeshSyncEngine {
                         let Some(ep) = s.ssh.as_ref() else {
                             return false;
                         };
+                        // Never hijack a Custom server on a non-default SSH port (e.g. a container
+                        // on host_ip:2224) via host-only matching.
+                        if s.source == ServerSource::Custom && ep.port.unwrap_or(22) != 22 {
+                            return false;
+                        }
                         let ssh_host = ep.hostname.trim();
                         if ssh_host.is_empty() {
                             return false;
@@ -901,10 +943,49 @@ impl MeshSyncEngine {
             });
 
         if let Some(prev) = matched {
+            // If a reinstalled server received a new node_id, forget the old Foreign/incompatible
+            // node_id so stale isolation entries do not linger.
+            if let Some(old_nid) = prev.node_id.as_deref()
+                && peer.node_id.as_deref() != Some(old_nid)
+            {
+                self.forget_incompatible_peer(old_nid);
+            }
             // Preserve local SSH / custom alias in `id` so SSH connections & input aliases work.
             peer.id = tmate_domain::normalize_server_id(&prev.id);
+            if prev.source == ServerSource::Custom {
+                peer.source = ServerSource::Custom;
+            }
             if peer.ssh.is_none() {
                 peer.ssh = prev.ssh.clone();
+            }
+            // Preserve an existing reachable Mesh address (e.g. host-mapped 10.238.4.56:19876
+            // matching the server's SSH host) when the peer advertises a different internal IP
+            // (e.g. Docker bridge 172.18.0.2:9876).
+            if let (Some(prev_addr), Some(new_addr)) =
+                (prev.mesh_addr.as_deref(), peer.mesh_addr.as_deref())
+                && !prev_addr.trim().is_empty()
+            {
+                let extract_host = |raw: &str| {
+                    raw.trim()
+                        .parse::<std::net::SocketAddr>()
+                        .map(|s| s.ip().to_string())
+                        .ok()
+                        .or_else(|| {
+                            raw.trim()
+                                .rsplit_once(':')
+                                .map(|(h, _)| h.trim_matches(['[', ']']).to_string())
+                        })
+                };
+                if let (Some(prev_h), Some(new_h)) =
+                    (extract_host(prev_addr), extract_host(new_addr))
+                    && !prev_h.eq_ignore_ascii_case(&new_h)
+                    && prev
+                        .ssh
+                        .as_ref()
+                        .is_some_and(|ep| ep.hostname.trim().eq_ignore_ascii_case(&prev_h))
+                {
+                    peer.mesh_addr = Some(prev_addr.to_string());
+                }
             }
             // Resolve canonical name with LWW rename timestamp, then first-come-first-served.
             if prev.name_updated_at_ms > peer.name_updated_at_ms {
@@ -1185,7 +1266,8 @@ impl MeshSyncEngine {
                 }
 
                 // First-come-first-served canonical name resolution:
-                let occupied = self.occupied_server_names(Some(&node_id), Some(&peer_id));
+                let occupied =
+                    self.occupied_server_names(Some(&node_id), Some(&peer_id), accepted_join_token);
                 let occupied_refs: Vec<&str> = occupied.iter().map(String::as_str).collect();
                 let (final_slug, final_claimed, assigned_server_slug) =
                     if server_slug_claimed && let Some(ref claimed_slug) = peer_proposed_slug {
@@ -1247,7 +1329,7 @@ impl MeshSyncEngine {
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
                 };
-                let peer = self.upsert_remote_peer(peer)?;
+                let peer = self.upsert_remote_peer_with_reclaim(peer, accepted_join_token)?;
                 self.forget_incompatible_peer_matching(
                     Some(&peer.id),
                     Some(&node_id),
@@ -2815,6 +2897,99 @@ mod tests {
         };
         engine.handle_incoming(gossip2).unwrap();
         assert!(store.get_server("dvt02").unwrap().is_some());
+    }
+
+    #[test]
+    fn reinstalled_foreign_server_reconciles_in_place_without_duplicate_suffix() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "majian-mobl".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // Pre-existing Custom Foreign server with old node_id, port 2224 SSH, and host-mapped mesh_addr.
+        store
+            .upsert_server(&ServerRecord {
+                id: "foreign-024".into(),
+                node_id: Some("node-old-024".into()),
+                server_slug: Some("foreign-024".into()),
+                server_slug_claimed: true,
+                display_name: "foreign-024".into(),
+                source: ServerSource::Custom,
+                status: ServerStatus::Foreign,
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "foreign-024".into(),
+                    hostname: "10.238.4.56".into(),
+                    user: Some("tmtest".into()),
+                    port: Some(2224),
+                    identity_file: None,
+                    proxy_jump: None,
+                }),
+                mesh_addr: Some("10.238.4.56:19876".into()),
+                daemon_version: Some("0.2.4".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.record_incompatible_peer(IncompatiblePeerInfo {
+            node_id: "node-old-024".into(),
+            server_id: "foreign-024".into(),
+            display_name: "foreign-024".into(),
+            mesh_addr: "10.238.4.56:19876".into(),
+            protocol_version: 0,
+            min_supported_protocol: 0,
+            app_version: "0.2.4".into(),
+            reason: "pre-Epoch-1".into(),
+            detected_at_ms: 0,
+            foreign: true,
+        });
+
+        // Initiator issues its own one-time join token bound to `foreign-024`.
+        let tok = engine.create_join_token_for(Some("foreign-024".into()));
+
+        // Reinstalled target connects with a brand new node_id and container-internal mesh_addr.
+        let hello = MeshFrame::Hello {
+            epoch: EPOCH,
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: "node-new-040".into(),
+            server_slug: Some("foreign-024".into()),
+            server_slug_claimed: false,
+            daemon_version: "0.4.0+test".into(),
+            mesh_addr: "172.18.0.2:9876".into(),
+            control_capabilities: default_control_capabilities(),
+            join_token: Some(tok),
+        };
+        let ack = engine
+            .handle_incoming_authenticated(hello, Some("node-new-040"))
+            .unwrap();
+        match ack {
+            MeshFrame::HelloAck {
+                control_only,
+                assigned_server_slug,
+                ..
+            } => {
+                assert!(!control_only);
+                assert_eq!(assigned_server_slug.as_deref(), Some("foreign-024"));
+            }
+            other => panic!("expected HelloAck, got {other:?}"),
+        }
+
+        // Exactly ONE server record (`foreign-024`), no `foreign-024-2`, updated in place!
+        let servers = store.list_servers().unwrap();
+        assert_eq!(
+            servers.len(),
+            1,
+            "must not create duplicate -2 record: {servers:?}"
+        );
+        let srv = &servers[0];
+        assert_eq!(srv.id, "foreign-024");
+        assert_eq!(srv.node_id.as_deref(), Some("node-new-040"));
+        assert_eq!(srv.status, ServerStatus::Online);
+        assert_eq!(srv.source, ServerSource::Custom);
+        assert_eq!(srv.ssh.as_ref().and_then(|e| e.port), Some(2224));
+        assert_eq!(srv.mesh_addr.as_deref(), Some("10.238.4.56:19876"));
+        assert!(!engine.is_peer_foreign("foreign-024", Some("node-old-024"), None));
+        assert!(!engine.is_peer_foreign("foreign-024", Some("node-new-040"), None));
     }
 
     #[tokio::test]

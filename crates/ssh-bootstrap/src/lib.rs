@@ -1176,6 +1176,32 @@ pub fn execute_remote_local_binary_bootstrap_with_progress(
     peer_mesh_addr: &str,
     join_token: &str,
     timeout_secs: u64,
+    on_stage: impl FnMut(&'static str),
+) -> RemoteBootstrapExecution {
+    execute_remote_local_binary_bootstrap_with_options(
+        ssh,
+        plan,
+        local_binaries,
+        peer_mesh_addr,
+        join_token,
+        None,
+        timeout_secs,
+        on_stage,
+    )
+}
+
+/// Same as [`execute_remote_local_binary_bootstrap_with_progress`], with an optional secondary
+/// best-effort Mesh peer `(mesh_addr, join_token)` to also join after the primary join succeeds
+/// (used when a delegated peer joins the target directly to the initiator and best-effort to itself).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_remote_local_binary_bootstrap_with_options(
+    ssh: Option<&SshEndpoint>,
+    plan: ReleaseBootstrapPlan,
+    local_binaries: &[PathBuf],
+    peer_mesh_addr: &str,
+    join_token: &str,
+    extra_join: Option<(&str, &str)>,
+    timeout_secs: u64,
     mut on_stage: impl FnMut(&'static str),
 ) -> RemoteBootstrapExecution {
     if local_binaries.is_empty() {
@@ -1255,7 +1281,11 @@ pub fn execute_remote_local_binary_bootstrap_with_progress(
     //    wait for IPC socket, and join Mesh.
     on_stage("starting");
     let (_, mut start_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
-    start_args.push(build_ssh_scp_install_remote_cmd(peer_mesh_addr, join_token));
+    start_args.push(build_ssh_scp_install_remote_cmd_with_extra(
+        peer_mesh_addr,
+        join_token,
+        extra_join,
+    ));
 
     match hidden_command("ssh").args(&start_args).output() {
         Ok(out) => {
@@ -1288,7 +1318,23 @@ mkdir -p "$HOME/.local/bin/.tmate-scp-stage" "$HOME/.local/share/tmate""#,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token: &str) -> String {
+    build_ssh_scp_install_remote_cmd_with_extra(peer_mesh_addr, join_token, None)
+}
+
+pub(crate) fn build_ssh_scp_install_remote_cmd_with_extra(
+    peer_mesh_addr: &str,
+    join_token: &str,
+    extra_join: Option<(&str, &str)>,
+) -> String {
+    let extra_cmd = match extra_join {
+        Some((addr, tok)) if !addr.trim().is_empty() && !tok.trim().is_empty() => format!(
+            "; \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}' || true",
+            addr, tok
+        ),
+        _ => String::new(),
+    };
     let script = format!(
         "set -eu; \
          find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
@@ -1310,8 +1356,8 @@ pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token:
            tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
            exit 1; \
          fi; \
-         \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}'",
-        peer_mesh_addr, join_token
+         \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}'{}",
+        peer_mesh_addr, join_token, extra_cmd
     );
     wrap_posix_sh(&script)
 }
