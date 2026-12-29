@@ -1316,7 +1316,6 @@ pub fn teardown_remote_server(
     }
 
     let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
-    // COMPAT(sunset: v0.5.0, scope: storage, reason: old installs may still run tmate-supervisor)
     let remote_cmd = "\
         systemctl --user stop tmated.service 2>/dev/null || true; \
         systemctl --user stop teammated.service 2>/dev/null || true; \
@@ -1324,7 +1323,6 @@ pub fn teardown_remote_server(
         pkill -x teammated 2>/dev/null || true; \
         pkill -x tmate-runner 2>/dev/null || true; \
         pkill -x teammate-runner 2>/dev/null || true; \
-        pkill -x tmate-supervisor 2>/dev/null || true; \
         sleep 0.3; \
         pkill -9 -x tmated 2>/dev/null || true; \
         pkill -9 -x teammated 2>/dev/null || true; \

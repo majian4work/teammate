@@ -1,11 +1,12 @@
 {
   "type": "hello",
+  "epoch": 1,
   "l0_supported": [
     1,
     1
   ],
-  "protocol_version": 2,
-  "min_supported_protocol": 2,
+  "protocol_version": 1,
+  "min_supported_protocol": 1,
   "app_version": "0.4.0",
   "control_capabilities": [
     "control_hello",

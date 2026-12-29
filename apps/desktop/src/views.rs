@@ -3509,7 +3509,7 @@ impl TmateApp {
                     let detail =
                         format_incompatible_peer_row_detail(peer, min_proto, proto_ver, loc);
                     let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
-                    let is_legacy = is_legacy_incompatible_peer(peer);
+                    let is_foreign = is_foreign_incompatible_peer(peer);
                     let rel_tag = latest_release_tag.clone();
                     let peer_ctx_target = peer_target.clone();
                     let peer_ctx_nid = peer.node_id.clone();
@@ -3548,7 +3548,7 @@ impl TmateApp {
                                             server_id: peer_ctx_target.clone(),
                                             removable: true,
                                             incompatible_node_id: Some(peer_ctx_nid.clone()),
-                                            allow_restart: !is_legacy,
+                                            allow_restart: !is_foreign,
                                             env_action: None,
                                             can_rename: false,
                                         },
@@ -3595,7 +3595,7 @@ impl TmateApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .when(!is_legacy, |el| {
+                                    .when(!is_foreign, |el| {
                                         let peer_restart_target = peer_target.clone();
                                         el.child(
                                             Button::new(SharedString::from(format!(
@@ -3678,7 +3678,7 @@ impl TmateApp {
                                                                 incompatible_node_id: Some(
                                                                     peer_menu_nid.clone(),
                                                                 ),
-                                                                allow_restart: !is_legacy,
+                                                                allow_restart: !is_foreign,
                                                                 env_action: None,
                                                                 can_rename: false,
                                                             },
@@ -6280,8 +6280,8 @@ pub(crate) fn format_workspace_row_tooltip(
     }
 }
 
-pub(crate) fn is_legacy_incompatible_peer(peer: &tmate_protocol::IncompatiblePeerInfo) -> bool {
-    peer.protocol_version == 0 || peer.app_version.trim().is_empty()
+pub(crate) fn is_foreign_incompatible_peer(peer: &tmate_protocol::IncompatiblePeerInfo) -> bool {
+    peer.foreign || peer.protocol_version == 0 || peer.app_version.trim().is_empty()
 }
 
 pub(crate) fn format_incompatible_peer_title(
@@ -6305,8 +6305,8 @@ pub(crate) fn format_incompatible_peer_summary(
     max_proto: u32,
     loc: tmate_i18n::Locale,
 ) -> String {
-    if is_legacy_incompatible_peer(peer) {
-        return t(loc, TextKey::CompatPeerLegacyReason).to_string();
+    if is_foreign_incompatible_peer(peer) {
+        return t(loc, TextKey::CompatPeerForeignReason).to_string();
     }
     let range = if min_proto == max_proto {
         format!("v{min_proto}")

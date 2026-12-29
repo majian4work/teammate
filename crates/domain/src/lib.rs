@@ -415,7 +415,6 @@ pub fn is_local_server_ref(
     if !local_slug.is_empty() && norm == normalize_server_id(local_slug) {
         return true;
     }
-    // COMPAT(sunset: v0.5.0, scope: address-parser, reason: accept legacy mesh node-id alongside readable local server slug)
     if !local_node_id.is_empty() && norm == normalize_server_id(local_node_id) {
         return true;
     }
@@ -429,10 +428,8 @@ pub fn is_local_server_ref(
 }
 
 /// Check whether a record's `server_id` matches a parsed `TargetAddr.server_id`,
-/// accepting the readable local `server_slug`, `"local"`, and legacy `node_id`
+/// accepting the readable local `server_slug`, `"local"`, and `node_id`
 /// interchangeably for the local server, as well as a remote server's `id` and `node_id`.
-///
-/// COMPAT(sunset: v0.5.0, scope: address-parser, reason: accept legacy node-id and "local" alongside readable local server slug)
 pub fn server_id_matches_target(
     record_server_id: &str,
     target_server_id: &str,

@@ -38,8 +38,15 @@ use tmate_domain::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 2;
-pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = 2;
+pub const L1_VERSION: u32 = 1;
+pub const L1_MIN_COMPAT_VERSION: u32 = 1;
+pub const L2_VERSION: u32 = 1;
+pub const L2_MIN_COMPAT_VERSION: u32 = 1;
+pub const L3_VERSION: u32 = 1;
+pub const L3_MIN_COMPAT_VERSION: u32 = 1;
+
+pub const PROTOCOL_VERSION: u32 = L1_VERSION;
+pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = L1_MIN_COMPAT_VERSION;
 pub const MIN_COMPAT_VERSION: &str = "0.4.0";
 /// Hard cap on a single wire frame (16 MiB) to bound memory usage.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -130,6 +137,9 @@ pub struct IncompatiblePeerInfo {
     pub app_version: String,
     pub reason: String,
     pub detected_at_ms: i64,
+    /// True when the peer omitted `epoch` or advertised an unsupported epoch (Foreign: SSH reinstall only).
+    #[serde(default)]
+    pub foreign: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1067,6 +1077,9 @@ pub enum MeshFrame {
     /// Capabilities, peer lists, and version vectors are exchanged post-handshake via
     /// [`MeshFrame::ExchangeState`] / [`MeshFrame::Welcome`].
     Hello {
+        /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+        #[serde(default)]
+        epoch: u32,
         #[serde(default = "l0::default_l0_supported")]
         l0_supported: [u32; 2],
         protocol_version: u32,
@@ -1091,6 +1104,9 @@ pub enum MeshFrame {
     /// Returned for both full sessions (`control_only: false`) and authenticated
     /// connected-but-incompatible sessions (`control_only: true`).
     HelloAck {
+        /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+        #[serde(default)]
+        epoch: u32,
         #[serde(default = "l0::default_l0_version")]
         l0_version: u32,
         #[serde(default = "l0::default_l0_supported")]
@@ -1357,6 +1373,9 @@ impl MeshFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunnerRequest {
     Hello {
+        /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+        #[serde(default)]
+        epoch: u32,
         #[serde(default = "crate::l0::default_l0_supported")]
         l0_supported: [u32; 2],
         protocol_version: u32,
@@ -1519,6 +1538,9 @@ pub struct RunnerInfo {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum RunnerResponse {
     HelloAck {
+        /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+        #[serde(default)]
+        epoch: u32,
         #[serde(default = "crate::l0::default_l0_version")]
         l0_version: u32,
         #[serde(default = "crate::l0::default_l0_supported")]
@@ -1643,11 +1665,18 @@ mod tests {
 
     #[test]
     fn protocol_version_compatibility_check() {
+        assert_eq!(l0::EPOCH, 1);
+        assert_eq!(l0::L0_VERSION, 1);
+        assert_eq!(L1_VERSION, 1);
+        assert_eq!(L2_VERSION, 1);
+        assert_eq!(L3_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(MIN_COMPAT_PROTOCOL_VERSION, 1);
         assert!(is_compatible_version(PROTOCOL_VERSION));
-        assert!(!is_compatible_version(1));
         assert!(!is_compatible_version(0));
+        assert!(!is_compatible_version(PROTOCOL_VERSION + 1));
         assert!(!is_compatible_version(999));
-        let msg = ProtocolError::VersionMismatch { peer: 1 }.to_string();
+        let msg = ProtocolError::VersionMismatch { peer: 0 }.to_string();
         assert!(msg.contains("upgrade to 0.4"));
     }
 
@@ -1663,20 +1692,30 @@ mod tests {
             CompatibilityState::Matched
         );
         assert_eq!(
-            classify_compatibility(PROTOCOL_VERSION, Some(2), "0.4.1", "0.4.0"),
+            classify_compatibility(
+                PROTOCOL_VERSION,
+                Some(MIN_COMPAT_PROTOCOL_VERSION),
+                "0.4.1",
+                "0.4.0"
+            ),
             CompatibilityState::CompatibleUpgradeAvailable
         );
         assert_eq!(
-            classify_compatibility(PROTOCOL_VERSION, Some(2), "0.4.1", "0.4.2"),
+            classify_compatibility(
+                PROTOCOL_VERSION,
+                Some(MIN_COMPAT_PROTOCOL_VERSION),
+                "0.4.1",
+                "0.4.2"
+            ),
             CompatibilityState::Matched
         );
-        // v0.3.x peer (protocol 1) is strictly incompatible with v0.4.0 (protocol 2).
+        // Peer with protocol 0 or out-of-range version is strictly incompatible.
         assert_eq!(
-            classify_compatibility(1, Some(1), "0.4.0", "0.3.1"),
+            classify_compatibility(0, Some(0), "0.4.0", "0.3.1"),
             CompatibilityState::Incompatible
         );
         assert_eq!(
-            classify_compatibility(99, Some(2), "0.4.0", "0.4.0"),
+            classify_compatibility(99, Some(1), "0.4.0", "0.4.0"),
             CompatibilityState::Incompatible
         );
         assert_eq!(

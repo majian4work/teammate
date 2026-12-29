@@ -11,7 +11,55 @@ use tmate_domain::{
     HlcTimestamp, PaneRecord, PaneStatus, PrRecord, ServerRecord, VersionVector, WorkspaceRecord,
 };
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const STORAGE_EPOCH: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Authoritative Epoch 1 baseline `v1` table/column contract.
+const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
+    ("meta", &["key", "value"]),
+    ("servers", &["id", "payload_json", "updated_at"]),
+    ("workspaces", &["id", "payload_json", "updated_at"]),
+    ("panes", &["id", "payload_json", "updated_at"]),
+    ("prs", &["id", "repo", "payload_json", "updated_at"]),
+    ("bot_rules", &["id", "payload_json", "updated_at"]),
+    (
+        "bot_runs",
+        &[
+            "id",
+            "rule_id",
+            "idempotency_key",
+            "payload_json",
+            "started_at",
+        ],
+    ),
+    ("dynamic_credentials", &["id", "payload_json", "updated_at"]),
+    (
+        "custom_credentials",
+        &["name", "payload_json", "updated_at"],
+    ),
+    (
+        "approvals",
+        &["id", "status", "version", "payload_json", "created_at"],
+    ),
+    ("audit_log", &["id", "timestamp", "payload_json"]),
+    (
+        "causal_events",
+        &[
+            "origin_node_id",
+            "origin_seq",
+            "hlc_wall_ms",
+            "hlc_logical",
+            "entity_type",
+            "entity_id",
+            "payload_json",
+        ],
+    ),
+    ("teams", &["id", "payload_json", "updated_at"]),
+    (
+        "team_messages",
+        &["id", "team_id", "created_at", "payload_json"],
+    ),
+];
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -29,6 +77,8 @@ pub enum StorageError {
     },
     #[error("record not found: {0}")]
     NotFound(String),
+    #[error("incompatible database schema: {0}")]
+    IncompatibleSchema(String),
 }
 
 type RecentAllocsMap = std::collections::HashMap<String, Vec<(u32, std::time::Instant)>>;
@@ -73,9 +123,13 @@ impl Store {
 
     fn configure_and_migrate(&self) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+
+        // Validate BEFORE enabling WAL mode so rejected/incompatible DBs are never mutated on disk.
+        Self::validate_existing_schema_against_baseline_v1(&conn)?;
+
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
         conn.execute_batch(
@@ -179,9 +233,10 @@ impl Store {
             "#,
         )?;
 
-        Self::migrate_v03_sessions_to_v04_panes(&conn)?;
-        Self::migrate_custom_display_name_to_server_slug(&conn)?;
-
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('epoch', ?1)",
+            params![STORAGE_EPOCH.to_string()],
+        )?;
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
@@ -189,166 +244,95 @@ impl Store {
         Ok(())
     }
 
-    /// One-shot idempotent migration: promote legacy `custom_display_name` on `ServerRecord`
-    /// rows into the single canonical `server_slug` + `display_name` with `server_slug_claimed = true`,
-    /// then drop the legacy `custom_display_name` JSON field.
-    fn migrate_custom_display_name_to_server_slug(conn: &Connection) -> Result<(), StorageError> {
-        let mut stmt = conn.prepare("SELECT id, payload_json FROM servers")?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    /// Epoch 1 baseline `v1` validator:
+    /// - Empty database: allowed (will be initialized fresh as Epoch 1 `v1`).
+    /// - Existing database whose tables/columns match baseline `v1` (including pre-reset dev DBs
+    ///   without `meta.epoch`): allowed and tagged in-place as `epoch = 1, schema_version = 1`
+    ///   so local data is preserved.
+    /// - Existing database with legacy/unknown tables (e.g. `sessions`), mismatched columns,
+    ///   unsupported `epoch`, or newer Epoch 1 `schema_version` (downgrade without backup):
+    ///   refused with a clear [`StorageError::IncompatibleSchema`] message.
+    fn validate_existing_schema_against_baseline_v1(conn: &Connection) -> Result<(), StorageError> {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let existing_tables: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        for (id, payload) in rows {
-            if !payload.contains("\"custom_display_name\"") {
-                continue;
-            }
-            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload) else {
-                continue;
-            };
-            let Some(obj) = val.as_object_mut() else {
-                continue;
-            };
-            let legacy = obj
-                .remove("custom_display_name")
-                .and_then(|v| v.as_str().map(str::to_string));
-            if let Some(custom) = legacy
-                .as_deref()
-                .map(tmate_domain::sanitize_server_slug)
-                .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
-            {
-                obj.insert(
-                    "server_slug".to_string(),
-                    serde_json::Value::String(custom.clone()),
-                );
-                obj.insert(
-                    "display_name".to_string(),
-                    serde_json::Value::String(custom),
-                );
-                obj.insert(
-                    "server_slug_claimed".to_string(),
-                    serde_json::Value::Bool(true),
-                );
-                let prev_ts = obj
-                    .get("name_updated_at_ms")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                if prev_ts <= 0 {
-                    obj.insert(
-                        "name_updated_at_ms".to_string(),
-                        serde_json::Value::Number(Utc::now().timestamp_millis().into()),
-                    );
-                }
-            }
-            if let Ok(updated) = serde_json::to_string(&val) {
-                conn.execute(
-                    "UPDATE servers SET payload_json = ?1 WHERE id = ?2",
-                    params![updated, id],
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// One-shot forward migration from v0.3.x (`sessions` table + `sess-*` IDs + `session_id` JSON keys)
-    /// to v0.4.0 (`panes` table + `pane-*` IDs + `pane_id` JSON keys). Idempotent.
-    fn migrate_v03_sessions_to_v04_panes(conn: &Connection) -> Result<(), StorageError> {
-        let has_legacy_sessions_table: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? != 0;
-        let current_schema: i64 = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        if !has_legacy_sessions_table && current_schema >= SCHEMA_VERSION {
+        if existing_tables.is_empty() {
             return Ok(());
         }
 
-        if has_legacy_sessions_table {
-            let mut stmt = conn.prepare("SELECT id, payload_json, updated_at FROM sessions")?;
-            let rows: Vec<(String, String, String)> = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-
-            for (old_id, payload, updated_at) in rows {
-                let new_id = rewrite_sess_id(&old_id);
-                let new_payload = rewrite_v03_json_to_v04(&payload);
-                conn.execute(
-                    "INSERT OR IGNORE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                    params![new_id, new_payload, updated_at],
-                )?;
+        let mut unexpected_tables = Vec::new();
+        for table in &existing_tables {
+            if !BASELINE_V1_TABLES
+                .iter()
+                .any(|(expected, _)| *expected == table.as_str())
+            {
+                unexpected_tables.push(table.clone());
             }
-            conn.execute("DROP TABLE sessions", [])?;
+        }
+        if !unexpected_tables.is_empty() {
+            return Err(StorageError::IncompatibleSchema(format!(
+                "database contains unexpected/legacy table(s) [{}] not in Epoch 1 baseline v{SCHEMA_VERSION}; back up and reset the database directory before starting tmated",
+                unexpected_tables.join(", ")
+            )));
         }
 
-        // Rewrite JSON payloads in all tables that may contain `session_id`, `resolved_session_id`, or `sess-*` IDs.
-        for table in [
-            "panes",
-            "teams",
-            "team_messages",
-            "audit_log",
-            "approvals",
-            "bot_runs",
-            "workspaces",
-            "servers",
-            "prs",
-            "bot_rules",
-        ] {
-            let select_sql = format!("SELECT id, payload_json FROM {table}");
-            let update_sql = format!("UPDATE {table} SET payload_json = ?1 WHERE id = ?2");
-            let mut stmt = conn.prepare(&select_sql)?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        for table in &existing_tables {
+            let expected_cols = BASELINE_V1_TABLES
+                .iter()
+                .find(|(name, _)| *name == table.as_str())
+                .map(|(_, cols)| *cols)
+                .unwrap_or(&[]);
+            let pragma_sql = format!("PRAGMA table_info(\"{table}\")");
+            let mut col_stmt = conn.prepare(&pragma_sql)?;
+            let mut actual_cols: Vec<String> = col_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for (id, payload) in rows {
-                let rewritten = rewrite_v03_json_to_v04(&payload);
-                if rewritten != payload {
-                    conn.execute(&update_sql, params![rewritten, id])?;
+            drop(col_stmt);
+
+            let mut expected_sorted: Vec<&str> = expected_cols.to_vec();
+            expected_sorted.sort_unstable();
+            actual_cols.sort_unstable();
+            let actual_refs: Vec<&str> = actual_cols.iter().map(String::as_str).collect();
+            if actual_refs != expected_sorted {
+                return Err(StorageError::IncompatibleSchema(format!(
+                    "table `{table}` columns {:?} do not match Epoch 1 baseline v{SCHEMA_VERSION} {:?}; back up and reset the database before starting tmated",
+                    actual_refs, expected_sorted
+                )));
+            }
+        }
+
+        if existing_tables.iter().any(|t| t == "meta") {
+            let stored_epoch: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key = 'epoch'", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(ref epoch_str) = stored_epoch {
+                let parsed_epoch = epoch_str.parse::<i64>().ok();
+                if parsed_epoch != Some(STORAGE_EPOCH) {
+                    return Err(StorageError::IncompatibleSchema(format!(
+                        "database epoch `{epoch_str}` is not supported by this build (expected epoch {STORAGE_EPOCH}); reinstall or restore a matching backup"
+                    )));
                 }
-            }
-        }
-
-        // Rewrite causal_events: entity_type 'session' -> 'pane', entity_id 'sess-*' -> 'pane-*', and payload_json.
-        {
-            let mut stmt = conn.prepare(
-                "SELECT origin_node_id, origin_seq, entity_type, entity_id, payload_json FROM causal_events",
-            )?;
-            let rows: Vec<(String, i64, String, String, String)> = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for (origin_node_id, origin_seq, entity_type, entity_id, payload) in rows {
-                let new_type = if entity_type == "session" {
-                    "pane".to_string()
-                } else {
-                    entity_type.clone()
-                };
-                let new_eid = rewrite_sess_id(&entity_id);
-                let new_payload = rewrite_v03_json_to_v04(&payload);
-                if new_type != entity_type || new_eid != entity_id || new_payload != payload {
-                    conn.execute(
-                        "UPDATE causal_events SET entity_type = ?1, entity_id = ?2, payload_json = ?3
-                         WHERE origin_node_id = ?4 AND origin_seq = ?5",
-                        params![new_type, new_eid, new_payload, origin_node_id, origin_seq],
-                    )?;
+                let stored_ver: Option<i64> = conn
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = 'schema_version'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|s| s.parse::<i64>().ok());
+                if let Some(ver) = stored_ver
+                    && ver > SCHEMA_VERSION
+                {
+                    return Err(StorageError::IncompatibleSchema(format!(
+                        "database schema_version v{ver} is newer than this build's supported v{SCHEMA_VERSION}; restore a pre-upgrade DB backup before downgrading"
+                    )));
                 }
             }
         }
@@ -1903,53 +1887,6 @@ impl Store {
     }
 }
 
-fn rewrite_sess_id(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("sess-") {
-        format!("pane-{rest}")
-    } else {
-        raw.to_string()
-    }
-}
-
-fn rewrite_v03_value_to_v04(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::String(s) => {
-            if s.contains("sess-") {
-                *s = s.replace("sess-", "pane-");
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                rewrite_v03_value_to_v04(item);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            let old_entries: Vec<(String, serde_json::Value)> =
-                std::mem::take(map).into_iter().collect();
-            for (k, mut v) in old_entries {
-                rewrite_v03_value_to_v04(&mut v);
-                let new_key = match k.as_str() {
-                    "session_id" => "pane_id".to_string(),
-                    "resolved_session_id" => "resolved_pane_id".to_string(),
-                    _ => k,
-                };
-                map.insert(new_key, v);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_v03_json_to_v04(raw: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(mut val) => {
-            rewrite_v03_value_to_v04(&mut val);
-            serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string())
-        }
-        Err(_) => raw.replace("sess-", "pane-"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,42 +2117,123 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_custom_display_name_to_server_slug() {
+    fn baseline_v1_tags_matching_existing_db_in_place_and_preserves_data() {
         let dir = tempdir().unwrap();
-        let db_path = dir.path().join("legacy_custom_name.db");
+        let db_path = dir.path().join("pre_epoch1_dev.db");
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
-                "CREATE TABLE servers (
-                    id TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );",
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE servers (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '2');",
             )
             .unwrap();
-            let legacy_json = serde_json::json!({
-                "id": "bmg-ssh",
-                "node_id": "node-bmg-99",
-                "server_slug": null,
-                "display_name": "Old Label",
-                "custom_display_name": "My GPU Box",
-                "source": "mesh_peer",
-                "status": "online"
-            })
-            .to_string();
+            let srv = ServerRecord {
+                id: "gpu-box".into(),
+                node_id: Some("node-gpu-1".into()),
+                server_slug: Some("gpu-box".into()),
+                display_name: "gpu-box".into(),
+                source: tmate_domain::ServerSource::MeshPeer,
+                status: tmate_domain::ServerStatus::Online,
+                ..Default::default()
+            };
             conn.execute(
                 "INSERT INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                params!["bmg-ssh", legacy_json, "2026-01-01T00:00:00Z"],
+                params![
+                    srv.id,
+                    serde_json::to_string(&srv).unwrap(),
+                    "2026-12-01T00:00:00Z"
+                ],
             )
             .unwrap();
         }
 
         let store = Store::open(&db_path).unwrap();
-        let srv = store.get_server("bmg-ssh").unwrap().unwrap();
-        assert_eq!(srv.server_slug.as_deref(), Some("my-gpu-box"));
-        assert_eq!(srv.display_name, "my-gpu-box");
-        assert!(srv.server_slug_claimed);
-        assert!(srv.name_updated_at_ms > 0);
+        assert_eq!(store.get_meta("epoch").unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("1")
+        );
+        let srv = store.get_server("gpu-box").unwrap().unwrap();
+        assert_eq!(srv.server_slug.as_deref(), Some("gpu-box"));
+    }
+
+    #[test]
+    fn baseline_v1_rejects_legacy_sessions_table() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v03.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let err = Store::open(&db_path)
+            .err()
+            .expect("legacy sessions DB must fail");
+        assert!(
+            matches!(err, StorageError::IncompatibleSchema(_)),
+            "expected IncompatibleSchema, got {err:?}"
+        );
+        assert!(err.to_string().contains("sessions"), "err={err}");
+    }
+
+    #[test]
+    fn baseline_v1_rejects_mismatched_table_columns() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mismatched_cols.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE panes (id TEXT PRIMARY KEY, legacy_blob TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let err = Store::open(&db_path)
+            .err()
+            .expect("mismatched columns DB must fail");
+        assert!(matches!(err, StorageError::IncompatibleSchema(_)));
+        assert!(err.to_string().contains("panes"), "err={err}");
+    }
+
+    #[test]
+    fn baseline_v1_rejects_unknown_epoch_and_downgrade_schema_version() {
+        let dir = tempdir().unwrap();
+        let wrong_epoch_path = dir.path().join("wrong_epoch.db");
+        {
+            let conn = Connection::open(&wrong_epoch_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('epoch', '2');
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '1');",
+            )
+            .unwrap();
+        }
+        let err = Store::open(&wrong_epoch_path)
+            .err()
+            .expect("wrong epoch must fail");
+        assert!(matches!(err, StorageError::IncompatibleSchema(_)));
+        assert!(err.to_string().contains("epoch"), "err={err}");
+
+        let future_schema_path = dir.path().join("future_schema.db");
+        {
+            let conn = Connection::open(&future_schema_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta (key, value) VALUES ('epoch', '1');
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '2');",
+            )
+            .unwrap();
+        }
+        let err = Store::open(&future_schema_path)
+            .err()
+            .expect("downgrade from schema v2 to v1 must fail");
+        assert!(matches!(err, StorageError::IncompatibleSchema(_)));
+        assert!(err.to_string().contains("schema_version"), "err={err}");
     }
 
     #[test]
@@ -2419,164 +2437,5 @@ mod tests {
             store.migrate_local_server_id("node-canon-42").unwrap(),
             (0, 0)
         );
-    }
-
-    #[test]
-    fn migrates_v03_sessions_db_to_v04_panes_and_rewrites_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("legacy-v03.sqlite");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO meta (key, value) VALUES ('schema_version', '1');
-                CREATE TABLE servers (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-                CREATE TABLE workspaces (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-                CREATE TABLE sessions (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-                CREATE TABLE teams (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
-                CREATE TABLE team_messages (id TEXT PRIMARY KEY, team_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL);
-                CREATE TABLE audit_log (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, payload_json TEXT NOT NULL);
-                CREATE TABLE causal_events (
-                    origin_node_id TEXT NOT NULL, origin_seq INTEGER NOT NULL,
-                    hlc_wall_ms INTEGER NOT NULL, hlc_logical INTEGER NOT NULL,
-                    entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL,
-                    PRIMARY KEY (origin_node_id, origin_seq)
-                );
-                "#,
-            )
-            .unwrap();
-
-            let now = Utc::now().to_rfc3339();
-            let sess_json = serde_json::json!({
-                "id": "sess-abc123",
-                "server_id": "node-local",
-                "workspace_id": "ws-1",
-                "workspace_num": 1,
-                "tab_num": 1,
-                "pane_num": 1,
-                "name": "Shell",
-                "root_path": "/tmp/proj",
-                "runtime": "login_shell",
-                "status": "running",
-                "updated_at": now
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO sessions (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                params!["sess-abc123", sess_json, now],
-            )
-            .unwrap();
-
-            let team_json = serde_json::json!({
-                "id": "team-1",
-                "name": "core",
-                "members": [{
-                    "alias": "coder",
-                    "server_id": "node-local",
-                    "workspace_id": "ws-1",
-                    "session_id": "sess-abc123"
-                }],
-                "created_at_ms": 1,
-                "updated_at_ms": 1
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO teams (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                params!["team-1", team_json, 1i64],
-            )
-            .unwrap();
-
-            let msg_json = serde_json::json!({
-                "id": "msg-1",
-                "team_id": "team-1",
-                "author": { "kind": "user" },
-                "body": "hi @coder",
-                "mentions": [{ "kind": "pane", "server_id": "node-local", "session_id": "sess-abc123", "display": "coder" }],
-                "dispatches": [{
-                    "target_display": "coder",
-                    "resolved_session_id": "sess-abc123",
-                    "status": "done",
-                    "updated_at_ms": 1
-                }],
-                "created_at_ms": 1
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO team_messages (id, team_id, created_at, payload_json) VALUES (?1, ?2, ?3, ?4)",
-                params!["msg-1", "team-1", 1i64, msg_json],
-            )
-            .unwrap();
-
-            let audit_json = serde_json::json!({
-                "id": "aud-1",
-                "timestamp": now,
-                "actor": "user",
-                "action": "pane.created",
-                "target": "sess-abc123",
-                "server_id": "node-local",
-                "session_id": "sess-abc123",
-                "detail": "opened sess-abc123"
-            })
-            .to_string();
-            conn.execute(
-                "INSERT INTO audit_log (id, timestamp, payload_json) VALUES (?1, ?2, ?3)",
-                params!["aud-1", now, audit_json],
-            )
-            .unwrap();
-
-            conn.execute(
-                "INSERT INTO causal_events (origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params!["node-local", 1i64, 100i64, 0i64, "session", "sess-abc123", sess_json],
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&db_path).unwrap();
-        assert_eq!(
-            store.get_meta("schema_version").unwrap().as_deref(),
-            Some("2")
-        );
-
-        // Legacy sessions table must be dropped.
-        let has_sessions_table: i64 = store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(has_sessions_table, 0);
-
-        // Pane migrated with pane-abc123 id.
-        let pane = store
-            .get_pane("pane-abc123")
-            .unwrap()
-            .expect("migrated pane");
-        assert_eq!(pane.id, "pane-abc123");
-
-        // Team member migrated.
-        let team = store.get_team("team-1").unwrap().expect("migrated team");
-        assert_eq!(team.members[0].pane_id.as_deref(), Some("pane-abc123"));
-
-        // Team message dispatch migrated.
-        let msgs = store.list_team_messages("team-1", 10, None).unwrap();
-        assert_eq!(msgs[0].dispatches[0].resolved_pane_id, "pane-abc123");
-
-        // Audit log migrated.
-        let audits = store.list_audit(10).unwrap();
-        assert_eq!(audits[0].target, "pane-abc123");
-        assert!(audits[0].detail.contains("pane-abc123"));
-
-        // Causal event migrated.
-        let evs = store.events_missing_for(&VersionVector::default()).unwrap();
-        assert_eq!(evs[0].entity_type, "pane");
-        assert_eq!(evs[0].entity_id, "pane-abc123");
-        let ev_pane: PaneRecord = serde_json::from_str(&evs[0].payload_json).unwrap();
-        assert_eq!(ev_pane.id, "pane-abc123");
     }
 }

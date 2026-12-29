@@ -22,7 +22,7 @@ use tmate_domain::{
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, HandoffReport,
+    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH, HandoffReport,
     IncompatibleEntitiesReport, IncompatiblePeerInfo, IncompatibleRunnerInfo, L0_SUPPORTED,
     L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MemoryConfigView,
     MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlHelloInfo {
+    pub epoch: u32,
     pub negotiated_l0: Option<u32>,
     pub l0_supported: [u32; 2],
     pub app_version: String,
@@ -60,7 +61,7 @@ pub enum ClientError {
         format_protocol_mismatch_error(
             daemon_version,
             *protocol_version,
-            *legacy_daemon,
+            *foreign,
             *pid
         )
     )]
@@ -69,7 +70,7 @@ pub enum ClientError {
         protocol_version: u32,
         min_compat_version: u32,
         l0_overlap: bool,
-        legacy_daemon: bool,
+        foreign: bool,
         pid: u32,
     },
     #[error("unexpected response from tmated")]
@@ -79,7 +80,7 @@ pub enum ClientError {
 fn format_protocol_mismatch_error(
     daemon_version: &str,
     protocol_version: u32,
-    legacy_daemon: bool,
+    foreign: bool,
     pid: u32,
 ) -> String {
     let pid_part = if pid > 0 {
@@ -87,10 +88,9 @@ fn format_protocol_mismatch_error(
     } else {
         String::new()
     };
-    if legacy_daemon {
+    if foreign {
         format!(
-            "protocol mismatch with local tmated: an older tmated (before {}){pid_part} is running (client={} protocol v{PROTOCOL_VERSION}) — run 'tmate daemon restart'",
-            tmate_protocol::MIN_COMPAT_VERSION,
+            "protocol mismatch with local tmated: unrecognized / foreign tmated{pid_part} is running (expected epoch {EPOCH}, client={} protocol v{PROTOCOL_VERSION}) — run 'tmate daemon restart' or reinstall",
             tmate_domain::FULL_VERSION
         )
     } else {
@@ -200,21 +200,34 @@ impl TmateClient {
             | Err(ClientError::Protocol(tmate_protocol::ProtocolError::Eof))
             | Err(ClientError::UnexpectedResponse)
             | Err(ClientError::Remote { .. }) => {
-                // Connected to a pre-L0 local daemon (before MIN_COMPAT_VERSION) that cannot
-                // decode L0 ControlHello. Classify as `legacy_daemon: true` so Desktop/CLI offer
-                // "Restart daemon" instead of "no L0 overlap / reinstall".
+                // Connected to a foreign daemon that cannot speak Epoch 1 L0 ControlHello.
                 let pid = self.probe_local_ipc_server_pid().await.unwrap_or(0);
                 return Err(ClientError::ProtocolMismatch {
-                    daemon_version: format!("before {}", tmate_protocol::MIN_COMPAT_VERSION),
+                    daemon_version: "unrecognized".to_string(),
                     protocol_version: 0,
                     min_compat_version: 0,
                     l0_overlap: false,
-                    legacy_daemon: true,
+                    foreign: true,
                     pid,
                 });
             }
             Err(other) => return Err(other),
         };
+
+        if info.epoch != EPOCH {
+            return Err(ClientError::ProtocolMismatch {
+                daemon_version: if info.app_version.is_empty() {
+                    "unrecognized".to_string()
+                } else {
+                    info.app_version
+                },
+                protocol_version: info.protocol_version,
+                min_compat_version: info.min_supported_protocol,
+                l0_overlap: false,
+                foreign: true,
+                pid: info.pid,
+            });
+        }
 
         let l0_overlap = info.negotiated_l0.is_some();
         let business_compat = is_compatible_version(info.protocol_version)
@@ -227,7 +240,7 @@ impl TmateClient {
                 protocol_version: info.protocol_version,
                 min_compat_version: info.min_supported_protocol,
                 l0_overlap,
-                legacy_daemon: false,
+                foreign: false,
                 pid: info.pid,
             });
         }
@@ -241,8 +254,8 @@ impl TmateClient {
         probe_ipc_server_pid(&self.options.ipc_endpoint, self.options.data_dir.as_deref()).await
     }
 
-    /// Stop the local `tmated`, seamlessly handling both L0 daemons (`ControlShutdown`) and
-    /// pre-L0 legacy daemons (legacy `ShutdownDaemon` envelope + IPC owner PID termination).
+    /// Stop the local `tmated` via L0 `ControlShutdown`, falling back to OS PID termination
+    /// if the daemon does not exit cleanly.
     pub async fn stop_local_daemon(&self) -> Result<String, ClientError> {
         let old_pid = match self.control_hello().await {
             Ok(info) => Some(info.pid),
@@ -252,25 +265,10 @@ impl TmateClient {
             Err(_) => self.probe_local_ipc_server_pid().await,
         };
 
-        // 1. Try L0 ControlShutdown first (exits the daemon cleanly if it speaks L0).
-        let mut graceful_sent = self.shutdown_daemon().await.is_ok();
+        // 1. Try L0 ControlShutdown first (exits the daemon cleanly if it speaks Epoch 1 L0).
+        let graceful_sent = self.shutdown_daemon().await.is_ok();
 
-        // 2. If L0 ControlShutdown failed (e.g. pre-L0 daemon), send legacy pre-L0
-        //    `ShutdownDaemon` envelope — try protocol v1 first (v0.3.x), then v2 (early v0.4).
-        //    Only a non-error reply or immediate connection close counts as graceful acceptance.
-        if !graceful_sent {
-            for legacy_proto in [1u32, 2u32] {
-                if send_legacy_shutdown_frame(&self.options.ipc_endpoint, legacy_proto)
-                    .await
-                    .is_ok()
-                {
-                    graceful_sent = true;
-                    break;
-                }
-            }
-        }
-
-        // 3. If a graceful shutdown was accepted, wait up to 3s for the old daemon's IPC endpoint to close.
+        // 2. If a graceful shutdown was accepted, wait up to 3s for the old daemon's IPC endpoint to close.
         if graceful_sent {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             while tokio::time::Instant::now() < deadline {
@@ -452,6 +450,7 @@ impl TmateClient {
             .await?;
         match resp {
             L0Response::ControlHelloAck {
+                epoch,
                 l0_supported,
                 app_version,
                 protocol_version,
@@ -461,6 +460,7 @@ impl TmateClient {
                 data_dir_kind,
                 ..
             } => Ok(ControlHelloInfo {
+                epoch,
                 negotiated_l0: negotiate_l0_version(L0_SUPPORTED, l0_supported),
                 l0_supported,
                 app_version,
@@ -1630,6 +1630,7 @@ impl TmateClient {
                         app_version: row.app_version,
                         reason: row.reason,
                         detected_at_ms: row.detected_at_ms,
+                        foreign: row.foreign,
                     })
                     .collect(),
                 runners: runners
@@ -2120,106 +2121,6 @@ fn libc_setsid() -> i32 {
     unsafe { setsid() }
 }
 
-async fn read_legacy_shutdown_reply<S>(stream: &mut S) -> Result<(), ClientError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-
-    let is_clean_close = |e: &std::io::Error| {
-        matches!(
-            e.kind(),
-            std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionReset
-        )
-    };
-
-    let mut resp_len = [0u8; 4];
-    match tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut resp_len)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) if is_clean_close(&e) => return Ok(()),
-        Ok(Err(e)) => return Err(ClientError::Io(e)),
-        Err(_) => {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for legacy shutdown reply",
-            )));
-        }
-    }
-
-    let n = u32::from_be_bytes(resp_len) as usize;
-    if n == 0 || n > 1_048_576 {
-        return Err(ClientError::UnexpectedResponse);
-    }
-    let mut resp_buf = vec![0u8; n];
-    match tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut resp_buf)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) if is_clean_close(&e) => return Ok(()),
-        Ok(Err(e)) => return Err(ClientError::Io(e)),
-        Err(_) => {
-            return Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out reading legacy shutdown reply body",
-            )));
-        }
-    }
-
-    let val: serde_json::Value =
-        serde_json::from_slice(&resp_buf).map_err(|_| ClientError::UnexpectedResponse)?;
-    if is_legacy_error_reply(&val) {
-        return Err(ClientError::Remote {
-            code: "legacy_shutdown_rejected".to_string(),
-            message: val.to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn is_legacy_error_reply(val: &serde_json::Value) -> bool {
-    let has_error_tag = |obj: &serde_json::Map<String, serde_json::Value>| {
-        obj.get("kind").and_then(|v| v.as_str()) == Some("error")
-            || obj.get("type").and_then(|v| v.as_str()) == Some("error")
-    };
-    if let Some(obj) = val.as_object() {
-        if has_error_tag(obj) {
-            return true;
-        }
-        if let Some(res) = obj.get("result").and_then(|v| v.as_object())
-            && has_error_tag(res)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-async fn send_legacy_shutdown_frame(endpoint: &str, legacy_proto: u32) -> Result<(), ClientError> {
-    use tokio::io::AsyncWriteExt;
-    let req_id = Uuid::new_v4().simple().to_string();
-    let json = format!(
-        r#"{{"protocol_version":{legacy_proto},"request_id":"{req_id}","idempotency_key":null,"request":{{"type":"shutdown_daemon"}}}}"#
-    );
-    let body = json.as_bytes();
-    let len = (body.len() as u32).to_be_bytes();
-    #[cfg(unix)]
-    {
-        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
-        stream.write_all(&len).await?;
-        stream.write_all(body).await?;
-        stream.flush().await?;
-        read_legacy_shutdown_reply(&mut stream).await
-    }
-    #[cfg(windows)]
-    {
-        let mut stream = open_windows_named_pipe(endpoint).await?;
-        stream.write_all(&len).await?;
-        stream.write_all(body).await?;
-        stream.flush().await?;
-        read_legacy_shutdown_reply(&mut stream).await
-    }
-}
-
 async fn probe_ipc_server_pid(endpoint: &str, data_dir: Option<&Path>) -> Option<u32> {
     #[cfg(windows)]
     {
@@ -2343,6 +2244,7 @@ mod tests {
         };
         let server_task = tokio::spawn(async move {
             let reply = L0Response::ControlHelloAck {
+                epoch: EPOCH,
                 l0_version: 1,
                 l0_supported: L0_SUPPORTED,
                 app_version: "0.9.0".to_string(),
@@ -2405,14 +2307,14 @@ mod tests {
                 protocol_version,
                 min_compat_version,
                 l0_overlap,
-                legacy_daemon,
+                foreign,
                 pid,
             } => {
                 assert_eq!(daemon_version, "0.9.0");
                 assert_eq!(protocol_version, PROTOCOL_VERSION + 5);
                 assert_eq!(min_compat_version, PROTOCOL_VERSION + 4);
                 assert!(l0_overlap);
-                assert!(!legacy_daemon);
+                assert!(!foreign);
                 assert_eq!(pid, 4242);
             }
             other => panic!("expected ClientError::ProtocolMismatch, got {other:?}"),
@@ -2422,219 +2324,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_pre_l0_daemon_is_classified_cleanly_and_stopped_via_legacy_shutdown() {
-        let ep_guard = TestIpcEndpoint::new("legacy");
-        let endpoint = ep_guard.endpoint();
-
-        let server_ep = endpoint.clone();
-        #[cfg(unix)]
-        let unix_listener = {
-            let _ = std::fs::remove_file(&server_ep);
-            tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
-        };
-        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<u32>();
-
-        let server_task = tokio::spawn(async move {
-            let mut stopped_tx = Some(stopped_tx);
+    async fn p0_3_foreign_local_daemon_missing_or_wrong_epoch_is_classified_foreign() {
+        for (label, peer_epoch) in [("missing-epoch", 0u32), ("wrong-epoch", 2u32)] {
+            let ep_guard = TestIpcEndpoint::new(label);
+            let endpoint = ep_guard.endpoint();
+            let server_ep = endpoint.clone();
             #[cfg(unix)]
-            let _ = &server_ep;
-            loop {
+            let unix_listener = {
+                let _ = std::fs::remove_file(&server_ep);
+                tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
+            };
+
+            let server_task = tokio::spawn(async move {
+                let reply = L0Response::ControlHelloAck {
+                    epoch: peer_epoch,
+                    l0_version: 1,
+                    l0_supported: L0_SUPPORTED,
+                    app_version: "0.3.9".to_string(),
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    control_capabilities: default_control_capabilities(),
+                    pid: 5151,
+                    data_dir_kind: DataDirKind::Sandbox,
+                };
                 #[cfg(windows)]
-                let mut stream = {
+                {
                     use tokio::net::windows::named_pipe::ServerOptions;
-                    let srv = ServerOptions::new()
+                    let mut pipe = ServerOptions::new()
+                        .first_pipe_instance(true)
                         .create(&server_ep)
-                        .expect("create named pipe");
-                    srv.connect().await.expect("accept client");
-                    srv
-                };
+                        .expect("create mock named pipe");
+                    pipe.connect().await.expect("accept mock client");
+                    let _req: L0Envelope = read_frame(&mut pipe).await.expect("read ControlHello");
+                    write_frame(&mut pipe, &reply)
+                        .await
+                        .expect("write ControlHelloAck");
+                }
                 #[cfg(unix)]
-                let mut stream = {
-                    let (s, _) = unix_listener.accept().await.expect("accept unix");
-                    s
-                };
+                {
+                    let _ = &server_ep;
+                    let (mut stream, _) = unix_listener.accept().await.expect("accept mock client");
+                    let _req: L0Envelope =
+                        read_frame(&mut stream).await.expect("read ControlHello");
+                    write_frame(&mut stream, &reply)
+                        .await
+                        .expect("write ControlHelloAck");
+                }
+            });
 
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut len_buf = [0u8; 4];
-                if stream.read_exact(&mut len_buf).await.is_err() {
-                    continue;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let client = TmateClient::new(ClientOptions {
+                ipc_endpoint: endpoint,
+                auto_spawn: true,
+                sandbox_mode: true,
+                data_dir: None,
+                daemon_binary: None,
+            });
+            let err = client
+                .ensure_connected()
+                .await
+                .expect_err("foreign epoch daemon must return ProtocolMismatch");
+            let msg = err.to_string();
+            assert!(msg.contains("unrecognized / foreign"), "err={msg}");
+            match err {
+                ClientError::ProtocolMismatch {
+                    foreign,
+                    l0_overlap,
+                    ..
+                } => {
+                    assert!(foreign, "{label}: must be classified as foreign");
+                    assert!(
+                        !l0_overlap,
+                        "{label}: foreign peer must not report L0 overlap"
+                    );
                 }
-                let frame_len = u32::from_be_bytes(len_buf) as usize;
-                let mut buf = vec![0u8; frame_len];
-                if stream.read_exact(&mut buf).await.is_err() {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&buf);
-                if text.contains(r#""type":"shutdown_daemon""#) {
-                    let proto = if text.contains(r#""protocol_version":2"#) {
-                        2
-                    } else {
-                        1
-                    };
-                    let resp = r#"{"kind":"ok","data":{"message":"tmated shutting down"}}"#;
-                    let resp_bytes = resp.as_bytes();
-                    let _ = stream
-                        .write_all(&(resp_bytes.len() as u32).to_be_bytes())
-                        .await;
-                    let _ = stream.write_all(resp_bytes).await;
-                    let _ = stream.flush().await;
-                    if let Some(tx) = stopped_tx.take() {
-                        let _ = tx.send(proto);
-                    }
-                    break;
-                }
-                // Pre-L0 daemon fails to deserialize L0 ControlHello and returns a legacy ClientResponse::Error.
-                let err_resp = r#"{"kind":"error","data":{"code":"bad_request","message":"unknown variant `control_hello`"}}"#;
-                let err_bytes = err_resp.as_bytes();
-                let _ = stream
-                    .write_all(&(err_bytes.len() as u32).to_be_bytes())
-                    .await;
-                let _ = stream.write_all(err_bytes).await;
-                let _ = stream.flush().await;
+                other => panic!("{label}: expected ProtocolMismatch, got {other:?}"),
             }
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let client = TmateClient::new(ClientOptions {
-            ipc_endpoint: endpoint,
-            auto_spawn: false,
-            sandbox_mode: false,
-            data_dir: None,
-            daemon_binary: None,
-        });
-
-        let err = client
-            .ensure_connected()
-            .await
-            .expect_err("pre-L0 daemon must return ProtocolMismatch");
-        let msg = err.to_string();
-        assert!(
-            !msg.contains("vunknown") && !msg.contains("pid 0") && !msg.contains("protocol v0"),
-            "legacy mismatch message must not contain ugly placeholders: {msg}"
-        );
-        assert!(
-            !msg.contains("SSH"),
-            "local mismatch message must not suggest SSH reinstall: {msg}"
-        );
-        assert!(
-            msg.contains("tmate daemon restart"),
-            "legacy mismatch message must suggest restart: {msg}"
-        );
-        match err {
-            ClientError::ProtocolMismatch { legacy_daemon, .. } => {
-                assert!(legacy_daemon, "must be classified as legacy_daemon");
-            }
-            other => panic!("expected ProtocolMismatch, got {other:?}"),
+            server_task.await.expect("mock foreign server task");
         }
-
-        // Now verify stop_local_daemon() cleanly shuts down the legacy pre-L0 daemon!
-        let stop_msg = client
-            .stop_local_daemon()
-            .await
-            .expect("stop_local_daemon must succeed against pre-L0 daemon");
-        assert!(
-            stop_msg.contains("stopped"),
-            "expected stopped confirmation, got: {stop_msg}"
-        );
-        let proto = stopped_rx
-            .await
-            .expect("legacy server must receive shutdown");
-        assert_eq!(proto, 1, "legacy shutdown must try protocol v1 first");
-        server_task.await.expect("mock legacy server task");
-    }
-
-    #[tokio::test]
-    async fn legacy_shutdown_reads_error_reply_and_falls_back_from_v1_to_v2() {
-        let ep_guard = TestIpcEndpoint::new("legacy-v2");
-        let endpoint = ep_guard.endpoint();
-
-        let server_ep = endpoint.clone();
-        #[cfg(unix)]
-        let unix_listener = {
-            let _ = std::fs::remove_file(&server_ep);
-            tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
-        };
-        let (protos_tx, protos_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
-
-        let server_task = tokio::spawn(async move {
-            let mut seen_protos = Vec::new();
-            #[cfg(unix)]
-            let _ = &server_ep;
-            loop {
-                #[cfg(windows)]
-                let mut stream = {
-                    use tokio::net::windows::named_pipe::ServerOptions;
-                    let srv = ServerOptions::new()
-                        .create(&server_ep)
-                        .expect("create named pipe");
-                    srv.connect().await.expect("accept client");
-                    srv
-                };
-                #[cfg(unix)]
-                let mut stream = {
-                    let (s, _) = unix_listener.accept().await.expect("accept unix");
-                    s
-                };
-
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut len_buf = [0u8; 4];
-                if stream.read_exact(&mut len_buf).await.is_err() {
-                    continue;
-                }
-                let frame_len = u32::from_be_bytes(len_buf) as usize;
-                let mut buf = vec![0u8; frame_len];
-                if stream.read_exact(&mut buf).await.is_err() {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&buf);
-                if text.contains(r#""type":"shutdown_daemon""#) {
-                    if text.contains(r#""protocol_version":1"#) {
-                        seen_protos.push(1);
-                        let err_resp = r#"{"kind":"error","data":{"code":"protocol_mismatch","message":"client protocol v1 incompatible with daemon v2"}}"#;
-                        let b = err_resp.as_bytes();
-                        let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
-                        let _ = stream.write_all(b).await;
-                        let _ = stream.flush().await;
-                        continue;
-                    }
-                    if text.contains(r#""protocol_version":2"#) {
-                        seen_protos.push(2);
-                        let ok_resp = r#"{"kind":"ok","data":{"message":"tmated shutting down"}}"#;
-                        let b = ok_resp.as_bytes();
-                        let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
-                        let _ = stream.write_all(b).await;
-                        let _ = stream.flush().await;
-                        let _ = protos_tx.send(seen_protos);
-                        break;
-                    }
-                }
-                let err_resp = r#"{"kind":"error","data":{"code":"bad_request","message":"unknown variant `control_hello`"}}"#;
-                let b = err_resp.as_bytes();
-                let _ = stream.write_all(&(b.len() as u32).to_be_bytes()).await;
-                let _ = stream.write_all(b).await;
-                let _ = stream.flush().await;
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let client = TmateClient::new(ClientOptions {
-            ipc_endpoint: endpoint,
-            auto_spawn: false,
-            sandbox_mode: false,
-            data_dir: None,
-            daemon_binary: None,
-        });
-
-        let msg = client
-            .stop_local_daemon()
-            .await
-            .expect("v2 fallback must gracefully stop legacy daemon");
-        assert_eq!(msg, "tmated stopped");
-        let seen = protos_rx.await.expect("server must observe v1 then v2");
-        assert_eq!(seen, vec![1, 2]);
-        server_task.await.expect("mock legacy v2 server");
     }
 
     #[tokio::test]
@@ -2686,6 +2453,7 @@ mod tests {
                     };
                     let _hello: L0Envelope = read_frame(&mut stream).await.expect("read L0 hello");
                     let ack = L0Response::ControlHelloAck {
+                        epoch: EPOCH,
                         l0_version: tmate_protocol::L0_VERSION,
                         l0_supported: tmate_protocol::L0_SUPPORTED,
                         protocol_version: PROTOCOL_VERSION,

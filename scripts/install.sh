@@ -88,8 +88,6 @@ for bin in "${TMP_DIR}/extract"/tmate*; do
     install -m 755 "$bin" "$BIN_DIR/"
   fi
 done
-# COMPAT(sunset: v0.5.0, scope: storage, reason: clean up retired tmate-supervisor binary from pre-0.4 installs)
-rm -f "${BIN_DIR}/tmate-supervisor"
 
 if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -d "${TMP_DIR}/extract/share" ]; then
   DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"

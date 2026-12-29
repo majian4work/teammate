@@ -128,6 +128,19 @@ async fn l0_pinned_fixtures_hello_list_incompatible_and_dry_run_upgrade() {
         "L0 ControlHello must succeed even when L1 protocol_version=999, got {future_resp:?}",
     );
 
+    // 1c. P0-3 Foreign rejection: L0 frame omitting `epoch` must be rejected as Unsupported.
+    let mut foreign_hello: serde_json::Value =
+        serde_json::from_slice(&raw_hello).expect("parse hello fixture as raw JSON");
+    foreign_hello.as_object_mut().unwrap().remove("epoch");
+    let raw_foreign_resp =
+        send_raw_ipc_frame(&ipc, &serde_json::to_vec(&foreign_hello).unwrap()).await;
+    let foreign_resp: L0Response =
+        serde_json::from_slice(&raw_foreign_resp).expect("foreign L0 response must decode");
+    assert!(
+        matches!(foreign_resp, L0Response::Unsupported { .. }),
+        "L0 frame missing epoch must be rejected as Unsupported (Foreign), got {foreign_resp:?}",
+    );
+
     // 2. Exact untouched pinned `ipc_control_list_incompatible.json` bytes over the wire
     let raw_list = load_l0_fixture_bytes("ipc_control_list_incompatible");
     let raw_list_resp = send_raw_ipc_frame(&ipc, &raw_list).await;

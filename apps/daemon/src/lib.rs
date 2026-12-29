@@ -38,7 +38,7 @@ use tmate_mesh_sync::MeshSyncEngine;
 use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, HandoffReport,
+    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH, HandoffReport,
     IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
     IncompatibleRunnerRow, L0_PLANE_TAG, L0_STRATEGY_DRY_RUN, L0_STRATEGY_IN_PLACE_RELEASE,
     L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE, L0_STRATEGY_SELF_RESTART,
@@ -2271,6 +2271,7 @@ impl TmatedEngine {
                 match send_runner_request(
                     &desc.endpoint,
                     &RunnerRequest::Hello {
+                        epoch: EPOCH,
                         l0_supported: L0_SUPPORTED,
                         protocol_version: PROTOCOL_VERSION,
                         min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
@@ -2281,15 +2282,24 @@ impl TmatedEngine {
                 .await
                 {
                     Ok(RunnerResponse::HelloAck {
+                        epoch,
                         l0_supported,
                         protocol_version,
                         app_version,
                         ..
                     }) => {
-                        if negotiate_l0_version(L0_SUPPORTED, l0_supported).is_none() {
-                            let reason = format!(
-                                "incompatible runner L0 version (runner={l0_supported:?}, daemon={L0_SUPPORTED:?}; upgrade to {MIN_COMPAT_VERSION} required)"
-                            );
+                        if epoch != EPOCH
+                            || negotiate_l0_version(L0_SUPPORTED, l0_supported).is_none()
+                        {
+                            let reason = if epoch != EPOCH {
+                                format!(
+                                    "foreign runner epoch (runner={epoch}, daemon={EPOCH}; reinstall required)"
+                                )
+                            } else {
+                                format!(
+                                    "incompatible runner L0 version (runner={l0_supported:?}, daemon={L0_SUPPORTED:?}; upgrade to {MIN_COMPAT_VERSION} required)"
+                                )
+                            };
                             tracing::warn!(
                                 runner_id = %desc.runner_id,
                                 pane_id = %desc.pane_id,
@@ -2309,14 +2319,12 @@ impl TmatedEngine {
                             continue;
                         }
                     }
-                    Ok(RunnerResponse::Error { message })
-                        if message.to_ascii_lowercase().contains("incompatible") =>
-                    {
+                    Ok(RunnerResponse::Error { message }) => {
                         tracing::warn!(
                             runner_id = %desc.runner_id,
                             pane_id = %desc.pane_id,
                             reason = %message,
-                            "isolating incompatible tmate-runner rejected during Hello"
+                            "isolating incompatible/foreign tmate-runner rejected during Hello"
                         );
                         self.record_incompatible_runner(IncompatibleRunnerInfo {
                             runner_id: desc.runner_id.clone(),
@@ -2337,7 +2345,26 @@ impl TmatedEngine {
                         let _ = std::fs::remove_file(&path);
                         continue;
                     }
-                    Ok(_) => {}
+                    Ok(other) => {
+                        let reason = format!("unexpected runner Hello response: {other:?}");
+                        tracing::warn!(
+                            runner_id = %desc.runner_id,
+                            pane_id = %desc.pane_id,
+                            %reason,
+                            "isolating tmate-runner with unexpected Hello response"
+                        );
+                        self.record_incompatible_runner(IncompatibleRunnerInfo {
+                            runner_id: desc.runner_id.clone(),
+                            pane_id: desc.pane_id.clone(),
+                            pid: desc.pid,
+                            endpoint: desc.endpoint.clone(),
+                            protocol_version: 0,
+                            app_version: String::new(),
+                            reason,
+                            detected_at_ms: Utc::now().timestamp_millis(),
+                        });
+                        continue;
+                    }
                 }
 
                 match send_runner_request(&desc.endpoint, &RunnerRequest::GetInfo).await {
@@ -3629,11 +3656,20 @@ impl TmatedEngine {
     /// Handle an L0 Bootstrap / Upgrade Plane request.
     /// MUST always answer regardless of the caller's L1/L2 `PROTOCOL_VERSION`.
     pub async fn handle_l0_request(&self, env: L0Envelope) -> L0Response {
+        if env.epoch != EPOCH {
+            return L0Response::Unsupported {
+                message: format!(
+                    "foreign protocol epoch {} (expected {EPOCH}); reinstall required",
+                    env.epoch
+                ),
+            };
+        }
         match env.request {
             L0Request::ControlHello { l0_supported, .. } => {
                 let negotiated =
                     negotiate_l0_version(L0_SUPPORTED, l0_supported).unwrap_or(L0_VERSION);
                 L0Response::ControlHelloAck {
+                    epoch: EPOCH,
                     l0_version: negotiated,
                     l0_supported: L0_SUPPORTED,
                     app_version: DAEMON_VERSION.to_string(),
@@ -3738,25 +3774,28 @@ impl TmatedEngine {
                         UpdateSource::Auto | UpdateSource::GithubRelease
                     )
                 {
-                    let peer_mesh_addr = self
-                        .mesh
-                        .list_incompatible_peers()
-                        .into_iter()
-                        .find(|p| {
-                            p.server_id == target || p.display_name == target || p.node_id == target
-                        })
-                        .map(|p| (p.mesh_addr, Some(p.app_version)))
-                        .or_else(|| {
-                            self.store.list_servers().ok().and_then(|list| {
-                                list.into_iter()
-                                    .find(|s| {
-                                        s.id == target
-                                            || s.server_slug.as_deref() == Some(target.as_str())
-                                            || s.node_id.as_deref() == Some(target.as_str())
-                                    })
-                                    .and_then(|s| s.mesh_addr.map(|a| (a, s.daemon_version)))
+                    let incomp = self.mesh.list_incompatible_peers().into_iter().find(|p| {
+                        p.server_id == target || p.display_name == target || p.node_id == target
+                    });
+                    // Foreign peers do not speak Epoch 1 L0; skip Mesh ControlUpgrade and go
+                    // straight to SSH reinstall via `handle_upgrade_node`.
+                    let peer_mesh_addr = if incomp.as_ref().is_some_and(|p| p.foreign) {
+                        None
+                    } else {
+                        incomp
+                            .map(|p| (p.mesh_addr, Some(p.app_version)))
+                            .or_else(|| {
+                                self.store.list_servers().ok().and_then(|list| {
+                                    list.into_iter()
+                                        .find(|s| {
+                                            s.id == target
+                                                || s.server_slug.as_deref() == Some(target.as_str())
+                                                || s.node_id.as_deref() == Some(target.as_str())
+                                        })
+                                        .and_then(|s| s.mesh_addr.map(|a| (a, s.daemon_version)))
+                                })
                             })
-                        });
+                    };
                     if let Some((mesh_addr, prev_ver)) = peer_mesh_addr {
                         let frame = MeshFrame::ControlUpgrade {
                             target_version: target_version.clone(),
@@ -3842,6 +3881,7 @@ impl TmatedEngine {
                         mesh_addr: p.mesh_addr,
                         reason: p.reason,
                         detected_at_ms: p.detected_at_ms,
+                        foreign: p.foreign,
                     })
                     .collect();
                 let runners = report
@@ -7427,6 +7467,15 @@ fi
             .list_incompatible_peers()
             .into_iter()
             .find(|p| p.server_id == target || p.display_name == target || p.node_id == target);
+        if let Some(peer) = incomp.as_ref().filter(|p| p.foreign) {
+            return L0Response::Error {
+                code: "foreign_peer".to_string(),
+                message: format!(
+                    "Server '{}' is running an unrecognized / foreign version — reinstall over SSH instead of restarting",
+                    peer.display_name
+                ),
+            };
+        }
         let stored = self.store.list_servers().ok().and_then(|list| {
             list.into_iter().find(|s| {
                 s.id == target
@@ -11093,6 +11142,7 @@ async fn wait_for_runner_ready(endpoint: &str) -> bool {
         if send_runner_request(
             endpoint,
             &RunnerRequest::Hello {
+                epoch: EPOCH,
                 l0_supported: L0_SUPPORTED,
                 protocol_version: PROTOCOL_VERSION,
                 min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,

@@ -18,12 +18,21 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Epoch 1 clean-reset identifier carried on every L0 handshake/envelope.
+/// Peers omitting `epoch` (deserializing as `0`) or advertising another epoch are classified
+/// as Foreign and only offer SSH reinstall.
+pub const EPOCH: u32 = 1;
+
 /// Current L0 Bootstrap/Upgrade plane protocol version.
 pub const L0_VERSION: u32 = 1;
 /// Lowest L0 version supported by this build (must cover `>= 12 months` / `>= 2 minor releases`).
 pub const L0_MIN_COMPAT_VERSION: u32 = 1;
 /// Advertised `[min, max]` L0 version range.
 pub const L0_SUPPORTED: [u32; 2] = [L0_MIN_COMPAT_VERSION, L0_VERSION];
+
+pub fn default_epoch() -> u32 {
+    EPOCH
+}
 
 pub const L0_PLANE_TAG: &str = "l0";
 
@@ -113,6 +122,8 @@ pub struct IncompatibleControlRow {
     pub mesh_addr: String,
     pub reason: String,
     pub detected_at_ms: i64,
+    #[serde(default)]
+    pub foreign: bool,
 }
 
 /// Minimal L0 incompatible-runner row (no L1/L2 business structs).
@@ -134,6 +145,9 @@ pub struct IncompatibleRunnerRow {
 pub struct L0Envelope {
     #[serde(default = "default_l0_plane")]
     pub plane: String,
+    /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+    #[serde(default)]
+    pub epoch: u32,
     #[serde(default = "default_l0_version")]
     pub l0_version: u32,
     #[serde(default)]
@@ -145,6 +159,7 @@ impl L0Envelope {
     pub fn new(request_id: impl Into<String>, request: L0Request) -> Self {
         Self {
             plane: L0_PLANE_TAG.to_string(),
+            epoch: EPOCH,
             l0_version: L0_VERSION,
             request_id: request_id.into(),
             request,
@@ -235,6 +250,9 @@ pub enum L0Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum L0Response {
     ControlHelloAck {
+        /// Protocol epoch (`1` for Epoch 1); missing (`0`) or mismatched epoch is Foreign.
+        #[serde(default)]
+        epoch: u32,
         #[serde(default = "default_l0_version")]
         l0_version: u32,
         #[serde(default = "default_l0_supported")]

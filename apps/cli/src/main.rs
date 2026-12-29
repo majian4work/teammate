@@ -654,7 +654,7 @@ async fn main() -> anyhow::Result<()> {
                     protocol_version,
                     min_compat_version,
                     l0_overlap,
-                    legacy_daemon,
+                    foreign,
                     pid,
                 }) => {
                     let cli_ver = env!("CARGO_PKG_VERSION");
@@ -664,10 +664,10 @@ async fn main() -> anyhow::Result<()> {
                     } else {
                         String::new()
                     };
-                    if legacy_daemon {
+                    if foreign {
                         eprintln!(
-                            "Protocol mismatch: an older tmated (before {}){pid_part} is running (tmate v{cli_ver} protocol v{cli_proto}) — run 'tmate daemon restart'",
-                            tmate_protocol::MIN_COMPAT_VERSION
+                            "Protocol mismatch: unrecognized / foreign local tmated{pid_part} (tmate v{cli_ver} epoch {} protocol v{cli_proto}) — manual reinstall or restart required",
+                            tmate_protocol::EPOCH
                         );
                     } else if !l0_overlap {
                         eprintln!(

@@ -757,7 +757,7 @@ pub(crate) struct LocalProtocolMismatch {
     pub protocol_version: u32,
     pub min_compat_version: u32,
     pub l0_overlap: bool,
-    pub legacy_daemon: bool,
+    pub foreign: bool,
     pub pid: u32,
     pub busy: bool,
     pub error: Option<String>,
@@ -1602,7 +1602,7 @@ impl TmateApp {
                 protocol_version,
                 min_compat_version,
                 l0_overlap,
-                legacy_daemon,
+                foreign,
                 pid,
             }) => {
                 app.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -1610,7 +1610,7 @@ impl TmateApp {
                     protocol_version,
                     min_compat_version,
                     l0_overlap,
-                    legacy_daemon,
+                    foreign,
                     pid,
                     busy: false,
                     error: None,
@@ -1646,7 +1646,7 @@ impl TmateApp {
                         protocol_version,
                         min_compat_version,
                         l0_overlap,
-                        legacy_daemon,
+                        foreign,
                         pid,
                     }) => {
                         this.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -1654,7 +1654,7 @@ impl TmateApp {
                             protocol_version,
                             min_compat_version,
                             l0_overlap,
-                            legacy_daemon,
+                            foreign,
                             pid,
                             busy: false,
                             error: None,
@@ -2014,7 +2014,7 @@ impl TmateApp {
                         protocol_version,
                         min_compat_version,
                         l0_overlap,
-                        legacy_daemon,
+                        foreign,
                         pid,
                     }) => {
                         this.local_protocol_mismatch = Some(LocalProtocolMismatch {
@@ -2022,7 +2022,7 @@ impl TmateApp {
                             protocol_version,
                             min_compat_version,
                             l0_overlap,
-                            legacy_daemon,
+                            foreign,
                             pid,
                             busy: false,
                             error: None,
@@ -2542,7 +2542,7 @@ impl TmateApp {
                                                     protocol_version: st.protocol_version,
                                                     min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
                                                     l0_overlap: true,
-                                                    legacy_daemon: false,
+                                                    foreign: false,
                                                     pid: st.pid,
                                                     busy: false,
                                                     error: Some(message),
@@ -2552,14 +2552,14 @@ impl TmateApp {
                                                     protocol_version,
                                                     min_compat_version,
                                                     l0_overlap,
-                                                    legacy_daemon,
+                                                    foreign,
                                                     pid,
                                                 }) => LocalProtocolMismatch {
                                                     daemon_version,
                                                     protocol_version,
                                                     min_compat_version,
                                                     l0_overlap,
-                                                    legacy_daemon,
+                                                    foreign,
                                                     pid,
                                                     busy: false,
                                                     error: Some(message),
@@ -2569,7 +2569,7 @@ impl TmateApp {
                                                     protocol_version: 0,
                                                     min_compat_version: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
                                                     l0_overlap: true,
-                                                    legacy_daemon: false,
+                                                    foreign: false,
                                                     pid: 0,
                                                     busy: false,
                                                     error: Some(message),
@@ -2642,7 +2642,7 @@ impl TmateApp {
                         protocol_version,
                         min_compat_version,
                         l0_overlap,
-                        legacy_daemon,
+                        foreign,
                         pid,
                     }) => {
                         let _ = sig_tx
@@ -2651,7 +2651,7 @@ impl TmateApp {
                                 protocol_version,
                                 min_compat_version,
                                 l0_overlap,
-                                legacy_daemon,
+                                foreign,
                                 pid,
                                 busy: false,
                                 error: None,
@@ -7843,17 +7843,17 @@ impl TmateApp {
         let loc = self.locale;
         let desktop_ver = env!("CARGO_PKG_VERSION");
         let desktop_proto = tmate_protocol::PROTOCOL_VERSION;
-        let daemon_older = mismatch.legacy_daemon || mismatch.protocol_version < desktop_proto;
+        let daemon_older = !mismatch.foreign && mismatch.protocol_version < desktop_proto;
         let pid_part = if mismatch.pid > 0 {
             format!(" (pid {})", mismatch.pid)
         } else {
             String::new()
         };
 
-        let detail = if mismatch.legacy_daemon {
+        let detail = if mismatch.foreign {
             format!(
-                "an older tmated (before {}){pid_part} → Desktop v{desktop_ver} (protocol v{desktop_proto})",
-                tmate_protocol::MIN_COMPAT_VERSION
+                "Unrecognized local tmated{pid_part} — reinstall or restart tmated (Desktop v{desktop_ver}, epoch {}, protocol v{desktop_proto})",
+                tmate_protocol::EPOCH
             )
         } else if !mismatch.l0_overlap {
             format!(
@@ -7906,7 +7906,7 @@ impl TmateApp {
             );
         }
 
-        if mismatch.legacy_daemon || (mismatch.l0_overlap && daemon_older) {
+        if !mismatch.foreign && mismatch.l0_overlap && daemon_older {
             card = card.child(
                 Button::new("mismatch-restart-daemon-btn")
                     .primary()
@@ -9332,8 +9332,8 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_peer_copy_localizes_legacy_and_protocol_mismatch_without_unknown_or_bare_v() {
-        let legacy = tmate_protocol::IncompatiblePeerInfo {
+    fn incompatible_peer_copy_localizes_foreign_and_protocol_mismatch_without_unknown_or_bare_v() {
+        let foreign = tmate_protocol::IncompatiblePeerInfo {
             server_id: "dvt02".into(),
             display_name: "dvt02".into(),
             node_id: "node-1".into(),
@@ -9341,26 +9341,28 @@ mod tests {
             protocol_version: 0,
             min_supported_protocol: 0,
             app_version: String::new(),
-            reason: "peer predates L0 (unexpected EOF); manual/SSH reinstall required".into(),
+            reason: "foreign protocol epoch 0 (expected 1); SSH reinstall required".into(),
             detected_at_ms: 0,
+            foreign: true,
         };
         assert_eq!(
-            super::views::format_incompatible_peer_title(&legacy),
+            super::views::format_incompatible_peer_title(&foreign),
             "dvt02"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&legacy, 2, 2, Locale::En),
-            t(Locale::En, TextKey::CompatPeerLegacyReason)
+            super::views::format_incompatible_peer_summary(&foreign, 1, 1, Locale::En),
+            t(Locale::En, TextKey::CompatPeerForeignReason)
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&legacy, 2, 2, Locale::ZhCn),
-            t(Locale::ZhCn, TextKey::CompatPeerLegacyReason)
+            super::views::format_incompatible_peer_summary(&foreign, 1, 1, Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::CompatPeerForeignReason)
         );
-        let row_zh = super::views::format_incompatible_peer_row_detail(&legacy, 2, 2, Locale::ZhCn);
+        let row_zh =
+            super::views::format_incompatible_peer_row_detail(&foreign, 1, 1, Locale::ZhCn);
         assert!(!row_zh.contains("v "));
         assert!(!row_zh.contains("unknown"));
         assert!(row_zh.contains("10.23.218.107:47200"));
-        assert!(row_zh.contains(t(Locale::ZhCn, TextKey::CompatPeerLegacyReason)));
+        assert!(row_zh.contains(t(Locale::ZhCn, TextKey::CompatPeerForeignReason)));
 
         let mismatch = tmate_protocol::IncompatiblePeerInfo {
             server_id: "gpu01".into(),
@@ -9369,13 +9371,14 @@ mod tests {
             mesh_addr: "10.0.0.5:47200".into(),
             protocol_version: 1,
             min_supported_protocol: 1,
-            app_version: "0.3.1".into(),
+            app_version: "0.4.0".into(),
             reason: "protocol mismatch".into(),
             detected_at_ms: 0,
+            foreign: false,
         };
         assert_eq!(
             super::views::format_incompatible_peer_title(&mismatch),
-            "gpu01 · v0.3.1"
+            "gpu01 · v0.4.0"
         );
         assert_eq!(
             super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::En),

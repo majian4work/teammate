@@ -1,5 +1,6 @@
 {
   "plane": "l0",
+  "epoch": 1,
   "l0_version": 1,
   "request_id": "req-l0-hello-1",
   "request": {
@@ -9,8 +10,8 @@
       1
     ],
     "app_version": "0.4.0",
-    "protocol_version": 2,
-    "min_supported_protocol": 2,
+    "protocol_version": 1,
+    "min_supported_protocol": 1,
     "control_capabilities": [
       "control_hello",
       "restart",

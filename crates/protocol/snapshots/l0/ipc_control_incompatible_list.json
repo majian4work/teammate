@@ -13,7 +13,8 @@
       ],
       "mesh_addr": "10.0.0.2:7777",
       "reason": "Protocol v1 outside supported range",
-      "detected_at_ms": 1744000000000
+      "detected_at_ms": 1744000000000,
+      "foreign": false
     }
   ],
   "runners": [
@@ -29,7 +30,7 @@
     }
   ],
   "ignore_incompatible": false,
-  "local_protocol_version": 2,
-  "min_supported_protocol": 2,
+  "local_protocol_version": 1,
+  "min_supported_protocol": 1,
   "local_app_version": "0.4.0"
 }

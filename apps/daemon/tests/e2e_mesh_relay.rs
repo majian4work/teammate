@@ -670,6 +670,7 @@ async fn unpaired_peer_cannot_self_pair_or_execute_remote_upgrade_over_mtls() {
             &victim_mesh_addr,
             None,
             &tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION,
                 min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
@@ -795,6 +796,7 @@ async fn unpaired_peer_cannot_self_pair_or_execute_remote_upgrade_over_mtls() {
             &victim_mesh_addr,
             None,
             &tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION,
                 min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
@@ -823,6 +825,7 @@ async fn unpaired_peer_cannot_self_pair_or_execute_remote_upgrade_over_mtls() {
             &victim_mesh_addr,
             None,
             &tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION,
                 min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
@@ -981,6 +984,7 @@ async fn mesh_l0_control_restart_and_lifecycle_frames_enforce_pairing_and_work_i
             &mesh_addr,
             None,
             &tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION,
                 min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
@@ -1009,6 +1013,7 @@ async fn mesh_l0_control_restart_and_lifecycle_frames_enforce_pairing_and_work_i
             &mesh_addr,
             None,
             &tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION + 99,
                 min_supported_protocol: tmate_protocol::PROTOCOL_VERSION + 99,

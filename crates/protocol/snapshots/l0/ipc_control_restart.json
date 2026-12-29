@@ -1,5 +1,6 @@
 {
   "plane": "l0",
+  "epoch": 1,
   "l0_version": 1,
   "request_id": "req-l0-restart-1",
   "request": {

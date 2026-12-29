@@ -872,6 +872,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
         .mesh
         .handle_incoming_authenticated(
             tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: 99,
                 min_supported_protocol: 99,
@@ -900,6 +901,7 @@ async fn protocol_compatibility_isolates_incompatible_entities_and_queues_compat
         .mesh
         .handle_incoming_authenticated(
             tmate_protocol::MeshFrame::Hello {
+                epoch: tmate_protocol::EPOCH,
                 l0_supported: tmate_protocol::L0_SUPPORTED,
                 protocol_version: tmate_protocol::PROTOCOL_VERSION,
                 min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,

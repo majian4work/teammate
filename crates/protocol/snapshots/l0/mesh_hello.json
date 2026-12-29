@@ -1,11 +1,12 @@
 {
   "type": "hello",
+  "epoch": 1,
   "l0_supported": [
     1,
     1
   ],
-  "protocol_version": 2,
-  "min_supported_protocol": 2,
+  "protocol_version": 1,
+  "min_supported_protocol": 1,
   "node_id": "node-alpha",
   "server_slug": "alpha",
   "server_slug_claimed": true,

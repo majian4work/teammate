@@ -591,12 +591,24 @@ impl PtyPaneHost {
     pub fn handle_request(&self, req: RunnerRequest) -> (RunnerResponse, bool) {
         match req {
             RunnerRequest::Hello {
+                epoch,
                 l0_supported,
                 protocol_version: _,
                 min_supported_protocol: _,
                 app_version: _,
                 control_capabilities: _,
             } => {
+                if epoch != tmate_protocol::EPOCH {
+                    return (
+                        RunnerResponse::Error {
+                            message: format!(
+                                "foreign runner handshake epoch {epoch} (expected epoch {})",
+                                tmate_protocol::EPOCH
+                            ),
+                        },
+                        false,
+                    );
+                }
                 // Runner handshake uses L0-style long compatibility: as long as L0 versions
                 // overlap, tmated upgrades across L1/L2 PROTOCOL_VERSION bumps seamlessly
                 // re-attach to running terminals without dropping panes.
@@ -616,6 +628,7 @@ impl PtyPaneHost {
                 };
                 (
                     RunnerResponse::HelloAck {
+                        epoch: tmate_protocol::EPOCH,
                         l0_version,
                         l0_supported: tmate_protocol::L0_SUPPORTED,
                         protocol_version: PROTOCOL_VERSION,
@@ -1352,6 +1365,7 @@ mod tests {
 
         // 1. Future tmated with higher business PROTOCOL_VERSION=99 but overlapping L0 succeeds!
         let (resp, should_exit) = host.handle_request(RunnerRequest::Hello {
+            epoch: tmate_protocol::EPOCH,
             l0_supported: [tmate_protocol::L0_VERSION, tmate_protocol::L0_VERSION + 2],
             protocol_version: 99,
             min_supported_protocol: 99,
@@ -1417,6 +1431,7 @@ mod tests {
 
         // 4. Disjoint L0 range is rejected with Error.
         let (err_resp, _) = host.handle_request(RunnerRequest::Hello {
+            epoch: tmate_protocol::EPOCH,
             l0_supported: [10, 12],
             protocol_version: 99,
             min_supported_protocol: 99,
@@ -1424,6 +1439,17 @@ mod tests {
             control_capabilities: vec![],
         });
         assert!(matches!(err_resp, RunnerResponse::Error { .. }));
+
+        // 5. Missing/foreign epoch is rejected with Error.
+        let (foreign_resp, _) = host.handle_request(RunnerRequest::Hello {
+            epoch: 0,
+            l0_supported: tmate_protocol::L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            app_version: "0.3.9".into(),
+            control_capabilities: vec![],
+        });
+        assert!(matches!(foreign_resp, RunnerResponse::Error { .. }));
 
         host.terminate();
     }

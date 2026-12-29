@@ -13,9 +13,9 @@ use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use tmate_domain::NodeId;
 use tmate_protocol::l0::{
-    DataDirKind, IncompatibleControlRow, IncompatibleRunnerRow, L0_STRATEGY_IN_PLACE_RELEASE,
-    L0_STRATEGY_SELF_RESTART, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request, L0Response,
-    default_control_capabilities,
+    DataDirKind, EPOCH, IncompatibleControlRow, IncompatibleRunnerRow,
+    L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_SELF_RESTART, L0_SUPPORTED, L0_VERSION, L0Envelope,
+    L0Request, L0Response, default_control_capabilities,
 };
 use tmate_protocol::{
     MIN_COMPAT_PROTOCOL_VERSION, MeshFrame, PROTOCOL_VERSION, RunnerRequest, RunnerResponse,
@@ -106,6 +106,7 @@ fn l0_local_ipc_golden_snapshots_match() {
     assert_golden(
         "ipc_control_hello_ack",
         &L0Response::ControlHelloAck {
+            epoch: EPOCH,
             l0_version: L0_VERSION,
             l0_supported: L0_SUPPORTED,
             app_version: "0.4.0".to_string(),
@@ -258,6 +259,7 @@ fn l0_local_ipc_golden_snapshots_match() {
                 mesh_addr: "10.0.0.2:7777".to_string(),
                 reason: "Protocol v1 outside supported range".to_string(),
                 detected_at_ms: 1744000000000,
+                foreign: false,
             }],
             runners: vec![IncompatibleRunnerRow {
                 runner_id: "runner-1".to_string(),
@@ -302,6 +304,7 @@ fn l0_mesh_golden_snapshots_match() {
     assert_golden(
         "mesh_hello",
         &MeshFrame::Hello {
+            epoch: EPOCH,
             l0_supported: L0_SUPPORTED,
             protocol_version: PROTOCOL_VERSION,
             min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
@@ -317,6 +320,7 @@ fn l0_mesh_golden_snapshots_match() {
     assert_golden(
         "mesh_hello_ack",
         &MeshFrame::HelloAck {
+            epoch: EPOCH,
             l0_version: L0_VERSION,
             l0_supported: L0_SUPPORTED,
             protocol_version: PROTOCOL_VERSION,
@@ -480,6 +484,7 @@ fn l0_runner_golden_snapshots_match() {
     assert_golden(
         "runner_hello",
         &RunnerRequest::Hello {
+            epoch: EPOCH,
             l0_supported: L0_SUPPORTED,
             protocol_version: PROTOCOL_VERSION,
             min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
@@ -490,6 +495,7 @@ fn l0_runner_golden_snapshots_match() {
     assert_golden(
         "runner_hello_ack",
         &RunnerResponse::HelloAck {
+            epoch: EPOCH,
             l0_version: L0_VERSION,
             l0_supported: L0_SUPPORTED,
             protocol_version: PROTOCOL_VERSION,

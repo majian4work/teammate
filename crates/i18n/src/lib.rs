@@ -380,7 +380,7 @@ pub enum TextKey {
     TeamHideOutput,
     ThisDeviceBadge,
     RenameServerAction,
-    CompatPeerLegacyReason,
+    CompatPeerForeignReason,
     CompatNeedsProtocolLabel,
     CompatModalTitle,
     CompatModalDesc,
@@ -1538,10 +1538,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::CompatRunnerLabel) => "Runner",
         (Locale::ZhCn, TextKey::CompatRunnerLabel) => "运行器",
-        (Locale::En, TextKey::CompatPeerLegacyReason) => {
-            "Version too old (pre-0.4) — update over SSH"
+        (Locale::En, TextKey::CompatPeerForeignReason) => {
+            "Unrecognized / incompatible version — reinstall over SSH"
         }
-        (Locale::ZhCn, TextKey::CompatPeerLegacyReason) => "版本过旧（0.4 之前），需通过 SSH 更新",
+        (Locale::ZhCn, TextKey::CompatPeerForeignReason) => {
+            "无法识别或不兼容的版本，需通过 SSH 重装"
+        }
         (Locale::En, TextKey::CompatNeedsProtocolLabel) => "needs",
         (Locale::ZhCn, TextKey::CompatNeedsProtocolLabel) => "需要",
 
