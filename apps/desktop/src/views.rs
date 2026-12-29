@@ -3603,12 +3603,6 @@ impl TmateApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().warning)
-                                            .child(t(loc, TextKey::StatusNeedsUpdate)),
-                                    )
                                     .when(!is_legacy, |el| {
                                         let peer_restart_target = peer_target.clone();
                                         el.child(
