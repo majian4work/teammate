@@ -6379,38 +6379,40 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 req.clone(),
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(250),
+                std::time::Duration::from_secs(10),
             )
             .await;
         let elapsed = started.elapsed();
-        let err = res.expect_err("stalled peer must time out");
+        let err = res.expect_err("stalled peer must time out during delivery");
+        // Stalling during TLS/Hello handshake means the request was NEVER accepted by the peer,
+        // so it MUST be Retryable (allowing fallback to the next peer / L0+SSH) and fast (~250ms,
+        // not the 10s/180s response timeout).
         assert!(
             matches!(
                 err,
-                crate::handlers::servers::DelegateBootstrapError::AcceptedTimedOut(_)
+                crate::handlers::servers::DelegateBootstrapError::Retryable(_)
             ),
-            "accepted-then-stalled peer must return AcceptedTimedOut, got: {err:?}"
+            "peer stalled during handshake must return Retryable, got: {err:?}"
         );
         assert!(
             err.message().contains("timed out"),
             "stalled peer must fail with explicit timeout"
         );
-        // An accepted-then-timed-out delegation MUST abort the fallback chain so we never
-        // launch a second concurrent installer against the same target.
         assert!(
             crate::handlers::servers::should_abort_fallback_after_delegation_error(
                 "foreign-024",
                 &err
             )
-            .is_some(),
-            "accepted timeout must abort fallback chain"
+            .is_none(),
+            "handshake/delivery timeout must allow fallback chain to continue"
         );
         assert!(
             elapsed < std::time::Duration::from_secs(2),
-            "stalled peer must not hang: elapsed={elapsed:?}"
+            "stalled handshake must use short deliver_timeout, not response_timeout: elapsed={elapsed:?}"
         );
 
         // Conversely, a peer unreachable at the TCP pre-probe stage never accepted the request
-        // and MUST remain retryable so the fallback chain can try the next peer / L0+SSH.
+        // and MUST also remain Retryable.
         let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_addr = closed_listener.local_addr().unwrap().to_string();
         drop(closed_listener);
@@ -6421,6 +6423,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                 req,
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(250),
+                std::time::Duration::from_secs(10),
             )
             .await
             .expect_err("unreachable peer must fail pre-probe");
@@ -6438,6 +6441,114 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             )
             .is_none(),
             "unreachable peer pre-probe failure must allow fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_bootstrap_accepted_then_silent_peer_aborts_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Spin up a real mTLS peer that completes Hello + HelloAck, reads the ForwardRequest
+        // frame cleanly, and then holds the stream open without replying.
+        let peer_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+        let peer_node_id = peer_id.node_id.clone();
+        let (peer_listener, peer_sock_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &peer_id)
+                .await
+                .unwrap();
+        let peer_addr = peer_sock_addr.to_string();
+        let _server = tokio::spawn(async move {
+            let held = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            loop {
+                let Ok((mut stream, _remote_id)) = peer_listener.accept().await else {
+                    continue;
+                };
+                let peer_node_id = peer_node_id.clone();
+                let held = std::sync::Arc::clone(&held);
+                tokio::spawn(async move {
+                    while let Ok(frame) =
+                        tmate_protocol::read_frame::<_, tmate_protocol::MeshFrame>(&mut stream)
+                            .await
+                    {
+                        match frame {
+                            tmate_protocol::MeshFrame::Hello { .. } => {
+                                let ack = tmate_protocol::MeshFrame::HelloAck {
+                                    epoch: tmate_protocol::EPOCH,
+                                    l0_version: tmate_protocol::L0_VERSION,
+                                    l0_supported: tmate_protocol::L0_SUPPORTED,
+                                    protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                                    min_supported_protocol:
+                                        tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                    app_version: "0.4.0".into(),
+                                    node_id: peer_node_id.clone(),
+                                    control_capabilities:
+                                        tmate_protocol::default_control_capabilities(),
+                                    assigned_server_slug: None,
+                                    control_only: false,
+                                    reason: None,
+                                };
+                                let _ = tmate_protocol::write_frame(&mut stream, &ack).await;
+                            }
+                            tmate_protocol::MeshFrame::ForwardRequest { .. } => {
+                                // Request accepted and read; hold socket open without replying.
+                                held.lock().await.push(stream);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let req = ClientRequest::ExecuteRemoteBootstrap {
+            server_id: "foreign-024".into(),
+            target_os: "linux".into(),
+            target_arch: "x86_64".into(),
+            release_tag: None,
+            target_host: Some("10.238.4.56".into()),
+            target_user: Some("tmtest".into()),
+            target_port: Some(2224),
+            delegated: true,
+            initiator_mesh_addr: None,
+            initiator_join_token: None,
+        };
+        let err = engine
+            .try_delegate_bootstrap_to_peer_with_timeouts(
+                "slow-peer",
+                &peer_addr,
+                req,
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_millis(250),
+            )
+            .await
+            .expect_err("silent peer after accepting request must time out");
+        assert!(
+            matches!(
+                err,
+                crate::handlers::servers::DelegateBootstrapError::AcceptedTimedOut(_)
+            ),
+            "peer that accepted ForwardRequest and timed out waiting for reply must return AcceptedTimedOut, got: {err:?}"
+        );
+        assert!(
+            crate::handlers::servers::should_abort_fallback_after_delegation_error(
+                "foreign-024",
+                &err
+            )
+            .is_some(),
+            "accepted-then-silent peer timeout must abort fallback chain"
         );
     }
 }

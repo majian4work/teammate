@@ -21,9 +21,12 @@ fn strip_ansi_codes(s: &str) -> String {
 /// Fast TCP reachability probe before delegating a bootstrap over Mesh L3 so an unreachable
 /// peer fails in <=3s instead of blocking on the OS TCP SYN timeout (~127s).
 const DELEGATE_TCP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Overall deadline for an accepted delegated `ExecuteRemoteBootstrap` RPC. Healthy slow
-/// installs (scp ~28MiB + stop old daemon + wait for socket + Mesh join) routinely exceed 30s,
-/// so once the peer is reachable we allow up to 180s before treating the status as unknown.
+/// Deadline for the delivery phase (Mesh Hello + mTLS handshake + writing `ForwardRequest`).
+/// Timing out here means the request was not accepted by the peer, so it is safely retryable.
+const DELEGATE_DELIVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Overall deadline for waiting for the reply AFTER `ForwardRequest` has been delivered.
+/// Healthy slow installs (scp ~28MiB + stop old daemon + wait for socket + Mesh join) routinely
+/// exceed 30s, so once accepted we allow up to 180s before treating the status as unknown.
 const DELEGATE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Deadline for the initial L0 `ListArtifacts` RPC when falling back to peer artifact fetch.
 const L0_LIST_ARTIFACTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -945,6 +948,7 @@ impl TmatedEngine {
             peer_mesh_addr,
             req,
             DELEGATE_TCP_PROBE_TIMEOUT,
+            DELEGATE_DELIVER_TIMEOUT,
             DELEGATE_BOOTSTRAP_TIMEOUT,
         )
         .await
@@ -956,7 +960,8 @@ impl TmatedEngine {
         peer_mesh_addr: &str,
         req: ClientRequest,
         tcp_probe_timeout: std::time::Duration,
-        rpc_timeout: std::time::Duration,
+        deliver_timeout: std::time::Duration,
+        response_timeout: std::time::Duration,
     ) -> Result<RemoteBootstrapOutcome, DelegateBootstrapError> {
         // Fast TCP reachability pre-check so an unreachable Mesh peer never stalls for 120+s.
         match tokio::time::timeout(
@@ -982,19 +987,25 @@ impl TmatedEngine {
             origin_node_id: self.node_id.clone(),
             request: Box::new(req),
         };
-        let send_res = match tokio::time::timeout(
-            rpc_timeout,
-            self.mesh.send_frame(peer_mesh_addr, &frame),
-        )
-        .await
+        let send_res = match self
+            .mesh
+            .send_frame_phased(peer_mesh_addr, &frame, deliver_timeout, response_timeout)
+            .await
         {
-            Ok(res) => res,
-            Err(_) => {
-                return Err(DelegateBootstrapError::AcceptedTimedOut(format!(
-                    "delegated bootstrap accepted by peer `{peer_slug}` timed out after {}s; remote installation may still be in progress — check target status before retrying",
-                    rpc_timeout.as_secs()
+            Ok(reply) => Ok(reply),
+            Err(tmate_mesh_sync::PhasedFrameError::DeliveryTimedOut) => {
+                return Err(DelegateBootstrapError::Retryable(format!(
+                    "peer `{peer_slug}` ({peer_mesh_addr}) timed out after {}s before accepting delegated bootstrap request",
+                    deliver_timeout.as_secs()
                 )));
             }
+            Err(tmate_mesh_sync::PhasedFrameError::ResponseTimedOut) => {
+                return Err(DelegateBootstrapError::AcceptedTimedOut(format!(
+                    "delegated bootstrap accepted by peer `{peer_slug}` timed out after {}s; remote installation may still be in progress — check target status before retrying",
+                    response_timeout.as_secs()
+                )));
+            }
+            Err(tmate_mesh_sync::PhasedFrameError::Other(e)) => Err(e),
         };
         match send_res {
             Ok(MeshFrame::ForwardResponse { response }) => match *response {

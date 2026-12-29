@@ -498,6 +498,62 @@ impl TlsMeshTransport {
         self.push_pooled_conn(peer_addr, expected_node_id, tls, peer_node_id);
         Ok((reply, verified_id))
     }
+
+    /// Two-phase variant of [`send_and_recv_pinned`] that bounds delivery (mTLS connect +
+    /// frame write/flush) separately from waiting for the peer's response frame.
+    ///
+    /// Always dials a fresh mTLS stream so a half-closed pooled connection cannot cause an
+    /// ambiguous write-then-EOF on non-idempotent requests.
+    pub async fn send_and_recv_pinned_phased(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+        frame: &MeshFrame,
+        deliver_timeout: std::time::Duration,
+        response_timeout: std::time::Duration,
+    ) -> Result<(MeshFrame, String), PhasedSendError> {
+        let deliver_res = tokio::time::timeout(deliver_timeout, async {
+            let (mut tls, peer_node_id) = self.connect_fresh(peer_addr, expected_node_id).await?;
+            write_frame(&mut tls, frame).await?;
+            Ok::<_, MeshTransportError>((tls, peer_node_id))
+        })
+        .await;
+        let (mut tls, peer_node_id) = match deliver_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(PhasedSendError::DeliveryFailed(e)),
+            Err(_) => return Err(PhasedSendError::DeliveryTimeout),
+        };
+        let reply: MeshFrame = match tokio::time::timeout(
+            response_timeout,
+            read_frame::<_, MeshFrame>(&mut tls),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                return Err(PhasedSendError::ResponseFailed(
+                    MeshTransportError::Protocol(e),
+                ));
+            }
+            Err(_) => return Err(PhasedSendError::ResponseTimeout),
+        };
+        let verified_id = peer_node_id.clone();
+        self.push_pooled_conn(peer_addr, expected_node_id, tls, peer_node_id);
+        Ok((reply, verified_id))
+    }
+}
+
+/// Failure classification for [`TlsMeshTransport::send_and_recv_pinned_phased`].
+#[derive(Debug)]
+pub enum PhasedSendError {
+    /// Timed out before mTLS handshake and request frame write completed.
+    DeliveryTimeout,
+    /// Transport/protocol error during mTLS connect or request frame write.
+    DeliveryFailed(MeshTransportError),
+    /// Request frame was delivered over mTLS, then timed out waiting for the reply frame.
+    ResponseTimeout,
+    /// Transport/protocol error while reading the reply frame after delivery.
+    ResponseFailed(MeshTransportError),
 }
 
 impl MeshTransport for TlsMeshTransport {

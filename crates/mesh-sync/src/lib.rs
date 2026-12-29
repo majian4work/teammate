@@ -46,6 +46,17 @@ pub enum MeshSyncError {
     Rejected(String),
 }
 
+/// Failure classification for [`MeshSyncEngine::send_frame_phased`].
+#[derive(Debug)]
+pub enum PhasedFrameError {
+    /// Timed out before Hello/mTLS handshake and request frame delivery completed.
+    DeliveryTimedOut,
+    /// Request frame was delivered over authenticated mTLS, then timed out waiting for reply.
+    ResponseTimedOut,
+    /// Definite sync/transport/rejection error.
+    Other(MeshSyncError),
+}
+
 /// TTL for recently removed peers so in-flight `sync_all_peers` / `GossipPeers` frames
 /// cannot resurrect a removed server or re-insert its raw hostname alias during teardown.
 const FORGOTTEN_PEER_TTL: Duration = Duration::from_secs(60);
@@ -609,6 +620,108 @@ impl MeshSyncEngine {
                 .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
                 .await?;
             return Ok(retry_reply);
+        }
+        Ok(reply)
+    }
+
+    /// Two-phase variant of [`send_frame`] separating delivery (`ensure_peer_hello` + mTLS
+    /// handshake + writing the request frame, bounded by `deliver_timeout`) from waiting for
+    /// the peer's reply frame (bounded by `response_timeout`).
+    pub async fn send_frame_phased(
+        &self,
+        peer_addr: &str,
+        frame: &MeshFrame,
+        deliver_timeout: Duration,
+        response_timeout: Duration,
+    ) -> Result<MeshFrame, PhasedFrameError> {
+        let deliver_deadline = Instant::now() + deliver_timeout;
+        let pin = self.known_peer_node_id(peer_addr);
+        if !frame.is_l0_control_frame() {
+            let already_compatible = pin
+                .as_deref()
+                .is_some_and(|nid| self.is_peer_business_allowed(nid));
+            if !already_compatible {
+                let remaining = deliver_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(PhasedFrameError::DeliveryTimedOut);
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    self.ensure_peer_hello(peer_addr, pin.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        return Err(PhasedFrameError::Other(MeshSyncError::Rejected(format!(
+                            "peer {peer_addr} is incompatible with local protocol v{PROTOCOL_VERSION}"
+                        ))));
+                    }
+                    Ok(Err(e)) => return Err(PhasedFrameError::Other(e)),
+                    Err(_) => return Err(PhasedFrameError::DeliveryTimedOut),
+                }
+            }
+        }
+        let remaining = deliver_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PhasedFrameError::DeliveryTimedOut);
+        }
+        let (reply, _) = self
+            .transport
+            .send_and_recv_pinned_phased(
+                peer_addr,
+                pin.as_deref(),
+                frame,
+                remaining,
+                response_timeout,
+            )
+            .await
+            .map_err(|e| match e {
+                tmate_mesh_transport::PhasedSendError::DeliveryTimeout => {
+                    PhasedFrameError::DeliveryTimedOut
+                }
+                tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
+                    PhasedFrameError::ResponseTimedOut
+                }
+                tmate_mesh_transport::PhasedSendError::DeliveryFailed(te)
+                | tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                    PhasedFrameError::Other(MeshSyncError::Transport(te))
+                }
+            })?;
+        if !frame.is_l0_control_frame() && matches!(reply, MeshFrame::Unsupported { .. }) {
+            let rehello_ok = tokio::time::timeout(
+                deliver_timeout,
+                self.ensure_peer_hello(peer_addr, pin.as_deref()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+            if rehello_ok {
+                let (retry_reply, _) = self
+                    .transport
+                    .send_and_recv_pinned_phased(
+                        peer_addr,
+                        pin.as_deref(),
+                        frame,
+                        deliver_timeout,
+                        response_timeout,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        tmate_mesh_transport::PhasedSendError::DeliveryTimeout => {
+                            PhasedFrameError::DeliveryTimedOut
+                        }
+                        tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
+                            PhasedFrameError::ResponseTimedOut
+                        }
+                        tmate_mesh_transport::PhasedSendError::DeliveryFailed(te)
+                        | tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                            PhasedFrameError::Other(MeshSyncError::Transport(te))
+                        }
+                    })?;
+                return Ok(retry_reply);
+            }
         }
         Ok(reply)
     }
