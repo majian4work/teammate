@@ -4927,8 +4927,9 @@ impl TmateApp {
                 actions.push(
                     Button::new("evolve-new-worktree")
                         .outline()
-                        .small()
+                        .xsmall()
                         .h(px(24.0))
+                        .text_xs()
                         .icon(IconName::Plus)
                         .label(t(loc, TextKey::NewSelfImproveWorktree))
                         .disabled(is_deleting)
@@ -5125,11 +5126,6 @@ impl TmateApp {
                                     |(idx, (pid, slug, agent, is_running))| {
                                         let is_selected =
                                             active_evolve_id.as_deref() == Some(pid.as_str());
-                                        let status_text = if is_running {
-                                            t(loc, TextKey::SelfImproveSessionRunning)
-                                        } else {
-                                            t(loc, TextKey::SelfImproveSessionStopped)
-                                        };
                                         h_flex()
                                             .id(("evolve-switcher-item", idx))
                                             .w_full()
@@ -5170,9 +5166,11 @@ impl TmateApp {
                                                                 div()
                                                                     .truncate()
                                                                     .font_medium()
-                                                                    .text_color(
-                                                                        cx.theme().foreground,
-                                                                    )
+                                                                    .text_color(if is_running {
+                                                                        cx.theme().foreground
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    })
                                                                     .child(slug),
                                                             )
                                                             .when(!agent.is_empty(), |col| {
@@ -5189,17 +5187,18 @@ impl TmateApp {
                                                             }),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(if is_running {
-                                                        cx.theme().green
-                                                    } else {
-                                                        cx.theme().muted_foreground
-                                                    })
-                                                    .child(status_text),
-                                            )
+                                            .when(!is_running, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(t(
+                                                            loc,
+                                                            TextKey::SelfImproveSessionStopped,
+                                                        )),
+                                                )
+                                            })
                                     },
                                 )),
                         ),
