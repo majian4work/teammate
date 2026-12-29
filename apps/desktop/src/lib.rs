@@ -12,7 +12,6 @@ pub mod ansi;
 mod app;
 mod modals;
 mod team_chat;
-pub mod term;
 pub mod theme;
 mod views;
 pub mod window_state;
@@ -31,10 +30,6 @@ pub(crate) use std::collections::BTreeMap;
 pub(crate) use std::rc::Rc;
 pub(crate) use std::sync::Arc;
 pub(crate) use std::time::Duration;
-pub(crate) use term::{
-    GridPoint, HoveredLink, MouseButtonCode, SearchMatch, SelectionRange, TermGrid, TerminalLayout,
-    encode_mouse_event,
-};
 pub(crate) use tmate_client::TmateClient;
 pub(crate) use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, MemoryEntry,
@@ -45,6 +40,10 @@ pub(crate) use tmate_protocol::{
     BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, MemoryConfigView,
     RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, UpdateSource,
     WorkspaceFileEntry,
+};
+pub(crate) use tmate_term::{
+    GridPoint, HoveredLink, MouseButtonCode, SearchMatch, SelectionRange, TermGrid, TerminalLayout,
+    encode_mouse_event,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1076,7 +1075,7 @@ impl TmateApp {
 
         let term_focus_handle = cx.focus_handle();
         let installed_fonts = window.text_system().all_font_names();
-        let terminal_font = crate::term::resolve_terminal_font(
+        let terminal_font = tmate_term::resolve_terminal_font(
             cx.theme().mono_font_family.clone(),
             &installed_fonts,
         );
@@ -1352,7 +1351,7 @@ impl TmateApp {
                                 .map(|b| b.grid.app_cursor_keys())
                                 .unwrap_or(false);
                             if let Some(bytes) =
-                                crate::term::encode_keystroke(&event.keystroke, app_cursor)
+                                tmate_term::encode_keystroke(&event.keystroke, app_cursor)
                             {
                                 if let Some(buf) = this.terminal_buffers.get_mut(&sid) {
                                     buf.selection = None;

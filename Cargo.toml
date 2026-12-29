@@ -17,6 +17,7 @@ members = [
     "crates/self-evolve",
     "crates/agent-adapters",
     "crates/client",
+    "crates/term",
     "apps/daemon",
     "apps/runner",
     "apps/cli",
@@ -47,6 +48,7 @@ tmate-automation = { path = "crates/automation" }
 tmate-self-evolve = { path = "crates/self-evolve" }
 tmate-agent-adapters = { path = "crates/agent-adapters" }
 tmate-client = { path = "crates/client" }
+tmate-term = { path = "crates/term" }
 
 # Core async & serialization
 tokio = { version = "1", features = ["full"] }

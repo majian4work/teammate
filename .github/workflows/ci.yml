@@ -27,11 +27,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy headless crates
-        run: cargo clippy --workspace --exclude tmate-desktop --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude tmate-desktop --exclude tmate-term --all-targets -- -D warnings
       - name: Build server & CLI binaries
         run: cargo build -p tmated -p tmate-runner -p tmate
       - name: Test headless crates & E2E Mesh workflows
-        run: cargo test --workspace --exclude tmate-desktop
+        run: cargo test --workspace --exclude tmate-desktop --exclude tmate-term
 
   l0-cross-version:
     name: L0 Control Plane Golden Snapshots & Cross-Version Compat

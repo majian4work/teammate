@@ -7183,7 +7183,6 @@ dependencies = [
 name = "tmate-desktop"
 version = "0.4.0"
 dependencies = [
- "alacritty_terminal",
  "chrono",
  "gpui-kit",
  "image",
@@ -7195,6 +7194,7 @@ dependencies = [
  "tmate-domain",
  "tmate-i18n",
  "tmate-protocol",
+ "tmate-term",
  "tokio",
  "winresource",
 ]
@@ -7352,6 +7352,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tmate-domain",
+]
+
+[[package]]
+name = "tmate-term"
+version = "0.4.0"
+dependencies = [
+ "alacritty_terminal",
+ "gpui-kit",
 ]
 
 [[package]]

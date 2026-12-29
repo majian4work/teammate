@@ -1532,7 +1532,7 @@ impl TmateApp {
             .get(pane_id)
             .map(|b| b.grid.app_cursor_keys())
             .unwrap_or(false);
-        if let Some(bytes) = crate::term::encode_keystroke(&ev.keystroke, app_cursor) {
+        if let Some(bytes) = tmate_term::encode_keystroke(&ev.keystroke, app_cursor) {
             if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
                 if buf.grid.display_offset() > 0 {

@@ -1,4 +1,4 @@
-//! Custom GPUI rendering for a [`crate::term::TermGrid`]: a `canvas()`-based element that
+//! Custom GPUI rendering for a [`crate::TermGrid`]: a `canvas()`-based element that
 //! shapes/paints each visible row as colored text runs plus a cursor overlay, and wires up
 //! real-time (per-keystroke) keyboard input instead of the old line-buffered `Input` + "Send"
 //! composer.

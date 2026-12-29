@@ -25,7 +25,7 @@ impl TmateApp {
             None
         };
 
-        let opts = crate::term::TerminalRenderOptions {
+        let opts = tmate_term::TerminalRenderOptions {
             font: self.terminal_font.clone(),
             font_size: px(self.terminal_font_size),
             bg: cx.theme().background,
@@ -38,7 +38,7 @@ impl TmateApp {
             hovered_link: buf.hovered_link.clone(),
         };
 
-        let callbacks = crate::term::TerminalCallbacks {
+        let callbacks = tmate_term::TerminalCallbacks {
             on_key_down: Box::new(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 this.handle_terminal_key_down(&key_sid, ev, window, cx);
             })),
@@ -71,7 +71,7 @@ impl TmateApp {
                     this.handle_terminal_external_paths_drop(&drop_sid, paths, window, cx);
                 },
             ))
-            .child(crate::term::render_terminal(
+            .child(tmate_term::render_terminal(
                 &buf.grid,
                 opts,
                 self.term_focus_handle.clone(),
