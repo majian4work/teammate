@@ -642,7 +642,7 @@ impl TmateApp {
                             } else {
                                 cx.theme().border
                             })
-                            .when(is_highlighted, |s| s.border_2())
+                            .when(is_highlighted, |s| s.bg(cx.theme().warning.opacity(0.08)))
                             .rounded(cx.theme().radius)
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -783,9 +783,12 @@ impl TmateApp {
                             } else {
                                 cx.theme().border
                             })
-                            .when(is_highlighted, |s| s.border_2())
                             .rounded(cx.theme().radius)
-                            .bg(cx.theme().secondary)
+                            .bg(if is_highlighted {
+                                cx.theme().warning.opacity(0.08)
+                            } else {
+                                cx.theme().secondary
+                            })
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
