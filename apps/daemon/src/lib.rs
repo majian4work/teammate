@@ -989,6 +989,53 @@ fn fetch_latest_github_release(allow_gh: bool) -> Result<(String, Option<String>
     )
 }
 
+/// Resolve the GitHub release tag used by remote SSH bootstrap.
+///
+/// When no explicit tag is pinned (or `"latest"` is passed), pin to the local daemon's
+/// own SemVer tag (`v<CARGO_PKG_VERSION>`) instead of `"latest"`. Using `"latest"` risks
+/// downloading an older pre-Epoch-1 release (e.g. `v0.2.4`) and silently reinstalling the
+/// same incompatible daemon onto a Foreign peer.
+fn resolve_bootstrap_release_tag(release_tag: Option<String>, current_version: &str) -> String {
+    match release_tag {
+        Some(t) if !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("latest") => {
+            t.trim().to_string()
+        }
+        _ => {
+            let trimmed = current_version.trim();
+            if trimmed.starts_with('v') {
+                trimmed.to_string()
+            } else {
+                format!("v{trimmed}")
+            }
+        }
+    }
+}
+
+/// Produce a concise, user-actionable error when both remote GitHub pull and local relay
+/// download fail during SSH bootstrap/reinstall.
+fn format_bootstrap_download_failure(
+    tag: &str,
+    target_os: &str,
+    target_arch: &str,
+    remote_err: &str,
+    local_err: &str,
+) -> String {
+    let combined = format!("{remote_err} {local_err}").to_ascii_lowercase();
+    let is_missing_release = combined.contains("404")
+        || combined.contains("not found")
+        || combined.contains("returned error: 404")
+        || combined.contains("http status 404");
+    if is_missing_release {
+        format!(
+            "No {tag} build for {target_os}/{target_arch} available — publish a {tag} release or provide a local artifact."
+        )
+    } else {
+        format!(
+            "Remote GitHub pull failed: {remote_err}\nLocal download relay also failed: {local_err}"
+        )
+    }
+}
+
 fn download_and_extract_github_release(
     archive_url: &str,
     checksums_url: Option<&str>,
@@ -2076,6 +2123,7 @@ impl TmatedEngine {
                     rec.node_id = prev.node_id;
                     rec.capabilities = prev.capabilities;
                     rec.mesh_addr = prev.mesh_addr;
+                    rec.daemon_version = prev.daemon_version;
                     rec.last_seen_at = prev.last_seen_at;
                 }
                 self.store.upsert_server(&rec)?;
@@ -2208,6 +2256,12 @@ impl TmatedEngine {
                     if prev.source == ServerSource::SshConfig
                         && prev.status != ServerStatus::Online =>
                 {
+                    ssh_srv.node_id = prev.node_id;
+                    ssh_srv.mesh_addr = prev.mesh_addr;
+                    ssh_srv.daemon_version = prev.daemon_version;
+                    ssh_srv.server_slug = prev.server_slug;
+                    ssh_srv.server_slug_claimed = prev.server_slug_claimed;
+                    ssh_srv.name_updated_at_ms = prev.name_updated_at_ms;
                     ssh_srv.default_workspace_root = prev.default_workspace_root;
                     ssh_srv.path_aliases = prev.path_aliases;
                     ssh_srv.local_venvs = prev.local_venvs;
@@ -3962,7 +4016,25 @@ impl TmatedEngine {
                             let filtered = self
                                 .dedupe_local_servers(servers)
                                 .into_iter()
-                                .filter(|s| !self.is_server_isolated(&s.id, s.node_id.as_deref()))
+                                .filter(|s| {
+                                    s.status == ServerStatus::Foreign
+                                        || self.mesh.is_peer_foreign(
+                                            &s.id,
+                                            s.node_id.as_deref(),
+                                            s.mesh_addr.as_deref(),
+                                        )
+                                        || !self.is_server_isolated(&s.id, s.node_id.as_deref())
+                                })
+                                .map(|mut s| {
+                                    if self.mesh.is_peer_foreign(
+                                        &s.id,
+                                        s.node_id.as_deref(),
+                                        s.mesh_addr.as_deref(),
+                                    ) {
+                                        s.status = ServerStatus::Foreign;
+                                    }
+                                    s
+                                })
                                 .collect();
                             ClientResponse::Servers(filtered)
                         }
@@ -8004,7 +8076,10 @@ fi
         let explicit_version_pin = release_tag
             .as_deref()
             .is_some_and(|t| !t.is_empty() && t != "latest");
-        let tag = release_tag.unwrap_or_else(|| "latest".to_string());
+        // Never default to `"latest"` (which may resolve to a pre-Epoch-1 release like v0.2.4
+        // and silently reinstall the same incompatible binary onto a Foreign peer). Pin to the
+        // local daemon's own SemVer tag when no explicit release tag is provided.
+        let tag = resolve_bootstrap_release_tag(release_tag, env!("CARGO_PKG_VERSION"));
         let local_bins = find_local_server_binaries();
 
         // Probe remote OS/arch and existing binaries first so we pick the right strategy.
@@ -8284,9 +8359,12 @@ fi
                     }
                     Ok(Err(local_err)) => {
                         let mut failed = remote_out;
-                        failed.stderr = format!(
-                            "Remote GitHub pull failed: {}\nLocal download relay also failed: {}",
-                            failed.stderr, local_err
+                        failed.stderr = format_bootstrap_download_failure(
+                            &tag,
+                            &effective_os,
+                            &effective_arch,
+                            &failed.stderr,
+                            &local_err,
                         );
                         ("server.bootstrap_github", failed)
                     }
@@ -8361,7 +8439,7 @@ fi
             .mesh
             .create_join_token_for(self.desired_slug_for_server(&server_id));
         let peer_addr = self.advertise_mesh_addr();
-        let tag = release_tag.unwrap_or_else(|| "latest".to_string());
+        let tag = resolve_bootstrap_release_tag(release_tag, env!("CARGO_PKG_VERSION"));
         let plan = build_github_release_plan(
             &server_id,
             ssh,
@@ -13564,5 +13642,192 @@ mod env_sync_tests {
 
         let _ = engine.shutdown_tx.send(true);
         let _ = mock_runner.await;
+    }
+
+    #[tokio::test]
+    async fn r4_list_servers_includes_foreign_while_isolating_workspaces_and_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            ipc_endpoint: dir
+                .path()
+                .join("r4-foreign.sock")
+                .to_string_lossy()
+                .to_string(),
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("r4-foreign-test".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Seed a Foreign peer (simulating 0.2.4 bmg-dev) with an existing workspace & pane.
+        let foreign_node = "node-foreign-bmg".to_string();
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "bmg-dev".into(),
+                display_name: "bmg-dev".into(),
+                node_id: Some(foreign_node.clone()),
+                source: ServerSource::Custom,
+                status: ServerStatus::Foreign,
+                mesh_addr: Some("10.238.4.56:47200".into()),
+                daemon_version: Some("0.2.4".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        // Also verify reconcile_ssh_config_servers preserves Foreign daemon_version/mesh_addr/node_id.
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "dvt02".into(),
+                display_name: "dvt02".into(),
+                node_id: Some("node-foreign-dvt".into()),
+                source: ServerSource::SshConfig,
+                status: ServerStatus::Foreign,
+                mesh_addr: Some("10.238.4.57:47200".into()),
+                daemon_version: Some("0.2.4".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .reconcile_ssh_config_servers(vec![ServerRecord {
+                id: "dvt02".into(),
+                display_name: "dvt02".into(),
+                source: ServerSource::SshConfig,
+                status: ServerStatus::NotInitialized,
+                ..Default::default()
+            }])
+            .unwrap();
+        let dvt_after = engine.store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(dvt_after.status, ServerStatus::Foreign);
+        assert_eq!(dvt_after.daemon_version.as_deref(), Some("0.2.4"));
+        assert_eq!(dvt_after.mesh_addr.as_deref(), Some("10.238.4.57:47200"));
+        assert_eq!(dvt_after.node_id.as_deref(), Some("node-foreign-dvt"));
+        engine
+            .mesh
+            .record_incompatible_peer(tmate_protocol::IncompatiblePeerInfo {
+                node_id: foreign_node.clone(),
+                server_id: "bmg-dev".into(),
+                display_name: "bmg-dev".into(),
+                mesh_addr: "10.238.4.56:47200".into(),
+                app_version: "0.2.4".into(),
+                protocol_version: 2,
+                min_supported_protocol: 0,
+                foreign: true,
+                reason: "pre-Epoch-1".into(),
+                detected_at_ms: 1,
+            });
+        engine
+            .store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-bmg".into(),
+                name: "bmg-ws".into(),
+                primary_server_id: "bmg-dev".into(),
+                root_path: "/home/majian/repo".into(),
+                workspace_num: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-bmg".into(),
+                title: "shell".into(),
+                workspace_id: "ws-bmg".into(),
+                workspace_name: "bmg-ws".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: "bmg-dev".into(),
+                working_dir: "/home/majian/repo".into(),
+                runtime: tmate_domain::RuntimeKind::LoginShell,
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. ListServers MUST return the Foreign server with status=Foreign & daemon_version.
+        let mk_env = |request| ClientEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "r4-test".into(),
+            idempotency_key: None,
+            request,
+        };
+        let resp = engine
+            .handle_request(mk_env(ClientRequest::ListServers))
+            .await;
+        let ClientResponse::Servers(servers) = resp else {
+            panic!("expected Servers response, got {resp:?}");
+        };
+        let bmg = servers
+            .iter()
+            .find(|s| s.id == "bmg-dev")
+            .expect("ListServers must include Foreign server bmg-dev");
+        assert_eq!(bmg.status, ServerStatus::Foreign);
+        assert_eq!(bmg.daemon_version.as_deref(), Some("0.2.4"));
+
+        // 2. Workspaces and panes belonging to the Foreign server MUST remain isolated.
+        let ws_resp = engine
+            .handle_request(mk_env(ClientRequest::ListWorkspaces))
+            .await;
+        let ClientResponse::Workspaces(workspaces) = ws_resp else {
+            panic!("expected Workspaces response, got {ws_resp:?}");
+        };
+        assert!(
+            !workspaces.iter().any(|w| w.primary_server_id == "bmg-dev"),
+            "Foreign server workspaces must stay isolated"
+        );
+
+        let pane_resp = engine
+            .handle_request(mk_env(ClientRequest::ListPanes))
+            .await;
+        let ClientResponse::Panes(panes) = pane_resp else {
+            panic!("expected Panes response, got {pane_resp:?}");
+        };
+        assert!(
+            !panes.iter().any(|p| p.server_id == "bmg-dev"),
+            "Foreign server panes must stay isolated"
+        );
+
+        let _ = engine.shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn r4_bootstrap_pins_current_version_and_formats_missing_release_error() {
+        assert_eq!(resolve_bootstrap_release_tag(None, "0.4.0"), "v0.4.0");
+        assert_eq!(
+            resolve_bootstrap_release_tag(Some("latest".into()), "0.4.0"),
+            "v0.4.0"
+        );
+        assert_eq!(
+            resolve_bootstrap_release_tag(Some("v0.4.1".into()), "0.4.0"),
+            "v0.4.1"
+        );
+
+        let missing = format_bootstrap_download_failure(
+            "v0.4.0",
+            "linux",
+            "x86_64",
+            "curl: (22) The requested URL returned error: 404",
+            "HTTP 404 Not Found",
+        );
+        assert_eq!(
+            missing,
+            "No v0.4.0 build for linux/x86_64 available — publish a v0.4.0 release or provide a local artifact."
+        );
+
+        let net_err = format_bootstrap_download_failure(
+            "v0.4.0",
+            "linux",
+            "x86_64",
+            "ssh connection refused",
+            "dns lookup failed",
+        );
+        assert!(
+            net_err.contains("ssh connection refused") && net_err.contains("dns lookup failed")
+        );
     }
 }

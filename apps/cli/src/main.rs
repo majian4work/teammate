@@ -762,15 +762,38 @@ async fn main() -> anyhow::Result<()> {
                                 "no"
                             },
                         );
-                        println!(
-                            "{:<20} {:<16} {:<12} {} (aliases={}, venvs={})",
-                            display_id,
-                            format!("{:?}", s.status),
-                            format!("{:?}", s.source),
-                            tools,
-                            s.path_aliases.len(),
-                            s.local_venvs.len()
-                        );
+                        if s.status == tmate_domain::ServerStatus::Foreign {
+                            let ver = s
+                                .daemon_version
+                                .as_deref()
+                                .filter(|v| !v.trim().is_empty())
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| "unknown".to_string());
+                            let addr = s
+                                .mesh_addr
+                                .as_deref()
+                                .filter(|a| !a.trim().is_empty())
+                                .map(|a| format!(" ({a})"))
+                                .unwrap_or_default();
+                            println!(
+                                "{:<20} {:<16} {:<12} version={}{} — reinstall over SSH",
+                                display_id,
+                                format!("{:?}", s.status),
+                                format!("{:?}", s.source),
+                                ver,
+                                addr,
+                            );
+                        } else {
+                            println!(
+                                "{:<20} {:<16} {:<12} {} (aliases={}, venvs={})",
+                                display_id,
+                                format!("{:?}", s.status),
+                                format!("{:?}", s.source),
+                                tools,
+                                s.path_aliases.len(),
+                                s.local_venvs.len()
+                            );
+                        }
                     }
                 }
             }

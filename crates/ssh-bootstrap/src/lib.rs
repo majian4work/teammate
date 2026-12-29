@@ -795,10 +795,62 @@ pub fn parse_remote_probe_output(
     }
 }
 
-/// Wrap a POSIX shell script in `sh -c '...'` (escaping embedded single quotes as `'\''`)
-/// so remote execution never depends on the remote user's login shell (zsh, fish, csh, etc.).
+/// Wrap a POSIX shell script in single-line `sh -c '...'` (escaping embedded single quotes
+/// as `'\''`) so remote execution never depends on the remote user's login shell (zsh, fish,
+/// csh/tcsh, etc.). Normalizing to a single line avoids `Unmatched '` errors under csh/tcsh
+/// where literal newlines inside single quotes are rejected.
 pub(crate) fn wrap_posix_sh(script: &str) -> String {
-    let escaped = script.replace('\'', r"'\''");
+    // 1. Join backslash-newline line continuations into a single line.
+    let mut joined_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for raw_line in script.replace("\r\n", "\n").split('\n') {
+        let trimmed = raw_line.trim();
+        if current.is_empty() && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(prefix.trim_end());
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(trimmed);
+            if !current.is_empty() {
+                joined_lines.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        joined_lines.push(current);
+    }
+
+    // 2. Join POSIX statements on one line without inserting `;` after keywords/operators.
+    let mut single_line = String::new();
+    for stmt in joined_lines {
+        if !single_line.is_empty() {
+            let needs_space_only = single_line.ends_with(';')
+                || single_line.ends_with('{')
+                || single_line.ends_with('(')
+                || single_line.ends_with('|')
+                || single_line.ends_with('&')
+                || ["then", "do", "else"].iter().any(|kw| {
+                    single_line == *kw
+                        || single_line.ends_with(&format!(" {kw}"))
+                        || single_line.ends_with(&format!(";{kw}"))
+                });
+            if needs_space_only {
+                single_line.push(' ');
+            } else {
+                single_line.push_str("; ");
+            }
+        }
+        single_line.push_str(&stmt);
+    }
+
+    let escaped = single_line.replace('\'', r"'\''");
     format!("sh -c '{escaped}'")
 }
 
@@ -1675,6 +1727,24 @@ Host gpu-02 gpu-03 *.internal
                 !cmd.contains("pipefail"),
                 "remote command `{name}` must not use bashism `pipefail` inside POSIX sh: {cmd}"
             );
+            assert!(
+                !cmd.contains('\n') && !cmd.contains('\r'),
+                "remote command `{name}` must be single-line (no literal newlines inside single quotes for csh/tcsh): {cmd}"
+            );
+            #[cfg(unix)]
+            {
+                // Verify POSIX sh syntax check (`sh -n`) passes on the unwrapped script.
+                let out = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("sh -n -c {}", &cmd["sh -c ".len()..]))
+                    .output()
+                    .expect("run sh -n syntax check");
+                assert!(
+                    out.status.success(),
+                    "remote command `{name}` failed `sh -n` syntax check: stderr={}\ncmd={cmd}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
 
         // Copy-pasteable auto_ssh_command must quote the `sh -c '...'` wrapper for the local shell
@@ -1695,8 +1765,11 @@ Host gpu-02 gpu-03 *.internal
             plan.auto_ssh_command
         );
         assert!(
-            !plan.auto_ssh_command.contains("pipefail") && !plan.auto_ssh_command.contains("/*"),
-            "auto_ssh_command must be POSIX-safe without bare globs: {}",
+            !plan.auto_ssh_command.contains("pipefail")
+                && !plan.auto_ssh_command.contains("/*")
+                && !plan.auto_ssh_command.contains('\n')
+                && !plan.auto_ssh_command.contains('\r'),
+            "auto_ssh_command must be single-line POSIX-safe without bare globs: {}",
             plan.auto_ssh_command
         );
     }

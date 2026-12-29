@@ -104,6 +104,7 @@ pub enum TextKey {
     SetupServer,
     ActionReconnectServer,
     ActionReinstallServer,
+    ServerStatusIncompatibleVersion,
     ConnectingToServer,
     ConnectedToServer,
     ConnectFailed,
@@ -638,6 +639,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::ActionReconnectServer) => "重连",
         (Locale::En, TextKey::ActionReinstallServer) => "Reinstall over SSH",
         (Locale::ZhCn, TextKey::ActionReinstallServer) => "通过 SSH 重装",
+        (Locale::En, TextKey::ServerStatusIncompatibleVersion) => "Incompatible version",
+        (Locale::ZhCn, TextKey::ServerStatusIncompatibleVersion) => "版本不兼容",
 
         (Locale::En, TextKey::ConnectingToServer) => "Connecting to",
         (Locale::ZhCn, TextKey::ConnectingToServer) => "正在连接",

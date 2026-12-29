@@ -3164,21 +3164,18 @@ impl TmateApp {
                                         .map(|p| p.app_version.as_str())
                                         .filter(|v| !v.trim().is_empty())
                                 });
+                            let mut parts = Vec::with_capacity(3);
                             if let Some(ver) = foreign_ver {
-                                let short_ver = format_version_for_display(ver);
-                                match loc {
-                                    Locale::En => format!(
-                                        "{} runs incompatible v{short_ver} — reinstall over SSH",
-                                        self.server_display_label(&srv.id)
-                                    ),
-                                    Locale::ZhCn => format!(
-                                        "{} 运行不兼容的 v{short_ver} — 请通过 SSH 重装",
-                                        self.server_display_label(&srv.id)
-                                    ),
-                                }
-                            } else {
-                                t(loc, TextKey::CompatPeerForeignReason).to_string()
+                                parts.push(format!("v{}", format_version_for_display(ver)));
                             }
+                            parts
+                                .push(t(loc, TextKey::ServerStatusIncompatibleVersion).to_string());
+                            if let Some(addr) =
+                                srv.mesh_addr.as_deref().filter(|a| !a.trim().is_empty())
+                            {
+                                parts.push(addr.to_string());
+                            }
+                            parts.join(" · ")
                         } else if srv.status == ServerStatus::Offline {
                             if let Some(addr) = &srv.mesh_addr {
                                 format!("Offline · {addr}")
@@ -3519,9 +3516,14 @@ impl TmateApp {
                     }
                 }
 
-                // Remote incompatible servers rendered inline in the Servers list with
+                // Remote incompatible Epoch 1 servers rendered inline in the Servers list with
                 // "Needs update" status + inline outline "Update" button (Tier 1).
+                // Foreign servers are rendered exclusively from ServerRecord.status == Foreign
+                // (single data source via ListServers), so skip them here.
                 for peer in &self.snapshot.incompatible.peers {
+                    if is_foreign_incompatible_peer(peer) {
+                        continue;
+                    }
                     let already_listed = self.snapshot.servers.iter().any(|s| {
                         s.node_id.as_deref() == Some(peer.node_id.as_str())
                             || s.id == peer.server_id
@@ -3556,7 +3558,6 @@ impl TmateApp {
                     let detail =
                         format_incompatible_peer_row_detail(peer, min_proto, proto_ver, loc);
                     let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
-                    let is_foreign = is_foreign_incompatible_peer(peer);
                     let rel_tag = latest_release_tag.clone();
                     let peer_ctx_target = peer_target.clone();
                     let peer_ctx_nid = peer.node_id.clone();
@@ -3595,7 +3596,7 @@ impl TmateApp {
                                             server_id: peer_ctx_target.clone(),
                                             removable: true,
                                             incompatible_node_id: Some(peer_ctx_nid.clone()),
-                                            allow_restart: !is_foreign,
+                                            allow_restart: true,
                                             env_action: None,
                                             can_rename: false,
                                         },
@@ -3642,92 +3643,69 @@ impl TmateApp {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .when(!is_foreign, |el| {
+                                    .child({
                                         let peer_restart_target = peer_target.clone();
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "srv-incompat-restart-{}",
+                                        Button::new(SharedString::from(format!(
+                                            "srv-incompat-restart-{}",
+                                            peer.node_id
+                                        )))
+                                        .outline()
+                                        .small()
+                                        .h(px(24.0))
+                                        .disabled(is_updating)
+                                        .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.restart_server_daemon(
+                                                peer_restart_target.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "srv-incompat-upd-wrap-{}",
                                                 peer.node_id
                                             )))
-                                            .outline()
-                                            .small()
-                                            .h(px(24.0))
-                                            .disabled(is_updating)
-                                            .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.restart_server_daemon(
-                                                    peer_restart_target.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    })
-                                    .when(is_foreign, |el| {
-                                        let peer_reinstall_target = peer_target.clone();
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
-                                                "srv-incompat-reinstall-{}",
-                                                peer.node_id
-                                            )))
-                                            .primary()
-                                            .small()
-                                            .h(px(24.0))
-                                            .label(t(loc, TextKey::ActionReinstallServer))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.connect_server(
-                                                    peer_reinstall_target.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    })
-                                    .when(!is_foreign, |el| {
-                                        el.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "srv-incompat-upd-wrap-{}",
+                                            .when_some(
+                                                incompat_release_tooltip.clone(),
+                                                |w, tip| {
+                                                    w.tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                },
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "srv-incompat-upd-{}",
                                                     peer.node_id
                                                 )))
-                                                .when_some(
-                                                    incompat_release_tooltip.clone(),
-                                                    |w, tip| {
-                                                        w.tooltip(move |window, cx| {
-                                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                                tip.clone(),
-                                                            )
-                                                            .build(window, cx)
-                                                        })
-                                                    },
+                                                .primary()
+                                                .small()
+                                                .h(px(24.0))
+                                                .loading(is_updating)
+                                                .disabled(
+                                                    is_updating || !latest_release_compatible,
                                                 )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "srv-incompat-upd-{}",
-                                                        peer.node_id
-                                                    )))
-                                                    .primary()
-                                                    .small()
-                                                    .h(px(24.0))
-                                                    .loading(is_updating)
-                                                    .disabled(
-                                                        is_updating || !latest_release_compatible,
-                                                    )
-                                                    .label(if is_updating {
-                                                        t(loc, TextKey::UpdateStatusUpdating)
-                                                    } else {
-                                                        t(loc, TextKey::UpdateNodeAction)
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.trigger_upgrade_node(
-                                                            peer_target.clone(),
-                                                            tmate_protocol::UpdateSource::GithubRelease,
-                                                            None,
-                                                            rel_tag.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
-                                        )
-                                    })
+                                                .label(if is_updating {
+                                                    t(loc, TextKey::UpdateStatusUpdating)
+                                                } else {
+                                                    t(loc, TextKey::UpdateNodeAction)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_upgrade_node(
+                                                        peer_target.clone(),
+                                                        tmate_protocol::UpdateSource::GithubRelease,
+                                                        None,
+                                                        rel_tag.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            ),
+                                    )
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "srv-incompat-overflow-{}",
@@ -3749,7 +3727,7 @@ impl TmateApp {
                                                                 incompatible_node_id: Some(
                                                                     peer_menu_nid.clone(),
                                                                 ),
-                                                                allow_restart: !is_foreign,
+                                                                allow_restart: true,
                                                                 env_action: None,
                                                                 can_rename: false,
                                                             },

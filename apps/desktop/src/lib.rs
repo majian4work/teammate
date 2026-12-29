@@ -5827,32 +5827,38 @@ impl TmateApp {
                         this.bootstrap_outcome = Some(outcome);
                         this.refresh_async(cx);
                         let lower_err = first_err.to_ascii_lowercase();
-                        let is_raw_foreign_protocol_err = lower_err.contains("unknown variant")
-                            || lower_err.contains("hello_ack");
-                        if is_raw_foreign_protocol_err {
-                            // Never leak raw serde mismatch errors from pre-Epoch-1 peers;
-                            // the card inline Foreign state is the single source of truth.
-                            this.connect_notice = None;
+                        let display_err = if lower_err.contains("unknown variant")
+                            || lower_err.contains("hello_ack")
+                        {
+                            format!(
+                                "Reinstall ended with an incompatible remote daemon — publish a v{} release or provide a local artifact.",
+                                env!("CARGO_PKG_VERSION")
+                            )
                         } else {
-                            this.connect_notice = Some(ServerConnectNotice::Failed {
-                                server_id: server_id.clone(),
-                                detail: first_err,
-                            });
-                        }
+                            first_err
+                        };
+                        this.connect_notice = Some(ServerConnectNotice::Failed {
+                            server_id: server_id.clone(),
+                            detail: display_err,
+                        });
                     }
                     Err(detail) => {
                         this.refresh_async(cx);
                         let lower_err = detail.to_ascii_lowercase();
-                        let is_raw_foreign_protocol_err = lower_err.contains("unknown variant")
-                            || lower_err.contains("hello_ack");
-                        if is_raw_foreign_protocol_err {
-                            this.connect_notice = None;
+                        let display_err = if lower_err.contains("unknown variant")
+                            || lower_err.contains("hello_ack")
+                        {
+                            format!(
+                                "Reinstall ended with an incompatible remote daemon — publish a v{} release or provide a local artifact.",
+                                env!("CARGO_PKG_VERSION")
+                            )
                         } else {
-                            this.connect_notice = Some(ServerConnectNotice::Failed {
-                                server_id: server_id.clone(),
-                                detail,
-                            });
-                        }
+                            detail
+                        };
+                        this.connect_notice = Some(ServerConnectNotice::Failed {
+                            server_id: server_id.clone(),
+                            detail: display_err,
+                        });
                     }
                 }
                 cx.notify();
