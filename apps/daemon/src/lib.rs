@@ -2356,38 +2356,7 @@ impl TmatedEngine {
 
             match env.request {
                 ClientRequest::GetStatus => self.handle_get_status(),
-                ClientRequest::ListServers => {
-                    let _ = self.sync_ssh_config_servers();
-                    match self.store.list_servers() {
-                        Ok(servers) => {
-                            let filtered = self
-                                .dedupe_local_servers(servers)
-                                .into_iter()
-                                .filter(|s| {
-                                    s.status == ServerStatus::Foreign
-                                        || self.mesh.is_peer_foreign(
-                                            &s.id,
-                                            s.node_id.as_deref(),
-                                            s.mesh_addr.as_deref(),
-                                        )
-                                        || !self.is_server_isolated(&s.id, s.node_id.as_deref())
-                                })
-                                .map(|mut s| {
-                                    if self.mesh.is_peer_foreign(
-                                        &s.id,
-                                        s.node_id.as_deref(),
-                                        s.mesh_addr.as_deref(),
-                                    ) {
-                                        s.status = ServerStatus::Foreign;
-                                    }
-                                    s
-                                })
-                                .collect();
-                            ClientResponse::Servers(filtered)
-                        }
-                        Err(e) => err_resp("storage", e),
-                    }
-                }
+                ClientRequest::ListServers => self.handle_list_servers(),
                 ClientRequest::RemoveServer { server_id } => {
                     self.handle_remove_server(server_id).await
                 }
@@ -2491,242 +2460,43 @@ impl TmatedEngine {
                     subpath,
                     max_entries,
                 } => {
-                    if !is_forwarded
-                        && let Some(sid) = server_id.as_deref()
-                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                    {
-                        return self
-                            .forward_request_to_peer(
-                                &peer_addr,
-                                ClientRequest::ListWorkspaceFiles {
-                                    working_dir,
-                                    server_id: Some("local".into()),
-                                    subpath,
-                                    max_entries,
-                                },
-                            )
-                            .await;
-                    }
-                    let cap = max_entries.unwrap_or(400);
-                    let result = match subpath.as_deref() {
-                        Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
-                        None => list_workspace_files(Path::new(&working_dir), cap),
-                    };
-                    match result {
-                        Ok(entries) => ClientResponse::WorkspaceFiles(
-                            entries
-                                .into_iter()
-                                .map(|e| WorkspaceFileEntry {
-                                    relative_path: e.relative_path,
-                                    is_dir: e.is_dir,
-                                    size_bytes: e.size_bytes,
-                                })
-                                .collect(),
-                        ),
-                        Err(e) => err_resp("workspace_files", e),
-                    }
+                    self.handle_list_workspace_files(
+                        working_dir,
+                        server_id,
+                        subpath,
+                        max_entries,
+                        is_forwarded,
+                    )
+                    .await
                 }
                 ClientRequest::ReadWorkspaceFile {
                     working_dir,
                     server_id,
                     relative_path,
                 } => {
-                    if !is_forwarded
-                        && let Some(sid) = server_id.as_deref()
-                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                    {
-                        return self
-                            .forward_request_to_peer(
-                                &peer_addr,
-                                ClientRequest::ReadWorkspaceFile {
-                                    working_dir,
-                                    server_id: Some("local".into()),
-                                    relative_path,
-                                },
-                            )
-                            .await;
-                    }
-                    match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
-                        Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
-                            relative_path: f.relative_path,
-                            content: f.content,
-                            truncated: f.truncated,
-                            size_bytes: f.size_bytes,
-                        }),
-                        Err(e) => err_resp("workspace_read", e),
-                    }
+                    self.handle_read_workspace_file(
+                        working_dir,
+                        server_id,
+                        relative_path,
+                        is_forwarded,
+                    )
+                    .await
                 }
                 ClientRequest::GetWorkspaceDiff {
                     working_dir,
                     server_id,
                 } => {
-                    if !is_forwarded
-                        && let Some(sid) = server_id.as_deref()
-                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                    {
-                        return self
-                            .forward_request_to_peer(
-                                &peer_addr,
-                                ClientRequest::GetWorkspaceDiff {
-                                    working_dir,
-                                    server_id: Some("local".into()),
-                                },
-                            )
-                            .await;
-                    }
-                    match collect_workspace_diffs(Path::new(&working_dir)) {
-                        Ok(diffs) => ClientResponse::WorkspaceDiff(
-                            diffs
-                                .into_iter()
-                                .map(|d| RepoDiffFile {
-                                    repo: d.repo,
-                                    relative_path: d.relative_path,
-                                    status: d.status,
-                                    diff_text: d.diff_text,
-                                })
-                                .collect(),
-                        ),
-                        Err(e) => err_resp("workspace_diff", e),
-                    }
+                    self.handle_get_workspace_diff(working_dir, server_id, is_forwarded)
+                        .await
                 }
                 ClientRequest::InspectDevContainer {
                     working_dir,
                     server_id,
                 } => {
-                    if !is_forwarded
-                        && let Some(sid) = server_id.as_deref()
-                        && let Some(peer_addr) = self.peer_mesh_addr(sid)
-                    {
-                        return self
-                            .forward_request_to_peer(
-                                &peer_addr,
-                                ClientRequest::InspectDevContainer {
-                                    working_dir,
-                                    server_id: Some("local".into()),
-                                },
-                            )
-                            .await;
-                    }
-                    let engine = self.store.get_server("local").ok().flatten().and_then(|s| {
-                        s.capabilities
-                            .preferred_container_engine()
-                            .map(str::to_string)
-                    });
-                    let dir_clone = working_dir.clone();
-                    let info = tokio::task::spawn_blocking(move || {
-                        inspect_workspace_devcontainer(Path::new(&dir_clone), engine.as_deref())
-                    })
-                    .await;
-                    match info {
-                        Ok(i) => ClientResponse::DevContainerInfo(DevContainerInfoView {
-                            detected: i.detected,
-                            config_path: i.config_path,
-                            name: i.name,
-                            image: i.image,
-                            workspace_folder: i.workspace_folder,
-                            remote_user: i.remote_user,
-                            forward_ports: i.forward_ports,
-                            container_engine: i.container_engine,
-                            running_container: i.running_container,
-                        }),
-                        Err(e) => err_resp("devcontainer_inspect", e),
-                    }
+                    self.handle_inspect_devcontainer(working_dir, server_id, is_forwarded)
+                        .await
                 }
-                ClientRequest::ListPanes => match self.store.list_panes() {
-                    Ok(mut sessions) => {
-                        sessions.retain(|sess| !self.is_pane_isolated(sess));
-                        // Probe all running local runners concurrently so N sessions finish in ~1 RTT.
-                        let mut probe_set = tokio::task::JoinSet::new();
-                        for (idx, sess) in sessions.iter().enumerate() {
-                            if sess.status == PaneStatus::Running
-                                && self.is_local_server_id(&sess.server_id)
-                                && let Some(sock) = sess.runner_socket.clone()
-                            {
-                                probe_set.spawn(async move {
-                                    let info =
-                                        match send_runner_request(&sock, &RunnerRequest::GetInfo)
-                                            .await
-                                        {
-                                            Ok(RunnerResponse::Info(info)) => Some(info),
-                                            _ => None,
-                                        };
-                                    (idx, info)
-                                });
-                            }
-                        }
-                        let mut live_infos: std::collections::HashMap<
-                            usize,
-                            tmate_protocol::RunnerInfo,
-                        > = std::collections::HashMap::new();
-                        let mut dead_runner_indices: Vec<usize> = Vec::new();
-                        while let Some(res) = probe_set.join_next().await {
-                            match res {
-                                Ok((idx, Some(info))) => {
-                                    live_infos.insert(idx, info);
-                                }
-                                Ok((idx, None)) => {
-                                    dead_runner_indices.push(idx);
-                                }
-                                Err(_) => {}
-                            }
-                        }
-                        if !dead_runner_indices.is_empty()
-                            && self.config.runner_binary.is_some()
-                            && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
-                        {
-                            for idx in dead_runner_indices {
-                                if let Some(dead_sess) = sessions.get(idx).cloned() {
-                                    let eng = engine.clone();
-                                    tokio::spawn(async move {
-                                        eng.restore_orphaned_pane(dead_sess, "runner_crash").await;
-                                    });
-                                }
-                            }
-                        }
-                        for (idx, sess) in sessions.iter_mut().enumerate() {
-                            if let Some(info) = live_infos.remove(&idx) {
-                                let mut dirty = false;
-                                if !info.working_dir.is_empty()
-                                    && info.working_dir != sess.working_dir
-                                {
-                                    sess.working_dir = info.working_dir;
-                                    dirty = true;
-                                }
-                                #[allow(unused_mut)]
-                                let mut detected = info.detected_agent;
-                                #[cfg(target_os = "windows")]
-                                if detected.is_none() && info.running && info.pid > 0 {
-                                    detected = detect_live_agent_windows(info.pid);
-                                }
-                                if detected != sess.detected_agent {
-                                    sess.detected_agent = detected;
-                                    dirty = true;
-                                }
-                                if !info.running {
-                                    sess.status = if info.exit_code == Some(0) {
-                                        PaneStatus::Completed
-                                    } else {
-                                        PaneStatus::Failed
-                                    };
-                                    sess.updated_at = Utc::now();
-                                    dirty = true;
-                                    self.prune_closed_pane_from_teams(&sess.id);
-                                }
-                                // Populate transient runner diagnostics for the Self-Improve & Debug panel.
-                                sess.runner_version = info.runner_version;
-                                sess.runner_pid = (info.pid > 0).then_some(info.pid);
-                                sess.runner_vt_snapshot = Some(info.vt_snapshot_supported);
-                                sess.runner_started_at = info.started_at;
-                                sess.runner_build_mtime = info.build_mtime;
-                                if dirty {
-                                    let _ = self.store.upsert_pane(sess);
-                                }
-                            }
-                        }
-                        ClientResponse::Panes(sessions)
-                    }
-                    Err(e) => err_resp("storage", e),
-                },
+                ClientRequest::ListPanes => self.handle_list_panes().await,
                 ClientRequest::CreatePane {
                     server_id,
                     working_dir,
@@ -2826,47 +2596,8 @@ impl TmatedEngine {
                         (Err(e), _) | (_, Err(e)) => err_resp("storage", e),
                     }
                 }
-                ClientRequest::UpsertBotRule { rule } => match self.store.upsert_bot_rule(&rule) {
-                    Ok(()) => {
-                        let _ = self.store.append_local_causal_event(
-                            &self.node_id,
-                            "bot_rule",
-                            &rule.id,
-                            &serde_json::to_string(&rule).unwrap_or_default(),
-                        );
-                        self.emit_event(
-                            "bot.updated",
-                            &rule.id,
-                            format!("Saved bot rule '{}'", rule.name),
-                            serde_json::json!({ "enabled": rule.enabled }),
-                        );
-                        ClientResponse::Ok {
-                            message: format!("Saved bot rule {}", rule.id),
-                        }
-                    }
-                    Err(e) => err_resp("storage", e),
-                },
-                ClientRequest::DeleteBotRule { rule_id } => {
-                    match self.store.delete_bot_rule(&rule_id) {
-                        Ok(removed) => {
-                            self.record_audit("client", "bot.delete", &rule_id, "Deleted bot rule");
-                            self.emit_event(
-                                "bot.deleted",
-                                &rule_id,
-                                format!("Deleted bot rule {rule_id}"),
-                                serde_json::json!({ "removed": removed }),
-                            );
-                            ClientResponse::Ok {
-                                message: if removed {
-                                    format!("Deleted bot rule {rule_id}")
-                                } else {
-                                    format!("Bot rule {rule_id} did not exist")
-                                },
-                            }
-                        }
-                        Err(e) => err_resp("storage", e),
-                    }
-                }
+                ClientRequest::UpsertBotRule { rule } => self.handle_upsert_bot_rule(rule),
+                ClientRequest::DeleteBotRule { rule_id } => self.handle_delete_bot_rule(rule_id),
                 ClientRequest::TriggerBotNow { rule_id } => self.handle_trigger_bot_now(rule_id),
                 ClientRequest::ListApprovals => match self.store.list_approvals() {
                     Ok(items) => ClientResponse::Approvals(items),
@@ -2876,57 +2607,7 @@ impl TmatedEngine {
                     approval_id,
                     approved,
                     expected_version,
-                } => match self
-                    .store
-                    .resolve_approval_cas(&approval_id, approved, expected_version)
-                {
-                    Ok(item) => {
-                        if let Some(run_id) = item.bot_run_id.as_deref()
-                            && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
-                        {
-                            run.status = if approved {
-                                BotRunStatus::Succeeded
-                            } else {
-                                BotRunStatus::Failed
-                            };
-                            run.summary = format!(
-                                "{} — {} by user",
-                                run.summary,
-                                if approved { "Approved" } else { "Rejected" }
-                            );
-                            run.finished_at = Some(Utc::now());
-                            let _ = self.store.update_bot_run(&run);
-                        }
-                        let _ = self.store.append_local_causal_event(
-                            &self.node_id,
-                            "approval",
-                            &item.id,
-                            &serde_json::to_string(&item).unwrap_or_default(),
-                        );
-                        if let Some(tx) = self
-                            .pending_approval_waiters
-                            .lock()
-                            .expect("pending_approval_waiters lock")
-                            .remove(&approval_id)
-                        {
-                            let _ = tx.send(approved);
-                        }
-                        self.record_audit(
-                            "client",
-                            "approval.resolve",
-                            &approval_id,
-                            if approved { "approved" } else { "rejected" },
-                        );
-                        self.emit_event(
-                            "approval.resolved",
-                            &approval_id,
-                            format!("Approval {approval_id} resolved"),
-                            serde_json::json!({ "approved": approved }),
-                        );
-                        ClientResponse::Approval(item)
-                    }
-                    Err(e) => err_resp("conflict", e),
-                },
+                } => self.handle_resolve_approval(approval_id, approved, expected_version),
                 ClientRequest::HandoffWorkspace {
                     workspace_id,
                     target_server_id,
@@ -3004,30 +2685,7 @@ impl TmatedEngine {
                     ClientResponse::JoinToken { token, mesh_addr }
                 }
                 ClientRequest::JoinPeer { peer_addr, token } => {
-                    let caps = self
-                        .store
-                        .get_server("local")
-                        .ok()
-                        .flatten()
-                        .map(|s| s.capabilities)
-                        .unwrap_or_else(probe_local_capabilities);
-                    match self.mesh.join_peer(&peer_addr, &token, caps).await {
-                        Ok(merged) => {
-                            self.trigger_pending_peer_auto_upgrades();
-                            self.emit_event(
-                                "mesh.peer_joined",
-                                &peer_addr,
-                                format!("Joined mesh peer {peer_addr} ({merged} peers synced)"),
-                                serde_json::json!({ "merged": merged }),
-                            );
-                            ClientResponse::Ok {
-                                message: format!(
-                                    "Joined Mesh peer {peer_addr} (synced {merged} peer record(s))"
-                                ),
-                            }
-                        }
-                        Err(e) => err_resp("mesh_join", e),
-                    }
+                    self.handle_join_peer(peer_addr, token).await
                 }
                 ClientRequest::SyncMeshNow => match self.sync_mesh_and_refresh_caches().await {
                     Ok(report) => ClientResponse::MeshSync(report),
@@ -3115,49 +2773,11 @@ impl TmatedEngine {
                     context,
                     source,
                 } => {
-                    if !is_forwarded
-                        && let Ok(Some(sess)) = self.store.get_pane(&pane_id)
-                        && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-                    {
-                        return self
-                            .forward_request_to_peer(
-                                &peer_addr,
-                                ClientRequest::EnqueuePaneContext {
-                                    pane_id,
-                                    context,
-                                    source,
-                                },
-                            )
-                            .await;
-                    }
-                    self.agent_control
-                        .enqueue_context(&pane_id, context, source);
-                    ClientResponse::Ok {
-                        message: format!("queued additionalContext for {pane_id}"),
-                    }
+                    self.handle_enqueue_pane_context(pane_id, context, source, is_forwarded)
+                        .await
                 }
                 ClientRequest::MarkPaneRead { pane_id } => {
-                    if let Ok(Some(mut sess)) = self.store.get_pane(&pane_id) {
-                        if !is_forwarded
-                            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
-                        {
-                            return self
-                                .forward_request_to_peer(
-                                    &peer_addr,
-                                    ClientRequest::MarkPaneRead { pane_id },
-                                )
-                                .await;
-                        }
-                        if sess.unread_completed {
-                            sess.unread_completed = false;
-                            sess.updated_at = Utc::now();
-                            sess.version = sess.version.saturating_add(1);
-                            let _ = self.store.upsert_pane(&sess);
-                        }
-                    }
-                    ClientResponse::Ok {
-                        message: format!("marked {pane_id} read"),
-                    }
+                    self.handle_mark_pane_read(pane_id, is_forwarded).await
                 }
                 ClientRequest::GetAgentDiagnostics => {
                     let local_sessions: Vec<PaneRecord> = self

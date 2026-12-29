@@ -1,6 +1,39 @@
 use crate::*;
 
 impl TmatedEngine {
+    pub(crate) fn handle_list_servers(&self) -> ClientResponse {
+        let _ = self.sync_ssh_config_servers();
+        match self.store.list_servers() {
+            Ok(servers) => {
+                let filtered = self
+                    .dedupe_local_servers(servers)
+                    .into_iter()
+                    .filter(|s| {
+                        s.status == ServerStatus::Foreign
+                            || self.mesh.is_peer_foreign(
+                                &s.id,
+                                s.node_id.as_deref(),
+                                s.mesh_addr.as_deref(),
+                            )
+                            || !self.is_server_isolated(&s.id, s.node_id.as_deref())
+                    })
+                    .map(|mut s| {
+                        if self.mesh.is_peer_foreign(
+                            &s.id,
+                            s.node_id.as_deref(),
+                            s.mesh_addr.as_deref(),
+                        ) {
+                            s.status = ServerStatus::Foreign;
+                        }
+                        s
+                    })
+                    .collect();
+                ClientResponse::Servers(filtered)
+            }
+            Err(e) => err_resp("storage", e),
+        }
+    }
+
     pub(crate) fn handle_get_status(&self) -> ClientResponse {
         let servers: Vec<ServerRecord> = self
             .store

@@ -1,6 +1,165 @@
 use crate::*;
 
 impl TmatedEngine {
+    pub(crate) async fn handle_list_workspace_files(
+        &self,
+        working_dir: String,
+        server_id: Option<String>,
+        subpath: Option<String>,
+        max_entries: Option<usize>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ListWorkspaceFiles {
+                        working_dir,
+                        server_id: Some("local".into()),
+                        subpath,
+                        max_entries,
+                    },
+                )
+                .await;
+        }
+        let cap = max_entries.unwrap_or(400);
+        let result = match subpath.as_deref() {
+            Some(sub) => list_workspace_dir(Path::new(&working_dir), sub, cap),
+            None => list_workspace_files(Path::new(&working_dir), cap),
+        };
+        match result {
+            Ok(entries) => ClientResponse::WorkspaceFiles(
+                entries
+                    .into_iter()
+                    .map(|e| WorkspaceFileEntry {
+                        relative_path: e.relative_path,
+                        is_dir: e.is_dir,
+                        size_bytes: e.size_bytes,
+                    })
+                    .collect(),
+            ),
+            Err(e) => err_resp("workspace_files", e),
+        }
+    }
+
+    pub(crate) async fn handle_read_workspace_file(
+        &self,
+        working_dir: String,
+        server_id: Option<String>,
+        relative_path: String,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ReadWorkspaceFile {
+                        working_dir,
+                        server_id: Some("local".into()),
+                        relative_path,
+                    },
+                )
+                .await;
+        }
+        match read_workspace_file_safe(Path::new(&working_dir), &relative_path) {
+            Ok(f) => ClientResponse::WorkspaceFileContent(WorkspaceFileContent {
+                relative_path: f.relative_path,
+                content: f.content,
+                truncated: f.truncated,
+                size_bytes: f.size_bytes,
+            }),
+            Err(e) => err_resp("workspace_read", e),
+        }
+    }
+
+    pub(crate) async fn handle_get_workspace_diff(
+        &self,
+        working_dir: String,
+        server_id: Option<String>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::GetWorkspaceDiff {
+                        working_dir,
+                        server_id: Some("local".into()),
+                    },
+                )
+                .await;
+        }
+        match collect_workspace_diffs(Path::new(&working_dir)) {
+            Ok(diffs) => ClientResponse::WorkspaceDiff(
+                diffs
+                    .into_iter()
+                    .map(|d| RepoDiffFile {
+                        repo: d.repo,
+                        relative_path: d.relative_path,
+                        status: d.status,
+                        diff_text: d.diff_text,
+                    })
+                    .collect(),
+            ),
+            Err(e) => err_resp("workspace_diff", e),
+        }
+    }
+
+    pub(crate) async fn handle_inspect_devcontainer(
+        &self,
+        working_dir: String,
+        server_id: Option<String>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::InspectDevContainer {
+                        working_dir,
+                        server_id: Some("local".into()),
+                    },
+                )
+                .await;
+        }
+        let engine = self.store.get_server("local").ok().flatten().and_then(|s| {
+            s.capabilities
+                .preferred_container_engine()
+                .map(str::to_string)
+        });
+        let dir_clone = working_dir.clone();
+        let info = tokio::task::spawn_blocking(move || {
+            inspect_workspace_devcontainer(Path::new(&dir_clone), engine.as_deref())
+        })
+        .await;
+        match info {
+            Ok(i) => ClientResponse::DevContainerInfo(DevContainerInfoView {
+                detected: i.detected,
+                config_path: i.config_path,
+                name: i.name,
+                image: i.image,
+                workspace_folder: i.workspace_folder,
+                remote_user: i.remote_user,
+                forward_ports: i.forward_ports,
+                container_engine: i.container_engine,
+                running_container: i.running_container,
+            }),
+            Err(e) => err_resp("devcontainer_inspect", e),
+        }
+    }
+
     pub(crate) fn handle_scan_workspace(
         &self,
         server_id: String,

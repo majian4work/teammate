@@ -1,6 +1,110 @@
 use crate::*;
 
 impl TmatedEngine {
+    pub(crate) fn handle_upsert_bot_rule(&self, rule: BotRule) -> ClientResponse {
+        match self.store.upsert_bot_rule(&rule) {
+            Ok(()) => {
+                let _ = self.store.append_local_causal_event(
+                    &self.node_id,
+                    "bot_rule",
+                    &rule.id,
+                    &serde_json::to_string(&rule).unwrap_or_default(),
+                );
+                self.emit_event(
+                    "bot.updated",
+                    &rule.id,
+                    format!("Saved bot rule '{}'", rule.name),
+                    serde_json::json!({ "enabled": rule.enabled }),
+                );
+                ClientResponse::Ok {
+                    message: format!("Saved bot rule {}", rule.id),
+                }
+            }
+            Err(e) => err_resp("storage", e),
+        }
+    }
+
+    pub(crate) fn handle_delete_bot_rule(&self, rule_id: String) -> ClientResponse {
+        match self.store.delete_bot_rule(&rule_id) {
+            Ok(removed) => {
+                self.record_audit("client", "bot.delete", &rule_id, "Deleted bot rule");
+                self.emit_event(
+                    "bot.deleted",
+                    &rule_id,
+                    format!("Deleted bot rule {rule_id}"),
+                    serde_json::json!({ "removed": removed }),
+                );
+                ClientResponse::Ok {
+                    message: if removed {
+                        format!("Deleted bot rule {rule_id}")
+                    } else {
+                        format!("Bot rule {rule_id} did not exist")
+                    },
+                }
+            }
+            Err(e) => err_resp("storage", e),
+        }
+    }
+
+    pub(crate) fn handle_resolve_approval(
+        &self,
+        approval_id: String,
+        approved: bool,
+        expected_version: u64,
+    ) -> ClientResponse {
+        match self
+            .store
+            .resolve_approval_cas(&approval_id, approved, expected_version)
+        {
+            Ok(item) => {
+                if let Some(run_id) = item.bot_run_id.as_deref()
+                    && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
+                {
+                    run.status = if approved {
+                        BotRunStatus::Succeeded
+                    } else {
+                        BotRunStatus::Failed
+                    };
+                    run.summary = format!(
+                        "{} — {} by user",
+                        run.summary,
+                        if approved { "Approved" } else { "Rejected" }
+                    );
+                    run.finished_at = Some(Utc::now());
+                    let _ = self.store.update_bot_run(&run);
+                }
+                let _ = self.store.append_local_causal_event(
+                    &self.node_id,
+                    "approval",
+                    &item.id,
+                    &serde_json::to_string(&item).unwrap_or_default(),
+                );
+                if let Some(tx) = self
+                    .pending_approval_waiters
+                    .lock()
+                    .expect("pending_approval_waiters lock")
+                    .remove(&approval_id)
+                {
+                    let _ = tx.send(approved);
+                }
+                self.record_audit(
+                    "client",
+                    "approval.resolve",
+                    &approval_id,
+                    if approved { "approved" } else { "rejected" },
+                );
+                self.emit_event(
+                    "approval.resolved",
+                    &approval_id,
+                    format!("Approval {approval_id} resolved"),
+                    serde_json::json!({ "approved": approved }),
+                );
+                ClientResponse::Approval(item)
+            }
+            Err(e) => err_resp("conflict", e),
+        }
+    }
+
     pub(crate) fn handle_link_pr(
         &self,
         repo: String,

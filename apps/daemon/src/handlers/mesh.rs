@@ -4,6 +4,37 @@ impl TmatedEngine {
     /// Handle an incoming Mesh frame authenticated by Mutual TLS (`peer_node_id` derived directly
     /// from the verified X.509 client certificate), enforcing identity binding & paired-peer trust
     /// on privileged cross-node requests (`ForwardRequest`, `ApplyWorkspaceDelta`, `CredentialProxyRelay`).
+    pub(crate) async fn handle_join_peer(
+        &self,
+        peer_addr: String,
+        token: String,
+    ) -> ClientResponse {
+        let caps = self
+            .store
+            .get_server("local")
+            .ok()
+            .flatten()
+            .map(|s| s.capabilities)
+            .unwrap_or_else(probe_local_capabilities);
+        match self.mesh.join_peer(&peer_addr, &token, caps).await {
+            Ok(merged) => {
+                self.trigger_pending_peer_auto_upgrades();
+                self.emit_event(
+                    "mesh.peer_joined",
+                    &peer_addr,
+                    format!("Joined mesh peer {peer_addr} ({merged} peers synced)"),
+                    serde_json::json!({ "merged": merged }),
+                );
+                ClientResponse::Ok {
+                    message: format!(
+                        "Joined Mesh peer {peer_addr} (synced {merged} peer record(s))"
+                    ),
+                }
+            }
+            Err(e) => err_resp("mesh_join", e),
+        }
+    }
+
     pub async fn handle_mesh_frame(
         &self,
         frame: MeshFrame,

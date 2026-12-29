@@ -1,6 +1,150 @@
 use crate::*;
 
 impl TmatedEngine {
+    pub(crate) async fn handle_list_panes(&self) -> ClientResponse {
+        match self.store.list_panes() {
+            Ok(mut sessions) => {
+                sessions.retain(|sess| !self.is_pane_isolated(sess));
+                // Probe all running local runners concurrently so N sessions finish in ~1 RTT.
+                let mut probe_set = tokio::task::JoinSet::new();
+                for (idx, sess) in sessions.iter().enumerate() {
+                    if sess.status == PaneStatus::Running
+                        && self.is_local_server_id(&sess.server_id)
+                        && let Some(sock) = sess.runner_socket.clone()
+                    {
+                        probe_set.spawn(async move {
+                            let info =
+                                match send_runner_request(&sock, &RunnerRequest::GetInfo).await {
+                                    Ok(RunnerResponse::Info(info)) => Some(info),
+                                    _ => None,
+                                };
+                            (idx, info)
+                        });
+                    }
+                }
+                let mut live_infos: std::collections::HashMap<usize, tmate_protocol::RunnerInfo> =
+                    std::collections::HashMap::new();
+                let mut dead_runner_indices: Vec<usize> = Vec::new();
+                while let Some(res) = probe_set.join_next().await {
+                    match res {
+                        Ok((idx, Some(info))) => {
+                            live_infos.insert(idx, info);
+                        }
+                        Ok((idx, None)) => {
+                            dead_runner_indices.push(idx);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if !dead_runner_indices.is_empty()
+                    && self.config.runner_binary.is_some()
+                    && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
+                {
+                    for idx in dead_runner_indices {
+                        if let Some(dead_sess) = sessions.get(idx).cloned() {
+                            let eng = engine.clone();
+                            tokio::spawn(async move {
+                                eng.restore_orphaned_pane(dead_sess, "runner_crash").await;
+                            });
+                        }
+                    }
+                }
+                for (idx, sess) in sessions.iter_mut().enumerate() {
+                    if let Some(info) = live_infos.remove(&idx) {
+                        let mut dirty = false;
+                        if !info.working_dir.is_empty() && info.working_dir != sess.working_dir {
+                            sess.working_dir = info.working_dir;
+                            dirty = true;
+                        }
+                        #[allow(unused_mut)]
+                        let mut detected = info.detected_agent;
+                        #[cfg(target_os = "windows")]
+                        if detected.is_none() && info.running && info.pid > 0 {
+                            detected = detect_live_agent_windows(info.pid);
+                        }
+                        if detected != sess.detected_agent {
+                            sess.detected_agent = detected;
+                            dirty = true;
+                        }
+                        if !info.running {
+                            sess.status = if info.exit_code == Some(0) {
+                                PaneStatus::Completed
+                            } else {
+                                PaneStatus::Failed
+                            };
+                            sess.updated_at = Utc::now();
+                            dirty = true;
+                            self.prune_closed_pane_from_teams(&sess.id);
+                        }
+                        // Populate transient runner diagnostics for the Self-Improve & Debug panel.
+                        sess.runner_version = info.runner_version;
+                        sess.runner_pid = (info.pid > 0).then_some(info.pid);
+                        sess.runner_vt_snapshot = Some(info.vt_snapshot_supported);
+                        sess.runner_started_at = info.started_at;
+                        sess.runner_build_mtime = info.build_mtime;
+                        if dirty {
+                            let _ = self.store.upsert_pane(sess);
+                        }
+                    }
+                }
+                ClientResponse::Panes(sessions)
+            }
+            Err(e) => err_resp("storage", e),
+        }
+    }
+
+    pub(crate) async fn handle_enqueue_pane_context(
+        &self,
+        pane_id: String,
+        context: String,
+        source: Option<String>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Ok(Some(sess)) = self.store.get_pane(&pane_id)
+            && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::EnqueuePaneContext {
+                        pane_id,
+                        context,
+                        source,
+                    },
+                )
+                .await;
+        }
+        self.agent_control
+            .enqueue_context(&pane_id, context, source);
+        ClientResponse::Ok {
+            message: format!("queued additionalContext for {pane_id}"),
+        }
+    }
+
+    pub(crate) async fn handle_mark_pane_read(
+        &self,
+        pane_id: String,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if let Ok(Some(mut sess)) = self.store.get_pane(&pane_id) {
+            if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+                return self
+                    .forward_request_to_peer(&peer_addr, ClientRequest::MarkPaneRead { pane_id })
+                    .await;
+            }
+            if sess.unread_completed {
+                sess.unread_completed = false;
+                sess.updated_at = Utc::now();
+                sess.version = sess.version.saturating_add(1);
+                let _ = self.store.upsert_pane(&sess);
+            }
+        }
+        ClientResponse::Ok {
+            message: format!("marked {pane_id} read"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_create_pane(
         &self,
