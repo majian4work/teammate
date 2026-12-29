@@ -40,3 +40,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tmate-client.workspace = true
+tmate-runner = { path = "../runner" }

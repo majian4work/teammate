@@ -1,16 +1,17 @@
-//! Layer 1 (Loopback Hook Ingress: `POST /agent-hook`) & Layer 2 (Embedded Loopback MCP
-//! JSON-RPC 2.0 Server: `POST /mcp`) hosted directly inside `tmated`.
+//! Layer 1 (Hook Processing) & Layer 2 (Embedded MCP JSON-RPC 2.0 Server) hosted inside
+//! `tmated` and fed exclusively over the L2 Agent Bridge from each `tmate-runner`.
 //!
-//! Security model:
-//! - Binds strictly to `127.0.0.1:0` (ephemeral loopback port).
-//! - Every request must present `Authorization: Bearer <ephemeral_per_daemon_token>`.
-//! - Zero external proxy involvement (`tmate hook-emit` connects directly to `127.0.0.1`).
+//! Security model (Epoch 1 §4):
+//! - `tmated` holds NO Agent HTTP listener and NO global hook token.
+//! - Each `tmate-runner` owns an ephemeral loopback HTTP/1.1 port (`127.0.0.1:<port>`) and a
+//!   per-runner bearer token immutable for the runner's lifetime (>= agent lifetime).
+//! - Pane identity is strictly bound to the L2 runner connection (`bound_pane_id`); forgeable
+//!   `X-Tmate-Pane-Id` / `?pane=` values are never trusted.
 
 use crate::{DAEMON_VERSION, TmatedEngine};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tmate_agent_adapters::{
@@ -18,15 +19,14 @@ use tmate_agent_adapters::{
 };
 use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, new_id};
 use tmate_protocol::{
-    AgentDiagnosticEvent, AgentDiagnosticKind, AgentDiagnosticsSnapshot, AgentHookEvent,
-    AgentHookEventKind, AgentHookResponse, ClientEnvelope, ClientRequest, ClientResponse,
-    PROTOCOL_VERSION, PaneHookHealth, PaneHookHealthState,
+    AgentBridgeDaemonFrame, AgentBridgeRunnerFrame, AgentDiagnosticEvent, AgentDiagnosticKind,
+    AgentDiagnosticsSnapshot, AgentHookEvent, AgentHookEventKind, AgentHookResponse,
+    ClientEnvelope, ClientRequest, ClientResponse, PROTOCOL_VERSION, PaneHookHealth,
+    PaneHookHealthState, RunnerRequest, RunnerResponse, connect_runner_stream, read_frame,
+    write_frame,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc};
 
-const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_QUEUED_CONTEXT_PER_SESSION: usize = 16;
 const MAX_DIAGNOSTIC_EVENTS: usize = 200;
 const SILENT_HOOK_WARNING_SECS: i64 = 30;
@@ -60,7 +60,6 @@ struct DiagnosticsState {
 
 /// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
 pub struct AgentControlRuntime {
-    pub token: String,
     pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
     bootstrapped_panes: Mutex<HashSet<String>>,
     diagnostics: Mutex<DiagnosticsState>,
@@ -71,7 +70,6 @@ impl Default for AgentControlRuntime {
     fn default() -> Self {
         let (turn_completed_tx, _) = broadcast::channel(256);
         Self {
-            token: new_id("hook"),
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_panes: Mutex::new(HashSet::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
@@ -285,279 +283,408 @@ fn is_hook_capable_pane(sess: &PaneRecord) -> bool {
     })
 }
 
-/// Live handle to the loopback Agent Control HTTP server (`POST /agent-hook`, `POST /mcp`).
-#[derive(Debug, Clone)]
-pub struct AgentControlHandle {
-    pub addr: SocketAddr,
-    pub token: String,
-    shutdown_tx: watch::Sender<bool>,
-}
-
-impl AgentControlHandle {
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    pub fn hook_url(&self) -> String {
-        format!("http://{}/agent-hook", self.addr)
-    }
-
-    pub fn mcp_url(&self) -> String {
-        format!("http://{}/mcp", self.addr)
-    }
-
-    pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-}
-
-pub async fn start_agent_control_server(
+/// Connect to a live `tmate-runner` L2 IPC endpoint, upgrade to the bidirectional Agent Bridge,
+/// drain any hooks queued during a `tmated` restart, and transparently serve forwarded MCP HTTP streams.
+pub async fn run_runner_agent_bridge(
     engine: Arc<TmatedEngine>,
-) -> std::io::Result<AgentControlHandle> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let token = engine.agent_control.token.clone();
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    runner_id: String,
+    pane_id: String,
+    endpoint: String,
+) {
+    let mut stream = match connect_runner_stream(&endpoint).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(
+                runner_id = %runner_id,
+                pane_id = %pane_id,
+                "failed to open L2 agent bridge to runner: {e}"
+            );
+            return;
+        }
+    };
+    if write_frame(&mut stream, &RunnerRequest::AttachAgentBridge)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    match read_frame::<_, RunnerResponse>(&mut stream).await {
+        Ok(RunnerResponse::Ok) => {}
+        _ => return,
+    }
 
-    let handle = AgentControlHandle {
-        addr,
-        token,
-        shutdown_tx,
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::unbounded_channel::<AgentBridgeDaemonFrame>();
+
+    let write_task = async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+        }
     };
 
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+    struct PendingHttpReq {
+        method: String,
+        path: String,
+        query: Option<String>,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    let read_task = async {
+        let mut pending_reqs: HashMap<u64, PendingHttpReq> = HashMap::new();
+        while let Ok(frame) = read_frame::<_, AgentBridgeRunnerFrame>(&mut reader).await {
+            match frame {
+                AgentBridgeRunnerFrame::HookEvent {
+                    seq,
+                    query,
+                    body,
+                    expects_response,
+                    ..
+                } => {
+                    let (status, headers, resp_body) =
+                        handle_runner_hook_event(&engine, &pane_id, query.as_deref(), &body);
+                    let reply = if expects_response {
+                        AgentBridgeDaemonFrame::HookResponse {
+                            seq,
+                            status,
+                            headers,
+                            body: resp_body,
+                        }
+                    } else {
+                        AgentBridgeDaemonFrame::HookAck { seq }
+                    };
+                    if tx.send(reply).is_err() {
                         break;
                     }
                 }
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _peer)) => {
-                            let eng = Arc::clone(&engine);
-                            tokio::spawn(async move {
-                                let _ = handle_http_connection(stream, eng).await;
-                            });
-                        }
-                        Err(e) => {
-                            tracing::debug!("agent-control accept error: {e}");
-                            break;
-                        }
+                AgentBridgeRunnerFrame::HttpRequestHead {
+                    stream_id,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    end_of_stream,
+                } => {
+                    if end_of_stream {
+                        let eng = Arc::clone(&engine);
+                        let pid = pane_id.clone();
+                        let reply_tx = tx.clone();
+                        tokio::spawn(async move {
+                            dispatch_forwarded_http(
+                                eng,
+                                &pid,
+                                stream_id,
+                                &method,
+                                &path,
+                                query.as_deref(),
+                                &headers,
+                                &[],
+                                reply_tx,
+                            )
+                            .await;
+                        });
+                    } else {
+                        pending_reqs.insert(
+                            stream_id,
+                            PendingHttpReq {
+                                method,
+                                path,
+                                query,
+                                headers,
+                                body: Vec::new(),
+                            },
+                        );
                     }
                 }
+                AgentBridgeRunnerFrame::HttpRequestBody {
+                    stream_id,
+                    chunk,
+                    end_of_stream,
+                } => {
+                    if let Some(req) = pending_reqs.get_mut(&stream_id) {
+                        req.body.extend_from_slice(&chunk);
+                    }
+                    if end_of_stream && let Some(req) = pending_reqs.remove(&stream_id) {
+                        let eng = Arc::clone(&engine);
+                        let pid = pane_id.clone();
+                        let reply_tx = tx.clone();
+                        tokio::spawn(async move {
+                            dispatch_forwarded_http(
+                                eng,
+                                &pid,
+                                stream_id,
+                                &req.method,
+                                &req.path,
+                                req.query.as_deref(),
+                                &req.headers,
+                                &req.body,
+                                reply_tx,
+                            )
+                            .await;
+                        });
+                    }
+                }
+                AgentBridgeRunnerFrame::HttpRequestCancel { stream_id } => {
+                    pending_reqs.remove(&stream_id);
+                }
+                AgentBridgeRunnerFrame::Unknown => {}
             }
         }
-    });
+    };
 
-    Ok(handle)
+    tokio::select! {
+        _ = write_task => {}
+        _ = read_task => {}
+    }
 }
 
-async fn handle_http_connection(
-    mut stream: TcpStream,
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_forwarded_http(
     engine: Arc<TmatedEngine>,
-) -> std::io::Result<()> {
-    let Some((method, target, headers, body)) = read_http_request(&mut stream).await? else {
-        return Ok(());
-    };
-
-    // Strict bearer token check on every endpoint.
-    let expected_auth = format!("Bearer {}", engine.agent_control.token);
-    let auth_ok = headers
-        .get("authorization")
-        .is_some_and(|v| v.trim() == expected_auth);
-    if !auth_ok {
-        return write_http_json(
-            &mut stream,
-            401,
-            "Unauthorized",
-            &json!({ "error": "invalid or missing bearer token" }),
-        )
-        .await;
+    bound_pane_id: &str,
+    stream_id: u64,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+    tx: mpsc::UnboundedSender<AgentBridgeDaemonFrame>,
+) {
+    let (status, reason, resp_headers, resp_body) =
+        handle_runner_http_request(&engine, bound_pane_id, method, path, query, headers, body)
+            .await;
+    let empty_body = resp_body.is_empty();
+    let _ = tx.send(AgentBridgeDaemonFrame::HttpResponseHead {
+        stream_id,
+        status,
+        reason,
+        headers: resp_headers,
+        end_of_stream: empty_body,
+    });
+    if !empty_body {
+        let _ = tx.send(AgentBridgeDaemonFrame::HttpResponseBody {
+            stream_id,
+            chunk: resp_body,
+            end_of_stream: true,
+        });
     }
+}
 
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (target.as_str(), None),
-    };
+/// Process a Layer 1 Hook event forwarded from a runner over L2.
+/// Pane identity is strictly bound to `bound_pane_id` (never from `?pane=` or headers).
+pub fn handle_runner_hook_event(
+    engine: &TmatedEngine,
+    bound_pane_id: &str,
+    query: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let started = Instant::now();
+    let params = parse_query_params(query);
+    let agent_hint = params.get("agent").map(String::as_str);
 
-    if !method.eq_ignore_ascii_case("POST") {
-        return write_http_json(
-            &mut stream,
-            405,
-            "Method Not Allowed",
-            &json!({ "error": "only POST is supported" }),
-        )
-        .await;
-    }
-
-    match path {
-        "/agent-hook" => {
-            let started = Instant::now();
-            let params = parse_query_params(query);
-            let pane_hint = params
-                .get("pane")
-                .map(String::as_str)
-                .or_else(|| headers.get("x-tmate-pane-id").map(String::as_str));
-            let agent_hint = params.get("agent").map(String::as_str);
-
-            let raw: Value = if body.is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_slice(&body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        engine
-                            .agent_control
-                            .record_diagnostic(AgentDiagnosticEvent {
-                                timestamp: Some(Utc::now()),
-                                kind: AgentDiagnosticKind::Hook,
-                                pane_id: pane_hint.unwrap_or_default().to_string(),
-                                agent_kind: agent_hint.unwrap_or("unknown").to_string(),
-                                action: "parse_error".to_string(),
-                                tool_name: None,
-                                injected_context: false,
-                                duration_ms: Some(started.elapsed().as_millis() as u64),
-                                ok: false,
-                                error_code: Some("invalid_json".to_string()),
-                            });
-                        return write_http_json(
-                            &mut stream,
-                            400,
-                            "Bad Request",
-                            &json!({ "error": format!("invalid json: {e}") }),
-                        )
-                        .await;
-                    }
-                }
-            };
-
-            let event = parse_raw_agent_hook_payload(agent_hint, pane_hint, &raw);
-            let resp = engine.process_agent_hook_event(&event);
-            let action = event
-                .kind
-                .map(hook_kind_label)
-                .unwrap_or("unknown")
-                .to_string();
-            let known_kind = event.kind.is_some();
-            engine
-                .agent_control
-                .record_diagnostic(AgentDiagnosticEvent {
-                    timestamp: Some(Utc::now()),
-                    kind: AgentDiagnosticKind::Hook,
-                    pane_id: event.pane_id.clone(),
-                    agent_kind: event.agent_kind.clone(),
-                    action,
-                    tool_name: event.tool_name.clone(),
-                    injected_context: resp.additional_context.is_some(),
-                    duration_ms: Some(started.elapsed().as_millis() as u64),
-                    ok: resp.ok && known_kind,
-                    error_code: if !known_kind {
-                        Some("unknown_hook_event".to_string())
-                    } else if !resp.ok {
-                        Some("hook_rejected".to_string())
-                    } else {
-                        None
-                    },
-                });
-            let formatted = format_agent_hook_response(
-                &event.agent_kind,
-                event.kind,
-                event.raw_event_name.as_deref(),
-                &resp,
-            );
-            write_http_json(&mut stream, 200, "OK", &formatted).await
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                engine
+                    .agent_control
+                    .record_diagnostic(AgentDiagnosticEvent {
+                        timestamp: Some(Utc::now()),
+                        kind: AgentDiagnosticKind::Hook,
+                        pane_id: bound_pane_id.to_string(),
+                        agent_kind: agent_hint.unwrap_or("unknown").to_string(),
+                        action: "parse_error".to_string(),
+                        tool_name: None,
+                        injected_context: false,
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                        ok: false,
+                        error_code: Some("invalid_json".to_string()),
+                    });
+                let err = serde_json::to_vec(&json!({ "error": format!("invalid json: {e}") }))
+                    .unwrap_or_default();
+                return (
+                    400,
+                    vec![("Content-Type".to_string(), "application/json".to_string())],
+                    err,
+                );
+            }
         }
-        "/mcp" => {
-            let started = Instant::now();
-            let caller_pane = headers.get("x-tmate-pane-id").cloned();
-            let req: Value = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(e) => {
-                    engine
-                        .agent_control
-                        .record_diagnostic(AgentDiagnosticEvent {
-                            timestamp: Some(Utc::now()),
-                            kind: AgentDiagnosticKind::Mcp,
-                            pane_id: caller_pane.unwrap_or_default(),
-                            agent_kind: "mcp".to_string(),
-                            action: "parse_error".to_string(),
-                            tool_name: None,
-                            injected_context: false,
-                            duration_ms: Some(started.elapsed().as_millis() as u64),
-                            ok: false,
-                            error_code: Some("jsonrpc_parse_error".to_string()),
-                        });
-                    return write_http_json(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": Value::Null,
-                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                        }),
-                    )
-                    .await;
-                }
-            };
-            let mcp_method = req
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let mcp_tool = if mcp_method == "tools/call" {
-                req.get("params")
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
+    };
+
+    let mut event = parse_raw_agent_hook_payload(agent_hint, Some(bound_pane_id), &raw);
+    // Strictly enforce runner-bound pane identity regardless of any payload fields.
+    event.pane_id = bound_pane_id.to_string();
+    let resp = engine.process_agent_hook_event(&event);
+    let action = event
+        .kind
+        .map(hook_kind_label)
+        .unwrap_or("unknown")
+        .to_string();
+    let known_kind = event.kind.is_some();
+    engine
+        .agent_control
+        .record_diagnostic(AgentDiagnosticEvent {
+            timestamp: Some(Utc::now()),
+            kind: AgentDiagnosticKind::Hook,
+            pane_id: event.pane_id.clone(),
+            agent_kind: event.agent_kind.clone(),
+            action,
+            tool_name: event.tool_name.clone(),
+            injected_context: resp.additional_context.is_some(),
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            ok: resp.ok && known_kind,
+            error_code: if !known_kind {
+                Some("unknown_hook_event".to_string())
+            } else if !resp.ok {
+                Some("hook_rejected".to_string())
             } else {
                 None
-            };
-            let resp = handle_mcp_jsonrpc(&engine, req, caller_pane.as_deref()).await;
-            let err_code = resp
-                .as_ref()
-                .and_then(|p| p.get("error"))
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_i64)
-                .map(|c| format!("rpc_{c}"))
-                .or_else(|| {
-                    resp.as_ref()
-                        .and_then(|p| p.get("result"))
-                        .and_then(|r| r.get("isError"))
-                        .and_then(Value::as_bool)
-                        .filter(|&is_err| is_err)
-                        .map(|_| "tool_error".to_string())
-                });
+            },
+        });
+    let formatted = format_agent_hook_response(
+        &event.agent_kind,
+        event.kind,
+        event.raw_event_name.as_deref(),
+        &resp,
+    );
+    let bytes = serde_json::to_vec(&formatted).unwrap_or_else(|_| b"{}".to_vec());
+    (
+        200,
+        vec![("Content-Type".to_string(), "application/json".to_string())],
+        bytes,
+    )
+}
+
+/// Process a transparently forwarded HTTP request (MCP JSON-RPC) from a runner over L2.
+/// Pane identity is strictly bound to `bound_pane_id` (no `X-Tmate-Pane-Id` header trust).
+pub async fn handle_runner_http_request(
+    engine: &Arc<TmatedEngine>,
+    bound_pane_id: &str,
+    method: &str,
+    path: &str,
+    _query: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> (u16, String, Vec<(String, String)>, Vec<u8>) {
+    if path != "/mcp" && !path.starts_with("/mcp/") {
+        let bytes = serde_json::to_vec(&json!({ "error": format!("unknown path: {path}") }))
+            .unwrap_or_default();
+        return (
+            404,
+            "Not Found".to_string(),
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            bytes,
+        );
+    }
+
+    if !method.eq_ignore_ascii_case("POST") {
+        let bytes =
+            serde_json::to_vec(&json!({ "error": "only POST is supported" })).unwrap_or_default();
+        return (
+            405,
+            "Method Not Allowed".to_string(),
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            bytes,
+        );
+    }
+
+    let started = Instant::now();
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
             engine
                 .agent_control
                 .record_diagnostic(AgentDiagnosticEvent {
                     timestamp: Some(Utc::now()),
                     kind: AgentDiagnosticKind::Mcp,
-                    pane_id: caller_pane.unwrap_or_default(),
+                    pane_id: bound_pane_id.to_string(),
                     agent_kind: "mcp".to_string(),
-                    action: mcp_method,
-                    tool_name: mcp_tool,
+                    action: "parse_error".to_string(),
+                    tool_name: None,
                     injected_context: false,
                     duration_ms: Some(started.elapsed().as_millis() as u64),
-                    ok: err_code.is_none(),
-                    error_code: err_code,
+                    ok: false,
+                    error_code: Some("jsonrpc_parse_error".to_string()),
                 });
-            match resp {
-                Some(payload) => write_http_json(&mut stream, 200, "OK", &payload).await,
-                None => write_http_empty(&mut stream, 202, "Accepted").await,
-            }
+            let bytes = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+            }))
+            .unwrap_or_default();
+            return (
+                400,
+                "Bad Request".to_string(),
+                vec![("Content-Type".to_string(), "application/json".to_string())],
+                bytes,
+            );
         }
-        _ => {
-            write_http_json(
-                &mut stream,
-                404,
-                "Not Found",
-                &json!({ "error": format!("unknown path: {path}") }),
-            )
-            .await
+    };
+
+    let mcp_method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let mcp_tool = if mcp_method == "tools/call" {
+        req.get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    } else {
+        None
+    };
+
+    let resp = handle_mcp_jsonrpc(engine, req, Some(bound_pane_id)).await;
+    let err_code = resp
+        .as_ref()
+        .and_then(|p| p.get("error"))
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_i64)
+        .map(|c| format!("rpc_{c}"))
+        .or_else(|| {
+            resp.as_ref()
+                .and_then(|p| p.get("result"))
+                .and_then(|r| r.get("isError"))
+                .and_then(Value::as_bool)
+                .filter(|&is_err| is_err)
+                .map(|_| "tool_error".to_string())
+        });
+    engine
+        .agent_control
+        .record_diagnostic(AgentDiagnosticEvent {
+            timestamp: Some(Utc::now()),
+            kind: AgentDiagnosticKind::Mcp,
+            pane_id: bound_pane_id.to_string(),
+            agent_kind: "mcp".to_string(),
+            action: mcp_method,
+            tool_name: mcp_tool,
+            injected_context: false,
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            ok: err_code.is_none(),
+            error_code: err_code,
+        });
+
+    let mut resp_headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("mcp-session-id")
+            || k.eq_ignore_ascii_case("mcp-protocol-version")
+        {
+            resp_headers.push((k.clone(), v.clone()));
         }
+    }
+
+    match resp {
+        Some(payload) => {
+            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            resp_headers.push(("Content-Length".to_string(), bytes.len().to_string()));
+            (200, "OK".to_string(), resp_headers, bytes)
+        }
+        None => (202, "Accepted".to_string(), resp_headers, Vec::new()),
     }
 }
 
@@ -1570,69 +1697,8 @@ fn strip_ansi_sequences(input: &str) -> String {
 }
 
 // ============================================================================
-// Minimal Loopback HTTP/1.1 Parser & Writer (zero extra crate deps)
+// Query String Parsing Helpers
 // ============================================================================
-
-async fn read_http_request(
-    stream: &mut TcpStream,
-) -> std::io::Result<Option<(String, String, HashMap<String, String>, Vec<u8>)>> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&buf) {
-            break pos;
-        }
-        if buf.len() > 64 * 1024 {
-            return Ok(None);
-        }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("").to_string();
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_HTTP_BODY_BYTES);
-
-    let body_start = header_end + 4;
-    let mut body = Vec::with_capacity(content_len);
-    if buf.len() > body_start {
-        let take = (buf.len() - body_start).min(content_len);
-        body.extend_from_slice(&buf[body_start..body_start + take]);
-    }
-    while body.len() < content_len {
-        let to_read = (content_len - body.len()).min(tmp.len());
-        let n = stream.read(&mut tmp[..to_read]).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-
-    Ok(Some((method, target, headers, body)))
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
 
 fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -1679,33 +1745,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-async fn write_http_json(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    value: &Value,
-) -> std::io::Result<()> {
-    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await
-}
-
-async fn write_http_empty(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-) -> std::io::Result<()> {
-    let header =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    stream.write_all(header.as_bytes()).await?;
-    stream.flush().await
 }
 
 #[cfg(test)]

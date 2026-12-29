@@ -12,19 +12,19 @@ use std::path::PathBuf;
 use tmate_domain::RuntimeKind;
 use tmate_protocol::{AgentHookEvent, AgentHookEventKind, AgentHookResponse, HookDecision};
 
-/// Loopback control-plane endpoints injected into every spawned agent pane.
+/// Loopback control-plane endpoints owned by `tmate-runner` and injected into every spawned agent pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentControlEndpoints {
-    /// Loopback HTTP URL for Layer 1 hooks, e.g. `http://127.0.0.1:54321/agent-hook`.
+    /// Loopback HTTP URL for Layer 1 hooks, e.g. `http://127.0.0.1:54321/hook`.
     pub hook_url: String,
     /// Loopback HTTP URL for Layer 2 MCP JSON-RPC, e.g. `http://127.0.0.1:54321/mcp`.
     pub mcp_url: String,
-    /// Ephemeral per-daemon bearer token authenticating loopback requests.
+    /// Per-runner bearer token authenticating loopback requests (immutable for runner lifetime).
     pub token: String,
-    /// Teammate pane ID.
+    /// Teammate pane ID (informational; identity is bound by the runner's port + token).
     pub pane_id: String,
-    /// Path to `tmate` CLI binary for command-only hook agents (Codex, Gemini).
-    pub tmate_bin: Option<String>,
+    /// Path to `tmate-runner` binary for command-only hook agents (Copilot, Codex, Gemini).
+    pub runner_bin: Option<String>,
     /// Per-pane temp directory under `<data_dir>/agent-hooks/<pane_id>/`.
     pub state_dir: PathBuf,
 }
@@ -60,13 +60,10 @@ pub fn materialize_agent_wiring(
 ) -> std::io::Result<AgentControlWiring> {
     let mut wiring = AgentControlWiring::default();
     let slug = agent_kind_slug(runtime);
-    let pane_hook_url = format!(
-        "{}?pane={}&agent={}",
-        endpoints.hook_url, endpoints.pane_id, slug
-    );
+    let pane_hook_url = format!("{}?agent={}", endpoints.hook_url, slug);
 
     // Always expose loopback control env vars so both native adapters and agents manually
-    // started inside a Login Shell can call `tmate hook-emit` or reach the MCP endpoint.
+    // started inside a Login Shell can call `tmate-runner hook-emit` or reach the MCP endpoint.
     wiring
         .env
         .insert("TMATE_HOOK_URL".to_string(), pane_hook_url.clone());
@@ -82,9 +79,10 @@ pub fn materialize_agent_wiring(
     }
 
     std::fs::create_dir_all(&endpoints.state_dir)?;
-    let tmate_cmd = endpoints.tmate_bin.as_deref().unwrap_or("tmate");
+    let runner_cmd = endpoints.runner_bin.as_deref().unwrap_or("tmate-runner");
 
     // Shared HTTP MCP config JSON (used by Copilot CLI, Claude Code, Gemini CLI, OpenCode).
+    // Pane identity is bound cryptographically to the runner's port + per-runner token (no X-Tmate-Pane-Id).
     let mcp_json = json!({
         "mcpServers": {
             "teammate": {
@@ -93,7 +91,6 @@ pub fn materialize_agent_wiring(
                 "tools": ["*"],
                 "headers": {
                     "Authorization": format!("Bearer {}", endpoints.token),
-                    "X-Tmate-Pane-Id": endpoints.pane_id,
                 }
             }
         }
@@ -118,7 +115,7 @@ pub fn materialize_agent_wiring(
                 "COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS".to_string(),
                 "1".to_string(),
             );
-            let hooks_json = build_copilot_hooks_json(tmate_cmd);
+            let hooks_json = build_copilot_hooks_json(runner_cmd);
             let hooks_path = endpoints.state_dir.join("copilot-hooks.json");
             std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
             wiring.written_files.push(hooks_path.clone());
@@ -166,9 +163,9 @@ pub fn materialize_agent_wiring(
                 .push(mcp_path.to_string_lossy().to_string());
         }
         RuntimeKind::CodexCli => {
-            // Codex CLI uses command hooks (`tmate hook-emit --agent codex`) and `-c` per-run
+            // Codex CLI uses command hooks (`tmate-runner hook-emit --agent codex`) and `-c` per-run
             // overrides so we never touch `CODEX_HOME` (which also stores auth/state).
-            let hook_cmd = format!("{} hook-emit --agent codex", quote_cmd_arg(tmate_cmd));
+            let hook_cmd = format!("{} hook-emit --agent codex", quote_cmd_arg(runner_cmd));
             let hooks_json = build_command_hooks_json(
                 &hook_cmd,
                 &[
@@ -201,7 +198,7 @@ pub fn materialize_agent_wiring(
             // Gemini CLI uses command hooks (`BeforeAgent` / `AfterAgent` / `BeforeTool` / `AfterTool`).
             // Note: we deliberately avoid injecting context on `SessionStart` because Gemini inserts
             // `SessionStart` context as a visible first history turn rather than hidden developer context.
-            let hook_cmd = format!("{} hook-emit --agent gemini", quote_cmd_arg(tmate_cmd));
+            let hook_cmd = format!("{} hook-emit --agent gemini", quote_cmd_arg(runner_cmd));
             let hooks_json = build_command_hooks_json(
                 &hook_cmd,
                 &[
@@ -569,11 +566,11 @@ mod tests {
 
     fn sample_endpoints(dir: PathBuf) -> AgentControlEndpoints {
         AgentControlEndpoints {
-            hook_url: "http://127.0.0.1:41234/agent-hook".to_string(),
+            hook_url: "http://127.0.0.1:41234/hook".to_string(),
             mcp_url: "http://127.0.0.1:41234/mcp".to_string(),
             token: "tok-secret-123".to_string(),
             pane_id: "pane-abc".to_string(),
-            tmate_bin: Some("/usr/local/bin/tmate".to_string()),
+            runner_bin: Some("/usr/local/bin/tmate-runner".to_string()),
             state_dir: dir,
         }
     }
@@ -640,9 +637,9 @@ mod tests {
         );
         let hooks_txt = std::fs::read_to_string(ep.state_dir.join("gemini-hooks.json")).unwrap();
         assert!(hooks_txt.contains("BeforeAgent"));
-        assert!(hooks_txt.contains("tmate hook-emit --agent gemini"));
+        assert!(hooks_txt.contains("tmate-runner hook-emit --agent gemini"));
 
-        // 5. OpenCode
+        // 5. OpenCode (also verify mcp-config.json never emits X-Tmate-Pane-Id)
         let ep = sample_endpoints(tmp.path().join("opencode"));
         let w = materialize_agent_wiring(RuntimeKind::OpenCode, &ep).unwrap();
         assert!(
@@ -650,6 +647,9 @@ mod tests {
                 .iter()
                 .any(|p| p.ends_with("mcp-config.json"))
         );
+        let mcp_txt = std::fs::read_to_string(ep.state_dir.join("mcp-config.json")).unwrap();
+        assert!(!mcp_txt.contains("X-Tmate-Pane-Id"));
+        assert!(mcp_txt.contains("Bearer tok-secret-123"));
     }
 
     #[test]

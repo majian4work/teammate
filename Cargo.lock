@@ -7390,6 +7390,7 @@ dependencies = [
  "tmate-mesh-sync",
  "tmate-mesh-transport",
  "tmate-protocol",
+ "tmate-runner",
  "tmate-self-evolve",
  "tmate-ssh-bootstrap",
  "tmate-storage",

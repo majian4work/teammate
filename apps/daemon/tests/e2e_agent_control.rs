@@ -1,11 +1,18 @@
-//! End-to-end tests for Layer 1 (`POST /agent-hook`) and Layer 2 (`POST /mcp`)
-//! loopback Agent Control Plane inside `tmated`.
+//! End-to-end tests for runner-hosted Layer 1 (`POST /hook`) and Layer 2 (`POST /mcp`)
+//! Agent Control Plane bridged over L2 IPC to `tmated`, including `tmated` restart continuity.
 
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 use tempfile::tempdir;
 use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, new_id};
-use tmate_protocol::{ClientEnvelope, ClientRequest, ClientResponse, PROTOCOL_VERSION};
+use tmate_protocol::{
+    ClientEnvelope, ClientRequest, ClientResponse, PROTOCOL_VERSION, RunnerDescriptor,
+    RunnerRequest, RunnerResponse, send_runner_request,
+};
+use tmate_runner::{AgentBridgeConfig, PtyPaneHost, run_runner_ipc_server};
 use tmated::{DaemonConfig, TmatedEngine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -16,6 +23,109 @@ fn env(request: ClientRequest) -> ClientEnvelope {
         request_id: new_id("req"),
         idempotency_key: None,
         request,
+    }
+}
+
+struct TestRunner {
+    runner_id: String,
+    pane_id: String,
+    endpoint: String,
+    addr: SocketAddr,
+    token: String,
+    host: Arc<PtyPaneHost>,
+    ipc_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestRunner {
+    async fn start(data_dir: &Path, pane_id: &str) -> Self {
+        let runner_id = new_id("runner");
+        let endpoint = if cfg!(windows) {
+            format!(r"\\.\pipe\tmate-e2e-{runner_id}")
+        } else {
+            format!("/tmp/tm-e2e-{runner_id}.sock")
+        };
+        let runners_dir = data_dir.join("runners");
+        std::fs::create_dir_all(&runners_dir).unwrap();
+        let desc_path = runners_dir.join(format!("{runner_id}.json"));
+
+        let host = Arc::new(
+            PtyPaneHost::new_pending(
+                runner_id.clone(),
+                pane_id.to_string(),
+                data_dir.to_path_buf(),
+                80,
+                24,
+                AgentBridgeConfig::default(),
+            )
+            .expect("create pending runner host"),
+        );
+
+        let addr = host.agent_bridge().addr();
+        let token = host.agent_bridge().token().to_string();
+
+        let desc = RunnerDescriptor {
+            runner_id: runner_id.clone(),
+            pane_id: pane_id.to_string(),
+            endpoint: endpoint.clone(),
+            pid: std::process::id(),
+            command: "test-agent".to_string(),
+            working_dir: data_dir.to_string_lossy().to_string(),
+            agent_http_addr: Some(addr.to_string()),
+            agent_token: Some(token.clone()),
+        };
+        std::fs::write(&desc_path, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+
+        let ep = endpoint.clone();
+        let host_for_ipc = Arc::clone(&host);
+        let ipc_task = tokio::spawn(async move {
+            let _ = run_runner_ipc_server(host_for_ipc, &ep, None).await;
+        });
+
+        // Wait until the runner IPC server accepts GetInfo.
+        let mut ready = false;
+        for _ in 0..50 {
+            if let Ok(RunnerResponse::Info(_)) =
+                send_runner_request(&endpoint, &RunnerRequest::GetInfo).await
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "test runner IPC failed to become ready");
+
+        Self {
+            runner_id,
+            pane_id: pane_id.to_string(),
+            endpoint,
+            addr,
+            token,
+            host,
+            ipc_task,
+        }
+    }
+
+    async fn attach_to(&self, engine: &TmatedEngine) {
+        engine.attach_runner_agent_bridge(
+            self.runner_id.clone(),
+            self.pane_id.clone(),
+            self.endpoint.clone(),
+        );
+        // Wait briefly for the L2 AttachAgentBridge handshake to complete.
+        for _ in 0..50 {
+            if engine.has_active_runner_bridge() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn shutdown(self) {
+        self.host.agent_bridge().shutdown();
+        self.ipc_task.abort();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.endpoint);
     }
 }
 
@@ -85,8 +195,9 @@ fn seed_session(engine: &TmatedEngine, id: &str, runtime: RuntimeKind) -> PaneRe
 #[tokio::test]
 async fn layer1_hooks_auth_status_context_and_turn_completion() {
     let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
     let cfg = DaemonConfig {
-        data_dir: tmp.path().join("data"),
+        data_dir: data_dir.clone(),
         config_dir: tmp.path().join("cfg"),
         ipc_endpoint: tmp.path().join("tmated.sock").to_string_lossy().to_string(),
         mesh_listen_addr: "127.0.0.1:0".to_string(),
@@ -96,19 +207,19 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
         repo_root_hint: None,
     };
     let engine = TmatedEngine::initialize(cfg).await.unwrap();
-    let ctrl = engine
-        .agent_control_server
-        .get()
-        .expect("agent control server should be running")
-        .clone();
 
     seed_session(&engine, "pane-copilot", RuntimeKind::CopilotCli);
     seed_session(&engine, "pane-gemini", RuntimeKind::GeminiCli);
 
+    let r_copilot = TestRunner::start(&data_dir, "pane-copilot").await;
+    let r_gemini = TestRunner::start(&data_dir, "pane-gemini").await;
+    r_copilot.attach_to(&engine).await;
+    r_gemini.attach_to(&engine).await;
+
     // 1. Missing or wrong bearer token must be rejected with 401.
     let (status, _) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
+        r_copilot.addr,
+        "/hook?agent=copilot",
         None,
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
@@ -117,8 +228,8 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert_eq!(status, 401);
 
     let (status, _) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
+        r_copilot.addr,
+        "/hook?agent=copilot",
         Some("wrong-token"),
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
@@ -127,6 +238,7 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert_eq!(status, 401);
 
     // 2. Enqueue invisible additionalContext via IPC and verify Copilot receives & drains it once.
+    // Also pass forged X-Tmate-Pane-Id and ?pane= to verify runner/daemon strictly bind to pane-copilot.
     let resp = engine
         .handle_request(env(ClientRequest::EnqueuePaneContext {
             pane_id: "pane-copilot".to_string(),
@@ -137,10 +249,10 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert!(matches!(resp, ClientResponse::Ok { .. }));
 
     let (status, body) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
-        Some(&ctrl.token),
-        None,
+        r_copilot.addr,
+        "/hook?agent=copilot&pane=pane-gemini",
+        Some(&r_copilot.token),
+        Some(("X-Tmate-Pane-Id", "pane-gemini")),
         &json!({ "hookEventName": "userPromptSubmitted", "prompt": "deploy" }),
     )
     .await;
@@ -152,12 +264,15 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     let s = engine.store.get_pane("pane-copilot").unwrap().unwrap();
     assert_eq!(s.status, PaneStatus::Running);
     assert_eq!(s.detected_agent.as_deref(), Some("Copilot"));
+    // Forged pane-gemini must NOT have been mutated.
+    let g_untouched = engine.store.get_pane("pane-gemini").unwrap().unwrap();
+    assert_eq!(g_untouched.status, PaneStatus::Starting);
 
     // Second TurnStarted has no leftover context.
     let (status, body2) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
-        Some(&ctrl.token),
+        r_copilot.addr,
+        "/hook?agent=copilot",
+        Some(&r_copilot.token),
         None,
         &json!({ "hookEventName": "userPromptSubmitted" }),
     )
@@ -167,9 +282,9 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
 
     // 3. ToolStarted -> ApprovalRequested -> TurnCompleted transitions + unread_completed.
     let (status, _) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
-        Some(&ctrl.token),
+        r_copilot.addr,
+        "/hook?agent=copilot",
+        Some(&r_copilot.token),
         None,
         &json!({ "hookEventName": "preToolUse", "toolName": "powershell" }),
     )
@@ -179,9 +294,9 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert_eq!(s.active_tool.as_deref(), Some("powershell"));
 
     let (status, _) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
-        Some(&ctrl.token),
+        r_copilot.addr,
+        "/hook?agent=copilot",
+        Some(&r_copilot.token),
         None,
         &json!({ "hook_event_name": "PermissionRequest", "tool_name": "powershell" }),
     )
@@ -191,9 +306,9 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert_eq!(s.status, PaneStatus::NeedsApproval);
 
     let (status, _) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-copilot&agent=copilot",
-        Some(&ctrl.token),
+        r_copilot.addr,
+        "/hook?agent=copilot",
+        Some(&r_copilot.token),
         None,
         &json!({ "hookEventName": "agentStop", "stop_reason": "end_turn" }),
     )
@@ -223,9 +338,9 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
         .await;
 
     let (status, g_start) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-gemini&agent=gemini",
-        Some(&ctrl.token),
+        r_gemini.addr,
+        "/hook?agent=gemini",
+        Some(&r_gemini.token),
         None,
         &json!({ "hook_event_name": "SessionStart" }),
     )
@@ -234,9 +349,9 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
     assert!(g_start.get("hookSpecificOutput").is_none());
 
     let (status, g_before) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-gemini&agent=gemini",
-        Some(&ctrl.token),
+        r_gemini.addr,
+        "/hook?agent=gemini",
+        Some(&r_gemini.token),
         None,
         &json!({ "hook_event_name": "BeforeAgent" }),
     )
@@ -253,14 +368,16 @@ async fn layer1_hooks_auth_status_context_and_turn_completion() {
             .contains("Keep changes scoped to crates/domain")
     );
 
-    ctrl.shutdown();
+    r_copilot.shutdown();
+    r_gemini.shutdown();
 }
 
 #[tokio::test]
 async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
     let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
     let cfg = DaemonConfig {
-        data_dir: tmp.path().join("data"),
+        data_dir: data_dir.clone(),
         config_dir: tmp.path().join("cfg"),
         ipc_endpoint: tmp.path().join("tmated.sock").to_string_lossy().to_string(),
         mesh_listen_addr: "127.0.0.1:0".to_string(),
@@ -270,19 +387,19 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
         repo_root_hint: None,
     };
     let engine = TmatedEngine::initialize(cfg).await.unwrap();
-    let ctrl = engine
-        .agent_control_server
-        .get()
-        .expect("agent control server should be running")
-        .clone();
 
     seed_session(&engine, "pane-claude", RuntimeKind::ClaudeCode);
+    seed_session(&engine, "pane-caller", RuntimeKind::CopilotCli);
+    let r_claude = TestRunner::start(&data_dir, "pane-claude").await;
+    let r_caller = TestRunner::start(&data_dir, "pane-caller").await;
+    r_claude.attach_to(&engine).await;
+    r_caller.attach_to(&engine).await;
 
     // 1. initialize
     let (status, init_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
@@ -292,20 +409,20 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
 
     // 2. notifications/initialized -> 202 Accepted
     let (status, _) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     )
     .await;
     assert_eq!(status, 202);
 
-    // 3. tools/list -> all 4 tools present
+    // 3. tools/list -> all 5 tools present
     let (status, list_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
     )
@@ -321,9 +438,9 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
 
     // 3b. tools/call -> tmate_list_servers
     let (status, srv_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -344,9 +461,9 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
 
     // 4. tools/call -> tmate_list_panes
     let (status, panes_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -362,12 +479,13 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
     assert!(panes_text.contains("local/w1/t1/p1"));
     assert!(panes_text.contains("pane-claude"));
 
-    // 5. tools/call -> tmate_dispatch_pane (context mode) + verify via /agent-hook!
+    // 5. tools/call -> tmate_dispatch_pane (context mode) from pane-caller's runner!
+    // Forging `X-Tmate-Pane-Id: pane-evil` must be ignored; source must be `mcp:pane-caller`.
     let (status, disp_resp) = http_post_json(
-        ctrl.addr,
+        r_caller.addr,
         "/mcp",
-        Some(&ctrl.token),
-        Some(("X-Tmate-Pane-Id", "pane-caller")),
+        Some(&r_caller.token),
+        Some(("X-Tmate-Pane-Id", "pane-evil")),
         &json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -375,7 +493,7 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
             "params": {
                 "name": "tmate_dispatch_pane",
                 "arguments": {
-                    "target": "local/w1/t1/p1",
+                    "target": "pane-claude",
                     "prompt": "Please review crates/protocol/src/lib.rs",
                     "mode": "context"
                 }
@@ -387,9 +505,9 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
     assert_eq!(disp_resp["result"]["isError"], false);
 
     let (status, hook_resp) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-claude&agent=claude",
-        Some(&ctrl.token),
+        r_claude.addr,
+        "/hook?agent=claude",
+        Some(&r_claude.token),
         None,
         &json!({ "hook_event_name": "UserPromptSubmit" }),
     )
@@ -400,6 +518,7 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
         .unwrap_or("");
     assert!(injected.contains("Please review crates/protocol/src/lib.rs"));
     assert!(injected.contains("mcp:pane-caller"));
+    assert!(!injected.contains("pane-evil"));
 
     // 6. tools/call -> tmate_team_post
     let team_id = match engine
@@ -414,9 +533,9 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
         other => panic!("expected Team, got {other:?}"),
     };
     let (status, post_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({
             "jsonrpc": "2.0",
@@ -444,9 +563,9 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
 
     // 7. Unknown JSON-RPC method -> -32601
     let (status, err_resp) = http_post_json(
-        ctrl.addr,
+        r_claude.addr,
         "/mcp",
-        Some(&ctrl.token),
+        Some(&r_claude.token),
         None,
         &json!({ "jsonrpc": "2.0", "id": 6, "method": "nonexistent/method" }),
     )
@@ -454,14 +573,16 @@ async fn layer2_mcp_jsonrpc_lists_panes_dispatches_context_and_posts_team() {
     assert_eq!(status, 200);
     assert_eq!(err_resp["error"]["code"], -32601);
 
-    ctrl.shutdown();
+    r_claude.shutdown();
+    r_caller.shutdown();
 }
 
 #[tokio::test]
 async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
     let cfg = DaemonConfig {
-        data_dir: dir.path().join("data"),
+        data_dir: data_dir.clone(),
         config_dir: dir.path().join("config"),
         ipc_endpoint: dir
             .path()
@@ -475,11 +596,6 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
         repo_root_hint: None,
     };
     let engine = TmatedEngine::initialize(cfg).await.unwrap();
-    let ctrl = engine
-        .agent_control_server
-        .get()
-        .expect("agent control server should be running")
-        .clone();
 
     // Seed a remote Mesh peer `bmg-dev`
     let mut remote = tmate_domain::ServerRecord {
@@ -537,11 +653,14 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
         })
         .unwrap();
 
+    let r_evolve = TestRunner::start(&data_dir, "pane-evolve").await;
+    r_evolve.attach_to(&engine).await;
+
     // 1. First turn: receives interop + Self-Evolve guardrails + HANDOFF.md
     let (status, first) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-evolve&agent=copilot",
-        Some(&ctrl.token),
+        r_evolve.addr,
+        "/hook?agent=copilot",
+        Some(&r_evolve.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Check crate boundaries" }),
     )
@@ -558,9 +677,9 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
 
     // 2. Second turn (ordinary local prompt): zero noise!
     let (status, second) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-evolve&agent=copilot",
-        Some(&ctrl.token),
+        r_evolve.addr,
+        "/hook?agent=copilot",
+        Some(&r_evolve.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Run cargo test locally" }),
     )
@@ -573,9 +692,9 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
 
     // 3. Third turn (mentions remote peer `bmg-dev`): lazy 1-line Mesh status injected!
     let (status, third) = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-evolve&agent=copilot",
-        Some(&ctrl.token),
+        r_evolve.addr,
+        "/hook?agent=copilot",
+        Some(&r_evolve.token),
         None,
         &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "Can you check build on bmg-dev?" }),
     )
@@ -624,9 +743,9 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
 
     // Also fire one MCP call + one secret-containing prompt hook to verify metadata-only sanitization.
     let _ = http_post_json(
-        ctrl.addr,
-        "/agent-hook?pane=pane-evolve&agent=copilot",
-        Some(&ctrl.token),
+        r_evolve.addr,
+        "/hook?agent=copilot",
+        Some(&r_evolve.token),
         None,
         &json!({
             "hook_event_name": "userPromptSubmitted",
@@ -635,10 +754,10 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     )
     .await;
     let _ = http_post_json(
-        ctrl.addr,
+        r_evolve.addr,
         "/mcp",
-        Some(&ctrl.token),
-        Some(("X-Tmate-Pane-Id", "pane-evolve")),
+        Some(&r_evolve.token),
+        None,
         &json!({
             "jsonrpc": "2.0",
             "id": 99,
@@ -688,5 +807,131 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     assert!(!serialized.contains("NEVER_LOG_THIS_999"));
     assert!(serialized.contains("tmate_list_servers"));
 
-    ctrl.shutdown();
+    r_evolve.shutdown();
+}
+
+#[tokio::test]
+async fn runner_hosted_agent_continuity_survives_tmated_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg_dir = dir.path().join("config");
+    let ipc = dir
+        .path()
+        .join("tmated.sock")
+        .to_string_lossy()
+        .into_owned();
+
+    let make_cfg = || DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: cfg_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".to_string(),
+        node_name: Some("continuity-node".to_string()),
+        runner_binary: None,
+        sandbox_mode: true,
+        repo_root_hint: None,
+    };
+
+    // 1. Start engine1, seed pane-cont, start its live runner (descriptor written under data_dir/runners).
+    let engine1 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+    seed_session(&engine1, "pane-cont", RuntimeKind::CopilotCli);
+    let runner = TestRunner::start(&data_dir, "pane-cont").await;
+    runner.attach_to(&engine1).await;
+
+    // Confirm hooks + MCP work against the runner's loopback URL & token before restart.
+    let (s, _) = http_post_json(
+        runner.addr,
+        "/hook?agent=copilot",
+        Some(&runner.token),
+        None,
+        &json!({ "hookEventName": "userPromptSubmitted", "prompt": "before restart" }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        engine1.store.get_pane("pane-cont").unwrap().unwrap().status,
+        PaneStatus::Running
+    );
+
+    let (s, init) = http_post_json(
+        runner.addr,
+        "/mcp",
+        Some(&runner.token),
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(init["result"]["serverInfo"]["name"], "teammate-mcp");
+
+    // 2. Simulate tmated restart: drop engine1 (closes its L2 bridge while runner stays alive!).
+    engine1.shutdown_runner_bridges();
+    drop(engine1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. While tmated is offline:
+    //    - POST /hook returns 200 {} immediately and queues the event in runner's FIFO buffer.
+    let (s, hook_offline) = http_post_json(
+        runner.addr,
+        "/hook?agent=copilot",
+        Some(&runner.token),
+        None,
+        &json!({ "hookEventName": "agentStop", "stop_reason": "end_turn" }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(hook_offline, json!({}));
+
+    //    - POST /mcp is held by the runner waiting for tmated to re-attach (same URL & token!).
+    let addr = runner.addr;
+    let tok = runner.token.clone();
+    let held_mcp = tokio::spawn(async move {
+        http_post_json(
+            addr,
+            "/mcp",
+            Some(&tok),
+            None,
+            &json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !held_mcp.is_finished(),
+        "MCP request should be held while tmated is offline"
+    );
+
+    // 4. Start engine2 on the SAME data_dir: reattach_existing_runners() reconnects L2 Agent Bridge!
+    let engine2 = TmatedEngine::initialize(make_cfg()).await.unwrap();
+
+    // 5. Held MCP request completes with 200 OK using the OLD URL and OLD token!
+    let (mcp_status, mcp_body) = tokio::time::timeout(Duration::from_secs(5), held_mcp)
+        .await
+        .expect("held MCP request should resolve after tmated restart")
+        .unwrap();
+    assert_eq!(mcp_status, 200);
+    let tools = mcp_body["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("tmate_list_panes"))
+    );
+
+    // 6. Queued agentStop hook was drained in FIFO order and applied in engine2!
+    let mut drained_applied = false;
+    for _ in 0..40 {
+        let p = engine2.store.get_pane("pane-cont").unwrap().unwrap();
+        if p.status == PaneStatus::Idle && p.unread_completed {
+            drained_applied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        drained_applied,
+        "queued hook emitted during tmated outage must be drained and applied after re-attach"
+    );
+
+    runner.shutdown();
 }

@@ -1343,7 +1343,100 @@ pub enum RunnerRequest {
         cols: u16,
         rows: u16,
     },
+    /// Two-phase PTY start: `tmated` queries runner's loopback HTTP endpoint & token via
+    /// `GetInfo`, materializes per-pane agent wiring, and then starts the PTY child.
+    StartPty {
+        program: String,
+        args: Vec<String>,
+        working_dir: String,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Upgrade this L2 IPC stream into the long-lived bidirectional Agent HTTP Forwarding
+    /// & bounded Hook Queue Drain bridge.
+    AttachAgentBridge,
     Terminate,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Frames sent from `tmate-runner` to `tmated` over an attached L2 Agent Bridge stream.
+/// Runner stays 100% content-agnostic: it forwards raw HTTP heads/chunks and opaque hook bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentBridgeRunnerFrame {
+    HttpRequestHead {
+        stream_id: u64,
+        method: String,
+        path: String,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        end_of_stream: bool,
+    },
+    HttpRequestBody {
+        stream_id: u64,
+        chunk: Vec<u8>,
+        #[serde(default)]
+        end_of_stream: bool,
+    },
+    HttpRequestCancel {
+        stream_id: u64,
+    },
+    HookEvent {
+        seq: u64,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        #[serde(default)]
+        queued_at_ms: i64,
+        #[serde(default)]
+        expects_response: bool,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// Frames sent from `tmated` to `tmate-runner` over an attached L2 Agent Bridge stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentBridgeDaemonFrame {
+    HttpResponseHead {
+        stream_id: u64,
+        status: u16,
+        reason: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        end_of_stream: bool,
+    },
+    HttpResponseBody {
+        stream_id: u64,
+        chunk: Vec<u8>,
+        #[serde(default)]
+        end_of_stream: bool,
+    },
+    HttpResponseError {
+        stream_id: u64,
+        status: u16,
+        message: String,
+    },
+    HookResponse {
+        seq: u64,
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    HookAck {
+        seq: u64,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1375,6 +1468,12 @@ pub struct RunnerInfo {
     /// zero-scrambling reconnects; defaults to `false` for older `N-1` runners.
     #[serde(default)]
     pub vt_snapshot_supported: bool,
+    /// Loopback HTTP/1.1 address (`127.0.0.1:<port>`) owned by this runner for Agent MCP & Hook access.
+    #[serde(default)]
+    pub agent_http_addr: Option<String>,
+    /// Per-runner bearer token authenticating Agent HTTP requests (immutable for runner lifetime).
+    #[serde(default)]
+    pub agent_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1422,6 +1521,42 @@ pub struct RunnerDescriptor {
     pub pid: u32,
     pub command: String,
     pub working_dir: String,
+    #[serde(default)]
+    pub agent_http_addr: Option<String>,
+    #[serde(default)]
+    pub agent_token: Option<String>,
+}
+
+/// Platform-abstracted L2 runner IPC stream for long-lived connections (e.g. `AttachAgentBridge`).
+#[cfg(unix)]
+pub type RunnerIpcStream = tokio::net::UnixStream;
+
+/// Platform-abstracted L2 runner IPC stream for long-lived connections (e.g. `AttachAgentBridge`).
+#[cfg(windows)]
+pub type RunnerIpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// Connect to a live `tmate-runner` L2 IPC endpoint.
+pub async fn connect_runner_stream(endpoint: &str) -> Result<RunnerIpcStream, ProtocolError> {
+    #[cfg(unix)]
+    {
+        Ok(tokio::net::UnixStream::connect(endpoint).await?)
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut attempts = 0u32;
+        loop {
+            match ClientOptions::new().open(endpoint) {
+                Ok(s) => return Ok(s),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 200 => {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
 }
 
 /// Client helper used by `tmated` to send a single request to a live `tmate-runner`
@@ -1430,34 +1565,10 @@ pub async fn send_runner_request(
     endpoint: &str,
     req: &RunnerRequest,
 ) -> Result<RunnerResponse, ProtocolError> {
-    #[cfg(unix)]
-    {
-        let mut stream = tokio::net::UnixStream::connect(endpoint).await?;
-        write_frame(&mut stream, req).await?;
-        let resp: RunnerResponse = read_frame(&mut stream).await?;
-        Ok(resp)
-    }
-    #[cfg(windows)]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        const ERROR_PIPE_BUSY: i32 = 231;
-        let mut stream = {
-            let mut attempts = 0u32;
-            loop {
-                match ClientOptions::new().open(endpoint) {
-                    Ok(s) => break s,
-                    Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 200 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        };
-        write_frame(&mut stream, req).await?;
-        let resp: RunnerResponse = read_frame(&mut stream).await?;
-        Ok(resp)
-    }
+    let mut stream = connect_runner_stream(endpoint).await?;
+    write_frame(&mut stream, req).await?;
+    let resp: RunnerResponse = read_frame(&mut stream).await?;
+    Ok(resp)
 }
 
 #[cfg(test)]

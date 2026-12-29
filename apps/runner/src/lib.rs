@@ -5,7 +5,15 @@
 //! endpoint so `tmated` can upgrade online and re-attach without killing live processes or
 //! losing buffered terminal output.
 
+pub mod agent_http;
+pub mod hook_emit;
 mod vt_snapshot;
+
+pub use agent_http::{
+    AgentBridgeConfig, DEFAULT_HOOK_QUEUE_CAPACITY, DEFAULT_HOOK_SYNC_TIMEOUT,
+    DEFAULT_MCP_WAIT_TIMEOUT, RunnerAgentBridge,
+};
+pub use hook_emit::{build_hook_body, parse_loopback_http_url, post_loopback_hook, run_hook_emit};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, VecDeque};
@@ -112,6 +120,10 @@ pub struct SpawnSpec {
 }
 
 struct SharedPtyState {
+    command_display: String,
+    working_dir: String,
+    child_pid: u32,
+    pty_started: bool,
     ring: OutputRingBuffer,
     vt: RunnerVtScreen,
     running: bool,
@@ -121,25 +133,93 @@ struct SharedPtyState {
 pub struct PtyPaneHost {
     runner_id: String,
     pane_id: String,
-    command_display: String,
-    working_dir: String,
-    child_pid: u32,
     started_at: chrono::DateTime<chrono::Utc>,
+    agent_bridge: Arc<RunnerAgentBridge>,
     state: Arc<Mutex<SharedPtyState>>,
     output_notify: Arc<tokio::sync::Notify>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     last_size: Mutex<(u16, u16)>,
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
 }
 
 impl PtyPaneHost {
+    /// Create a runner host whose loopback Agent HTTP endpoint & token are already live,
+    /// waiting for `RunnerRequest::StartPty` to spawn the child PTY with materialized agent wiring.
+    pub fn new_pending(
+        runner_id: String,
+        pane_id: String,
+        working_dir: PathBuf,
+        cols: u16,
+        rows: u16,
+        bridge_config: AgentBridgeConfig,
+    ) -> Result<Self, RunnerError> {
+        let init_cols = cols.max(20);
+        let init_rows = rows.max(8);
+        let agent_bridge = RunnerAgentBridge::start(bridge_config)?;
+        let state = Arc::new(Mutex::new(SharedPtyState {
+            command_display: String::new(),
+            working_dir: working_dir.to_string_lossy().to_string(),
+            child_pid: 0,
+            pty_started: false,
+            ring: OutputRingBuffer::new(DEFAULT_RING_CAPACITY),
+            vt: RunnerVtScreen::new(init_cols, init_rows),
+            running: true,
+            exit_code: None,
+        }));
+        Ok(Self {
+            runner_id,
+            pane_id,
+            started_at: chrono::Utc::now(),
+            agent_bridge,
+            state,
+            output_notify: Arc::new(tokio::sync::Notify::new()),
+            writer: Arc::new(Mutex::new(None)),
+            master: Arc::new(Mutex::new(None)),
+            last_size: Mutex::new((init_cols, init_rows)),
+            killer: Arc::new(Mutex::new(None)),
+        })
+    }
+
     pub fn spawn(spec: SpawnSpec) -> Result<Self, RunnerError> {
+        Self::spawn_with_bridge_config(spec, AgentBridgeConfig::default())
+    }
+
+    pub fn spawn_with_bridge_config(
+        spec: SpawnSpec,
+        bridge_config: AgentBridgeConfig,
+    ) -> Result<Self, RunnerError> {
+        let host = Self::new_pending(
+            spec.runner_id.clone(),
+            spec.pane_id.clone(),
+            spec.working_dir.clone(),
+            spec.cols,
+            spec.rows,
+            bridge_config,
+        )?;
+        host.start_pty(spec)?;
+        Ok(host)
+    }
+
+    pub fn agent_bridge(&self) -> &Arc<RunnerAgentBridge> {
+        &self.agent_bridge
+    }
+
+    pub fn start_pty(&self, spec: SpawnSpec) -> Result<(), RunnerError> {
+        {
+            let st = self.state.lock().expect("pty state lock");
+            if st.pty_started {
+                return Err(RunnerError::Pty("pty already started".to_string()));
+            }
+        }
+
+        let init_cols = spec.cols.max(20);
+        let init_rows = spec.rows.max(8);
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
-                rows: spec.rows.max(8),
-                cols: spec.cols.max(20),
+                rows: init_rows,
+                cols: init_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -168,29 +248,37 @@ impl PtyPaneHost {
             .master
             .try_clone_reader()
             .map_err(|e| RunnerError::Pty(e.to_string()))?;
-        let writer = Arc::new(Mutex::new(
-            pair.master
-                .take_writer()
-                .map_err(|e| RunnerError::Pty(e.to_string()))?,
-        ));
+        let pty_writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| RunnerError::Pty(e.to_string()))?;
 
-        let init_cols = spec.cols.max(20);
-        let init_rows = spec.rows.max(8);
-        let state = Arc::new(Mutex::new(SharedPtyState {
-            ring: OutputRingBuffer::new(DEFAULT_RING_CAPACITY),
-            vt: RunnerVtScreen::new(init_cols, init_rows),
-            running: true,
-            exit_code: None,
-        }));
+        let command_display = if spec.args.is_empty() {
+            spec.program.clone()
+        } else {
+            format!("{} {}", spec.program, spec.args.join(" "))
+        };
+
+        {
+            let mut st = self.state.lock().expect("pty state lock");
+            st.command_display = command_display;
+            st.working_dir = spec.working_dir.to_string_lossy().to_string();
+            st.child_pid = child_pid;
+            st.pty_started = true;
+            st.vt.resize(init_cols, init_rows);
+        }
+        *self.writer.lock().expect("pty writer lock") = Some(pty_writer);
+        *self.master.lock().expect("pty master lock") = Some(pair.master);
+        *self.last_size.lock().expect("pty last_size lock") = (init_cols, init_rows);
+        *self.killer.lock().expect("killer lock") = Some(killer);
 
         // Background PTY reader thread feeding both the ring buffer and the live VT screen.
-        let output_notify = Arc::new(tokio::sync::Notify::new());
-        let reader_state = Arc::clone(&state);
-        let reader_notify = Arc::clone(&output_notify);
+        let reader_state = Arc::clone(&self.state);
+        let reader_notify = Arc::clone(&self.output_notify);
         #[cfg(windows)]
-        let reader_writer = Arc::clone(&writer);
+        let reader_writer = Arc::clone(&self.writer);
         std::thread::Builder::new()
-            .name(format!("pty-read-{}", spec.runner_id))
+            .name(format!("pty-read-{}", self.runner_id))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {
@@ -211,7 +299,8 @@ impl PtyPaneHost {
                             // headless/unattached ConPTY panes never stall.
                             #[cfg(windows)]
                             if !pty_writes.is_empty()
-                                && let Ok(mut w) = reader_writer.lock()
+                                && let Ok(mut guard) = reader_writer.lock()
+                                && let Some(w) = guard.as_mut()
                             {
                                 for reply in pty_writes {
                                     if reply.starts_with(b"\x1b[") && reply.ends_with(b"R") {
@@ -229,10 +318,10 @@ impl PtyPaneHost {
             })?;
 
         // Background child waiter thread updating exit status cleanly.
-        let waiter_state = Arc::clone(&state);
-        let waiter_notify = Arc::clone(&output_notify);
+        let waiter_state = Arc::clone(&self.state);
+        let waiter_notify = Arc::clone(&self.output_notify);
         std::thread::Builder::new()
-            .name(format!("pty-wait-{}", spec.runner_id))
+            .name(format!("pty-wait-{}", self.runner_id))
             .spawn(move || {
                 let code = child.wait().ok().map(|status| status.exit_code() as i32);
                 {
@@ -243,44 +332,25 @@ impl PtyPaneHost {
                 waiter_notify.notify_waiters();
             })?;
 
-        let command_display = if spec.args.is_empty() {
-            spec.program.clone()
-        } else {
-            format!("{} {}", spec.program, spec.args.join(" "))
-        };
-
-        Ok(Self {
-            runner_id: spec.runner_id,
-            pane_id: spec.pane_id,
-            command_display,
-            working_dir: spec.working_dir.to_string_lossy().to_string(),
-            child_pid,
-            started_at: chrono::Utc::now(),
-            state,
-            output_notify,
-            writer,
-            master: Arc::new(Mutex::new(pair.master)),
-            last_size: Mutex::new((spec.cols.max(10), spec.rows.max(4))),
-            killer: Arc::new(Mutex::new(Some(killer))),
-        })
+        Ok(())
     }
 
     pub fn info(&self) -> RunnerInfo {
         let st = self.state.lock().expect("pty state lock");
-        let (live_cwd, detected_agent) = if st.running && self.child_pid > 0 {
+        let (live_cwd, detected_agent) = if st.running && st.child_pid > 0 {
             (
-                live_process_cwd(self.child_pid).unwrap_or_else(|| self.working_dir.clone()),
-                detect_live_agent(self.child_pid),
+                live_process_cwd(st.child_pid).unwrap_or_else(|| st.working_dir.clone()),
+                detect_live_agent(st.child_pid),
             )
         } else {
-            (self.working_dir.clone(), None)
+            (st.working_dir.clone(), None)
         };
         let (executable_path, build_mtime) = current_binary_metadata();
         RunnerInfo {
             runner_id: self.runner_id.clone(),
             pane_id: self.pane_id.clone(),
-            pid: self.child_pid,
-            command: self.command_display.clone(),
+            pid: st.child_pid,
+            command: st.command_display.clone(),
             working_dir: live_cwd,
             running: st.running,
             exit_code: st.exit_code,
@@ -292,6 +362,8 @@ impl PtyPaneHost {
             build_mtime,
             started_at: Some(self.started_at),
             vt_snapshot_supported: true,
+            agent_http_addr: Some(self.agent_bridge.addr().to_string()),
+            agent_token: Some(self.agent_bridge.token().to_string()),
         }
     }
 
@@ -316,7 +388,10 @@ impl PtyPaneHost {
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), RunnerError> {
-        let mut w = self.writer.lock().expect("pty writer lock");
+        let mut guard = self.writer.lock().expect("pty writer lock");
+        let Some(w) = guard.as_mut() else {
+            return Err(RunnerError::Pty("pty not started yet".to_string()));
+        };
         w.write_all(data)?;
         w.flush()?;
         Ok(())
@@ -325,17 +400,19 @@ impl PtyPaneHost {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), RunnerError> {
         let cols = cols.max(10);
         let rows = rows.max(4);
-        let master = self.master.lock().expect("pty master lock");
+        let guard = self.master.lock().expect("pty master lock");
         let mut last = self.last_size.lock().expect("pty last_size lock");
         if *last != (cols, rows) {
-            master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|e| RunnerError::Pty(e.to_string()))?;
+            if let Some(master) = guard.as_ref() {
+                master
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|e| RunnerError::Pty(e.to_string()))?;
+            }
             let mut st = self.state.lock().expect("pty state lock");
             st.vt.resize(cols, rows);
             *last = (cols, rows);
@@ -344,6 +421,7 @@ impl PtyPaneHost {
     }
 
     pub fn terminate(&self) {
+        self.agent_bridge.shutdown();
         if let Some(mut killer) = self.killer.lock().expect("killer lock").take() {
             let _ = killer.kill();
         }
@@ -410,6 +488,40 @@ impl PtyPaneHost {
                     false,
                 ),
             },
+            RunnerRequest::StartPty {
+                program,
+                args,
+                working_dir,
+                env,
+                cols,
+                rows,
+            } => {
+                let spec = SpawnSpec {
+                    runner_id: self.runner_id.clone(),
+                    pane_id: self.pane_id.clone(),
+                    program,
+                    args,
+                    working_dir: PathBuf::from(working_dir),
+                    env,
+                    cols,
+                    rows,
+                };
+                match self.start_pty(spec) {
+                    Ok(()) => (RunnerResponse::Ok, false),
+                    Err(e) => (
+                        RunnerResponse::Error {
+                            message: e.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            RunnerRequest::AttachAgentBridge => (
+                RunnerResponse::Error {
+                    message: "attach_agent_bridge must be handled on the stream loop".to_string(),
+                },
+                false,
+            ),
             RunnerRequest::Terminate => {
                 self.terminate();
                 (RunnerResponse::Ok, true)
@@ -749,6 +861,12 @@ pub async fn serve_runner_stream<S>(
     S: AsyncRead + AsyncWrite + Unpin,
 {
     while let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await {
+        if matches!(req, RunnerRequest::AttachAgentBridge) {
+            if write_frame(&mut stream, &RunnerResponse::Ok).await.is_ok() {
+                host.agent_bridge().serve_bridge_stream(stream).await;
+            }
+            return;
+        }
         let (resp, should_exit) = match req {
             RunnerRequest::ReadOutput {
                 since_offset,
@@ -794,6 +912,8 @@ pub async fn run_runner_ipc_server(
             pid: std::process::id(),
             command: info.command,
             working_dir: info.working_dir,
+            agent_http_addr: info.agent_http_addr,
+            agent_token: info.agent_token,
         };
         std::fs::write(desc_path, serde_json::to_vec_pretty(&desc)?)?;
     }
@@ -851,6 +971,8 @@ pub async fn run_runner_ipc_server(
             pid: std::process::id(),
             command: info.command,
             working_dir: info.working_dir,
+            agent_http_addr: info.agent_http_addr,
+            agent_token: info.agent_token,
         };
         std::fs::write(desc_path, serde_json::to_vec_pretty(&desc)?)?;
     }

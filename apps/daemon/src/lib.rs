@@ -1211,8 +1211,9 @@ pub struct TmatedEngine {
     pub(crate) team_dispatch_runtime: Arc<Mutex<team::TeamDispatchRuntime>>,
     /// Layer 1/2 Agent Control runtime (pending `additionalContext` queue & turn completion bus).
     pub(crate) agent_control: agent_control::AgentControlRuntime,
-    /// Loopback HTTP server serving `POST /agent-hook` and `POST /mcp`.
-    pub agent_control_server: std::sync::OnceLock<agent_control::AgentControlHandle>,
+    /// Active L2 Agent Bridge tasks keyed by `runner_id` (MCP HTTP forwarding + hook queue drain).
+    runner_agent_bridges:
+        Arc<Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
     /// Locally detected incompatible `tmate-runner` processes isolated from normal views.
     incompatible_runners: Arc<Mutex<Vec<IncompatibleRunnerInfo>>>,
     /// Whether the user chose "Ignore Incompatible & Continue" for this daemon lifetime.
@@ -1327,7 +1328,7 @@ impl TmatedEngine {
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
-            agent_control_server: std::sync::OnceLock::new(),
+            runner_agent_bridges: Arc::new(Mutex::new(std::collections::HashMap::new())),
             incompatible_runners: Arc::new(Mutex::new(Vec::new())),
             ignore_incompatible_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -1339,19 +1340,6 @@ impl TmatedEngine {
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
 
-        match agent_control::start_agent_control_server(Arc::clone(&engine)).await {
-            Ok(handle) => {
-                tracing::info!(
-                    "agent control server listening at {} (hooks + MCP)",
-                    handle.base_url()
-                );
-                let _ = engine.agent_control_server.set(handle);
-            }
-            Err(e) => {
-                tracing::warn!("agent control server unavailable: {e}");
-            }
-        }
-
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
         engine.reattach_existing_runners().await;
@@ -1359,10 +1347,61 @@ impl TmatedEngine {
         Ok(engine)
     }
 
+    /// Attach a long-lived L2 Agent Bridge task to a live `tmate-runner` so its loopback
+    /// `/hook` queue drains into `tmated` and `/mcp` HTTP requests forward transparently.
+    pub fn attach_runner_agent_bridge(&self, runner_id: String, pane_id: String, endpoint: String) {
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let bridges = Arc::clone(&self.runner_agent_bridges);
+        let rid_for_task = runner_id.clone();
+        let handle = tokio::spawn(async move {
+            agent_control::run_runner_agent_bridge(engine, rid_for_task.clone(), pane_id, endpoint)
+                .await;
+            if let Ok(mut map) = bridges.lock() {
+                map.remove(&rid_for_task);
+            }
+        });
+        let mut map = self
+            .runner_agent_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(runner_id, handle) {
+            prev.abort();
+        }
+    }
+
+    /// Abort all active L2 runner agent bridge tasks (e.g. during daemon shutdown/restart).
+    pub fn shutdown_runner_bridges(&self) {
+        let mut map = self
+            .runner_agent_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, handle) in map.drain() {
+            handle.abort();
+        }
+    }
+
+    pub fn has_active_runner_bridge(&self) -> bool {
+        !self
+            .runner_agent_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
+}
 
+impl Drop for TmatedEngine {
+    fn drop(&mut self) {
+        self.shutdown_runner_bridges();
+    }
+}
+
+impl TmatedEngine {
     fn emit_event(
         &self,
         event_type: &str,
@@ -1776,6 +1815,11 @@ impl TmatedEngine {
                         );
                         if info.running {
                             live_pane_ids.insert(desc.pane_id.clone());
+                            self.attach_runner_agent_bridge(
+                                desc.runner_id.clone(),
+                                desc.pane_id.clone(),
+                                desc.endpoint.clone(),
+                            );
                         }
                         if let Ok(Some(mut session)) = self.store.get_pane(&desc.pane_id) {
                             session.status = if info.running {
@@ -3001,9 +3045,7 @@ impl TmatedEngine {
                     if let Some(proxy) = &self.cred_proxy {
                         proxy.shutdown();
                     }
-                    if let Some(ctrl) = self.agent_control_server.get() {
-                        ctrl.shutdown();
-                    }
+                    self.shutdown_runner_bridges();
                     let _ = self.shutdown_tx.send(true);
                     L0Response::Ok {
                         message: "tmated restarting cleanly (detached runners remain alive)".into(),
@@ -3026,9 +3068,7 @@ impl TmatedEngine {
                 if let Some(proxy) = &self.cred_proxy {
                     proxy.shutdown();
                 }
-                if let Some(ctrl) = self.agent_control_server.get() {
-                    ctrl.shutdown();
-                }
+                self.shutdown_runner_bridges();
                 let _ = self.shutdown_tx.send(true);
                 L0Response::Ok {
                     message: "tmated shutting down cleanly (detached runners remain alive)".into(),
@@ -4035,7 +4075,7 @@ impl TmatedEngine {
                             self.is_local_server_id(&s.server_id) && !self.is_pane_isolated(s)
                         })
                         .collect();
-                    let endpoint_active = self.agent_control_server.get().is_some();
+                    let endpoint_active = self.has_active_runner_bridge();
                     ClientResponse::AgentDiagnostics(
                         self.agent_control
                             .snapshot_diagnostics(&local_sessions, endpoint_active),
@@ -8045,38 +8085,6 @@ fi
         env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace_id.to_string());
         env_vars.insert("TMATE_PANE_ID".to_string(), pane_id.to_string());
 
-        // Layer 1 & Layer 2 non-invasive agent hook & MCP loopback wiring.
-        if let Some(ctrl) = self.agent_control_server.get() {
-            let tmate_bin = std::env::current_exe()
-                .ok()
-                .and_then(|p| {
-                    p.parent()
-                        .map(|d| d.join(if cfg!(windows) { "tmate.exe" } else { "tmate" }))
-                })
-                .filter(|p| p.is_file())
-                .map(|p| p.to_string_lossy().to_string());
-            let endpoints = tmate_agent_adapters::AgentControlEndpoints {
-                hook_url: ctrl.hook_url(),
-                mcp_url: ctrl.mcp_url(),
-                token: ctrl.token.clone(),
-                pane_id: pane_id.to_string(),
-                tmate_bin,
-                state_dir: self.config.data_dir.join("agent-hooks").join(pane_id),
-            };
-            if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
-            {
-                if runtime == tmate_domain::RuntimeKind::CopilotCli {
-                    let tmate_cmd = endpoints.tmate_bin.as_deref().unwrap_or("tmate");
-                    let _ = tmate_agent_adapters::ensure_copilot_user_hook_installed(tmate_cmd);
-                }
-                if !wiring.prepend_args.is_empty() {
-                    let mut combined = wiring.prepend_args;
-                    combined.extend(launch_args);
-                    launch_args = combined;
-                }
-                env_vars.extend(wiring.env);
-            }
-        }
         if let Ok(Some(team)) = self.store.find_team_by_workspace(workspace_id) {
             env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
             let alias = team
@@ -8189,23 +8197,23 @@ fi
             .join("runners")
             .join(format!("{runner_id}.json"));
 
-        // Always spawn a detached `tmate-runner` binary so live PTYs survive `tmated` online upgrades.
+        // Always spawn a detached `tmate-runner` binary so live PTYs (and their loopback Agent
+        // HTTP endpoints) survive `tmated` online upgrades.
         let Some(runner_bin) = &self.config.runner_binary else {
             return Err((
                 "runner_missing".to_string(),
                 "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".to_string(),
             ));
         };
-        spawn_detached_runner(
+        // Phase 1: spawn runner in pending mode so it binds its loopback HTTP server & per-runner
+        // token before the agent starts.
+        spawn_detached_runner_pending(
             runner_bin,
             &runner_id,
             pane_id,
             &runner_endpoint,
             &descriptor_path,
             work_path,
-            &launch.program,
-            &launch_args,
-            &env_vars,
             initial_cols,
             initial_rows,
         )
@@ -8215,6 +8223,74 @@ fi
                 "runner_timeout".to_string(),
                 format!("detached tmate-runner failed to become ready at {runner_endpoint}"),
             ));
+        }
+
+        // Phase 2: query runner's loopback Agent HTTP address & per-runner token over L2,
+        // materialize non-invasive per-pane Hook & MCP wiring, attach the L2 Agent Bridge,
+        // and send `RunnerRequest::StartPty`.
+        if let Ok(RunnerResponse::Info(info)) =
+            send_runner_request(&runner_endpoint, &RunnerRequest::GetInfo).await
+            && let (Some(http_addr), Some(agent_token)) = (info.agent_http_addr, info.agent_token)
+        {
+            let runner_bin_str = runner_bin.to_string_lossy().to_string();
+            let endpoints = tmate_agent_adapters::AgentControlEndpoints {
+                hook_url: format!("http://{http_addr}/hook"),
+                mcp_url: format!("http://{http_addr}/mcp"),
+                token: agent_token,
+                pane_id: pane_id.to_string(),
+                runner_bin: Some(runner_bin_str.clone()),
+                state_dir: self.config.data_dir.join("agent-hooks").join(pane_id),
+            };
+            if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
+            {
+                if runtime == tmate_domain::RuntimeKind::CopilotCli {
+                    let _ =
+                        tmate_agent_adapters::ensure_copilot_user_hook_installed(&runner_bin_str);
+                }
+                if !wiring.prepend_args.is_empty() {
+                    let mut combined = wiring.prepend_args;
+                    combined.extend(launch_args);
+                    launch_args = combined;
+                }
+                env_vars.extend(wiring.env);
+            }
+        }
+
+        self.attach_runner_agent_bridge(
+            runner_id.clone(),
+            pane_id.to_string(),
+            runner_endpoint.clone(),
+        );
+
+        match send_runner_request(
+            &runner_endpoint,
+            &RunnerRequest::StartPty {
+                program: launch.program,
+                args: launch_args,
+                working_dir: work_path.to_string_lossy().to_string(),
+                env: env_vars,
+                cols: initial_cols,
+                rows: initial_rows,
+            },
+        )
+        .await
+        {
+            Ok(RunnerResponse::Ok) => {}
+            Ok(RunnerResponse::Error { message }) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err(("runner_spawn".to_string(), message));
+            }
+            Ok(other) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err((
+                    "runner_spawn".to_string(),
+                    format!("unexpected runner response starting pty: {other:?}"),
+                ));
+            }
+            Err(e) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err(("runner_spawn".to_string(), e.to_string()));
+            }
         }
 
         Ok(SpawnedRunner {
@@ -10170,16 +10246,13 @@ function global:prompt {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_detached_runner(
+fn spawn_detached_runner_pending(
     runner_bin: &Path,
     runner_id: &str,
     pane_id: &str,
     endpoint: &str,
     descriptor_path: &Path,
     working_dir: &Path,
-    program: &str,
-    args: &[String],
-    env_vars: &BTreeMap<String, String>,
     cols: u16,
     rows: u16,
 ) -> std::io::Result<()> {
@@ -10194,18 +10267,10 @@ fn spawn_detached_runner(
         .arg(descriptor_path)
         .arg("--cwd")
         .arg(working_dir)
-        .arg("--program")
-        .arg(program)
         .arg("--cols")
         .arg(cols.to_string())
         .arg("--rows")
         .arg(rows.to_string());
-    for a in args {
-        cmd.arg(format!("--arg={a}"));
-    }
-    for (k, v) in env_vars {
-        cmd.env(k, v);
-    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
