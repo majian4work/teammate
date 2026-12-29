@@ -13,9 +13,9 @@ use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use tmate_domain::NodeId;
 use tmate_protocol::l0::{
-    DataDirKind, EPOCH, IncompatibleControlRow, IncompatibleRunnerRow,
-    L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_SELF_RESTART, L0_SUPPORTED, L0_VERSION, L0Envelope,
-    L0Request, L0Response, default_control_capabilities,
+    ArtifactFileInfo, ArtifactManifest, DataDirKind, EPOCH, IncompatibleControlRow,
+    IncompatibleRunnerRow, L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_SELF_RESTART, L0_SUPPORTED,
+    L0_VERSION, L0Envelope, L0Request, L0Response, default_control_capabilities,
 };
 use tmate_protocol::{
     MIN_COMPAT_PROTOCOL_VERSION, MeshFrame, PROTOCOL_VERSION, RunnerRequest, RunnerResponse,
@@ -468,6 +468,103 @@ fn l0_mesh_golden_snapshots_match() {
             installed_dir: "/usr/local/bin".to_string(),
             new_version: Some("0.4.0".to_string()),
             restarting: true,
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_list_artifacts",
+        &MeshFrame::ListArtifacts {
+            request_id: "req-l0-artifacts-1".to_string(),
+            version: Some("v0.4.0".to_string()),
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+        },
+    );
+    assert_golden(
+        "mesh_list_artifacts_ack",
+        &MeshFrame::ListArtifactsAck {
+            request_id: "req-l0-artifacts-1".to_string(),
+            accepted: true,
+            manifests: vec![ArtifactManifest {
+                manifest_id: "running:linux-x86_64".to_string(),
+                version: "0.4.0".to_string(),
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+                source: "running_binaries".to_string(),
+                files: vec![ArtifactFileInfo {
+                    name: "tmated".to_string(),
+                    sha256: "deadbeef".to_string(),
+                    size: 1024,
+                }],
+            }],
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_fetch_artifact_chunk",
+        &MeshFrame::FetchArtifactChunk {
+            request_id: "req-l0-fetch-1".to_string(),
+            manifest_id: "running:linux-x86_64".to_string(),
+            file_name: "tmated".to_string(),
+            offset: 0,
+            max_len: 262144,
+        },
+    );
+    assert_golden(
+        "mesh_fetch_artifact_chunk_ack",
+        &MeshFrame::FetchArtifactChunkAck {
+            request_id: "req-l0-fetch-1".to_string(),
+            manifest_id: "running:linux-x86_64".to_string(),
+            file_name: "tmated".to_string(),
+            offset: 0,
+            total_size: 4,
+            sha256: "deadbeef".to_string(),
+            data: vec![1, 2, 3, 4],
+            eof: true,
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_stage_upgrade",
+        &MeshFrame::StageUpgrade {
+            request_id: "req-l0-stage-1".to_string(),
+            transfer_id: "tx-1".to_string(),
+            files: vec![StagedBinaryDigest {
+                binary_name: "tmated".to_string(),
+                sha256: "deadbeef".to_string(),
+                total_size: 4,
+            }],
+            target_version: Some("0.4.0".to_string()),
+        },
+    );
+    assert_golden(
+        "mesh_stage_upgrade_ack",
+        &MeshFrame::StageUpgradeAck {
+            request_id: "req-l0-stage-1".to_string(),
+            transfer_id: "tx-1".to_string(),
+            staged: true,
+            verified_files: vec!["tmated".to_string()],
+            error: None,
+        },
+    );
+    assert_golden(
+        "mesh_activate_upgrade",
+        &MeshFrame::ActivateUpgrade {
+            request_id: "req-l0-activate-1".to_string(),
+            transfer_id: "tx-1".to_string(),
+            restart_daemon: true,
+        },
+    );
+    assert_golden(
+        "mesh_activate_upgrade_ack",
+        &MeshFrame::ActivateUpgradeAck {
+            request_id: "req-l0-activate-1".to_string(),
+            transfer_id: "tx-1".to_string(),
+            activated: true,
+            installed_dir: "/usr/local/bin".to_string(),
+            new_version: Some("0.4.0".to_string()),
+            restarting: true,
+            rolled_back: false,
             error: None,
         },
     );

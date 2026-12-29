@@ -1428,7 +1428,15 @@ impl MeshSyncEngine {
             | MeshFrame::StageBinaryChunk { .. }
             | MeshFrame::StageBinaryChunkAck { .. }
             | MeshFrame::CommitBinaryUpgrade { .. }
-            | MeshFrame::CommitBinaryUpgradeAck { .. } => Ok(MeshFrame::Heartbeat {
+            | MeshFrame::CommitBinaryUpgradeAck { .. }
+            | MeshFrame::ListArtifacts { .. }
+            | MeshFrame::ListArtifactsAck { .. }
+            | MeshFrame::FetchArtifactChunk { .. }
+            | MeshFrame::FetchArtifactChunkAck { .. }
+            | MeshFrame::StageUpgrade { .. }
+            | MeshFrame::StageUpgradeAck { .. }
+            | MeshFrame::ActivateUpgrade { .. }
+            | MeshFrame::ActivateUpgradeAck { .. } => Ok(MeshFrame::Heartbeat {
                 node_id: self.local_node_id.clone(),
                 timestamp: Utc::now(),
             }),

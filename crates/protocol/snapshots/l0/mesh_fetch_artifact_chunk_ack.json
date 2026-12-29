@@ -1,0 +1,17 @@
+{
+  "type": "fetch_artifact_chunk_ack",
+  "request_id": "req-l0-fetch-1",
+  "manifest_id": "running:linux-x86_64",
+  "file_name": "tmated",
+  "offset": 0,
+  "total_size": 4,
+  "sha256": "deadbeef",
+  "data": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "eof": true,
+  "error": null
+}

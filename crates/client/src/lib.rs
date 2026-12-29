@@ -624,6 +624,10 @@ impl TmateClient {
                 target_os,
                 target_arch,
                 release_tag,
+                target_host: None,
+                target_user: None,
+                target_port: None,
+                delegated: false,
             })
             .await?
         {

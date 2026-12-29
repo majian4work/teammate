@@ -1,0 +1,7 @@
+{
+  "type": "list_artifacts",
+  "request_id": "req-l0-artifacts-1",
+  "version": "v0.4.0",
+  "os": "linux",
+  "arch": "x86_64"
+}

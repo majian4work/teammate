@@ -1,0 +1,6 @@
+{
+  "type": "activate_upgrade",
+  "request_id": "req-l0-activate-1",
+  "transfer_id": "tx-1",
+  "restart_daemon": true
+}

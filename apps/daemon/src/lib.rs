@@ -2401,6 +2401,7 @@ impl TmatedEngine {
                     target_os,
                     target_arch,
                     release_tag,
+                    ..
                 } => {
                     self.handle_execute_remote_bootstrap(
                         server_id,

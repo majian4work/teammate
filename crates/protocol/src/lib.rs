@@ -272,6 +272,17 @@ pub enum ClientRequest {
         target_os: String,
         target_arch: String,
         release_tag: Option<String>,
+        /// Optional SSH target host override used when delegated over Mesh L3 to a same-platform
+        /// peer that may not have `server_id` in its own SSH config.
+        #[serde(default)]
+        target_host: Option<String>,
+        #[serde(default)]
+        target_user: Option<String>,
+        #[serde(default)]
+        target_port: Option<u16>,
+        /// Set to `true` when forwarded from another peer to prevent recursive delegation loops.
+        #[serde(default)]
+        delegated: bool,
     },
     /// Push local compiled binaries (`tmated`, `tmate-runner`, `tmate`) over SCP,
     /// start remote `tmated`, and join it to this Mesh (for dev/air-gapped workflows).
@@ -870,6 +881,14 @@ pub struct RemoteBootstrapOutcome {
     pub stdout: String,
     pub stderr: String,
     pub plan: BootstrapPlanSummary,
+    /// Server slug of the node that actually executed the SSH bootstrap (e.g. a delegated
+    /// same-platform peer like `"bmg-dev"`, or the local server when run directly).
+    #[serde(default)]
+    pub executed_by: Option<String>,
+    /// How the target binaries were sourced (`"delegated_peer"`, `"peer_fetch"`,
+    /// `"local_artifact"`, `"local_binaries"`, `"github_release"`).
+    #[serde(default)]
+    pub artifact_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1315,6 +1334,113 @@ pub enum MeshFrame {
         #[serde(default)]
         message: String,
     },
+    /// **L0 Mesh Artifact Discovery**: list release/running binary manifests available on a peer.
+    ListArtifacts {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        os: Option<String>,
+        #[serde(default)]
+        arch: Option<String>,
+    },
+    ListArtifactsAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        accepted: bool,
+        #[serde(default)]
+        manifests: Vec<l0::ArtifactManifest>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// **L0 Mesh Artifact Chunk Fetch**: pull a bounded byte range of a verified artifact binary.
+    FetchArtifactChunk {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        manifest_id: String,
+        #[serde(default)]
+        file_name: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        max_len: u32,
+    },
+    FetchArtifactChunkAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        manifest_id: String,
+        #[serde(default)]
+        file_name: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        total_size: u64,
+        #[serde(default)]
+        sha256: String,
+        #[serde(default)]
+        data: Vec<u8>,
+        #[serde(default)]
+        eof: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// **L0 Stage/Activate Split (Stage)**: verify SHA-256 digests of previously streamed
+    /// `StageBinaryChunk` files and seal them ready for activation without swapping live binaries.
+    StageUpgrade {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        transfer_id: String,
+        #[serde(default)]
+        files: Vec<StagedBinaryDigest>,
+        #[serde(default)]
+        target_version: Option<String>,
+    },
+    StageUpgradeAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        transfer_id: String,
+        #[serde(default)]
+        staged: bool,
+        #[serde(default)]
+        verified_files: Vec<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// **L0 Stage/Activate Split (Activate)**: atomically swap previously staged & verified
+    /// binaries into place (with `*.prev` + DB WAL backup and automatic rollback on failure)
+    /// and optionally restart `tmated`.
+    ActivateUpgrade {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        transfer_id: String,
+        #[serde(default)]
+        restart_daemon: bool,
+    },
+    ActivateUpgradeAck {
+        #[serde(default)]
+        request_id: String,
+        #[serde(default)]
+        transfer_id: String,
+        #[serde(default)]
+        activated: bool,
+        #[serde(default)]
+        installed_dir: String,
+        #[serde(default)]
+        new_version: Option<String>,
+        #[serde(default)]
+        restarting: bool,
+        #[serde(default)]
+        rolled_back: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,
@@ -1353,6 +1479,14 @@ impl MeshFrame {
                 | Self::StageBinaryChunkAck { .. }
                 | Self::CommitBinaryUpgrade { .. }
                 | Self::CommitBinaryUpgradeAck { .. }
+                | Self::ListArtifacts { .. }
+                | Self::ListArtifactsAck { .. }
+                | Self::FetchArtifactChunk { .. }
+                | Self::FetchArtifactChunkAck { .. }
+                | Self::StageUpgrade { .. }
+                | Self::StageUpgradeAck { .. }
+                | Self::ActivateUpgrade { .. }
+                | Self::ActivateUpgradeAck { .. }
         )
     }
 }

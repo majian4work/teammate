@@ -1,0 +1,13 @@
+{
+  "type": "stage_upgrade",
+  "request_id": "req-l0-stage-1",
+  "transfer_id": "tx-1",
+  "files": [
+    {
+      "binary_name": "tmated",
+      "sha256": "deadbeef",
+      "total_size": 4
+    }
+  ],
+  "target_version": "0.4.0"
+}

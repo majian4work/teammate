@@ -663,6 +663,8 @@ impl TmatedEngine {
                         manual_desktop_scp_commands: outcome.plan.manual_desktop_scp_commands,
                         manual_direct_commands: outcome.plan.manual_direct_commands,
                     },
+                    executed_by: Some(self.mesh.local_server_slug()),
+                    artifact_source: Some("local_binaries".to_string()),
                 })
             }
             Err(e) => err_resp("bootstrap_join", e),
@@ -1366,6 +1368,8 @@ impl TmatedEngine {
                 manual_desktop_scp_commands: outcome.plan.manual_desktop_scp_commands,
                 manual_direct_commands: outcome.plan.manual_direct_commands,
             },
+            executed_by: Some(self.mesh.local_server_slug()),
+            artifact_source: None,
         })
     }
 

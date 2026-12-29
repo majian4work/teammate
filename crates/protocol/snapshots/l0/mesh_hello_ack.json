@@ -20,7 +20,10 @@
     "mesh_restart",
     "upgrade_status",
     "rollback",
-    "diagnostics"
+    "diagnostics",
+    "artifacts",
+    "stage_activate",
+    "delegate_bootstrap"
   ],
   "assigned_server_slug": "beta",
   "control_only": true,

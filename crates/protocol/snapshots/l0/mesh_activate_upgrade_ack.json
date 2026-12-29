@@ -1,0 +1,11 @@
+{
+  "type": "activate_upgrade_ack",
+  "request_id": "req-l0-activate-1",
+  "transfer_id": "tx-1",
+  "activated": true,
+  "installed_dir": "/usr/local/bin",
+  "new_version": "0.4.0",
+  "restarting": true,
+  "rolled_back": false,
+  "error": null
+}

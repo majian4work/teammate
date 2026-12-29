@@ -22,7 +22,10 @@
     "mesh_restart",
     "upgrade_status",
     "rollback",
-    "diagnostics"
+    "diagnostics",
+    "artifacts",
+    "stage_activate",
+    "delegate_bootstrap"
   ],
   "join_token": null
 }

@@ -46,6 +46,9 @@ pub const L0_CAP_MESH_RESTART: &str = "mesh_restart";
 pub const L0_CAP_UPGRADE_STATUS: &str = "upgrade_status";
 pub const L0_CAP_ROLLBACK: &str = "rollback";
 pub const L0_CAP_DIAGNOSTICS: &str = "diagnostics";
+pub const L0_CAP_ARTIFACTS: &str = "artifacts";
+pub const L0_CAP_STAGE_ACTIVATE: &str = "stage_activate";
+pub const L0_CAP_DELEGATE_BOOTSTRAP: &str = "delegate_bootstrap";
 
 /// L0 control-action `strategy` vocabulary shared by `L0Response::UpgradeResult`,
 /// `MeshFrame::ControlUpgradeAck`, and `MeshFrame::ControlRestartAck`.
@@ -72,6 +75,9 @@ pub fn default_control_capabilities() -> Vec<String> {
         L0_CAP_UPGRADE_STATUS.to_string(),
         L0_CAP_ROLLBACK.to_string(),
         L0_CAP_DIAGNOSTICS.to_string(),
+        L0_CAP_ARTIFACTS.to_string(),
+        L0_CAP_STAGE_ACTIVATE.to_string(),
+        L0_CAP_DELEGATE_BOOTSTRAP.to_string(),
     ]
 }
 
@@ -138,6 +144,28 @@ pub struct IncompatibleRunnerRow {
     pub protocol_version: u32,
     pub reason: String,
     pub detected_at_ms: i64,
+}
+
+/// Minimal L0 artifact file metadata (no L1/L2/L3 business structs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactFileInfo {
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Minimal L0 artifact manifest advertised by `ListArtifactsAck` (no L1/L2/L3 business structs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArtifactManifest {
+    pub manifest_id: String,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    /// Origin of the manifest on the serving peer (e.g. `"local_cache"`, `"running_binaries"`).
+    pub source: String,
+    pub files: Vec<ArtifactFileInfo>,
 }
 
 /// Outer L0 Local IPC request envelope.

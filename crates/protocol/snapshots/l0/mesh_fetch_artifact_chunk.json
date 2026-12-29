@@ -1,0 +1,8 @@
+{
+  "type": "fetch_artifact_chunk",
+  "request_id": "req-l0-fetch-1",
+  "manifest_id": "running:linux-x86_64",
+  "file_name": "tmated",
+  "offset": 0,
+  "max_len": 262144
+}

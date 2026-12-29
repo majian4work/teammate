@@ -1,0 +1,22 @@
+{
+  "type": "list_artifacts_ack",
+  "request_id": "req-l0-artifacts-1",
+  "accepted": true,
+  "manifests": [
+    {
+      "manifest_id": "running:linux-x86_64",
+      "version": "0.4.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "source": "running_binaries",
+      "files": [
+        {
+          "name": "tmated",
+          "sha256": "deadbeef",
+          "size": 1024
+        }
+      ]
+    }
+  ],
+  "error": null
+}

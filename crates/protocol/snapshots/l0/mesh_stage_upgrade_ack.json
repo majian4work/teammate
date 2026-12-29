@@ -1,0 +1,10 @@
+{
+  "type": "stage_upgrade_ack",
+  "request_id": "req-l0-stage-1",
+  "transfer_id": "tx-1",
+  "staged": true,
+  "verified_files": [
+    "tmated"
+  ],
+  "error": null
+}
