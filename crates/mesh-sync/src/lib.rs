@@ -53,7 +53,10 @@ pub enum PhasedFrameError {
     DeliveryTimedOut,
     /// Request frame was delivered over authenticated mTLS, then timed out waiting for reply.
     ResponseTimedOut,
-    /// Definite sync/transport/rejection error.
+    /// Request frame was delivered over authenticated mTLS, then the connection failed (EOF/reset)
+    /// before a reply was received.
+    ResponseFailed(MeshSyncError),
+    /// Definite pre-delivery sync/transport/rejection error.
     Other(MeshSyncError),
 }
 
@@ -683,9 +686,11 @@ impl MeshSyncEngine {
                 tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
                     PhasedFrameError::ResponseTimedOut
                 }
-                tmate_mesh_transport::PhasedSendError::DeliveryFailed(te)
-                | tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                tmate_mesh_transport::PhasedSendError::DeliveryFailed(te) => {
                     PhasedFrameError::Other(MeshSyncError::Transport(te))
+                }
+                tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                    PhasedFrameError::ResponseFailed(MeshSyncError::Transport(te))
                 }
             })?;
         if !frame.is_l0_control_frame() && matches!(reply, MeshFrame::Unsupported { .. }) {
@@ -715,9 +720,11 @@ impl MeshSyncEngine {
                         tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
                             PhasedFrameError::ResponseTimedOut
                         }
-                        tmate_mesh_transport::PhasedSendError::DeliveryFailed(te)
-                        | tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                        tmate_mesh_transport::PhasedSendError::DeliveryFailed(te) => {
                             PhasedFrameError::Other(MeshSyncError::Transport(te))
+                        }
+                        tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
+                            PhasedFrameError::ResponseFailed(MeshSyncError::Transport(te))
                         }
                     })?;
                 return Ok(retry_reply);

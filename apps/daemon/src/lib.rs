@@ -6571,4 +6571,116 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             "accepted-then-silent peer timeout must abort fallback chain"
         );
     }
+
+    #[tokio::test]
+    async fn delegated_bootstrap_accepted_then_connection_dropped_aborts_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Spin up a real mTLS peer that completes Hello + HelloAck, reads ForwardRequest,
+        // and immediately closes the connection (simulating NAT idle timeout / VPN reset).
+        let peer_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+        let peer_node_id = peer_id.node_id.clone();
+        let (peer_listener, peer_sock_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &peer_id)
+                .await
+                .unwrap();
+        let peer_addr = peer_sock_addr.to_string();
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _remote_id)) = peer_listener.accept().await else {
+                    continue;
+                };
+                let peer_node_id = peer_node_id.clone();
+                tokio::spawn(async move {
+                    while let Ok(frame) =
+                        tmate_protocol::read_frame::<_, tmate_protocol::MeshFrame>(&mut stream)
+                            .await
+                    {
+                        match frame {
+                            tmate_protocol::MeshFrame::Hello { .. } => {
+                                let ack = tmate_protocol::MeshFrame::HelloAck {
+                                    epoch: tmate_protocol::EPOCH,
+                                    l0_version: tmate_protocol::L0_VERSION,
+                                    l0_supported: tmate_protocol::L0_SUPPORTED,
+                                    protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                                    min_supported_protocol:
+                                        tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                    app_version: "0.4.0".into(),
+                                    node_id: peer_node_id.clone(),
+                                    control_capabilities:
+                                        tmate_protocol::default_control_capabilities(),
+                                    assigned_server_slug: None,
+                                    control_only: false,
+                                    reason: None,
+                                };
+                                let _ = tmate_protocol::write_frame(&mut stream, &ack).await;
+                            }
+                            tmate_protocol::MeshFrame::ForwardRequest { .. } => {
+                                // Drop stream immediately after reading the request.
+                                drop(stream);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let req = ClientRequest::ExecuteRemoteBootstrap {
+            server_id: "foreign-024".into(),
+            target_os: "linux".into(),
+            target_arch: "x86_64".into(),
+            release_tag: None,
+            target_host: Some("10.238.4.56".into()),
+            target_user: Some("tmtest".into()),
+            target_port: Some(2224),
+            delegated: true,
+            initiator_mesh_addr: None,
+            initiator_join_token: None,
+        };
+        let err = engine
+            .try_delegate_bootstrap_to_peer_with_timeouts(
+                "drop-peer",
+                &peer_addr,
+                req,
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect_err("peer dropping connection after ForwardRequest must error");
+        assert!(
+            matches!(
+                err,
+                crate::handlers::servers::DelegateBootstrapError::AcceptedTimedOut(_)
+            ),
+            "post-delivery connection drop must return AcceptedTimedOut, got: {err:?}"
+        );
+        assert!(
+            err.message()
+                .contains("dropped after request was delivered"),
+            "error message should clearly state connection dropped after delivery: {}",
+            err.message()
+        );
+        assert!(
+            crate::handlers::servers::should_abort_fallback_after_delegation_error(
+                "foreign-024",
+                &err
+            )
+            .is_some(),
+            "post-delivery connection drop must abort fallback chain"
+        );
+    }
 }

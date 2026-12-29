@@ -1040,6 +1040,12 @@ impl TmatedEngine {
                     response_timeout.as_secs()
                 )));
             }
+            Err(tmate_mesh_sync::PhasedFrameError::ResponseFailed(e)) => {
+                self.record_demoted_delegate_peer(peer_slug);
+                return Err(DelegateBootstrapError::AcceptedTimedOut(format!(
+                    "connection to delegated peer `{peer_slug}` dropped after request was delivered ({e}); remote installation may still be in progress — check target status before retrying"
+                )));
+            }
             Err(tmate_mesh_sync::PhasedFrameError::Other(e)) => Err(e),
         };
         match send_res {
