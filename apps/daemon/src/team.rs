@@ -96,10 +96,11 @@ impl TmatedEngine {
         if srv.id == "local" {
             self.mesh.set_local_server_slug(valid.clone(), true);
         }
-        if let Ok(json) = serde_json::to_string(&srv) {
-            let _ = self
-                .store
-                .append_local_causal_event(&self.node_id, "server", &srv.id, &json);
+        let wire_srv = tmate_mesh_sync::sanitize_server_for_wire(srv.clone());
+        if let Ok(json) = serde_json::to_string(&wire_srv) {
+            let _ =
+                self.store
+                    .append_local_causal_event(&self.node_id, "server", &wire_srv.id, &json);
         }
         let mesh = self.mesh.clone();
         tokio::spawn(async move {

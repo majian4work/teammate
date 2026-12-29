@@ -73,6 +73,49 @@ const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OFFLINE_BACKOFF_BASE_SECS: u64 = 15;
 const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
 
+/// Produce a wire-safe `ServerRecord` copy for L3 Mesh replication (`GossipPeers`, `Welcome`,
+/// and `"server"` causal events). Machine-local SSH endpoints (`hostname`, `user`, `port`,
+/// `identity_file`, `proxy_jump`, local alias) and server-local paths (`path_aliases`,
+/// `local_venvs`, `default_workspace_root`, `is_local_alias`) must never appear on L3 wire.
+pub fn sanitize_server_for_wire(mut srv: ServerRecord) -> ServerRecord {
+    if srv.id != "local"
+        && let Some(slug) = srv
+            .server_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        srv.id = slug.to_string();
+    }
+    srv.source = ServerSource::MeshPeer;
+    srv.ssh = None;
+    srv.path_aliases.clear();
+    srv.local_venvs.clear();
+    srv.default_workspace_root = None;
+    srv.is_local_alias = false;
+    srv
+}
+
+/// Sanitize a `"server"` `CausalEvent` payload so local SSH endpoints and `Custom`/`SshConfig`
+/// sources are stripped before persisting to `causal_events` or relaying over `SyncBatch`.
+fn sanitize_causal_event_for_wire(ev: &CausalEvent) -> CausalEvent {
+    if ev.entity_type != "server" {
+        return ev.clone();
+    }
+    let Ok(srv) = serde_json::from_str::<ServerRecord>(&ev.payload_json) else {
+        return ev.clone();
+    };
+    let wire_srv = sanitize_server_for_wire(srv);
+    let mut sanitized = ev.clone();
+    if wire_srv.id != "local" {
+        sanitized.entity_id = wire_srv.id.clone();
+    }
+    if let Ok(json) = serde_json::to_string(&wire_srv) {
+        sanitized.payload_json = json;
+    }
+    sanitized
+}
+
 /// Manages pairing tokens, gossip peer propagation, and Version Vector anti-entropy sync over mTLS.
 #[derive(Clone)]
 pub struct MeshSyncEngine {
@@ -1524,11 +1567,12 @@ impl MeshSyncEngine {
                 if compat == CompatibilityState::CompatibleUpgradeAvailable {
                     self.queue_upgrade_candidate(peer.id.clone());
                 }
+                let wire_peer = sanitize_server_for_wire(peer.clone());
                 let _ = self.store.append_local_causal_event(
                     &self.local_node_id,
                     "server",
-                    &peer.id,
-                    &serde_json::to_string(&peer).unwrap_or_default(),
+                    &wire_peer.id,
+                    &serde_json::to_string(&wire_peer).unwrap_or_default(),
                 );
 
                 self.mark_peer_compatible(&node_id);
@@ -1620,7 +1664,7 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
                         continue;
                     }
-                    peer.source = ServerSource::MeshPeer;
+                    peer = sanitize_server_for_wire(peer);
                     let prev = peer
                         .node_id
                         .as_deref()
@@ -1652,7 +1696,12 @@ impl MeshSyncEngine {
                 })
             }
             MeshFrame::SyncRequest { version_vector } => {
-                let events = self.store.events_missing_for(&version_vector)?;
+                let events = self
+                    .store
+                    .events_missing_for(&version_vector)?
+                    .iter()
+                    .map(sanitize_causal_event_for_wire)
+                    .collect();
                 Ok(MeshFrame::SyncBatch { events })
             }
             MeshFrame::SyncBatch { events } => {
@@ -1725,15 +1774,12 @@ impl MeshSyncEngine {
                     srv.display_name = local_slug.clone();
                     srv.server_slug = Some(local_slug.clone());
                     srv.server_slug_claimed = local_claimed || srv.server_slug_claimed;
-                    srv.source = ServerSource::MeshPeer;
                     srv.mesh_addr = self.advertised_mesh_addr();
-                    out.push(srv);
+                    out.push(sanitize_server_for_wire(srv));
                 }
-                ServerSource::MeshPeer => out.push(srv),
+                ServerSource::MeshPeer => out.push(sanitize_server_for_wire(srv)),
                 ServerSource::Custom if srv.node_id.is_some() => {
-                    srv.source = ServerSource::MeshPeer;
-                    srv.ssh = None;
-                    out.push(srv);
+                    out.push(sanitize_server_for_wire(srv));
                 }
                 ServerSource::SshConfig | ServerSource::Custom => {}
             }
@@ -1870,7 +1916,7 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&p) {
                         continue;
                     }
-                    p.source = ServerSource::MeshPeer;
+                    p = sanitize_server_for_wire(p);
                     let is_direct_peer =
                         p.node_id.as_deref() == Some(verified_peer_node_id.as_str());
                     if p.mesh_addr.is_none()
@@ -2175,7 +2221,7 @@ impl MeshSyncEngine {
                     if self.is_self_server_record(&rp) {
                         continue;
                     }
-                    rp.source = ServerSource::MeshPeer;
+                    rp = sanitize_server_for_wire(rp);
                     if rp.id == peer.id && rp.mesh_addr.is_none() {
                         rp.mesh_addr = Some(peer_addr.clone());
                     }
@@ -2221,7 +2267,10 @@ impl MeshSyncEngine {
                     .unwrap_or_default();
                 if let Ok(to_push) = self.store.events_missing_for(&peer_vv)
                     && !to_push.is_empty()
-                    && matches!(
+                {
+                    let to_push: Vec<CausalEvent> =
+                        to_push.iter().map(sanitize_causal_event_for_wire).collect();
+                    if matches!(
                         tokio::time::timeout(
                             PEER_PROBE_TIMEOUT,
                             self.transport.send_and_recv_pinned(
@@ -2234,15 +2283,15 @@ impl MeshSyncEngine {
                         )
                         .await,
                         Ok(Ok(_))
-                    )
-                {
-                    summary.events_pushed += to_push.len();
-                    let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
-                    let entry = map.entry(peer_addr.clone()).or_default();
-                    for ev in &to_push {
-                        let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
-                        if ev.origin_seq > *cur {
-                            *cur = ev.origin_seq;
+                    ) {
+                        summary.events_pushed += to_push.len();
+                        let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
+                        let entry = map.entry(peer_addr.clone()).or_default();
+                        for ev in &to_push {
+                            let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
+                            if ev.origin_seq > *cur {
+                                *cur = ev.origin_seq;
+                            }
                         }
                     }
                 }
@@ -2296,13 +2345,21 @@ impl MeshSyncEngine {
             .filter(|ev| ev.entity_type == "server")
             .chain(events.iter().filter(|ev| ev.entity_type != "server"));
         for ev in ordered {
-            if self.store.apply_remote_causal_event(ev)? {
+            // Strip any local-only SSH/Custom fields from remote "server" payloads BEFORE
+            // persisting to causal_events so SyncBatch never relays them to other peers.
+            let stored_ev = if ev.origin_node_id != self.local_node_id {
+                sanitize_causal_event_for_wire(ev)
+            } else {
+                ev.clone()
+            };
+            if self.store.apply_remote_causal_event(&stored_ev)? {
                 applied += 1;
-                let is_remote = ev.origin_node_id != self.local_node_id;
+                let is_remote = stored_ev.origin_node_id != self.local_node_id;
                 // Materialize replicated entity snapshots where recognized.
-                match ev.entity_type.as_str() {
+                match stored_ev.entity_type.as_str() {
                     "server" => {
-                        if let Ok(mut srv) = serde_json::from_str::<ServerRecord>(&ev.payload_json)
+                        if let Ok(mut srv) =
+                            serde_json::from_str::<ServerRecord>(&stored_ev.payload_json)
                         {
                             if srv.node_id.as_deref() == Some(self.local_node_id.as_str()) {
                                 // Remote peer renamed THIS node: apply newer LWW rename locally.
@@ -2320,32 +2377,33 @@ impl MeshSyncEngine {
                                     srv.id = srv
                                         .server_slug
                                         .clone()
-                                        .unwrap_or_else(|| ev.origin_node_id.clone());
+                                        .unwrap_or_else(|| stored_ev.origin_node_id.clone());
                                 }
-                                // Remote causal "server" snapshots must never replicate another
-                                // machine's local Custom/SshConfig source or local SSH key paths.
                                 if is_remote {
-                                    srv.source = ServerSource::MeshPeer;
-                                    srv.ssh = None;
+                                    srv = sanitize_server_for_wire(srv);
                                     // Historical causal events do not prove current liveness;
                                     // live status comes from Hello/Welcome/GossipPeers. Keep
-                                    // Online only if we already know this exact node_id is Online.
-                                    let already_online =
-                                        srv.node_id.as_deref().is_some_and(|nid| {
-                                            self.store
-                                                .list_servers()
-                                                .ok()
-                                                .map(|list| {
-                                                    list.into_iter().any(|existing| {
-                                                        existing.node_id.as_deref() == Some(nid)
-                                                            && existing.status
-                                                                == ServerStatus::Online
-                                                    })
-                                                })
-                                                .unwrap_or(false)
-                                        });
-                                    if srv.status == ServerStatus::Online && !already_online {
-                                        srv.status = ServerStatus::Offline;
+                                    // Online only if we already know this exact node_id is Online,
+                                    // and never downgrade an existing Foreign record to Offline.
+                                    let existing_status = srv.node_id.as_deref().and_then(|nid| {
+                                        self.store
+                                            .list_servers()
+                                            .ok()?
+                                            .into_iter()
+                                            .find(|existing| {
+                                                existing.node_id.as_deref() == Some(nid)
+                                            })
+                                            .map(|existing| existing.status)
+                                    });
+                                    match existing_status {
+                                        Some(ServerStatus::Foreign) => {
+                                            srv.status = ServerStatus::Foreign;
+                                        }
+                                        Some(ServerStatus::Online) => {}
+                                        _ if srv.status == ServerStatus::Online => {
+                                            srv.status = ServerStatus::Offline;
+                                        }
+                                        _ => {}
                                     }
                                 } else if srv.source == ServerSource::Local {
                                     srv.source = ServerSource::MeshPeer;
@@ -3406,6 +3464,189 @@ mod tests {
         assert_eq!(saved_other.source, ServerSource::MeshPeer);
         assert!(saved_other.ssh.is_none());
         assert_eq!(saved_other.status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn l3_wire_exports_and_causal_relay_never_leak_ssh_or_local_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let local_nid = id.node_id.clone();
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(local_nid.clone()),
+                display_name: "hub".into(),
+                server_slug: Some("hub".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                default_workspace_root: Some("/secret/local/workspaces".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Linked MeshPeer carrying ~/.ssh/config endpoint + local alias id.
+        store
+            .upsert_server(&ServerRecord {
+                id: "corp-secret-alias".into(),
+                node_id: Some("node-linked-peer".into()),
+                display_name: "gpu-01".into(),
+                server_slug: Some("gpu-01".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.0.0.10:9876".into()),
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "corp-secret-alias".into(),
+                    hostname: "10.0.0.10".into(),
+                    user: Some("secretuser".into()),
+                    port: Some(2222),
+                    identity_file: Some("/home/alice/.ssh/corp_ed25519".into()),
+                    proxy_jump: Some("bastion.corp.internal".into()),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Paired Custom peer carrying local identity_file + Foreign peer for status test.
+        store
+            .upsert_server(&ServerRecord {
+                id: "custom-alias".into(),
+                node_id: Some("node-custom-peer".into()),
+                display_name: "box-02".into(),
+                server_slug: Some("box-02".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Custom,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.0.0.20:9876".into()),
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "custom-alias".into(),
+                    hostname: "10.0.0.20".into(),
+                    user: Some("customuser".into()),
+                    port: Some(2224),
+                    identity_file: Some(r"C:\Users\bob\secret-key".into()),
+                    proxy_jump: Some("jump.local".into()),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "legacy-box".into(),
+                node_id: Some("node-foreign-peer".into()),
+                display_name: "legacy-box".into(),
+                server_slug: Some("legacy-box".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Foreign,
+                mesh_addr: Some("10.0.0.30:9876".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine = MeshSyncEngine::new(id, "hub".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let assert_no_ssh_leak = |label: &str, json: &str| {
+            for forbidden in [
+                "corp_ed25519",
+                "secret-key",
+                "secretuser",
+                "customuser",
+                "bastion.corp.internal",
+                "jump.local",
+                "corp-secret-alias",
+                "custom-alias",
+                "/secret/local/workspaces",
+                "identity_file",
+                "proxy_jump",
+                "host_alias",
+                "\"source\":\"custom\"",
+            ] {
+                assert!(
+                    !json.contains(forbidden),
+                    "{label} leaked forbidden local-only token '{forbidden}' in wire JSON: {json}"
+                );
+            }
+        };
+
+        // 1. GossipPeers / Welcome exportable list.
+        let gossip_json = serde_json::to_string(&engine.exportable_mesh_peers().unwrap()).unwrap();
+        assert_no_ssh_leak("exportable_mesh_peers", &gossip_json);
+
+        // 2. Hello accept against Custom server must emit a sanitized causal event.
+        let tok = engine.create_join_token_for(Some("custom-alias".into()));
+        let hello = MeshFrame::Hello {
+            epoch: tmate_protocol::EPOCH,
+            l0_supported: tmate_protocol::L0_SUPPORTED,
+            protocol_version: tmate_protocol::PROTOCOL_VERSION,
+            min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+            daemon_version: "0.4.0".into(),
+            node_id: "node-custom-peer".into(),
+            server_slug: Some("box-02".into()),
+            server_slug_claimed: true,
+            mesh_addr: "10.0.0.20:9876".into(),
+            join_token: Some(tok),
+            control_capabilities: Vec::new(),
+        };
+        engine
+            .handle_incoming_authenticated(hello, Some("node-custom-peer"))
+            .unwrap();
+
+        // 3. Inbound unsanitized remote SyncBatch must be sanitized BEFORE persisting/relaying,
+        //    and must preserve Foreign status on existing Foreign peers.
+        let dirty_foreign = ServerRecord {
+            id: "legacy-box".into(),
+            node_id: Some("node-foreign-peer".into()),
+            display_name: "legacy-box".into(),
+            server_slug: Some("legacy-box".into()),
+            server_slug_claimed: true,
+            source: ServerSource::Custom,
+            status: ServerStatus::Online,
+            ssh: Some(tmate_domain::SshEndpoint {
+                host_alias: "corp-secret-alias".into(),
+                hostname: "10.0.0.30".into(),
+                user: Some("secretuser".into()),
+                port: Some(2229),
+                identity_file: Some("/home/alice/.ssh/corp_ed25519".into()),
+                proxy_jump: Some("bastion.corp.internal".into()),
+            }),
+            ..Default::default()
+        };
+        let dirty_ev = CausalEvent {
+            origin_node_id: "node-unpatched-peer".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-unpatched-peer"),
+            entity_type: "server".into(),
+            entity_id: "legacy-box".into(),
+            payload_json: serde_json::to_string(&dirty_foreign).unwrap(),
+        };
+        engine.apply_causal_batch(&[dirty_ev]).unwrap();
+
+        // Existing Foreign status must be preserved (never downgraded to Offline).
+        assert_eq!(
+            store.get_server("legacy-box").unwrap().unwrap().status,
+            ServerStatus::Foreign
+        );
+
+        // Both persisted causal_events and SyncRequest -> SyncBatch relay must be 100% clean.
+        let stored_events = store
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap();
+        let stored_json = serde_json::to_string(&stored_events).unwrap();
+        assert_no_ssh_leak("persisted causal_events", &stored_json);
+
+        let sync_reply = engine
+            .handle_incoming_authenticated(
+                MeshFrame::SyncRequest {
+                    version_vector: tmate_domain::VersionVector::default(),
+                },
+                Some("node-linked-peer"),
+            )
+            .unwrap();
+        let relay_json = serde_json::to_string(&sync_reply).unwrap();
+        assert_no_ssh_leak("SyncBatch relay", &relay_json);
     }
 
     #[test]
