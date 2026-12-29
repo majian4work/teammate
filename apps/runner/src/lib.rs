@@ -996,7 +996,7 @@ impl PtyPaneHost {
     ) -> RunnerResponse {
         let notified = self.output_notify.notified();
         let resp = self.read_output(since_offset);
-        let budget = wait_ms.unwrap_or(0).min(1000);
+        let budget = wait_ms.unwrap_or(0).min(30_000);
         if budget == 0 {
             return resp;
         }

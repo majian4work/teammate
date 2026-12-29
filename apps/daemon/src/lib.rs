@@ -1443,6 +1443,7 @@ impl TmatedEngine {
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
         engine.reattach_existing_runners().await;
+        engine.ensure_pane_output_pumps();
 
         Ok(engine)
     }
@@ -1521,18 +1522,17 @@ impl TmatedEngine {
         map.values().any(|set| set.contains(pane_id))
     }
 
-    /// Ensure shared PTY output pumps are running for all live local panes and any visible
-    /// remote panes while at least one L1 subscriber is connected.
+    /// Ensure event-driven L2 PTY/metadata pumps are running for every live local pane
+    /// (always, regardless of `active_l1_subscribers`) and for visible remote panes while
+    /// at least one L1 subscriber is connected.
     pub fn ensure_pane_output_pumps(&self) {
-        if self.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
-            return;
-        }
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
         let Ok(panes) = self.store.list_panes() else {
             return;
         };
+        let has_subscribers = self.active_l1_subscribers.load(Ordering::SeqCst) > 0;
         for pane in panes {
             if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
                 continue;
@@ -1540,6 +1540,7 @@ impl TmatedEngine {
             let is_local =
                 pane.runner_socket.is_some() && self.peer_mesh_addr(&pane.server_id).is_none();
             let is_visible_remote = !is_local
+                && has_subscribers
                 && self.peer_mesh_addr(&pane.server_id).is_some()
                 && self.is_pane_viewed_by_any_subscriber(&pane.id);
             if is_local || is_visible_remote {
@@ -1575,6 +1576,22 @@ impl TmatedEngine {
                         send_runner_request(endpoint, &RunnerRequest::GetInfo).await
                 {
                     cursor = info.total_bytes_written;
+                    if !info.running {
+                        engine.apply_runner_output_metadata(
+                            &pane_id,
+                            (!info.working_dir.is_empty()).then_some(info.working_dir),
+                            info.detected_agent,
+                            true,
+                            true,
+                            info.exit_code,
+                        );
+                        let mut map = engine
+                            .pane_output_pumps
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.remove(&pane_id);
+                        return;
+                    }
                 } else if is_remote
                     && let ClientResponse::Terminal(chunk) = engine
                         .handle_read_terminal(pane_id.clone(), 0, Some(0), false)
@@ -1585,10 +1602,8 @@ impl TmatedEngine {
             }
 
             let mut backoff_ms: u64 = 100;
+            let mut consecutive_unreachable: u32 = 0;
             loop {
-                if engine.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
                 if *shutdown_rx.borrow() {
                     break;
                 }
@@ -1599,13 +1614,24 @@ impl TmatedEngine {
                     break;
                 }
                 let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
+                let has_subscribers = engine.active_l1_subscribers.load(Ordering::SeqCst) > 0;
                 // Stop remote Mesh pumps immediately once no subscriber is viewing the pane.
-                if is_remote && !engine.is_pane_viewed_by_any_subscriber(&pane_id) {
+                if is_remote
+                    && (!has_subscribers || !engine.is_pane_viewed_by_any_subscriber(&pane_id))
+                {
                     break;
                 }
+                // Local panes without any L1 subscriber use a 30s idle long-poll so there is
+                // no 1Hz wake loop while still receiving instant exit / CWD / agent updates.
+                let wait_ms = if is_remote || has_subscribers {
+                    1000
+                } else {
+                    30_000
+                };
+                let observed_socket = sess.runner_socket.clone();
 
                 let read_fut =
-                    engine.handle_read_terminal(pane_id.clone(), cursor, Some(1000), false);
+                    engine.handle_read_terminal(pane_id.clone(), cursor, Some(wait_ms), false);
                 let resp = tokio::select! {
                     r = read_fut => r,
                     _ = shutdown_rx.changed() => {
@@ -1619,11 +1645,14 @@ impl TmatedEngine {
                 match resp {
                     ClientResponse::Terminal(chunk) => {
                         backoff_ms = 100;
+                        consecutive_unreachable = 0;
                         let progressed =
                             !chunk.data.is_empty() || chunk.next_offset != cursor || chunk.exited;
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
-                        if progressed {
+                        // Only broadcast raw terminal chunks when at least one L1 subscriber is
+                        // connected; otherwise drop the bytes after metadata has been applied.
+                        if progressed && engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
                             let _ = engine.pane_output_tx.send(chunk);
                         }
                         if exited {
@@ -1634,6 +1663,80 @@ impl TmatedEngine {
                         if code == "not_found" || code == "pane_inactive" =>
                     {
                         break;
+                    }
+                    ClientResponse::Error { code, .. }
+                        if !is_remote && code == "runner_unreachable" =>
+                    {
+                        // Do not mark the pane failed while `restore_orphaned_pane` is
+                        // concurrently spawning a replacement runner for it.
+                        let restoring = engine
+                            .restoring_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&pane_id);
+                        if restoring {
+                            consecutive_unreachable = 0;
+                            backoff_ms = 100;
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        consecutive_unreachable += 1;
+                        if consecutive_unreachable >= 3 {
+                            if let Ok(Some(cur)) = engine.store.get_pane(&pane_id)
+                                && matches!(cur.status, PaneStatus::Running | PaneStatus::Starting)
+                            {
+                                if cur.runner_socket != observed_socket
+                                    && let Some(new_ep) = cur.runner_socket.as_deref()
+                                {
+                                    // A replacement runner was concurrently bound while we were
+                                    // failing on the old socket; seamlessly take over watching it
+                                    // instead of exiting and leaving the pane unwatched.
+                                    consecutive_unreachable = 0;
+                                    backoff_ms = 100;
+                                    cursor =
+                                        match send_runner_request(new_ep, &RunnerRequest::GetInfo)
+                                            .await
+                                        {
+                                            Ok(RunnerResponse::Info(info)) => {
+                                                info.total_bytes_written
+                                            }
+                                            _ => 0,
+                                        };
+                                    continue;
+                                }
+                                let still_restoring = engine
+                                    .restoring_sessions
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(&pane_id);
+                                if !still_restoring && cur.runner_socket == observed_socket {
+                                    engine.apply_runner_output_metadata(
+                                        &pane_id, None, None, false, true, None,
+                                    );
+                                } else if still_restoring {
+                                    consecutive_unreachable = 0;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        let sleep_ms = backoff_ms;
+                        backoff_ms = (backoff_ms * 2).min(500);
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     _ => {
                         // Keep retrying transient runner/Mesh errors with capped exponential
@@ -1704,6 +1807,12 @@ impl TmatedEngine {
             sess.updated_at = Utc::now();
             sess.version = sess.version.saturating_add(1);
             let _ = self.store.upsert_pane(&sess);
+            let _ = self.store.append_local_causal_event(
+                &self.node_id,
+                "pane",
+                &sess.id,
+                &serde_json::to_string(&sess).unwrap_or_default(),
+            );
             self.emit_event(
                 if exited_now {
                     "pane.exited"
@@ -2455,6 +2564,7 @@ impl TmatedEngine {
                 "reason": reason,
             }),
         );
+        self.ensure_pane_output_pumps();
         true
     }
 
@@ -8388,9 +8498,7 @@ fi
             ),
             serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
         );
-        if self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
-            self.ensure_pane_output_pumps();
-        }
+        self.ensure_pane_output_pumps();
         ClientResponse::Pane(session)
     }
 
@@ -8728,7 +8836,7 @@ fi
 
         let wait_deadline = wait_ms
             .filter(|ms| *ms > 0)
-            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.min(1000)));
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.min(30_000)));
 
         if let Some(endpoint) = sess.runner_socket.as_deref() {
             let mut legacy_backoff_ms: u64 = 25;
@@ -12770,5 +12878,459 @@ mod env_sync_tests {
 
         drop(client);
         let _ = srv.await;
+    }
+
+    fn test_runner_ipc_endpoint(dir: &Path, label: &str) -> String {
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            format!(
+                r"\\.\pipe\tmate-test-{}-{}",
+                label,
+                tmate_domain::new_id("p")
+            )
+        }
+        #[cfg(unix)]
+        {
+            dir.join(format!("{label}.sock")).display().to_string()
+        }
+    }
+
+    fn test_mock_runner_info(
+        runner_id: &str,
+        pane_id: &str,
+        pid: u32,
+    ) -> tmate_protocol::RunnerInfo {
+        tmate_protocol::RunnerInfo {
+            runner_id: runner_id.into(),
+            pane_id: pane_id.into(),
+            pid,
+            command: "sh".into(),
+            working_dir: String::new(),
+            running: true,
+            exit_code: None,
+            total_bytes_written: 0,
+            ring_start_offset: 0,
+            detected_agent: None,
+            runner_version: Some(env!("CARGO_PKG_VERSION").into()),
+            executable_path: None,
+            build_mtime: None,
+            started_at: None,
+            vt_snapshot_supported: false,
+            agent_http_addr: None,
+            agent_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_2_r5_headless_local_pane_tracks_cwd_exit_mesh_without_broadcasting_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_runner_ipc_endpoint(dir.path(), "r5-headless-exit");
+        let srv_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&srv_ep);
+            tokio::net::UnixListener::bind(&srv_ep).expect("bind mock runner unix sock")
+        };
+
+        let next_cwd = dir.path().join("next-cwd");
+        std::fs::create_dir_all(&next_cwd).unwrap();
+        let next_cwd_str = next_cwd.to_string_lossy().to_string();
+        let next_cwd_for_srv = next_cwd_str.clone();
+        let observed_waits = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let observed_waits_srv = Arc::clone(&observed_waits);
+
+        let mock_runner = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &srv_ep;
+            let mut read_count = 0u32;
+            for _ in 0..4 {
+                #[cfg(windows)]
+                let mut stream = {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let srv = ServerOptions::new()
+                        .create(&srv_ep)
+                        .expect("create mock runner pipe");
+                    srv.connect().await.expect("accept mock runner pipe");
+                    srv
+                };
+                #[cfg(unix)]
+                let mut stream = {
+                    let (s, _) = unix_listener.accept().await.expect("accept unix");
+                    s
+                };
+                let req: RunnerRequest = read_frame(&mut stream).await.expect("read runner req");
+                let resp = match req {
+                    RunnerRequest::GetInfo => {
+                        RunnerResponse::Info(test_mock_runner_info("run-r5", "pane-r5", 12345))
+                    }
+                    RunnerRequest::ReadOutput { wait_ms, .. } => {
+                        observed_waits_srv.lock().unwrap().push(wait_ms);
+                        read_count += 1;
+                        if read_count == 1 {
+                            RunnerResponse::Output {
+                                next_offset: 7,
+                                data: b"hello\r\n".to_vec(),
+                                exited: false,
+                                exit_code: None,
+                                working_dir: Some(next_cwd_for_srv.clone()),
+                                detected_agent: Some("copilot".into()),
+                                detected_agent_checked: true,
+                            }
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            RunnerResponse::Output {
+                                next_offset: 7,
+                                data: Vec::new(),
+                                exited: true,
+                                exit_code: Some(0),
+                                working_dir: Some(next_cwd_for_srv.clone()),
+                                detected_agent: None,
+                                detected_agent_checked: true,
+                            }
+                        }
+                    }
+                    _ => RunnerResponse::Ok,
+                };
+                write_frame(&mut stream, &resp)
+                    .await
+                    .expect("write runner resp");
+                if read_count >= 2 {
+                    break;
+                }
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("p0-2-r5".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        assert_eq!(
+            engine.active_l1_subscribers.load(Ordering::SeqCst),
+            0,
+            "test must run with zero L1 subscribers"
+        );
+
+        let pane = PaneRecord {
+            id: "pane-r5".into(),
+            title: "headless-shell".into(),
+            workspace_id: "ws-r5".into(),
+            workspace_name: "ws-r5".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            working_dir: dir.path().to_string_lossy().to_string(),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            runner_id: Some("run-r5".into()),
+            runner_socket: Some(endpoint),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).unwrap();
+
+        let mut events_rx = engine.events_tx.subscribe();
+        let mut output_rx = engine.pane_output_tx.subscribe();
+
+        // Start local pump without any L1 subscribers.
+        engine.ensure_pane_output_pumps();
+
+        let mut saw_updated = false;
+        let mut saw_exited = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !(saw_updated && saw_exited) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for headless pane.updated/pane.exited (updated={saw_updated}, exited={saw_exited})"
+            );
+            if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events_rx.recv()).await
+                && ev.entity_id == "pane-r5"
+            {
+                if ev.event_type == "pane.updated" {
+                    saw_updated = true;
+                } else if ev.event_type == "pane.exited" {
+                    saw_exited = true;
+                }
+            }
+        }
+
+        // Verify store reflects both CWD update and exit.
+        let stored = engine.store.get_pane("pane-r5").unwrap().unwrap();
+        assert_eq!(stored.working_dir, next_cwd_str);
+        assert_eq!(stored.status, PaneStatus::Completed);
+
+        // Verify no raw PTY bytes were broadcast while active_l1_subscribers == 0.
+        assert!(
+            output_rx.try_recv().is_err(),
+            "headless pump must not broadcast raw PTY output when there are no L1 subscribers"
+        );
+
+        // Verify wait_ms used ~30s long-poll without subscribers (remaining deadline may be 29999ms).
+        let waits = observed_waits.lock().unwrap().clone();
+        assert!(
+            !waits.is_empty()
+                && waits
+                    .iter()
+                    .all(|w| matches!(w, Some(ms) if (25_000..=30_000).contains(ms))),
+            "expected ~30s long-poll wait_ms without subscribers, got {waits:?}"
+        );
+
+        // Verify Mesh causal log recorded the pane state update for replication.
+        let causal = engine
+            .store
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap();
+        assert!(
+            causal
+                .iter()
+                .any(|e| e.entity_type == "pane" && e.entity_id == "pane-r5"),
+            "headless pane exit/cwd update must be appended to Mesh causal event log"
+        );
+
+        let _ = engine.shutdown_tx.send(true);
+        let _ = mock_runner.await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_r5_headless_idle_pane_uses_long_poll_not_1hz() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_runner_ipc_endpoint(dir.path(), "r5-idle-longpoll");
+        let srv_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&srv_ep);
+            tokio::net::UnixListener::bind(&srv_ep).expect("bind mock idle runner unix sock")
+        };
+
+        let read_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_requests_srv = Arc::clone(&read_requests);
+        let first_wait_ms = Arc::new(Mutex::new(None::<Option<u64>>));
+        let first_wait_ms_srv = Arc::clone(&first_wait_ms);
+        let (release_tx, mut release_rx) = tokio::sync::watch::channel(false);
+
+        let mock_runner = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &srv_ep;
+            loop {
+                #[cfg(windows)]
+                let mut stream = {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let srv = ServerOptions::new()
+                        .create(&srv_ep)
+                        .expect("create mock idle pipe");
+                    tokio::select! {
+                        r = srv.connect() => {
+                            if r.is_err() { break; }
+                            srv
+                        }
+                        _ = release_rx.changed() => break,
+                    }
+                };
+                #[cfg(unix)]
+                let mut stream = {
+                    tokio::select! {
+                        r = unix_listener.accept() => {
+                            match r {
+                                Ok((s, _)) => s,
+                                Err(_) => break,
+                            }
+                        }
+                        _ = release_rx.changed() => break,
+                    }
+                };
+                let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+                    break;
+                };
+                match req {
+                    RunnerRequest::GetInfo => {
+                        let resp = RunnerResponse::Info(test_mock_runner_info(
+                            "run-idle",
+                            "pane-idle",
+                            22222,
+                        ));
+                        let _ = write_frame(&mut stream, &resp).await;
+                    }
+                    RunnerRequest::ReadOutput { wait_ms, .. } => {
+                        let count = read_requests_srv.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            *first_wait_ms_srv.lock().unwrap() = Some(wait_ms);
+                        }
+                        // Simulate runner honoring long-poll wait_ms until released.
+                        let dur =
+                            std::time::Duration::from_millis(wait_ms.unwrap_or(0).min(30_000));
+                        tokio::select! {
+                            _ = tokio::time::sleep(dur) => {}
+                            _ = release_rx.changed() => { break; }
+                        }
+                        let resp = RunnerResponse::Output {
+                            next_offset: 0,
+                            data: Vec::new(),
+                            exited: false,
+                            exit_code: None,
+                            working_dir: None,
+                            detected_agent: None,
+                            detected_agent_checked: false,
+                        };
+                        let _ = write_frame(&mut stream, &resp).await;
+                    }
+                    _ => {
+                        let _ = write_frame(&mut stream, &RunnerResponse::Ok).await;
+                    }
+                }
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("p0-2-r5-idle".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let pane = PaneRecord {
+            id: "pane-idle".into(),
+            title: "idle-shell".into(),
+            workspace_id: "ws-idle".into(),
+            workspace_name: "ws-idle".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            working_dir: dir.path().to_string_lossy().to_string(),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            runner_id: Some("run-idle".into()),
+            runner_socket: Some(endpoint),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).unwrap();
+        engine.ensure_pane_output_pumps();
+
+        // Wait 1.5s (> 1Hz interval): an idle pane must issue only a single 30s long-poll.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let count = read_requests.load(Ordering::SeqCst);
+        assert_eq!(
+            count, 1,
+            "idle headless pane must not wake at 1Hz (expected 1 ReadOutput in 1.5s, got {count})"
+        );
+        let first_wait = *first_wait_ms.lock().unwrap();
+        assert!(
+            matches!(first_wait, Some(Some(ms)) if (25_000..=30_000).contains(&ms)),
+            "expected ~30s long-poll wait_ms, got {first_wait:?}"
+        );
+
+        let _ = release_tx.send(true);
+        let _ = engine.shutdown_tx.send(true);
+        let _ = mock_runner.await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_r5_killed_runner_detected_and_marked_exited_without_subscribers() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_runner_ipc_endpoint(dir.path(), "r5-killed-runner");
+        let srv_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&srv_ep);
+            tokio::net::UnixListener::bind(&srv_ep).expect("bind mock killed runner unix sock")
+        };
+
+        // Answer initial GetInfo, then drop the listener to simulate SIGKILL / vanished socket.
+        let mock_runner = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &srv_ep;
+            #[cfg(windows)]
+            let mut stream = {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let srv = ServerOptions::new()
+                    .create(&srv_ep)
+                    .expect("create mock killed pipe");
+                srv.connect().await.expect("accept mock killed pipe");
+                srv
+            };
+            #[cfg(unix)]
+            let mut stream = {
+                let (s, _) = unix_listener.accept().await.expect("accept unix");
+                s
+            };
+            let _req: RunnerRequest = read_frame(&mut stream).await.expect("read GetInfo");
+            let resp =
+                RunnerResponse::Info(test_mock_runner_info("run-killed", "pane-killed", 33333));
+            let _ = write_frame(&mut stream, &resp).await;
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&srv_ep);
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("p0-2-r5-killed".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let pane = PaneRecord {
+            id: "pane-killed".into(),
+            title: "killed-shell".into(),
+            workspace_id: "ws-killed".into(),
+            workspace_name: "ws-killed".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            working_dir: dir.path().to_string_lossy().to_string(),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            runner_id: Some("run-killed".into()),
+            runner_socket: Some(endpoint),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).unwrap();
+
+        let mut events_rx = engine.events_tx.subscribe();
+        engine.ensure_pane_output_pumps();
+
+        let mut saw_exited = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !saw_exited {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for pane.exited after runner disappeared"
+            );
+            if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events_rx.recv()).await
+                && ev.entity_id == "pane-killed"
+                && ev.event_type == "pane.exited"
+            {
+                saw_exited = true;
+            }
+        }
+
+        let stored = engine.store.get_pane("pane-killed").unwrap().unwrap();
+        assert_eq!(stored.status, PaneStatus::Failed);
+
+        let _ = engine.shutdown_tx.send(true);
+        let _ = mock_runner.await;
     }
 }
