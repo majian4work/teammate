@@ -32,6 +32,8 @@ const DELEGATE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const L0_LIST_ARTIFACTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Tight SSH/SCP connect timeout used on the delegated executor side.
 const DELEGATED_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// How long a peer that timed out during delegation stays demoted to the back of the candidate list.
+const DELEGATE_PEER_DEMOTION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Outcome error of a single delegated bootstrap attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +844,25 @@ impl TmatedEngine {
             .unwrap_or_else(|e| e.into_inner());
         map.insert(target_server_id.to_string(), peer_slug.to_string());
         map.insert("*".to_string(), peer_slug.to_string());
+        drop(map);
+        self.demoted_delegate_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer_slug);
+    }
+
+    /// Demote a delegate peer that timed out (at TCP probe, delivery, or response stage) so
+    /// retries within the next 10 minutes try healthier peers first.
+    pub(crate) fn record_demoted_delegate_peer(&self, peer_slug: &str) {
+        let until = std::time::Instant::now() + DELEGATE_PEER_DEMOTION_TTL;
+        self.demoted_delegate_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer_slug.to_string(), until);
+        self.preferred_delegate_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v != peer_slug);
     }
 
     /// Find online, non-isolated Epoch-1 Mesh peers matching `(target_os, target_arch)`
@@ -879,6 +900,15 @@ impl TmatedEngine {
                 .unwrap_or_else(|e| e.into_inner());
             (map.get(target_server_id).cloned(), map.get("*").cloned())
         };
+        let demoted: std::collections::HashSet<String> = {
+            let now = std::time::Instant::now();
+            let mut map = self
+                .demoted_delegate_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, expires_at| *expires_at > now);
+            map.keys().cloned().collect()
+        };
         let isolated = Self::isolated_server_ids_from(&servers);
         let local_slug = self.mesh.local_server_slug();
         let mut candidates: Vec<(u8, Option<chrono::DateTime<chrono::Utc>>, String, String)> =
@@ -911,7 +941,9 @@ impl TmatedEngine {
                     let same_host = target_ssh_host.as_deref().is_some_and(|th| {
                         mesh_host.as_deref() == Some(th) || ssh_host.as_deref() == Some(th)
                     });
-                    let rank = if pref_for_target.as_deref() == Some(s.id.as_str()) {
+                    let rank = if demoted.contains(&s.id) {
+                        4
+                    } else if pref_for_target.as_deref() == Some(s.id.as_str()) {
                         0
                     } else if same_host {
                         1
@@ -977,6 +1009,7 @@ impl TmatedEngine {
                 )));
             }
             Err(_) => {
+                self.record_demoted_delegate_peer(peer_slug);
                 return Err(DelegateBootstrapError::Retryable(format!(
                     "peer `{peer_slug}` ({peer_mesh_addr}) timed out after {}s during delegation reachability probe",
                     tcp_probe_timeout.as_secs()
@@ -994,12 +1027,14 @@ impl TmatedEngine {
         {
             Ok(reply) => Ok(reply),
             Err(tmate_mesh_sync::PhasedFrameError::DeliveryTimedOut) => {
+                self.record_demoted_delegate_peer(peer_slug);
                 return Err(DelegateBootstrapError::Retryable(format!(
                     "peer `{peer_slug}` ({peer_mesh_addr}) timed out after {}s before accepting delegated bootstrap request",
                     deliver_timeout.as_secs()
                 )));
             }
             Err(tmate_mesh_sync::PhasedFrameError::ResponseTimedOut) => {
+                self.record_demoted_delegate_peer(peer_slug);
                 return Err(DelegateBootstrapError::AcceptedTimedOut(format!(
                     "delegated bootstrap accepted by peer `{peer_slug}` timed out after {}s; remote installation may still be in progress — check target status before retrying",
                     response_timeout.as_secs()

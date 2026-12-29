@@ -490,6 +490,10 @@ pub struct TmatedEngine {
     cached_release_check: Arc<Mutex<ReleaseCheckCache>>,
     /// Recently successful delegate peers (`target_server_id -> peer_slug`, plus `"*" -> last peer`).
     pub(crate) preferred_delegate_peers: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// Delegate peers that recently timed out (`peer_slug -> demotion expires at`), ranked last
+    /// for 10 minutes so retries do not keep hitting the same stalled peer first.
+    pub(crate) demoted_delegate_peers:
+        Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -610,6 +614,7 @@ impl TmatedEngine {
             restoring_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             cached_release_check: Arc::new(Mutex::new(ReleaseCheckCache::default())),
             preferred_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            demoted_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -6315,6 +6320,21 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         let warm = engine.find_same_platform_epoch1_peers("foreign-024", "linux", "x86_64");
         assert_eq!(warm[0].0, "dvt02");
         assert_eq!(warm[1].0, "majian-desk");
+
+        // Demotion: a peer that times out is ranked last (even if previously preferred or same-host).
+        engine.record_demoted_delegate_peer("dvt02");
+        let after_demote_dvt =
+            engine.find_same_platform_epoch1_peers("foreign-024", "linux", "x86_64");
+        assert_eq!(after_demote_dvt[0].0, "majian-desk");
+        assert_eq!(after_demote_dvt[1].0, "dvt02");
+
+        // Clearing demotion via success restores normal priority, and demoting same-host puts it last.
+        engine.record_preferred_delegate_peer("foreign-024", "dvt02");
+        engine.record_demoted_delegate_peer("majian-desk");
+        let after_demote_desk =
+            engine.find_same_platform_epoch1_peers("foreign-024", "linux", "x86_64");
+        assert_eq!(after_demote_desk[0].0, "dvt02");
+        assert_eq!(after_demote_desk[1].0, "majian-desk");
     }
 
     #[test]
