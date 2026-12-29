@@ -84,3 +84,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `tmated` spawned a 2.5 s `pane_metadata_watcher` loop calling `RunnerRequest::GetInfo` on every local pane to detect exits, CWD changes, and manually launched agents in Login Shell panes, and only ran L2 output pumps while `active_l1_subscribers > 0`.
 - **Reason**: Eliminates periodic daemon-to-runner metadata polling (zero idle CPU / 1 Hz wakeups) while keeping headless servers, Team Chat, and remote Mesh views up to date without a connected Desktop client, and preserving L2 backward/forward compatibility via `#[serde(default, skip_serializing_if = ...)]`.
 - **Approver**: `@majian4work (user), approved retroactively on 2026-12-29 after implementation in 43886f7`
+
+## 2026-12-29 — Extract Terminal Emulator into Standalone `crates/term` (`tmate-term`)
+
+- **Decision**: Extract the GPUI/`alacritty_terminal` VT100 terminal emulator from `apps/desktop/src/term/` into a standalone workspace crate `crates/term` (`tmate-term`) with a minimal public API consumed by `apps/desktop`, zero reverse dependency on `apps/desktop`, and desktop static guards extended to scan `crates/term/src/**/*.rs`.
+- **Previous design**: Terminal emulator (`grid`, `element`, `glyphs`, `keys`, `palette`) lived inline inside `apps/desktop/src/term/` with `alacritty_terminal` as a direct dependency of `apps/desktop`.
+- **Reason**: Clearer crate boundaries (`alacritty_terminal` isolated in `tmate-term`) and a standalone term test loop (`cargo test -p tmate-term` without building desktop); measured `tmate-desktop` incremental build on Linux unchanged (~1.7 s before and after, fresh edit per run).
+- **Approver**: `@majian4work` (user)

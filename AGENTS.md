@@ -102,7 +102,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Keep peer action buttons the same size within a modal/panel.
   - Reserve right padding (at least `pr_3` / `p_4`) on scrollable containers so overlay scrollbars never obscure buttons or right-aligned content; prefer exact integer-row heights & row-step scrolling on fixed-height list modals so rows are not sliced in half.
 - **User Guide consistency (`docs/USER_GUIDE.md`)**: Every user-facing feature, interaction rule, shortcut, or UI behavior change MUST update `docs/USER_GUIDE.md` in the same change so the user guide always stays strictly consistent with the actual implementation — never document unimplemented behavior or leave stale rules behind.
-- **First-class terminal emulator**: Treat `apps/desktop/src/term/` as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
+- **First-class terminal emulator**: Treat `crates/term/` (`tmate-term`) as a standalone daily-driver terminal competitor (Ghostty / Alacritty / WezTerm bar) — pixel-exact geometric rendering for Powerline, Block/Shade, and Box Drawing glyphs at any font size, crisp text/color/cursor fidelity, full keyboard/mouse/clipboard/search ergonomics, and zero-jank rendering.
 
 ## 4. Verification & Deep Self-Testing
 
@@ -110,9 +110,9 @@ Headless server / CI (no GUI dev headers required):
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --exclude tmate-desktop --all-targets -- -D warnings
+cargo clippy --workspace --exclude tmate-desktop --exclude tmate-term --all-targets -- -D warnings
 cargo build -p tmate-runner
-cargo test --workspace --exclude tmate-desktop
+cargo test --workspace --exclude tmate-desktop --exclude tmate-term
 ```
 
 Full desktop build (Windows MSVC or Linux with `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1`):
