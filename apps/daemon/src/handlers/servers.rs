@@ -716,63 +716,98 @@ impl TmatedEngine {
             .filter(|s| !s.is_empty() && *s != "unknown")
             .unwrap_or(target_arch.as_str())
             .to_string();
+        // Check local artifact directory first for known target OS/arch before deciding whether
+        // to preflight GitHub Releases (404 fast-fail). If a verified local artifact exists,
+        // skip the GitHub 404 preflight; if it exists but fails SHA-256 verification, fail fast.
         let mut preflight_checked_url: Option<String> = None;
         let mut early_outcome: Option<(
             &'static str,
             tmate_ssh_bootstrap::RemoteBootstrapExecution,
         )> = None;
-        if should_preflight_release_before_ssh(
-            &known_os,
-            &known_arch,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            is_foreign_peer,
-            explicit_version_pin,
-        ) {
-            let preflight_started = std::time::Instant::now();
-            let preflight_plan = build_github_release_plan(
-                &server_id,
-                ssh.as_ref(),
-                &known_os,
-                &known_arch,
-                &tag,
-                &peer_addr,
-                &token,
-            );
-            let check_url = preflight_plan.archive_url.clone();
-            preflight_checked_url = Some(check_url.clone());
-            let probe_res =
-                tokio::task::spawn_blocking(move || probe_github_release_asset_status(&check_url))
-                    .await
-                    .unwrap_or(ReleaseAssetProbe::Unreachable);
-            tracing::info!(
-                server_id = %server_id,
-                known_os = %known_os,
-                known_arch = %known_arch,
-                tag = %tag,
-                result = ?probe_res,
-                preflight_ms = preflight_started.elapsed().as_millis() as u64,
-                "bootstrap preflight before SSH finished"
-            );
-            if probe_res == ReleaseAssetProbe::NotFound {
-                let err_msg = format_bootstrap_download_failure(
-                    &tag,
+        let known_local_artifact =
+            lookup_local_artifact_dir(&self.config.data_dir, &tag, &known_os, &known_arch);
+        match known_local_artifact {
+            Err(artifact_err) => {
+                let preflight_plan = build_github_release_plan(
+                    &server_id,
+                    ssh.as_ref(),
                     &known_os,
                     &known_arch,
-                    "HTTP 404 Not Found",
-                    "HTTP 404 Not Found",
+                    &tag,
+                    &peer_addr,
+                    &token,
                 );
                 early_outcome = Some((
-                    "server.bootstrap_github",
+                    "server.bootstrap_local_artifact",
                     tmate_ssh_bootstrap::RemoteBootstrapExecution {
                         succeeded: false,
                         fallback_required: true,
                         stdout: String::new(),
-                        stderr: err_msg,
+                        stderr: artifact_err,
                         plan: preflight_plan,
                     },
                 ));
             }
+            Ok(Some(_)) => {
+                // Verified local artifact covers this platform; no GitHub HEAD preflight needed.
+            }
+            Ok(None)
+                if should_preflight_release_before_ssh(
+                    &known_os,
+                    &known_arch,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    is_foreign_peer,
+                    explicit_version_pin,
+                ) =>
+            {
+                let preflight_started = std::time::Instant::now();
+                let preflight_plan = build_github_release_plan(
+                    &server_id,
+                    ssh.as_ref(),
+                    &known_os,
+                    &known_arch,
+                    &tag,
+                    &peer_addr,
+                    &token,
+                );
+                let check_url = preflight_plan.archive_url.clone();
+                preflight_checked_url = Some(check_url.clone());
+                let probe_res = tokio::task::spawn_blocking(move || {
+                    probe_github_release_asset_status(&check_url)
+                })
+                .await
+                .unwrap_or(ReleaseAssetProbe::Unreachable);
+                tracing::info!(
+                    server_id = %server_id,
+                    known_os = %known_os,
+                    known_arch = %known_arch,
+                    tag = %tag,
+                    result = ?probe_res,
+                    preflight_ms = preflight_started.elapsed().as_millis() as u64,
+                    "bootstrap preflight before SSH finished"
+                );
+                if probe_res == ReleaseAssetProbe::NotFound {
+                    let err_msg = format_bootstrap_download_failure(
+                        &tag,
+                        &known_os,
+                        &known_arch,
+                        "HTTP 404 Not Found",
+                        "HTTP 404 Not Found",
+                    );
+                    early_outcome = Some((
+                        "server.bootstrap_github",
+                        tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                            succeeded: false,
+                            fallback_required: true,
+                            stdout: String::new(),
+                            stderr: err_msg,
+                            plan: preflight_plan,
+                        },
+                    ));
+                }
+            }
+            Ok(None) => {}
         }
 
         let (audit_action, outcome) = if let Some(early) = early_outcome {
@@ -833,8 +868,6 @@ impl TmatedEngine {
             if let Some(early) = ssh_unreachable_early {
                 early
             } else {
-                let same_arch = effective_os == std::env::consts::OS
-                    && effective_arch == std::env::consts::ARCH;
                 // 0. If the remote host already has tmated + tmate-ctl installed (and no specific version
                 //    upgrade was requested, and the peer is NOT Foreign), try connecting/joining directly
                 //    before downloading anything. Foreign (pre-Epoch-1) peers MUST reinstall fresh binaries.
@@ -874,202 +907,324 @@ impl TmatedEngine {
 
                 if let Some(exec) = existing_join_outcome {
                     ("server.bootstrap_existing_join", exec)
-                } else if same_arch && !local_bins.is_empty() {
-                    // 1. Same OS/arch: prefer copying local binaries (Mesh first, fallback to SCP).
-                    let plan = build_github_release_plan(
-                        &server_id,
-                        ssh.as_ref(),
-                        &effective_os,
-                        &effective_arch,
-                        "local-dev",
-                        &peer_addr,
-                        &token,
-                    );
-                    let mut mesh_outcome: Option<tmate_ssh_bootstrap::RemoteBootstrapExecution> =
-                        None;
-                    if let Some(mesh_peer) = existing_mesh_peer.clone() {
-                        let src_dir = local_bins[0]
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| PathBuf::from("."));
-                        let named_bins: Vec<(String, PathBuf)> = local_bins
-                            .iter()
-                            .filter_map(|p| {
-                                p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(|n| (n.to_string(), p.clone()))
-                            })
-                            .collect();
-                        match try_mesh_push(
-                            mesh_peer,
-                            src_dir,
-                            named_bins,
-                            prev_ver.clone(),
-                            server_id.clone(),
-                        )
-                        .await
-                        {
-                            Ok(o) if o.succeeded => {
-                                mesh_outcome =
-                                    Some(tmate_ssh_bootstrap::RemoteBootstrapExecution {
-                                        succeeded: true,
-                                        fallback_required: false,
-                                        stdout: o.message,
-                                        stderr: String::new(),
-                                        plan: plan.clone(),
-                                    });
-                            }
-                            Ok(o) => {
-                                tracing::info!(
-                                    server_id = %server_id,
-                                    msg = %o.message,
-                                    "Mesh local push did not succeed; falling back to SCP"
-                                );
-                            }
-                            Err(MeshOtaError::UnsupportedByPeer(reason))
-                            | Err(MeshOtaError::Failed(reason)) => {
-                                tracing::info!(
-                                    server_id = %server_id,
-                                    reason = %reason,
-                                    "Mesh local push unavailable; falling back to SCP"
-                                );
-                            }
-                        }
-                    }
-                    if let Some(out) = mesh_outcome {
-                        ("server.bootstrap_local_mesh", out)
-                    } else {
-                        let ssh_clone = ssh.clone();
-                        let peer_addr_clone = peer_addr.clone();
-                        let token_clone = token.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            execute_remote_local_binary_bootstrap(
-                                ssh_clone.as_ref(),
-                                plan,
-                                &local_bins,
-                                &peer_addr_clone,
-                                &token_clone,
-                                15,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(out) => ("server.bootstrap_local_scp", out),
-                            Err(e) => return err_resp("bootstrap_join", e),
-                        }
-                    }
                 } else {
-                    // 2. Different OS/arch: preflight release URL if not yet checked, then try remote GitHub pull.
-                    let plan = build_github_release_plan(
-                        &server_id,
-                        ssh.as_ref(),
+                    // Artifact selection order:
+                    // ① Local artifact directory (<data_dir>/artifacts/<version>/<os>-<arch>/, SHA-256 verified)
+                    // ② Same OS/arch running local binaries (tmated / tmate-runner / tmate)
+                    // ③ GitHub Release fallback
+                    let artifact_source = resolve_bootstrap_artifact_source(
+                        &self.config.data_dir,
+                        &tag,
                         &effective_os,
                         &effective_arch,
-                        &tag,
-                        &peer_addr,
-                        &token,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        &local_bins,
                     );
-                    let preflight_not_found =
-                        if preflight_checked_url.as_deref() != Some(plan.archive_url.as_str()) {
-                            let check_url = plan.archive_url.clone();
-                            tokio::task::spawn_blocking(move || {
-                                probe_github_release_asset_status(&check_url)
-                            })
-                            .await
-                            .unwrap_or(ReleaseAssetProbe::Unreachable)
-                                == ReleaseAssetProbe::NotFound
-                        } else {
-                            false
-                        };
-                    if preflight_not_found {
-                        let err_msg = format_bootstrap_download_failure(
-                            &tag,
-                            &effective_os,
-                            &effective_arch,
-                            "HTTP 404 Not Found",
-                            "HTTP 404 Not Found",
-                        );
-                        (
-                            "server.bootstrap_github",
-                            tmate_ssh_bootstrap::RemoteBootstrapExecution {
-                                succeeded: false,
-                                fallback_required: true,
-                                stdout: String::new(),
-                                stderr: err_msg,
-                                plan,
-                            },
-                        )
-                    } else {
-                        let remote_started = std::time::Instant::now();
-                        let ssh_clone = ssh.clone();
-                        let plan_for_remote = plan.clone();
-                        let remote_out = match tokio::task::spawn_blocking(move || {
-                            execute_remote_github_bootstrap(ssh_clone.as_ref(), plan_for_remote, 15)
-                        })
-                        .await
-                        {
-                            Ok(out) => out,
-                            Err(e) => return err_resp("bootstrap_join", e),
-                        };
-                        tracing::info!(
-                            server_id = %server_id,
-                            succeeded = remote_out.succeeded,
-                            remote_github_ms = remote_started.elapsed().as_millis() as u64,
-                            "bootstrap remote GitHub pull finished"
-                        );
-
-                        if remote_out.succeeded {
-                            ("server.bootstrap_github", remote_out)
-                        } else {
-                            // 3. Remote cannot reach GitHub: download locally (honoring local/WPAD proxy)
-                            //    and relay to remote (Mesh first, fallback to SCP).
+                    match artifact_source {
+                        Err(artifact_err) => {
+                            let plan = build_github_release_plan(
+                                &server_id,
+                                ssh.as_ref(),
+                                &effective_os,
+                                &effective_arch,
+                                &tag,
+                                &peer_addr,
+                                &token,
+                            );
+                            (
+                                "server.bootstrap_local_artifact",
+                                tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                    succeeded: false,
+                                    fallback_required: true,
+                                    stdout: String::new(),
+                                    stderr: artifact_err,
+                                    plan,
+                                },
+                            )
+                        }
+                        Ok(BootstrapArtifactSource::LocalArtifactDir(bundle)) => {
                             tracing::info!(
                                 server_id = %server_id,
-                                remote_err = %remote_out.stderr,
-                                "Remote GitHub pull failed; attempting local download + relay"
+                                dir = %bundle.dir.display(),
+                                version = %bundle.version,
+                                os = %bundle.target_os,
+                                arch = %bundle.target_arch,
+                                "bootstrap using verified local artifact directory"
                             );
-                            let relay_dl_started = std::time::Instant::now();
-                            let tmp_dir = std::env::temp_dir().join(format!(
-                                "tmate-relay-{}-{}",
-                                std::process::id(),
-                                new_id("dl")
-                            ));
-                            let archive_url = plan.archive_url.clone();
-                            let checksums_url = plan.checksums_url.clone();
-                            let tmp_dl = tmp_dir.clone();
-                            let dl_res = tokio::task::spawn_blocking(move || {
-                                download_and_extract_github_release(
-                                    &archive_url,
-                                    Some(&checksums_url),
-                                    None,
-                                    &tmp_dl,
+                            let plan = build_github_release_plan(
+                                &server_id,
+                                ssh.as_ref(),
+                                &effective_os,
+                                &effective_arch,
+                                &bundle.version,
+                                &peer_addr,
+                                &token,
+                            );
+                            let mut mesh_outcome: Option<
+                                tmate_ssh_bootstrap::RemoteBootstrapExecution,
+                            > = None;
+                            if !is_foreign_peer && let Some(mesh_peer) = existing_mesh_peer.clone()
+                            {
+                                match try_mesh_push(
+                                    mesh_peer,
+                                    bundle.dir.clone(),
+                                    bundle.binaries.clone(),
+                                    prev_ver.clone(),
+                                    server_id.clone(),
                                 )
-                            })
-                            .await;
-                            tracing::info!(
-                                server_id = %server_id,
-                                ok = matches!(&dl_res, Ok(Ok(_))),
-                                local_relay_dl_ms = relay_dl_started.elapsed().as_millis() as u64,
-                                "bootstrap local relay download finished"
+                                .await
+                                {
+                                    Ok(o) if o.succeeded => {
+                                        mesh_outcome =
+                                            Some(tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                                succeeded: true,
+                                                fallback_required: false,
+                                                stdout: o.message,
+                                                stderr: String::new(),
+                                                plan: plan.clone(),
+                                            });
+                                    }
+                                    Ok(o) => {
+                                        tracing::info!(
+                                            server_id = %server_id,
+                                            msg = %o.message,
+                                            "Mesh artifact push did not succeed; falling back to SCP"
+                                        );
+                                    }
+                                    Err(MeshOtaError::UnsupportedByPeer(reason))
+                                    | Err(MeshOtaError::Failed(reason)) => {
+                                        tracing::info!(
+                                            server_id = %server_id,
+                                            reason = %reason,
+                                            "Mesh artifact push unavailable; falling back to SCP"
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(out) = mesh_outcome {
+                                ("server.bootstrap_artifact_mesh", out)
+                            } else {
+                                let bin_paths: Vec<PathBuf> =
+                                    bundle.binaries.into_iter().map(|(_, p)| p).collect();
+                                let ssh_clone = ssh.clone();
+                                let peer_addr_clone = peer_addr.clone();
+                                let token_clone = token.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    execute_remote_local_binary_bootstrap(
+                                        ssh_clone.as_ref(),
+                                        plan,
+                                        &bin_paths,
+                                        &peer_addr_clone,
+                                        &token_clone,
+                                        15,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(out) => ("server.bootstrap_artifact_scp", out),
+                                    Err(e) => return err_resp("bootstrap_join", e),
+                                }
+                            }
+                        }
+                        Ok(BootstrapArtifactSource::LocalRunningBinaries(named_bins)) => {
+                            let plan = build_github_release_plan(
+                                &server_id,
+                                ssh.as_ref(),
+                                &effective_os,
+                                &effective_arch,
+                                "local-dev",
+                                &peer_addr,
+                                &token,
                             );
+                            let mut mesh_outcome: Option<
+                                tmate_ssh_bootstrap::RemoteBootstrapExecution,
+                            > = None;
+                            if !is_foreign_peer && let Some(mesh_peer) = existing_mesh_peer.clone()
+                            {
+                                let src_dir = named_bins[0]
+                                    .1
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| PathBuf::from("."));
+                                match try_mesh_push(
+                                    mesh_peer,
+                                    src_dir,
+                                    named_bins.clone(),
+                                    prev_ver.clone(),
+                                    server_id.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(o) if o.succeeded => {
+                                        mesh_outcome =
+                                            Some(tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                                succeeded: true,
+                                                fallback_required: false,
+                                                stdout: o.message,
+                                                stderr: String::new(),
+                                                plan: plan.clone(),
+                                            });
+                                    }
+                                    Ok(o) => {
+                                        tracing::info!(
+                                            server_id = %server_id,
+                                            msg = %o.message,
+                                            "Mesh local push did not succeed; falling back to SCP"
+                                        );
+                                    }
+                                    Err(MeshOtaError::UnsupportedByPeer(reason))
+                                    | Err(MeshOtaError::Failed(reason)) => {
+                                        tracing::info!(
+                                            server_id = %server_id,
+                                            reason = %reason,
+                                            "Mesh local push unavailable; falling back to SCP"
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(out) = mesh_outcome {
+                                ("server.bootstrap_local_mesh", out)
+                            } else {
+                                let bin_paths: Vec<PathBuf> =
+                                    named_bins.into_iter().map(|(_, p)| p).collect();
+                                let ssh_clone = ssh.clone();
+                                let peer_addr_clone = peer_addr.clone();
+                                let token_clone = token.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    execute_remote_local_binary_bootstrap(
+                                        ssh_clone.as_ref(),
+                                        plan,
+                                        &bin_paths,
+                                        &peer_addr_clone,
+                                        &token_clone,
+                                        15,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(out) => ("server.bootstrap_local_scp", out),
+                                    Err(e) => return err_resp("bootstrap_join", e),
+                                }
+                            }
+                        }
+                        Ok(BootstrapArtifactSource::GitHubRelease) => {
+                            // ③ GitHub Release fallback: preflight release URL if not yet checked, then try remote pull.
+                            let plan = build_github_release_plan(
+                                &server_id,
+                                ssh.as_ref(),
+                                &effective_os,
+                                &effective_arch,
+                                &tag,
+                                &peer_addr,
+                                &token,
+                            );
+                            let preflight_not_found = if preflight_checked_url.as_deref()
+                                != Some(plan.archive_url.as_str())
+                            {
+                                let check_url = plan.archive_url.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    probe_github_release_asset_status(&check_url)
+                                })
+                                .await
+                                .unwrap_or(ReleaseAssetProbe::Unreachable)
+                                    == ReleaseAssetProbe::NotFound
+                            } else {
+                                false
+                            };
+                            if preflight_not_found {
+                                let err_msg = format_bootstrap_download_failure(
+                                    &tag,
+                                    &effective_os,
+                                    &effective_arch,
+                                    "HTTP 404 Not Found",
+                                    "HTTP 404 Not Found",
+                                );
+                                (
+                                    "server.bootstrap_github",
+                                    tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                        succeeded: false,
+                                        fallback_required: true,
+                                        stdout: String::new(),
+                                        stderr: err_msg,
+                                        plan,
+                                    },
+                                )
+                            } else {
+                                let remote_started = std::time::Instant::now();
+                                let ssh_clone = ssh.clone();
+                                let plan_for_remote = plan.clone();
+                                let remote_out = match tokio::task::spawn_blocking(move || {
+                                    execute_remote_github_bootstrap(
+                                        ssh_clone.as_ref(),
+                                        plan_for_remote,
+                                        15,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(out) => out,
+                                    Err(e) => return err_resp("bootstrap_join", e),
+                                };
+                                tracing::info!(
+                                    server_id = %server_id,
+                                    succeeded = remote_out.succeeded,
+                                    remote_github_ms = remote_started.elapsed().as_millis() as u64,
+                                    "bootstrap remote GitHub pull finished"
+                                );
 
-                            let relay_result = match dl_res {
-                                Ok(Ok(downloaded_bins)) => {
-                                    let mut mesh_out: Option<
-                                        tmate_ssh_bootstrap::RemoteBootstrapExecution,
-                                    > = None;
-                                    if let Some(mesh_peer) = existing_mesh_peer.clone() {
-                                        match try_mesh_push(
-                                            mesh_peer,
-                                            tmp_dir.clone(),
-                                            downloaded_bins.clone(),
-                                            prev_ver.clone(),
-                                            server_id.clone(),
+                                if remote_out.succeeded {
+                                    ("server.bootstrap_github", remote_out)
+                                } else {
+                                    // 3. Remote cannot reach GitHub: download locally (honoring local/WPAD proxy)
+                                    //    and relay to remote (Mesh first, fallback to SCP).
+                                    tracing::info!(
+                                        server_id = %server_id,
+                                        remote_err = %remote_out.stderr,
+                                        "Remote GitHub pull failed; attempting local download + relay"
+                                    );
+                                    let relay_dl_started = std::time::Instant::now();
+                                    let tmp_dir = std::env::temp_dir().join(format!(
+                                        "tmate-relay-{}-{}",
+                                        std::process::id(),
+                                        new_id("dl")
+                                    ));
+                                    let archive_url = plan.archive_url.clone();
+                                    let checksums_url = plan.checksums_url.clone();
+                                    let tmp_dl = tmp_dir.clone();
+                                    let dl_res = tokio::task::spawn_blocking(move || {
+                                        download_and_extract_github_release(
+                                            &archive_url,
+                                            Some(&checksums_url),
+                                            None,
+                                            &tmp_dl,
                                         )
-                                        .await
-                                        {
-                                            Ok(o) if o.succeeded => {
-                                                mesh_out = Some(
+                                    })
+                                    .await;
+                                    tracing::info!(
+                                        server_id = %server_id,
+                                        ok = matches!(&dl_res, Ok(Ok(_))),
+                                        local_relay_dl_ms = relay_dl_started.elapsed().as_millis() as u64,
+                                        "bootstrap local relay download finished"
+                                    );
+
+                                    let relay_result = match dl_res {
+                                        Ok(Ok(downloaded_bins)) => {
+                                            let mut mesh_out: Option<
+                                                tmate_ssh_bootstrap::RemoteBootstrapExecution,
+                                            > = None;
+                                            if let Some(mesh_peer) = existing_mesh_peer.clone() {
+                                                match try_mesh_push(
+                                                    mesh_peer,
+                                                    tmp_dir.clone(),
+                                                    downloaded_bins.clone(),
+                                                    prev_ver.clone(),
+                                                    server_id.clone(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(o) if o.succeeded => {
+                                                        mesh_out = Some(
                                                     tmate_ssh_bootstrap::RemoteBootstrapExecution {
                                                         succeeded: true,
                                                         fallback_required: false,
@@ -1081,72 +1236,78 @@ impl TmatedEngine {
                                                         plan: plan.clone(),
                                                     },
                                                 );
+                                                    }
+                                                    Ok(o) => {
+                                                        tracing::info!(
+                                                            server_id = %server_id,
+                                                            msg = %o.message,
+                                                            "Mesh relay push did not succeed; falling back to SCP"
+                                                        );
+                                                    }
+                                                    Err(MeshOtaError::UnsupportedByPeer(
+                                                        reason,
+                                                    ))
+                                                    | Err(MeshOtaError::Failed(reason)) => {
+                                                        tracing::info!(
+                                                            server_id = %server_id,
+                                                            reason = %reason,
+                                                            "Mesh relay push unavailable; falling back to SCP"
+                                                        );
+                                                    }
+                                                }
                                             }
-                                            Ok(o) => {
-                                                tracing::info!(
-                                                    server_id = %server_id,
-                                                    msg = %o.message,
-                                                    "Mesh relay push did not succeed; falling back to SCP"
-                                                );
-                                            }
-                                            Err(MeshOtaError::UnsupportedByPeer(reason))
-                                            | Err(MeshOtaError::Failed(reason)) => {
-                                                tracing::info!(
-                                                    server_id = %server_id,
-                                                    reason = %reason,
-                                                    "Mesh relay push unavailable; falling back to SCP"
-                                                );
-                                            }
-                                        }
-                                    }
 
-                                    if let Some(out) = mesh_out {
-                                        ("server.bootstrap_relay_mesh", out)
-                                    } else {
-                                        let bin_paths: Vec<PathBuf> =
-                                            downloaded_bins.into_iter().map(|(_, p)| p).collect();
-                                        let ssh_clone = ssh.clone();
-                                        let peer_addr_clone = peer_addr.clone();
-                                        let token_clone = token.clone();
-                                        let plan_scp = plan.clone();
-                                        match tokio::task::spawn_blocking(move || {
-                                            execute_remote_local_binary_bootstrap(
-                                                ssh_clone.as_ref(),
-                                                plan_scp,
-                                                &bin_paths,
-                                                &peer_addr_clone,
-                                                &token_clone,
-                                                20,
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            Ok(out) => ("server.bootstrap_relay_scp", out),
-                                            Err(e) => {
-                                                let _ = std::fs::remove_dir_all(&tmp_dir);
-                                                return err_resp("bootstrap_join", e);
+                                            if let Some(out) = mesh_out {
+                                                ("server.bootstrap_relay_mesh", out)
+                                            } else {
+                                                let bin_paths: Vec<PathBuf> = downloaded_bins
+                                                    .into_iter()
+                                                    .map(|(_, p)| p)
+                                                    .collect();
+                                                let ssh_clone = ssh.clone();
+                                                let peer_addr_clone = peer_addr.clone();
+                                                let token_clone = token.clone();
+                                                let plan_scp = plan.clone();
+                                                match tokio::task::spawn_blocking(move || {
+                                                    execute_remote_local_binary_bootstrap(
+                                                        ssh_clone.as_ref(),
+                                                        plan_scp,
+                                                        &bin_paths,
+                                                        &peer_addr_clone,
+                                                        &token_clone,
+                                                        20,
+                                                    )
+                                                })
+                                                .await
+                                                {
+                                                    Ok(out) => ("server.bootstrap_relay_scp", out),
+                                                    Err(e) => {
+                                                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                                                        return err_resp("bootstrap_join", e);
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                }
-                                Ok(Err(local_err)) => {
-                                    let mut failed = remote_out;
-                                    failed.stderr = format_bootstrap_download_failure(
-                                        &tag,
-                                        &effective_os,
-                                        &effective_arch,
-                                        &failed.stderr,
-                                        &local_err,
-                                    );
-                                    ("server.bootstrap_github", failed)
-                                }
-                                Err(e) => {
+                                        Ok(Err(local_err)) => {
+                                            let mut failed = remote_out;
+                                            failed.stderr = format_bootstrap_download_failure(
+                                                &tag,
+                                                &effective_os,
+                                                &effective_arch,
+                                                &failed.stderr,
+                                                &local_err,
+                                            );
+                                            ("server.bootstrap_github", failed)
+                                        }
+                                        Err(e) => {
+                                            let _ = std::fs::remove_dir_all(&tmp_dir);
+                                            return err_resp("bootstrap_join", e);
+                                        }
+                                    };
                                     let _ = std::fs::remove_dir_all(&tmp_dir);
-                                    return err_resp("bootstrap_join", e);
+                                    relay_result
                                 }
-                            };
-                            let _ = std::fs::remove_dir_all(&tmp_dir);
-                            relay_result
+                            }
                         }
                     }
                 }

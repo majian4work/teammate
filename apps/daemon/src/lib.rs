@@ -7,9 +7,11 @@
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
 pub mod agent_control;
+mod artifacts;
 mod handlers;
 mod platform;
 mod release;
+pub(crate) use artifacts::*;
 pub use release::UpgradeResultRecord;
 pub(crate) use release::*;
 pub mod team;
@@ -5644,6 +5646,67 @@ mod env_sync_tests {
         assert!(!should_preflight_release_before_ssh(
             "linux", "x86_64", "windows", "x86_64", false, false
         ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fast_fails_before_ssh_on_corrupted_local_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let art_dir = data_dir
+            .join("artifacts")
+            .join(&version)
+            .join("linux-aarch64");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        for name in ["tmated", "tmate-runner", "tmate"] {
+            std::fs::write(art_dir.join(name), format!("bin-{name}")).unwrap();
+        }
+        // Intentionally write a mismatched SHA-256 for tmated.
+        std::fs::write(
+            art_dir.join("SHA256SUMS"),
+            format!(
+                "{}  tmated\n{}  tmate-runner\n{}  tmate\n",
+                "0".repeat(64),
+                "1".repeat(64),
+                "2".repeat(64),
+            ),
+        )
+        .unwrap();
+
+        let cfg = DaemonConfig {
+            ipc_endpoint: dir
+                .path()
+                .join("corrupt-art.sock")
+                .to_string_lossy()
+                .to_string(),
+            data_dir,
+            config_dir: dir.path().join("config"),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("local-test".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: true,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.expect("start engine");
+        let resp = engine
+            .handle_execute_remote_bootstrap(
+                "nonexistent-host".into(),
+                "linux".into(),
+                "aarch64".into(),
+                None,
+            )
+            .await;
+        match resp {
+            ClientResponse::BootstrapOutcome(out) => {
+                assert!(!out.succeeded);
+                assert!(
+                    out.stderr.contains("failed SHA-256 verification"),
+                    "expected SHA-256 error before SSH, got: {}",
+                    out.stderr
+                );
+            }
+            other => panic!("expected BootstrapOutcome, got {other:?}"),
+        }
     }
 
     #[tokio::test]

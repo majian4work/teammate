@@ -1268,7 +1268,8 @@ pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token:
          find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
          rmdir \"$HOME/.local/bin/.tmate-scp-stage\" 2>/dev/null || true; \
          pkill -x tmated 2>/dev/null || true; \
-         sleep 0.3; \
+         for i in $(seq 1 15); do pgrep -x tmated >/dev/null 2>&1 || break; sleep 0.2; done; \
+         if pgrep -x tmated >/dev/null 2>&1; then pkill -9 -x tmated 2>/dev/null || true; sleep 0.2; fi; \
          rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
          if command -v setsid >/dev/null 2>&1; then \
            setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
@@ -1283,7 +1284,7 @@ pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token:
            tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
            exit 1; \
          fi; \
-         \"$HOME/.local/bin/tmate\" join '{}' --token '{}'",
+         \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}'",
         peer_mesh_addr, join_token
     );
     wrap_posix_sh(&script)

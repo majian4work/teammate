@@ -14,13 +14,20 @@ pub(crate) fn find_local_server_binaries() -> Vec<PathBuf> {
         ["tmated", "tmate-runner", "tmate"]
     };
     let mut search_dirs = Vec::new();
+    if let Some(dir) = initial_current_exe().and_then(Path::parent) {
+        search_dirs.push(dir.to_path_buf());
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
+        && !search_dirs.iter().any(|d| d == dir)
     {
         search_dirs.push(dir.to_path_buf());
     }
     if let Some(home) = dirs::home_dir() {
-        search_dirs.push(home.join(".local").join("bin"));
+        let local_bin = home.join(".local").join("bin");
+        if !search_dirs.iter().any(|d| d == &local_bin) {
+            search_dirs.push(local_bin);
+        }
     }
 
     let mut found = Vec::new();
