@@ -3673,74 +3673,77 @@ impl TmateApp {
 
                 if local_dev_newer {
                     let (dev_local_needs, dev_remotes) = self.outdated_dev_sync_targets();
-                    let has_idle_dev_targets = (dev_local_needs && !self.is_node_updating("local"))
-                        || dev_remotes.iter().any(|id| !self.is_node_updating(id));
-                    let dev_disp = format_version_for_display(&local_dev_ver);
-                    let dev_sub = match &local_dev_dir {
-                        Some(dir) => format!(
-                            "v{dev_disp} ({}/{}) · {dir}",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        ),
-                        None => format!(
-                            "v{dev_disp} ({}/{})",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        ),
-                    };
-                    let dir_for_all = local_dev_dir.clone();
-                    col = col.child(
-                        h_flex()
-                            .mt_2()
-                            .px_3()
-                            .py_2()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().secondary)
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(t(loc, TextKey::UpdatesDevSyncSectionTitle)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(dev_sub),
-                                    ),
-                            )
-                            .child(
-                                Button::new("dev-sync-all-btn")
-                                    .outline()
-                                    .small()
-                                    .disabled(!has_idle_dev_targets)
-                                    .label(t(loc, TextKey::UpdatesDevSyncAllAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let (local_needs, remotes) =
-                                            this.outdated_dev_sync_targets();
-                                        this.trigger_upgrade_all_nodes(
-                                            tmate_protocol::UpdateSource::LocalCopy,
-                                            local_needs,
-                                            remotes,
-                                            dir_for_all.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    })),
+                    if dev_local_needs || !dev_remotes.is_empty() {
+                        let has_idle_dev_targets = (dev_local_needs
+                            && !self.is_node_updating("local"))
+                            || dev_remotes.iter().any(|id| !self.is_node_updating(id));
+                        let dev_disp = format_version_for_display(&local_dev_ver);
+                        let dev_sub = match &local_dev_dir {
+                            Some(dir) => format!(
+                                "v{dev_disp} ({}/{}) · {dir}",
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
                             ),
-                    );
+                            None => format!(
+                                "v{dev_disp} ({}/{})",
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
+                            ),
+                        };
+                        let dir_for_all = local_dev_dir.clone();
+                        col = col.child(
+                            h_flex()
+                                .mt_2()
+                                .px_3()
+                                .py_2()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().secondary)
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child(t(loc, TextKey::UpdatesDevSyncSectionTitle)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(dev_sub),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("dev-sync-all-btn")
+                                        .outline()
+                                        .small()
+                                        .disabled(!has_idle_dev_targets)
+                                        .label(t(loc, TextKey::UpdatesDevSyncAllAction))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let (local_needs, remotes) =
+                                                this.outdated_dev_sync_targets();
+                                            this.trigger_upgrade_all_nodes(
+                                                tmate_protocol::UpdateSource::LocalCopy,
+                                                local_needs,
+                                                remotes,
+                                                dir_for_all.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        );
+                    }
                 }
 
                 if !self.snapshot.incompatible.runners.is_empty() {
