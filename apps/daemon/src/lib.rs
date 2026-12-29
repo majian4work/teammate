@@ -808,6 +808,95 @@ where
     rest()
 }
 
+const RELEASE_CACHE_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug, Default)]
+struct ReleaseCheckCache {
+    last_ok: Option<(std::time::Instant, UpdateCheckReport)>,
+    rate_limited: Option<(std::time::Instant, String)>,
+}
+
+fn is_release_check_rate_limited(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("forbidden")
+}
+
+impl ReleaseCheckCache {
+    fn cached_response(
+        &self,
+        now: std::time::Instant,
+        force_refresh: bool,
+    ) -> Option<UpdateCheckReport> {
+        if let Some((ts, err)) = &self.rate_limited
+            && now.saturating_duration_since(*ts).as_secs() < RELEASE_CACHE_TTL_SECS
+        {
+            let mut rep = self
+                .last_ok
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+            rep.error = Some(err.clone());
+            return Some(rep);
+        }
+        if !force_refresh
+            && let Some((ts, rep)) = &self.last_ok
+            && now.saturating_duration_since(*ts).as_secs() < RELEASE_CACHE_TTL_SECS
+        {
+            return Some(rep.clone());
+        }
+        None
+    }
+
+    fn record_fetch_result(
+        &mut self,
+        now_inst: std::time::Instant,
+        now_utc: DateTime<Utc>,
+        fetched: Result<(String, Option<String>), String>,
+    ) -> UpdateCheckReport {
+        match fetched {
+            Ok((tag, html_url)) => {
+                let norm_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
+                let rep = UpdateCheckReport {
+                    latest_release_tag: Some(tag),
+                    latest_release_version: Some(norm_ver),
+                    latest_release_url: html_url,
+                    checked_at: Some(now_utc),
+                    error: None,
+                    ..Default::default()
+                };
+                self.last_ok = Some((now_inst, rep.clone()));
+                self.rate_limited = None;
+                rep
+            }
+            Err(err) if is_release_check_rate_limited(&err) => {
+                let msg = format!(
+                    "GitHub release check rate limited (403/429); retrying after cooldown: {err}"
+                );
+                self.rate_limited = Some((now_inst, msg.clone()));
+                let mut rep = self
+                    .last_ok
+                    .as_ref()
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_default();
+                if rep.checked_at.is_none() {
+                    rep.checked_at = Some(now_utc);
+                }
+                rep.error = Some(msg);
+                rep
+            }
+            Err(err) => UpdateCheckReport {
+                checked_at: Some(now_utc),
+                error: Some(err),
+                ..Default::default()
+            },
+        }
+    }
+}
+
 fn fetch_latest_github_release(allow_gh: bool) -> Result<(String, Option<String>), String> {
     fetch_latest_github_release_with_providers(
         allow_gh,
@@ -1131,8 +1220,8 @@ pub struct TmatedEngine {
     session_restore_history: Arc<Mutex<std::collections::HashMap<String, Vec<std::time::Instant>>>>,
     /// Sessions currently being restored so concurrent probes never spawn duplicate runners.
     restoring_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Cached GitHub Releases latest version check (10-minute TTL).
-    cached_release_check: Arc<Mutex<Option<(std::time::Instant, UpdateCheckReport)>>>,
+    /// Cached GitHub Releases latest version check (10-minute TTL, includes 403/429 backoff).
+    cached_release_check: Arc<Mutex<ReleaseCheckCache>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -1241,7 +1330,7 @@ impl TmatedEngine {
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
             session_restore_history: Arc::new(Mutex::new(std::collections::HashMap::new())),
             restoring_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            cached_release_check: Arc::new(Mutex::new(None)),
+            cached_release_check: Arc::new(Mutex::new(ReleaseCheckCache::default())),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -6218,17 +6307,11 @@ fi
     }
 
     async fn handle_check_updates(&self, force_refresh: bool) -> ClientResponse {
-        const RELEASE_CACHE_TTL_SECS: u64 = 600;
-        let mut report = if !force_refresh {
-            self.cached_release_check
-                .lock()
-                .expect("cached_release_check lock")
-                .as_ref()
-                .filter(|(ts, _)| ts.elapsed().as_secs() < RELEASE_CACHE_TTL_SECS)
-                .map(|(_, rep)| rep.clone())
-        } else {
-            None
-        };
+        let mut report = self
+            .cached_release_check
+            .lock()
+            .expect("cached_release_check lock")
+            .cached_response(std::time::Instant::now(), force_refresh);
 
         if report.is_none() {
             let allow_gh = self.is_github_cli_fallback_allowed();
@@ -6236,32 +6319,11 @@ fi
                 tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh))
                     .await
                     .unwrap_or_else(|e| Err(format!("release check task failed: {e}")));
-            let now = Utc::now();
-            let rep = match fetched {
-                Ok((tag, html_url)) => {
-                    let norm_ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
-                    UpdateCheckReport {
-                        latest_release_tag: Some(tag),
-                        latest_release_version: Some(norm_ver),
-                        latest_release_url: html_url,
-                        checked_at: Some(now),
-                        error: None,
-                        ..Default::default()
-                    }
-                }
-                Err(err) => UpdateCheckReport {
-                    checked_at: Some(now),
-                    error: Some(err),
-                    ..Default::default()
-                },
-            };
-            if rep.error.is_none() {
-                *self
-                    .cached_release_check
-                    .lock()
-                    .expect("cached_release_check lock") =
-                    Some((std::time::Instant::now(), rep.clone()));
-            }
+            let rep = self
+                .cached_release_check
+                .lock()
+                .expect("cached_release_check lock")
+                .record_fetch_result(std::time::Instant::now(), Utc::now(), fetched);
             report = Some(rep);
         }
 
@@ -10723,5 +10785,71 @@ mod env_sync_tests {
             Some("https://github.com/majian4work/teammate/releases/tag/v0.4.0")
         );
         assert!(parse_gh_release_jq_output("null\n").is_err());
+    }
+
+    #[test]
+    fn release_check_cache_backs_off_on_rate_limit_and_preserves_last_ok_report() {
+        let mut cache = ReleaseCheckCache::default();
+        let t0 = std::time::Instant::now();
+        let utc = Utc::now();
+
+        let ok_rep = cache.record_fetch_result(
+            t0,
+            utc,
+            Ok((
+                "v0.4.0".into(),
+                Some("https://github.com/majian4work/teammate/releases/tag/v0.4.0".into()),
+            )),
+        );
+        assert_eq!(ok_rep.latest_release_tag.as_deref(), Some("v0.4.0"));
+        assert!(ok_rep.error.is_none());
+
+        // Within TTL, non-forced call uses cache; forced call bypasses cache.
+        assert_eq!(
+            cache
+                .cached_response(t0 + std::time::Duration::from_secs(30), false)
+                .and_then(|r| r.latest_release_tag)
+                .as_deref(),
+            Some("v0.4.0")
+        );
+        assert!(
+            cache
+                .cached_response(t0 + std::time::Duration::from_secs(30), true)
+                .is_none()
+        );
+
+        // Rate-limit failure preserves last_ok tag/url and sets rate-limit error.
+        let t1 = t0 + std::time::Duration::from_secs(60);
+        let limited =
+            cache.record_fetch_result(t1, utc, Err("HTTP 403 API rate limit exceeded".into()));
+        assert_eq!(limited.latest_release_tag.as_deref(), Some("v0.4.0"));
+        assert!(
+            limited
+                .error
+                .as_deref()
+                .is_some_and(is_release_check_rate_limited)
+        );
+
+        // During cooldown, even force_refresh=true returns the cached report without hitting network.
+        let during_backoff = cache
+            .cached_response(t1 + std::time::Duration::from_secs(120), true)
+            .expect("rate-limit backoff must short-circuit force_refresh");
+        assert_eq!(during_backoff.latest_release_tag.as_deref(), Some("v0.4.0"));
+        assert!(
+            during_backoff
+                .error
+                .as_deref()
+                .is_some_and(is_release_check_rate_limited)
+        );
+
+        // Once 600s TTL expires, network fetch is allowed again.
+        assert!(
+            cache
+                .cached_response(
+                    t1 + std::time::Duration::from_secs(RELEASE_CACHE_TTL_SECS),
+                    true
+                )
+                .is_none()
+        );
     }
 }
