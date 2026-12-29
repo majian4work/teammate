@@ -2104,16 +2104,42 @@ fn terminate_process_by_pid(pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// Generates a short IPC endpoint path (under macOS's 104-byte `SUN_LEN` limit on Unix)
+    /// and cleans up the Unix socket file on drop.
+    struct TestIpcEndpoint {
+        endpoint: String,
+    }
+
+    impl TestIpcEndpoint {
+        fn new(tag: &str) -> Self {
+            let unique = Uuid::new_v4().simple().to_string();
+            let short = &unique[..8];
+            #[cfg(windows)]
+            let endpoint = format!(r"\\.\pipe\tmt-{tag}-{short}");
+            #[cfg(unix)]
+            let endpoint = {
+                let _ = tag;
+                format!("/tmp/tmt-{short}.sock")
+            };
+            Self { endpoint }
+        }
+
+        fn endpoint(&self) -> String {
+            self.endpoint.clone()
+        }
+    }
+
+    impl Drop for TestIpcEndpoint {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&self.endpoint);
+        }
+    }
+
     #[tokio::test]
     async fn ensure_connected_returns_protocol_mismatch_immediately_without_spawn_loop() {
-        let unique = Uuid::new_v4().simple().to_string();
-        #[cfg(windows)]
-        let endpoint = format!(r"\\.\pipe\tmated-test-mismatch-{unique}");
-        #[cfg(unix)]
-        let endpoint = std::env::temp_dir()
-            .join(format!("tmated-test-mismatch-{unique}.sock"))
-            .to_string_lossy()
-            .to_string();
+        let ep_guard = TestIpcEndpoint::new("mismatch");
+        let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
         let server_task = tokio::spawn(async move {
@@ -2201,14 +2227,8 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_pre_l0_daemon_is_classified_cleanly_and_stopped_via_legacy_shutdown() {
-        let unique = Uuid::new_v4().simple().to_string();
-        #[cfg(windows)]
-        let endpoint = format!(r"\\.\pipe\tmated-test-legacy-{unique}");
-        #[cfg(unix)]
-        let endpoint = std::env::temp_dir()
-            .join(format!("tmated-test-legacy-{unique}.sock"))
-            .to_string_lossy()
-            .to_string();
+        let ep_guard = TestIpcEndpoint::new("legacy");
+        let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
         let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<u32>();
@@ -2325,14 +2345,8 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_shutdown_reads_error_reply_and_falls_back_from_v1_to_v2() {
-        let unique = Uuid::new_v4().simple().to_string();
-        #[cfg(windows)]
-        let endpoint = format!(r"\\.\pipe\tmated-test-legacy-v2-{unique}");
-        #[cfg(unix)]
-        let endpoint = std::env::temp_dir()
-            .join(format!("tmated-test-legacy-v2-{unique}.sock"))
-            .to_string_lossy()
-            .to_string();
+        let ep_guard = TestIpcEndpoint::new("legacy-v2");
+        let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
         let (protos_tx, protos_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
