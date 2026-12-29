@@ -983,7 +983,32 @@ async fn main() -> anyhow::Result<()> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&outcome)?);
                 } else if outcome.succeeded {
-                    println!("Bootstrap succeeded for {}!", outcome.plan.server_id);
+                    match (
+                        outcome.executed_by.as_deref(),
+                        outcome.artifact_source.as_deref(),
+                    ) {
+                        (Some(peer), Some("delegated_peer")) => {
+                            println!(
+                                "Bootstrap succeeded for {} (updated via {})!",
+                                outcome.plan.server_id, peer
+                            );
+                        }
+                        (Some(exec), Some("peer_fetch")) => {
+                            println!(
+                                "Bootstrap succeeded for {} (executed by {}, artifacts fetched from peer)!",
+                                outcome.plan.server_id, exec
+                            );
+                        }
+                        (Some(exec), _) => {
+                            println!(
+                                "Bootstrap succeeded for {} (executed by {})!",
+                                outcome.plan.server_id, exec
+                            );
+                        }
+                        _ => {
+                            println!("Bootstrap succeeded for {}!", outcome.plan.server_id);
+                        }
+                    }
                     if !outcome.stdout.is_empty() {
                         println!("{}", outcome.stdout);
                     }

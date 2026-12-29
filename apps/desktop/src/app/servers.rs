@@ -917,6 +917,13 @@ impl TmateApp {
                         this.refresh_async(cx);
                     }
                     Ok(Some(outcome)) if outcome.succeeded => {
+                        if let Some(peer) = outcome.executed_by.as_deref()
+                            && outcome.artifact_source.as_deref() == Some("delegated_peer")
+                        {
+                            this.banner_message = Some(
+                                t(this.locale, TextKey::UpdatedViaPeer).replace("{peer}", peer),
+                            );
+                        }
                         this.bootstrap_outcome = Some(outcome);
                         this.connect_notice = None;
                         this.refresh_async(cx);
@@ -1087,10 +1094,13 @@ impl TmateApp {
                     Ok(outcome) => {
                         this.bootstrap_plan = Some(outcome.plan.clone());
                         this.banner_message = Some(if outcome.succeeded {
-                            format!(
-                                "Bootstrapped {} from GitHub Releases.",
-                                outcome.plan.server_id
-                            )
+                            if let Some(peer) = outcome.executed_by.as_deref()
+                                && outcome.artifact_source.as_deref() == Some("delegated_peer")
+                            {
+                                t(this.locale, TextKey::UpdatedViaPeer).replace("{peer}", peer)
+                            } else {
+                                format!("Updated {}.", outcome.plan.server_id)
+                            }
                         } else {
                             format!(
                                 "Auto-download failed for {} — copy manual fallback commands.",
