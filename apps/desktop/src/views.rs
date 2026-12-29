@@ -4874,12 +4874,14 @@ impl TmateApp {
                         .text_xs()
                         .text_color(cx.theme().foreground)
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(t(
-                                loc,
-                                TextKey::SelfImproveSwitchSessionTooltip,
-                            ))
-                            .build(window, cx)
+                        .when(!self.self_improve_switcher_open, |el| {
+                            el.tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(t(
+                                    loc,
+                                    TextKey::SelfImproveSwitchSessionTooltip,
+                                ))
+                                .build(window, cx)
+                            })
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.self_improve_menu_open = false;
