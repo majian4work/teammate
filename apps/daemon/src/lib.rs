@@ -523,7 +523,148 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
     }
 }
 
-fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
+fn percent_decode_tag(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_github_release_redirect_url(raw: &str) -> Result<(String, String), String> {
+    let candidate = raw
+        .lines()
+        .map(str::trim)
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("location:") {
+                Some(line[9..].trim())
+            } else if line.starts_with("https://") || line.starts_with("http://") {
+                Some(line)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| raw.trim());
+
+    let clean_url = candidate
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+
+    let marker = "/releases/tag/";
+    let (_, after_marker) = clean_url
+        .split_once(marker)
+        .ok_or_else(|| format!("redirect URL missing '{marker}': {clean_url}"))?;
+    let raw_tag = after_marker
+        .split('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("redirect URL missing release tag: {clean_url}"))?;
+    let tag = percent_decode_tag(raw_tag);
+    if tag.trim().is_empty() {
+        return Err(format!("decoded release tag is empty: {clean_url}"));
+    }
+    Ok((tag, clean_url.to_string()))
+}
+
+fn fetch_latest_github_release_via_redirect() -> Result<(String, Option<String>), String> {
+    const LATEST_URL: &str = "https://github.com/majian4work/teammate/releases/latest";
+    #[cfg(windows)]
+    let null_dev = "NUL";
+    #[cfg(not(windows))]
+    let null_dev = "/dev/null";
+
+    let curl_res = hidden_command("curl")
+        .args([
+            "-sS",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-o",
+            null_dev,
+            "-w",
+            "%{redirect_url}",
+            "-H",
+            "User-Agent: tmated",
+            LATEST_URL,
+        ])
+        .stdin(Stdio::null())
+        .output();
+
+    if let Ok(out) = &curl_res
+        && out.status.success()
+    {
+        let redirect_url = String::from_utf8_lossy(&out.stdout);
+        if let Ok((tag, html_url)) = parse_github_release_redirect_url(&redirect_url) {
+            return Ok((tag, Some(html_url)));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_cmd = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $req = [System.Net.HttpWebRequest]::Create('{LATEST_URL}'); \
+             $req.AllowAutoRedirect = $false; \
+             $req.Timeout = 15000; \
+             $req.UserAgent = 'tmated'; \
+             try {{ $resp = $req.GetResponse(); $resp.Headers['Location']; $resp.Close() }} \
+             catch [System.Net.WebException] {{ if ($_.Exception.Response) {{ $_.Exception.Response.Headers['Location'] }} else {{ throw }} }}"
+        );
+        let ps_out = hidden_command("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to check GitHub Releases redirect: {e}"))?;
+        if ps_out.status.success() {
+            let loc = String::from_utf8_lossy(&ps_out.stdout);
+            let (tag, html_url) = parse_github_release_redirect_url(&loc)?;
+            return Ok((tag, Some(html_url)));
+        }
+        let err = String::from_utf8_lossy(&ps_out.stderr).trim().to_string();
+        Err(format!("Failed to check GitHub Releases redirect: {err}"))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let msg = match curl_res {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    format!(
+                        "unexpected redirect response: {}",
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    )
+                } else {
+                    stderr
+                }
+            }
+            Err(e) => e.to_string(),
+        };
+        Err(format!("Failed to check GitHub Releases redirect: {msg}"))
+    }
+}
+
+fn fetch_latest_github_release_via_rest() -> Result<(String, Option<String>), String> {
     const API_URL: &str = "https://api.github.com/repos/majian4work/teammate/releases/latest";
     let curl_res = hidden_command("curl")
         .args([
@@ -586,6 +727,13 @@ fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
         .and_then(|v| v.as_str())
         .map(str::to_string);
     Ok((tag, html_url))
+}
+
+fn fetch_latest_github_release() -> Result<(String, Option<String>), String> {
+    if let Ok(res) = fetch_latest_github_release_via_redirect() {
+        return Ok(res);
+    }
+    fetch_latest_github_release_via_rest()
 }
 
 fn download_and_extract_github_release(
@@ -10346,5 +10494,50 @@ mod env_sync_tests {
             Some("0.4.0")
         );
         assert_eq!(parse_binary_version_output("   \n  "), None);
+    }
+
+    #[test]
+    fn parse_github_release_redirect_url_handles_normal_trailing_encoded_and_missing() {
+        let (tag, url) = parse_github_release_redirect_url(
+            "https://github.com/majian4work/teammate/releases/tag/v0.4.0",
+        )
+        .expect("normal redirect URL");
+        assert_eq!(tag, "v0.4.0");
+        assert_eq!(
+            url,
+            "https://github.com/majian4work/teammate/releases/tag/v0.4.0"
+        );
+
+        let (tag, url) = parse_github_release_redirect_url(
+            "Location: https://github.com/majian4work/teammate/releases/tag/v0.4.1/\r\n",
+        )
+        .expect("trailing slash with Location header");
+        assert_eq!(tag, "v0.4.1");
+        assert_eq!(
+            url,
+            "https://github.com/majian4work/teammate/releases/tag/v0.4.1"
+        );
+
+        let (tag, url) = parse_github_release_redirect_url(
+            "https://github.com/majian4work/teammate/releases/tag/v0.4.0%2Bbuild.1?ref=latest",
+        )
+        .expect("url-encoded tag");
+        assert_eq!(tag, "v0.4.0+build.1");
+        assert_eq!(
+            url,
+            "https://github.com/majian4work/teammate/releases/tag/v0.4.0%2Bbuild.1"
+        );
+
+        assert!(
+            parse_github_release_redirect_url("https://github.com/majian4work/teammate/releases")
+                .is_err()
+        );
+        assert!(
+            parse_github_release_redirect_url(
+                "https://github.com/majian4work/teammate/releases/tag/"
+            )
+            .is_err()
+        );
+        assert!(parse_github_release_redirect_url("").is_err());
     }
 }
