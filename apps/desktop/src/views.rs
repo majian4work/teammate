@@ -1475,7 +1475,9 @@ impl TmateApp {
                                 .id("preview-md-scroll")
                                 .size_full()
                                 .p_3()
-                                .overflow_scrollbar()
+                                .pr_4()
+                                .overflow_x_hidden()
+                                .overflow_y_scrollbar()
                                 .child(
                                     div()
                                         .w_full()
@@ -1501,7 +1503,9 @@ impl TmateApp {
                                 .id("preview-html-scroll")
                                 .size_full()
                                 .p_3()
-                                .overflow_scrollbar()
+                                .pr_4()
+                                .overflow_x_hidden()
+                                .overflow_y_scrollbar()
                                 .child(
                                     div()
                                         .w_full()
@@ -1962,13 +1966,22 @@ impl TmateApp {
                             .child(t(loc, TextKey::EmptyNoChanges)),
                     );
                 } else {
+                    let active_diff = match &self.preview {
+                        Some(PreviewContent::Diff { repo, path, .. }) => {
+                            Some((repo.as_str(), path.as_str()))
+                        }
+                        _ => None,
+                    };
                     for (idx, diff) in self.workspace_diffs.iter().enumerate() {
                         let d = diff.clone();
+                        let is_open =
+                            active_diff == Some((diff.repo.as_str(), diff.relative_path.as_str()));
                         col = col.child(
                             Button::new(("ws-diff", idx))
                                 .ghost()
                                 .xsmall()
                                 .w_full()
+                                .selected(is_open)
                                 .child(h_flex().w_full().min_w_0().child(
                                     div().text_xs().truncate().child(format!(
                                         "[{}] {}/{}",
@@ -2432,14 +2445,15 @@ pub(crate) fn empty_state_cta_button(id: impl Into<gpui::ElementId>) -> Button {
     Button::new(id).primary().small()
 }
 
-enum PageHeaderLeft {
+pub(crate) enum PageHeaderLeft {
     Title(SharedString),
     Tabs(Vec<AnyElement>),
+    Custom(AnyElement),
 }
 
 impl TmateApp {
     /// Unified Layout B 38px full-page top bar: left title or sub-tabs, right at most 2 actions.
-    fn render_page_header(
+    pub(crate) fn render_page_header(
         &self,
         left: PageHeaderLeft,
         actions: Vec<AnyElement>,
@@ -2469,6 +2483,7 @@ impl TmateApp {
             PageHeaderLeft::Tabs(tabs) => {
                 bar.child(h_flex().h_full().items_center().children(tabs))
             }
+            PageHeaderLeft::Custom(el) => bar.child(el),
         };
 
         if !actions.is_empty() {
@@ -5128,7 +5143,6 @@ impl TmateApp {
                     cx.notify();
                 }),
             )
-            .child(Icon::new(IconName::Bot).xsmall())
             .child(t(loc, TextKey::TabSelfImprove))
             .into_any_element();
 
@@ -5136,7 +5150,6 @@ impl TmateApp {
             .id("subtab-debug")
             .h_full()
             .px_4()
-            .gap_1p5()
             .items_center()
             .text_xs()
             .border_b_2()
@@ -5162,7 +5175,6 @@ impl TmateApp {
                     cx.notify();
                 }),
             )
-            .child(Icon::new(gpui_kit::assets::IconName::Cpu).xsmall())
             .child(t(loc, TextKey::TabDebug))
             .into_any_element();
 

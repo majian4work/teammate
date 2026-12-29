@@ -2143,7 +2143,14 @@ impl TmateApp {
                     for member in &team.members {
                         let live_sess = self.member_live_pane(member, team.kind);
                         let is_live = live_sess.is_some();
-                        let jump_sess = live_sess.or_else(|| self.member_jump_pane(member));
+                        let jump_sess = live_sess
+                            .or_else(|| self.member_jump_pane(member))
+                            .or_else(|| {
+                                self.snapshot
+                                    .sessions
+                                    .iter()
+                                    .find(|s| s.id == member.workspace_id)
+                            });
                         let raw_alias = member.alias.trim();
                         let alias_is_internal_id = raw_alias.is_empty()
                             || raw_alias.starts_with("pane-")
@@ -2629,72 +2636,65 @@ impl TmateApp {
                     .min_h_0()
                     .h_full()
                     .bg(cx.theme().background)
-                    // Top bar (38px aligned with sidebar header & title bar)
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .h(px(38.0))
-                            .px_4()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .bg(cx.theme().sidebar)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(match effective_kind {
-                                        Some(TeamKind::Agent) => Icon::new(IconName::Bot)
+                    // Top bar (unified 38px Layout B header via render_page_header)
+                    .child(self.render_page_header(
+                        crate::views::PageHeaderLeft::Custom(
+                            h_flex()
+                                .h_full()
+                                .px_4()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(match effective_kind {
+                                    Some(TeamKind::Agent) => Icon::new(IconName::Bot)
+                                        .size(px(14.0))
+                                        .text_color(cx.theme().primary),
+                                    Some(TeamKind::Shell) => {
+                                        Icon::new(gpui_kit::assets::IconName::Terminal)
                                             .size(px(14.0))
-                                            .text_color(cx.theme().primary),
-                                        Some(TeamKind::Shell) => {
-                                            Icon::new(gpui_kit::assets::IconName::Terminal)
-                                                .size(px(14.0))
-                                                .text_color(cx.theme().foreground)
-                                        }
-                                        None => Icon::new(gpui_kit::assets::IconName::Terminal)
-                                            .size(px(14.0))
-                                            .text_color(cx.theme().muted_foreground),
-                                    })
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .truncate()
-                                            .child(team.name.clone()),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(t(loc, TextKey::TeamChainApproval)),
-                                    )
-                                    .child(
-                                        Switch::new("team-chat-chain-approval-switch")
-                                            .xsmall()
-                                            .checked(chain_enabled)
-                                            .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
-                                            .on_click(cx.listener(
-                                                move |this, next: &bool, _, cx| {
-                                                    this.toggle_team_chain_approval(
-                                                        chain_team_id.clone(),
-                                                        *next,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    )
+                                            .text_color(cx.theme().foreground)
+                                    }
+                                    None => Icon::new(gpui_kit::assets::IconName::Terminal)
+                                        .size(px(14.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .truncate()
+                                        .child(team.name.clone()),
+                                )
+                                .into_any_element(),
+                        ),
+                        vec![
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::TeamChainApproval)),
+                                )
+                                .child(
+                                    Switch::new("team-chat-chain-approval-switch")
+                                        .xsmall()
+                                        .checked(chain_enabled)
+                                        .tooltip(t(loc, TextKey::TeamChainApprovalTooltip))
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            this.toggle_team_chain_approval(
+                                                chain_team_id.clone(),
+                                                *next,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .into_any_element(),
+                        ],
+                        cx,
+                    ))
                     // Empty-team guidance banner when members were removed but history exists
                     .when(
                         team.members.is_empty() && !self.team_messages.is_empty(),

@@ -1881,7 +1881,7 @@ impl TmateApp {
                     .child(
                         div()
                             .id("quick-switcher-list")
-                            .h(px(crate::QUICK_SWITCHER_VIEWPORT_HEIGHT))
+                            .max_h(px(crate::QUICK_SWITCHER_VIEWPORT_HEIGHT))
                             .overflow_y_scroll()
                             .track_scroll(&self.quick_switcher_scroll_handle)
                             .vertical_scrollbar(&self.quick_switcher_scroll_handle)

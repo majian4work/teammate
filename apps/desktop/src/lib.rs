@@ -10225,7 +10225,7 @@ mod tests {
                     .find("pub(crate) fn header_action_button(")
                     .expect("header_action_button helper must exist");
                 let helper_end = prod[helper_start..]
-                    .find("\nenum PageHeaderLeft")
+                    .find("\npub(crate) enum PageHeaderLeft")
                     .map(|off| helper_start + off)
                     .expect("PageHeaderLeft follows button helpers");
                 format!("{}{}", &prod[..helper_start], &prod[helper_end..])
