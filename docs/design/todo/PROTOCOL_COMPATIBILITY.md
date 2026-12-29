@@ -1,75 +1,50 @@
-# Protocol Compatibility: Three-Layer Architecture (`L0` / `L1` / `L2`), Isolation & Auto-Upgrade
+# Protocol Compatibility: Four-Layer Architecture (`L0` / `L1` / `L2` / `L3`) & Epoch 1 Rules
 
-Status: **Implemented** (Three-layer `L0`/`L1`/`L2` protocol separation, independent `L0_VERSION` range negotiation with `>= 12 months / >= 2 minor releases` compat window, fast Local IPC `ProtocolMismatch`, auth-first Mesh L0 handshake + control-only session mode, Runner L0 re-attach, `tmated` self-managed in-place release upgrade & rollback, golden JSON snapshots & cross-version CI)
+> **Status**: Epoch 1 specification (approved 2026-12-29; replaces the earlier three-layer draft). Full architecture: [`docs/design/EPOCH1.md`](../EPOCH1.md) · Decisions: [`docs/design/DECISIONS.md`](../DECISIONS.md).
 
-## 1. Three-Layer Protocol Architecture
+## 1. Epoch 1 Baseline & Clean Reset
 
-Starting with `v0.4.0`, Teammate separates all wire protocols into three explicit layers (see `AGENTS.md §2`):
-
-| Layer | Responsibility | Versioning & Compat Policy | Code Location |
-|---|---|---|---|
-| **L0 Bootstrap / Upgrade Plane** | `ControlHello`, `ControlRestart`, `ControlShutdown`, `ControlUpgrade`, `ControlListIncompatible`, Mesh minimal `Hello`/`HelloAck`/`Heartbeat`/`ControlUpgrade`, Runner `Hello`/re-attach | Independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION`; both sides advertise `l0_supported: [min, max]` and negotiate highest common version. Compat window: **`>= 12 months` or `>= 2 minor releases`** (whichever is longer). Shims tagged `COMPAT(sunset: ..., scope: l0)`. Additive optional fields only; **zero L1/L2 business types**. | `crates/protocol/src/l0.rs`, `MeshFrame` L0 subset & `RunnerRequest`/`RunnerResponse` in `crates/protocol/src/lib.rs`, `crates/protocol/snapshots/l0/` |
-| **L1 Full Control Plane** | Management RPCs (workspaces, tabs, panes, servers, team, settings, status) | `PROTOCOL_VERSION` / `MIN_COMPAT_PROTOCOL_VERSION` (`N` / `N-1`) | `ClientRequest` / `ClientResponse` in `crates/protocol/src/lib.rs` |
-| **L2 Data Plane** | PTY output streams, live events, Mesh causal sync, file/diff transfer | `PROTOCOL_VERSION` + capability gating | `MeshFrame` business variants & event/PTY frames |
-
-### L0 Invariants & Fallback
-- **Fast Local IPC mismatch**: `tmate-client::ensure_connected` opens every connection with `L0Request::ControlHello` and distinguishes transport failure (auto-spawn/retry) from `ClientError::ProtocolMismatch` (immediate typed error, `< 500 ms`).
-- **Auth-first Mesh security**: `tmated` / `tmate-mesh-sync` verifies mTLS identity (`auth_id == node_id`) and pairing (`join_token` / paired cert) *before* classifying L1/L2 incompatibility or recording a peer in `IncompatibleRegistry`. Paired incompatible peers stay open in an authenticated **L0 control-only session** (heartbeat + `ControlUpgrade` allowed; all L1/L2 frames receive `MeshFrame::Unsupported`).
-- **Zero-loss Runner re-attach**: `tmate-runner` negotiates `l0_supported` on `RunnerRequest::Hello`, keeping live PTYs attached across `tmated` L1/L2 upgrades.
-- **`tmated` self-managed in-place upgrade**: `ControlUpgrade` is handled directly by `tmated`, which downloads the target host's own OS/arch release artifact from GitHub Releases, verifies `SHA256SUMS.txt`, backs up SQLite WAL, replaces binaries in-place while preserving `*.prev` (including on first-ever upgrade), spawns a detached self-restart + L0 `ControlHello` health-check helper, and auto-rolls back `*.prev` + DB backup on failure.
-- **Permanent fallback**: If even `l0_supported` ranges have no overlap, Desktop/CLI instruct the user to run manual or SSH bootstrap reinstall.
-- **Automated guards**: Static test `l0_module_never_references_l1_or_l2_business_types`, golden JSON snapshots in `crates/protocol/snapshots/l0/` (`l0_golden_snapshots.rs`), pinned-fixture cross-version integration test (`apps/daemon/tests/l0_cross_version.rs`), and the `l0-cross-version` CI job in `.github/workflows/ci.yml`.
+- **`v0.4.0` is Epoch 1 (`epoch = 1`)**: all four protocol layer versions (`L0`, `L1`, `L2`, `L3`) and storage schema start at **`1`**. Application SemVer stays at `0.4.0` and advances monotonically (`0.4.1-dev+<sha>` for dev builds).
+- **Zero pre-`v0.4.0` compatibility shims**: legacy pre-L0 heuristic probes (bare EOF + `GossipPeers`), legacy shutdown v1→v2 fallback, pre-`0.4` UI branches, and all `COMPAT(sunset: ...)` shims are deleted.
+- **Foreign Classification**: every L0 frame uses 4-byte BE length-prefixed UTF-8 JSON carrying `plane: "l0"` and `epoch: 1`. Any peer omitting `epoch` (or speaking an unsupported epoch) is classified as **Foreign** — UI displays an unrecognized version notice and offers **Reinstall via SSH** as the sole recovery path.
+- **Storage Baseline `v1`**: SQLite migrations are compressed into baseline `v1`. Existing development databases matching baseline `v1` are tagged `v1` in-place; mismatched schemas fail fast with a clear error. Downgrading to a lower `storage_schema` requires restoring a matching DB backup.
 
 ---
 
-## 2. Original Problem & Goal (Historical Reference)
+## 2. Four-Layer Protocol Architecture
 
-During rapid iteration across multiple Windows/Linux machines, a running Desktop/CLI client or `tmated` node may encounter an older or incompatible `tmated` peer or `tmate-runner` process. Silent partial failures or garbled RPC frames degrade reliability.
+Layers are split by **endpoints × required version-skew tolerance**:
 
-Target behavior:
-1. **Strict Incompatibility Isolation**: Any peer `tmated` or `tmate-runner` outside the supported protocol compatibility window is **completely hidden** from normal operational views (Servers list, Sessions, Workspaces, Team Chat, Sync).
-2. **Explicit User Choice on Detection**: When incompatible peers or runners are detected on startup or Mesh discovery, prompt the user with a clear choice:
-   - **Exit** (stop and upgrade manually), or
-   - **Ignore incompatible peers** and continue connecting **only** to compatible nodes/runners.
-3. **Cleanup Visibility**: Provide a dedicated diagnostics / compatibility section (e.g. under **Servers → Updates / Compatibility** or **Settings**) listing every hidden incompatible `server` and `runner` (with version, protocol version, PID/endpoint, and last seen time) so users can inspect and clean up stale processes.
-4. **Auto-Upgrade on Compatible Connection**: When a peer is protocol-compatible (`N` / `N-1`) but running an older build version than the local node, automatically trigger rolling online upgrade (`tmated` self-upgrade / `StageBinaryChunk` + `CommitBinaryUpgrade`) once connected, keeping live `tmate-runner` PTYs intact.
+| Layer | Endpoints | Responsibilities | Starting Version | Compatibility Policy |
+|---|---|---|---|---|
+| **L0** Bootstrap / Lifecycle / Artifacts | Any process ↔ `tmated` (CLI/Desktop, Mesh peer, SSH contract) | `Hello`/`HelloAck` with `BuildInfo`, `Ping`/`Health`, `Restart`/`Shutdown`/`Rollback`/`Diagnostics`, `Stage`/`Activate`, `ListArtifacts`/`FetchArtifact`/`PushArtifact` + `Manifest`, `OpStatus`/`OpProgress` | `1` (`epoch: 1`) | **≥ 12 months or ≥ 2 minor releases** (whichever is longer). Additive optional fields only (`#[serde(default)]`); **zero L1/L2/L3 business types**. |
+| **L1** Local Control | Desktop / CLI ↔ local `tmated` | Business RPCs (short-lived connections) + long-lived subscription stream (`Subscribe { since_revision }` → monotonic revision events + `Resync` + visible-Pane PTY output) | `1` | **`N` / `N-1`** so Desktop and `tmated` can upgrade independently without breaking local control. |
+| **L2** Daemon ↔ Runner | `tmated` ↔ `tmate-runner` | PTY I/O, zero-loss re-attach, transparent Agent HTTP forwarding frames (`stream_id`, streaming/SSE), bounded hook queue drain | `1` | **Process-lifetime-bound**: compatible as long as any older live `tmate-runner` remains running; retired only after the last old runner exits. Core frozen; additive fields only; reuses L0 framing & range negotiation. |
+| **L3** Mesh Data Plane | `tmated` ↔ `tmated` | Authoritative workspace/tab/pane state sync, owner forwarding, append-only Team/Chat/Memory/Settings logs, presence | `1` | **`N` / `N-1`**, per-capability negotiation; `#[serde(flatten)] extra` preserves unknown fields across forwarding. |
 
 ---
 
-## 2. Proposed Architecture
+## 3. L0 Invariants, Artifacts & Recovery
 
-### 2.1 Compatibility Classification (`crates/protocol`)
+- **Fast Local IPC Mismatch**: `tmate-client` opens connections with L0 `Hello`, distinguishing transport errors (auto-spawn/retry) from typed version/epoch mismatch (`< 500 ms`).
+- **Auth-First Mesh Security**: `tmated` / `tmate-mesh-sync` verifies mTLS identity (`auth_id == node_id`) and pairing *before* classifying L1/L3 incompatibility or recording peers in `IncompatibleRegistry`. Paired incompatible peers stay connected in an authenticated **L0 control-only session** that supports heartbeat, `Stage`/`Activate`, `OpStatus`, and **L0 artifact transfer frames** (`ListArtifacts`/`FetchArtifact`/`PushArtifact`).
+- **Two-Phase Upgrade & Idempotency**: every L0 write carries an `operation_id`, acquires a per-node upgrade lock, enforces timeout/cancellation, emits `OpProgress` + supports `OpStatus`, and returns structured error codes. `Stage` verifies SHA-256 and manifest signer (GitHub `SHA256SUMS` or paired node key); `Activate` preserves `*.prev`, runs health checks, and auto-rolls back on failure.
+- **Boot-Loop Guard**: `K` consecutive crashes within `N` minutes after an upgrade automatically revert to `*.prev` and restore the pre-upgrade SQLite WAL backup.
+- **Frozen SSH Contract**: install paths, `tmated --version --json`, `tmate daemon start|stop|status` semantics/exit codes, data directory layout, IPC endpoint naming, and Mesh ports are frozen as part of L0 and guarded by golden tests.
 
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CompatibilityState {
-    /// Exact same protocol & app version.
-    Matched,
-    /// Protocol compatible (N / N-1), older app version -> eligible for auto-upgrade.
-    CompatibleUpgradeAvailable,
-    /// Protocol incompatible -> must be isolated & hidden from main views.
-    Incompatible,
-}
-```
+---
 
-- Extend `Hello` / `Welcome` (Mesh) and `RunnerRequest::Hello` / `HelloAck` (`tmate-runner`) with `#[serde(default)] pub min_supported_protocol: u32` and `#[serde(default)] pub app_version: String`.
+## 4. Runner Continuity & L2 Framing
 
-### 2.2 Daemon Isolation Registry (`apps/daemon`)
+- Each `tmate-runner` owns a loopback HTTP/1.1 endpoint + per-runner token (immutable for the runner's lifetime ≥ agent lifetime) for MCP forwarding and `/hook` delivery (`tmate-runner hook-emit` for command-based hooks).
+- During `tmated` restarts, hooks buffer in a bounded runner queue (drained over L2 upon re-attach) and in-flight MCP requests wait up to ~30 s before returning a JSON-RPC error.
+- Existing runners stay alive until their Pane exits; new Panes spawn the updated runner binary (copy-on-spawn / versioned path on Windows).
 
-- Maintain an in-memory + diagnostic `IncompatibleRegistry` holding:
-  - `incompatible_peers: Vec<IncompatiblePeerInfo>` (`node_id`, `server_id`, `mesh_addr`, `protocol_version`, `app_version`, `reason`, `detected_at_ms`)
-  - `incompatible_runners: Vec<IncompatibleRunnerInfo>` (`session_id`, `pid`, `socket_path`, `protocol_version`, `reason`)
-- Filter out incompatible peers from `ListServers`, `ListWorkspaces`, `ListSessions`, and Team dispatch resolution.
-- Add additive `ClientRequest` / `ClientResponse` variants:
-  - `ListIncompatibleEntities`
-  - `SetIncompatiblePolicy { ignore_incompatible: bool }`
-  - `CleanupIncompatibleRunner { session_id: String }` / `ForgetIncompatiblePeer { node_id: String }`
+---
 
-### 2.3 Auto-Upgrade Trigger (`apps/daemon`)
+## 5. Automated Guards & CI Matrix
 
-- When a Mesh peer completes mTLS `Hello`/`Welcome` with `CompatibilityState::CompatibleUpgradeAvailable` and the local node holds matching OS/arch binaries (or GitHub Release URL), queue a debounced rolling online upgrade (guarded against upgrade loops via per-peer backoff).
+- **Static Isolation Tests**: verify `L0` never references `L1`/`L2`/`L3` types, and `L2` never references `L1`/`L3` types.
+- **Four-Layer Golden Snapshots**: golden wire fixtures for `L0`, `L1`, `L2`, `L3` plus frozen SSH contract output (`tmated --version --json`, CLI exit codes).
+- **Cross-Version CI Matrix**: pins every published Epoch 1 release binary against `HEAD` and verifies bidirectional `Hello`, `Restart`, `Stage`/`Activate`, `Rollback`, and `OpStatus`.
 
-### 2.4 Desktop & CLI UX (`apps/desktop`, `apps/cli`)
-
-- **Desktop**: Show a dismissible blocking modal on first incompatible detection offering **`Exit`** or **`Ignore Incompatible & Continue`**, plus a **Compatibility / Cleanup** panel listing hidden peers and runners with one-click `Terminate Runner` / `Forget Peer`.
-- **CLI (`tmate`)**: `tmate status` prints a concise warning line when incompatible entities are isolated; `tmate compat ls` / `tmate compat cleanup` inspect and remove stale entries.

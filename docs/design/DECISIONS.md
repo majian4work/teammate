@@ -31,3 +31,42 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: No wire request existed for Self-Evolve worktree cleanup; desktop had no way to delete a Self-Evolve worktree without either executing `git` directly in `apps/desktop` or leaving stale daemon records.
 - **Reason**: Preserves `tmated` as the single owner of workspace/pane lifecycle and filesystem mutations, keeps `apps/desktop` strictly a thin `tmate-client` consumer, and centralizes strict path/branch safety guards inside `crates/self-evolve` + `tmated`.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Epoch 1 Clean Reset (`v0.4.0` Baseline)
+
+- **Decision**: Declare `v0.4.0` as **Epoch 1** (`epoch: 1`), reset all protocol layer versions to `1`, compress SQLite migrations into a single **baseline `v1`** (auto-tagging matching existing dev databases to preserve local data), remove all pre-`v0.4.0` legacy detection/shutdown heuristics and `COMPAT(sunset: ...)` shims, and classify any peer without `epoch` as **Foreign** (offering SSH reinstall only). Pre-`v0.4.0` GitHub Releases and tags will be deleted upon user confirmation at release time; application SemVer stays at `0.4.0` (never reset to `0.1.0`).
+- **Previous design**: Carried pre-L0 heuristic probes (bare EOF + `GossipPeers`), legacy v1→v2 shutdown fallback, pre-`0.4` UI branches, and incremental historical SQLite migrations.
+- **Reason**: Eliminates accumulated pre-release compatibility debt before `v0.4.0` freezes the L0 wire contract, giving Epoch 1 a clean, auditable baseline.
+- **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Four-Layer Protocol Architecture (`L0` / `L1` / `L2` / `L3`)
+
+- **Decision**: Partition wire protocols into four explicit layers based on endpoints and required version-skew tolerance (superseding the earlier three-layer split):
+  - **L0** (Bootstrap / Lifecycle / Artifacts, `v1`, `epoch: 1`): any process ↔ `tmated` + frozen SSH contract; calendar compatibility window **≥ 12 months / ≥ 2 minor releases**; additive optional fields only; carries `BuildInfo`, `Stage`/`Activate`, `ListArtifacts`/`FetchArtifact`/`PushArtifact`, `OpStatus`/`OpProgress`.
+  - **L1** (Local Control, `v1`): Desktop/CLI ↔ local `tmated`; `N` / `N-1`; short-lived RPCs + long-lived subscription stream.
+  - **L2** (`tmated` ↔ `tmate-runner`, `v1`): PTY I/O, re-attach, transparent Agent HTTP forwarding frames, bounded hook queue drain; compatible for the full lifetime of any running older `tmate-runner` (retired only after the last old runner exits); reuses L0 framing and range negotiation.
+  - **L3** (Mesh Data Plane, `v1`): `tmated` ↔ `tmated`; `N` / `N-1` with per-capability negotiation and `#[serde(flatten)] extra` unknown-field preservation.
+- **Previous design**: Three-layer split (`L0`/`L1`/`L2`) where `L2` mixed runner PTY framing and Mesh causal sync despite incompatible lifetime constraints, and binary upgrade frames were dropped in L0 control-only sessions.
+- **Reason**: Separates runner process-lifetime compatibility from cross-machine Mesh `N`/`N-1` sync, keeps L0 minimal yet wire-complete for cross-version artifact delivery, and enforces static isolation (`L0` independent of `L1`/`L2`/`L3`; `L2` independent of `L1`/`L3`).
+- **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Sink Agent Access Point (MCP & Hooks) into `tmate-runner`
+
+- **Decision**: Move the Agent Control loopback HTTP endpoint and per-pane authentication token from `tmated` into `tmate-runner`. Each runner binds a loopback HTTP/1.1 port with a per-runner token that lives as long as the runner (≥ agent lifetime), forwards MCP HTTP requests/responses (including streaming/SSE) transparently to `tmated` over L2 without parsing MCP, handles `/hook` (direct HTTP for Claude Code; `tmate-runner hook-emit` for Copilot/Codex/Gemini) with a bounded in-runner queue drained over L2 after `tmated` reconnects, and waits up to ~30 s on in-flight MCP requests during `tmated` restarts. Remove `tmated`'s Agent Control HTTP listener, global hook token, and `X-Tmate-Pane-Id` header trust.
+- **Previous design**: `tmated` bound `127.0.0.1:0` with a random global token on every startup, causing live agents inside `tmate-runner` to lose MCP and hook connectivity whenever `tmated` restarted or upgraded.
+- **Reason**: Makes agent URLs and tokens immutable across `tmated` restarts/upgrades, binds pane identity cryptographically to the runner without forgeable headers, and keeps `tmate-runner` content-agnostic and free of SQLite/Mesh/GUI dependencies.
+- **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Desktop Long-Lived L1 Subscription Stream
+
+- **Decision**: Add a single long-lived L1 subscription stream (`Subscribe { since_revision }` → monotonic revision-tagged event push + `Resync` on gap) between Desktop (and `tmate watch`) and local `tmated`, pushing workspace/tab/pane/team updates, agent/attention state, update status, credential detection changes, and visible-Pane terminal output (non-visible Panes receive a lightweight dirty flag). Keep request/response RPCs on short-lived connections, remove Desktop periodic polling timers and 60/180 ms PTY polling, and show a subtle "Reconnecting" state with `50 ms` → `1 s` exponential backoff on disconnect.
+- **Previous design**: Desktop opened a new IPC connection on periodic timers to re-fetch snapshots and short-polled terminal output every 60/180 ms, causing idle CPU overhead, delayed credential/state updates, and delayed restart detection.
+- **Reason**: Eliminates idle polling, delivers immediate UI updates (including `gh` login detection and `tmated` restart awareness), and cleanly separates push streaming from stateless request/response RPCs.
+- **Approver**: `@majian4work` (user)
+
+## 2026-12-29 — Linux Artifact Sources (`a + c`)
+
+- **Decision**: Supply Linux development and upgrade artifacts via two complementary sources integrated into the L0 Artifact Resolution Fallback Chain: **(a)** local builds performed on any Linux Mesh node automatically register in that node's artifact cache for direct P2P/relayed distribution across Mesh, and **(c)** CI publishes a rolling `dev` prerelease (not marked `latest`) on `main` commits.
+- **Previous design**: Ad-hoc local dev sync scripts and GitHub Release downloads only, with no shared Mesh artifact cache or rolling `dev` channel.
+- **Reason**: Source (a) works offline inside private LAN/Mesh clusters with zero external dependency, while source (c) provides zero-manual-effort cross-platform builds from CI.
+- **Approver**: `@majian4work` (user)

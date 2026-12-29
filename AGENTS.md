@@ -47,35 +47,37 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Agent-Driven Cross-Machine Mesh & Memory**:
   - Cross-machine delegation, handoff, and remote verification are performed on-demand by coding agents through Teammate's MCP Mesh tools rather than background auto-sync links. Shared local SQLite FTS5 + optional Hindsight agent memory is managed in the Labs **Memory** view.
 
-## 2. Protocol, Migration & Compatibility Sunset Discipline
+## 2. Protocol, Migration & Compatibility Sunset Discipline (Epoch 1)
 
-- **Three-Layer Protocol Architecture (`L0` / `L1` / `L2`)**:
-  - **L0 Bootstrap / Upgrade Plane (`crates/protocol/src/l0.rs`, Mesh `Hello` / control-only session, Runner `Hello` / re-attach)**:
-    - Owns an independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION`; both sides advertise `l0_supported: [min, max]` and negotiate the highest common version.
-    - **Long compatibility window**: every release MUST continue speaking all L0 versions shipped within the last **≥ 12 months / ≥ 2 minor app releases** (whichever is longer). Tag any L0 shims with `COMPAT(sunset: ..., scope: l0, ...)`.
-    - **Rules**: additive-only optional fields (`#[serde(default)]`); never rename/remove/retype; unknown fields ignored and unknown variants answered with `Unsupported`; negotiate new features via `control_capabilities: Vec<String>` before bumping `L0_VERSION`; carry **NO L1/L2 business structs** (`ServerCapabilities`, `ServerRecord`, `DaemonStatus`, `VersionVector`, etc.).
-    - **Outer transport is part of the L0 contract**: 4-byte BE length-prefixed UTF-8 JSON framing, JSON tagging, IPC endpoint naming, auth token/ACL, and Mesh mTLS + pairing cert format.
-    - If even L0 ranges have no overlap, UI must report "needs manual / SSH reinstall" and offer SSH bootstrap as the permanent fallback.
-    - **Mandatory change guard**: any modification to L0 MUST update the golden JSON snapshots in `crates/protocol` and pass the cross-version compatibility tests; a static test also enforces that `crates/protocol/src/l0.rs` never references L1/L2 types.
-  - **L1 Full Control Plane (`crates/protocol::control`, `ClientRequest`/`ClientResponse`)**: management RPCs (workspaces, tabs, panes, servers, teams, settings, status). Uses `PROTOCOL_VERSION` with normal Pre-1.0 / Post-1.0 policy.
-  - **L2 Data Plane (`crates/protocol::data`)**: PTY streams, events, Mesh sync, file/diff transfer. Uses `PROTOCOL_VERSION` + capability gating; runner I/O framing stays re-attachable across the L0 window.
+- **Epoch 1 Baseline (`v0.4.0`, `epoch = 1`)**:
+  - `v0.4.0` is the clean baseline of **Epoch 1** (see `docs/design/EPOCH1.md`). All four protocol layers (`L0`/`L1`/`L2`/`L3`) and SQLite storage schema start at **`1`**, while application SemVer continues monotonically from `0.4.0`.
+  - Carry **zero** pre-`v0.4.0` compatibility shims. Any peer whose handshake omits `epoch` (or advertises an unsupported epoch) is classified as **Foreign** and offers **SSH reinstall** only.
+- **Four-Layer Protocol Architecture (`L0` / `L1` / `L2` / `L3`)**:
+  - **L0 Bootstrap / Lifecycle / Artifacts (`crates/protocol/src/l0.rs`, Mesh L0 control-only session, frozen SSH contract)**:
+    - Owns independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION` with `epoch = 1`; both sides advertise `[min, max]` ranges and `BuildInfo` and negotiate the highest common version.
+    - **Long compatibility window**: every release MUST continue speaking all L0 versions shipped within the last **≥ 12 months / ≥ 2 minor app releases** (whichever is longer).
+    - **Rules**: additive-only optional fields (`#[serde(default)]`); never rename/remove/retype; unknown fields ignored and unknown variants answered with `Unsupported`; negotiate new features via `control_capabilities: Vec<String>` before bumping `L0_VERSION`; carry **NO L1/L2/L3 business structs** (`ServerCapabilities`, `ServerRecord`, `DaemonStatus`, `VersionVector`, etc.).
+    - **Outer transport & SSH contract are part of L0**: 4-byte BE length-prefixed UTF-8 JSON framing (`plane: "l0"`, `epoch: 1`), IPC endpoint naming, auth token/ACL, Mesh mTLS + pairing cert format, artifact transfer primitives (`ListArtifacts`/`FetchArtifact`/`PushArtifact` + signed `Manifest`), and frozen SSH install/version/daemon CLI conventions.
+    - If even L0 ranges have no overlap, UI reports "unrecognized / incompatible version" and offers SSH reinstall as the permanent fallback.
+    - **Mandatory change guard**: any modification to L0 MUST update the golden JSON snapshots in `crates/protocol` and pass cross-version compatibility tests; static tests enforce that `L0` never references `L1`/`L2`/`L3` types.
+  - **L1 Local Control (`ClientRequest` / `ClientResponse` + Subscription Stream)**: Desktop/CLI ↔ local `tmated` short-lived business RPCs and long-lived subscription stream (`Subscribe { since_revision }` + `Resync`). Enforces `N` / `N-1` rolling compatibility.
+  - **L2 Daemon ↔ Runner (`tmated` ↔ `tmate-runner`)**: PTY I/O, zero-loss re-attach, transparent Agent HTTP forwarding frames, and bounded hook queue drain. Compatible for the **entire lifetime of any older live `tmate-runner`** (retired only after the last old runner exits); core frozen, additive fields only, reuses L0 framing & range negotiation, and static tests enforce that `L2` never references `L1`/`L3` types.
+  - **L3 Mesh Data Plane (`tmated` ↔ `tmated`)**: cross-machine workspace/tab/pane state sync, owner forwarding, Team Chat, and presence. Enforces `N` / `N-1` with per-capability negotiation and `#[serde(flatten)] extra` to preserve unknown fields across `N-1` relays.
 - **Distinguish Backward vs. Forward Compatibility**:
-  - **Backward compatibility** (`N` reads `N-1`): new `tmated` / `tmate-desktop` reads older SQLite schemas, config files, and requests from older peers.
-  - **Forward compatibility** (`N-1` tolerates `N`): older peers ignore unknown wire fields (`#[serde(default)]`, non-destructive schema expansion) so multi-machine Mesh rolling upgrades and crash rollbacks stay safe.
+  - **Backward compatibility** (`N` reads `N-1`): new `tmated` / `tmate-desktop` reads older SQLite schemas, config files, and requests from older Epoch 1 peers.
+  - **Forward compatibility** (`N-1` tolerates `N`): older peers ignore unknown wire fields (`#[serde(default)]`, `#[serde(flatten)] extra`, non-destructive schema expansion) so multi-machine Mesh rolling upgrades and crash rollbacks stay safe.
+- **Storage Schema Discipline**:
+  - SQLite schema starts at **baseline `v1`** and moves forward only via Expand-Contract migrations; downgrading to a lower `storage_schema` MUST restore a matching pre-upgrade DB backup (otherwise rejected).
 - **Scope Matrix (What Needs Compatibility vs. Delete Immediately)**:
-  - **No compatibility needed (delete directly)**: pure UI state, in-memory structs, internal helpers, and unpublished/in-progress concepts not yet shipped in a tagged release.
-  - **Compatibility required**: wire protocols in `crates/protocol` (cross-machine Mesh peers), local persisted state in `crates/storage` (SQLite) / `servers.toml` / `.env`, and public CLI flags from already-released versions.
-- **Phase Gate (`Pre-1.0` vs `Post-1.0`)**:
-  - **Pre-1.0 (rapid iteration)**: maintain compatibility only with the **immediately preceding released Git tag** (or live remote peer version); refactor unpublished changes cleanly without leaving shims.
-  - **Post-1.0 (stable releases)**: strictly enforce `N` / `N-1` rolling compatibility across adjacent minor releases.
-- **Mandatory Sunset Tag (`COMPAT(sunset: ...)`) & Expand-Contract Cleanup**:
-  - Every field, branch, or migration shim kept solely for compatibility MUST carry a grep-able sunset tag:
-    `// COMPAT(sunset: v0.x.0, scope: protocol|storage, reason: ...)`
-  - **Release `N` (Expand + Deprecate)**: introduce the new representation, stop writing legacy logic, and tag legacy fields with `COMPAT(sunset: v(N+1))`.
-  - **Release `N+1` (Contract + Clean)**: once `MIN_COMPAT_VERSION` advances to `>= N`, grep `COMPAT(sunset:` and delete all expired shims in a dedicated cleanup commit (including SQLite column/table cleanup migrations).
-- **Wire & Storage Rules**:
+  - **No compatibility needed (delete directly)**: pure UI state, in-memory structs, internal helpers, and unpublished/in-progress concepts not yet shipped in an Epoch 1 tagged release.
+  - **Compatibility required (from Epoch 1 `v0.4.0` onward)**: wire protocols in `crates/protocol` (`L0`/`L1`/`L2`/`L3`), local persisted state in `crates/storage` (SQLite) / `servers.toml` / `.env`, and frozen SSH/CLI contracts from already-released Epoch 1 versions.
+- **Mandatory Sunset Tag (`COMPAT(sunset: ...)`) & Expand-Contract Cleanup (Post-`v0.4.0`)**:
+  - After `v0.4.0` ships, every field, branch, or migration shim kept solely for Epoch 1 compatibility MUST carry a grep-able sunset tag:
+    `// COMPAT(sunset: v0.x.0, scope: l0|l1|l2|l3|storage, reason: ...)`
+  - Once the minimum supported version advances past the sunset target, delete expired shims in a dedicated cleanup commit.
+- **Wire Rules**:
   - Always use `#[serde(default)]` on newly added wire fields in `crates/protocol`.
-  - Never rename or remove an existing released wire variant or SQLite column needed by `N-1` before its sunset version.
+  - Never rename or remove an existing released Epoch 1 wire variant or SQLite column needed by `N-1` before its sunset version.
 
 ## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 
