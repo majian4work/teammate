@@ -1,5 +1,91 @@
 use crate::*;
 
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_remote_start_failure_summary(
+    server_id: &str,
+    raw_stderr: &str,
+) -> Option<String> {
+    let trimmed = raw_stderr.trim();
+    if trimmed.starts_with("Updated binaries on ") && trimmed.contains("tmated failed to start:") {
+        return trimmed.lines().next().map(str::to_string);
+    }
+    const MARKER: &str = "tmated socket did not become ready";
+    let idx = trimmed.find(MARKER)?;
+    let after = &trimmed[idx..];
+    let log_lines: Vec<String> = after
+        .lines()
+        .skip(1)
+        .map(|l| strip_ansi_codes(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let best_line = log_lines
+        .iter()
+        .rev()
+        .find(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("refusing")
+                || lower.contains("incompatible")
+                || lower.contains("panic")
+        })
+        .or_else(|| log_lines.last())
+        .cloned()
+        .unwrap_or_else(|| "daemon exited before creating IPC socket".to_string());
+    Some(format!(
+        "Updated binaries on {server_id} but tmated failed to start: {best_line}"
+    ))
+}
+
+pub(crate) fn select_primary_bootstrap_error(
+    server_id: &str,
+    delegation_failures: &[(String, String)],
+    peer_fetch_failures: &[(String, String)],
+    github_err: &str,
+) -> String {
+    // 1. Most informative: binaries were pushed via a delegated peer, but remote tmated failed to start.
+    for (peer, detail) in delegation_failures {
+        if let Some(summary) = extract_remote_start_failure_summary(server_id, detail) {
+            let mut msg = format!("{summary} (via {peer})");
+            if let Some((fp, fe)) = peer_fetch_failures.first() {
+                msg.push_str(&format!("; fallback fetch from {fp} failed: {fe}"));
+            }
+            return msg;
+        }
+    }
+    // 2. L0 FetchArtifactChunk fallback was attempted and failed.
+    if let Some((peer, detail)) = peer_fetch_failures.first() {
+        let mut msg = format!("Fetching artifacts from {peer} failed: {detail}");
+        if let Some((dp, de)) = delegation_failures.first() {
+            msg.push_str(&format!("; delegation via {dp} failed: {de}"));
+        }
+        return msg;
+    }
+    // 3. Delegation was attempted and failed (e.g. peer SSH error).
+    if let Some((peer, detail)) = delegation_failures.first() {
+        return format!("Delegated update via {peer} failed: {detail}");
+    }
+    // 4. Only surface GitHub Releases 404/error when earlier stages were not applicable.
+    github_err.to_string()
+}
+
 pub(crate) struct ExecuteRemoteBootstrapArgs {
     pub(crate) server_id: String,
     pub(crate) target_os: String,
@@ -1052,6 +1138,8 @@ impl TmatedEngine {
         } else {
             Vec::new()
         };
+        let mut delegation_failures: Vec<(String, String)> = Vec::new();
+        let mut peer_fetch_failures: Vec<(String, String)> = Vec::new();
         let is_cross_platform = !known_os.eq_ignore_ascii_case(std::env::consts::OS)
             || !known_arch.eq_ignore_ascii_case(std::env::consts::ARCH);
         if !delegated && is_cross_platform && !candidate_peers.is_empty() {
@@ -1105,6 +1193,7 @@ impl TmatedEngine {
                             error = %err,
                             "delegated SSH bootstrap failed; will try next peer or fall back to L0 FetchArtifact"
                         );
+                        delegation_failures.push((peer_slug.clone(), err));
                     }
                 }
             }
@@ -1215,7 +1304,7 @@ impl TmatedEngine {
             Ok(None) => {}
         }
 
-        let (audit_action, outcome) = if let Some(early) = early_outcome {
+        let (audit_action, mut outcome) = if let Some(early) = early_outcome {
             early
         } else {
             // Probe remote OS/arch and existing binaries first so we pick the right strategy.
@@ -1569,6 +1658,7 @@ impl TmatedEngine {
                                                 error = %err,
                                                 "L0 FetchArtifactChunk from peer failed"
                                             );
+                                            peer_fetch_failures.push((peer_slug.clone(), err));
                                         }
                                     }
                                 }
@@ -1635,12 +1725,18 @@ impl TmatedEngine {
                                     false
                                 };
                                 if preflight_not_found {
-                                    let err_msg = format_bootstrap_download_failure(
+                                    let github_err = format_bootstrap_download_failure(
                                         &tag,
                                         &effective_os,
                                         &effective_arch,
                                         "HTTP 404 Not Found",
                                         "HTTP 404 Not Found",
+                                    );
+                                    let err_msg = select_primary_bootstrap_error(
+                                        &server_id,
+                                        &delegation_failures,
+                                        &peer_fetch_failures,
+                                        &github_err,
                                     );
                                     (
                                         "server.bootstrap_github",
@@ -1796,12 +1892,18 @@ impl TmatedEngine {
                                             }
                                             Ok(Err(local_err)) => {
                                                 let mut failed = remote_out;
-                                                failed.stderr = format_bootstrap_download_failure(
+                                                let github_err = format_bootstrap_download_failure(
                                                     &tag,
                                                     &effective_os,
                                                     &effective_arch,
                                                     &failed.stderr,
                                                     &local_err,
+                                                );
+                                                failed.stderr = select_primary_bootstrap_error(
+                                                    &server_id,
+                                                    &delegation_failures,
+                                                    &peer_fetch_failures,
+                                                    &github_err,
                                                 );
                                                 ("server.bootstrap_github", failed)
                                             }
@@ -1820,6 +1922,14 @@ impl TmatedEngine {
                 }
             }
         };
+
+        if !outcome.succeeded
+            && let Some(summary) =
+                extract_remote_start_failure_summary(&outcome.plan.server_id, &outcome.stderr)
+            && !outcome.stderr.trim_start().starts_with(&summary)
+        {
+            outcome.stderr = format!("{summary}\n{}", outcome.stderr.trim());
+        }
 
         let artifact_source_tag = match audit_action {
             "server.bootstrap_peer_fetch_scp" => Some("peer_fetch".to_string()),

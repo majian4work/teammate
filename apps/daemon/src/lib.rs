@@ -6062,4 +6062,54 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             "ssh_config entry on same IP+port should still link as alias"
         );
     }
+
+    #[test]
+    fn bootstrap_error_chain_prefers_informative_stage_over_github_404() {
+        let remote_start_stderr = "tmated socket did not become ready within 15s:\n\
+            2026-12-29T15:33:00Z INFO tmated starting\n\
+            \x1b[31mERROR\x1b[0m storage: incompatible pre-Epoch-1 database schema";
+        let summary = crate::handlers::servers::extract_remote_start_failure_summary(
+            "foreign-024",
+            remote_start_stderr,
+        )
+        .expect("should extract remote start summary");
+        assert_eq!(
+            summary,
+            "Updated binaries on foreign-024 but tmated failed to start: ERROR storage: incompatible pre-Epoch-1 database schema"
+        );
+
+        let gh_404 = "No v0.4.0 build available on GitHub Releases";
+
+        // 1. Delegation installed binaries but remote tmated failed to start -> wins over L0 & GitHub 404.
+        let err1 = crate::handlers::servers::select_primary_bootstrap_error(
+            "foreign-024",
+            &[("bmg-dev".into(), remote_start_stderr.into())],
+            &[("bmg-dev".into(), "manifest version invalid".into())],
+            gh_404,
+        );
+        assert!(err1.starts_with(
+            "Updated binaries on foreign-024 but tmated failed to start: ERROR storage:"
+        ));
+        assert!(err1.contains("via bmg-dev"));
+        assert!(!err1.contains("No v0.4.0 build"));
+
+        // 2. Peer L0 fetch failed -> wins over GitHub 404.
+        let err2 = crate::handlers::servers::select_primary_bootstrap_error(
+            "foreign-024",
+            &[("bmg-dev".into(), "SSH connection refused".into())],
+            &[("bmg-dev".into(), "SHA-256 mismatch".into())],
+            gh_404,
+        );
+        assert!(err2.starts_with("Fetching artifacts from bmg-dev failed: SHA-256 mismatch"));
+        assert!(!err2.contains("No v0.4.0 build"));
+
+        // 3. Only when earlier stages were not applicable does GitHub 404 surface as primary.
+        let err3 = crate::handlers::servers::select_primary_bootstrap_error(
+            "foreign-024",
+            &[],
+            &[],
+            gh_404,
+        );
+        assert_eq!(err3, gh_404);
+    }
 }
