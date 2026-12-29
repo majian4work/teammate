@@ -956,13 +956,23 @@ impl TmatedEngine {
         .await;
 
         let persist_res = match fetch_res {
-            Ok(()) => crate::artifacts::persist_verified_artifact_bundle(
-                &self.config.data_dir,
-                &chosen.version,
-                target_os,
-                target_arch,
-                &fetched_files,
-            ),
+            Ok(()) => {
+                let data_dir = self.config.data_dir.clone();
+                let chosen_version = chosen.version.clone();
+                let os_owned = target_os.to_string();
+                let arch_owned = target_arch.to_string();
+                tokio::task::spawn_blocking(move || {
+                    crate::artifacts::persist_verified_artifact_bundle(
+                        &data_dir,
+                        &chosen_version,
+                        &os_owned,
+                        &arch_owned,
+                        &fetched_files,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("persist artifact bundle task failed: {e}")))
+            }
             Err(e) => Err(e),
         };
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1108,8 +1118,17 @@ impl TmatedEngine {
             &'static str,
             tmate_ssh_bootstrap::RemoteBootstrapExecution,
         )> = None;
-        let known_local_artifact =
-            lookup_local_artifact_dir(&self.config.data_dir, &tag, &known_os, &known_arch);
+        let known_local_artifact = {
+            let data_dir = self.config.data_dir.clone();
+            let tag_lookup = tag.clone();
+            let os_lookup = known_os.clone();
+            let arch_lookup = known_arch.clone();
+            tokio::task::spawn_blocking(move || {
+                lookup_local_artifact_dir(&data_dir, &tag_lookup, &os_lookup, &arch_lookup)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("local artifact lookup task failed: {e}")))
+        };
         match known_local_artifact {
             Err(artifact_err) => {
                 let preflight_plan = build_github_release_plan(
@@ -1297,15 +1316,28 @@ impl TmatedEngine {
                     // ① Local artifact directory (<data_dir>/artifacts/<version>/<os>-<arch>/, SHA-256 verified)
                     // ② Same OS/arch running local binaries (tmated / tmate-runner / tmate)
                     // ③ GitHub Release fallback
-                    let artifact_source = resolve_bootstrap_artifact_source(
-                        &self.config.data_dir,
-                        &tag,
-                        &effective_os,
-                        &effective_arch,
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                        &local_bins,
-                    );
+                    let artifact_source = {
+                        let data_dir = self.config.data_dir.clone();
+                        let tag_resolve = tag.clone();
+                        let os_resolve = effective_os.clone();
+                        let arch_resolve = effective_arch.clone();
+                        let bins_resolve = local_bins.clone();
+                        tokio::task::spawn_blocking(move || {
+                            resolve_bootstrap_artifact_source(
+                                &data_dir,
+                                &tag_resolve,
+                                &os_resolve,
+                                &arch_resolve,
+                                std::env::consts::OS,
+                                std::env::consts::ARCH,
+                                &bins_resolve,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(format!("resolve artifact source task failed: {e}"))
+                        })
+                    };
                     match artifact_source {
                         Err(artifact_err) => {
                             let plan = build_github_release_plan(

@@ -421,13 +421,18 @@ impl TmatedEngine {
                         )),
                     };
                 }
-                let manifests = crate::artifacts::list_available_artifacts(
-                    &self.config.data_dir,
-                    DAEMON_VERSION,
-                    version.as_deref(),
-                    os.as_deref(),
-                    arch.as_deref(),
-                );
+                let data_dir = self.config.data_dir.clone();
+                let manifests = tokio::task::spawn_blocking(move || {
+                    crate::artifacts::list_available_artifacts(
+                        &data_dir,
+                        DAEMON_VERSION,
+                        version.as_deref(),
+                        os.as_deref(),
+                        arch.as_deref(),
+                    )
+                })
+                .await
+                .unwrap_or_default();
                 MeshFrame::ListArtifactsAck {
                     request_id,
                     accepted: true,
@@ -472,13 +477,21 @@ impl TmatedEngine {
                         )),
                     };
                 }
-                match crate::artifacts::read_artifact_chunk(
-                    &self.config.data_dir,
-                    &manifest_id,
-                    &file_name,
-                    offset,
-                    max_len,
-                ) {
+                let data_dir = self.config.data_dir.clone();
+                let req_manifest_id = manifest_id.clone();
+                let req_file_name = file_name.clone();
+                let chunk_res = tokio::task::spawn_blocking(move || {
+                    crate::artifacts::read_artifact_chunk(
+                        &data_dir,
+                        &req_manifest_id,
+                        &req_file_name,
+                        offset,
+                        max_len,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("artifact chunk task failed: {e}")));
+                match chunk_res {
                     Ok((data, total_size, sha256, eof)) => MeshFrame::FetchArtifactChunkAck {
                         request_id,
                         manifest_id,

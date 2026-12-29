@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use tmate_protocol::l0::{ArtifactFileInfo, ArtifactManifest};
 
@@ -8,6 +10,76 @@ use crate::release::{find_local_server_binaries, sha256_file};
 
 pub(crate) const MAX_ARTIFACT_CHUNK_LEN: u32 = 512 * 1024;
 pub(crate) const DEFAULT_ARTIFACT_CHUNK_LEN: u32 = 256 * 1024;
+
+const MAX_SHA256_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedFileHash {
+    size: u64,
+    mtime: SystemTime,
+    sha256: String,
+}
+
+fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, CachedFileHash>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileHash>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn sha256_compute_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn sha256_compute_count_for(path: &Path) -> usize {
+    sha256_compute_counts()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(path).copied())
+        .unwrap_or(0)
+}
+
+fn cached_sha256_if_present(path: &Path, size: u64, mtime: Option<SystemTime>) -> Option<String> {
+    let mtime = mtime?;
+    let guard = sha256_cache().lock().ok()?;
+    guard
+        .get(path)
+        .filter(|entry| entry.size == size && entry.mtime == mtime)
+        .map(|entry| entry.sha256.clone())
+}
+
+fn cached_sha256_file(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let size = meta.len();
+    let mtime = meta.modified().ok();
+    if let Some(hit) = cached_sha256_if_present(path, size, mtime) {
+        return Ok(hit);
+    }
+
+    let digest = sha256_file(path)?;
+    #[cfg(test)]
+    if let Ok(mut counts) = sha256_compute_counts().lock() {
+        *counts.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+
+    if let Some(mtime) = mtime
+        && let Ok(mut guard) = sha256_cache().lock()
+    {
+        if guard.len() >= MAX_SHA256_CACHE_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedFileHash {
+                size,
+                mtime,
+                sha256: digest.clone(),
+            },
+        );
+    }
+    Ok(digest)
+}
 
 /// Verified local artifact bundle stored under
 /// `<data_dir>/artifacts/<version>/<os>-<arch>/`.
@@ -214,7 +286,7 @@ pub(crate) fn lookup_local_artifact_dir(
                 dir.display()
             ));
         };
-        let actual_hash = sha256_file(&bin_path).map_err(|e| {
+        let actual_hash = cached_sha256_file(&bin_path).map_err(|e| {
             format!(
                 "Failed to compute SHA-256 for local artifact {}: {e}",
                 bin_path.display()
@@ -307,7 +379,7 @@ fn build_manifest_files(binaries: &[(String, PathBuf)]) -> Result<Vec<ArtifactFi
     for (name, path) in binaries {
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("stat artifact `{name}` ({}): {e}", path.display()))?;
-        let sha256 = sha256_file(path)
+        let sha256 = cached_sha256_file(path)
             .map_err(|e| format!("sha256 artifact `{name}` ({}): {e}", path.display()))?;
         files.push(ArtifactFileInfo {
             name: name.clone(),
@@ -488,12 +560,19 @@ pub(crate) fn read_artifact_chunk(
     let path = resolve_artifact_file_path(data_dir, manifest_id, file_name)?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("stat artifact `{file_name}`: {e}"))?;
     let total_size = meta.len();
-    let sha256 = sha256_file(&path).map_err(|e| format!("hash artifact `{file_name}`: {e}"))?;
     if offset > total_size {
         return Err(format!(
             "offset {offset} exceeds total_size {total_size} for `{file_name}`"
         ));
     }
+    // Reuse the path+size+mtime SHA-256 cache so chunked transfers are O(N) instead of O(N^2).
+    // Only compute on cache miss at offset == 0; subsequent chunks return the cached hash if
+    // present (or empty string without triggering a full-file re-hash).
+    let sha256 = if offset == 0 {
+        cached_sha256_file(&path).map_err(|e| format!("hash artifact `{file_name}`: {e}"))?
+    } else {
+        cached_sha256_if_present(&path, total_size, meta.modified().ok()).unwrap_or_default()
+    };
     let want = if max_len == 0 {
         DEFAULT_ARTIFACT_CHUNK_LEN
     } else {
@@ -543,7 +622,8 @@ pub(crate) fn persist_verified_artifact_bundle(
         if !is_allowed_artifact_file_name(name) {
             return Err(format!("disallowed fetched artifact file `{name}`"));
         }
-        let actual = sha256_file(src_path).map_err(|e| format!("hash fetched `{name}`: {e}"))?;
+        let actual =
+            cached_sha256_file(src_path).map_err(|e| format!("hash fetched `{name}`: {e}"))?;
         if !actual.eq_ignore_ascii_case(expected_sha256) {
             return Err(format!(
                 "SHA-256 mismatch for fetched `{name}`: expected {expected_sha256}, got {actual}"
@@ -817,5 +897,60 @@ mod tests {
             persist_verified_artifact_bundle(dst_tmp.path(), "v0.4.1", "linux", "aarch64", &bad)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn chunked_artifact_reads_compute_sha256_once_per_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = write_fake_artifact_dir(tmp.path(), "v0.4.0", "linux", "aarch64", true);
+        let tmated_path = src_dir.join("tmated");
+        let runner_path = src_dir.join("tmate-runner");
+        let cli_path = src_dir.join("tmate");
+
+        // Listing manifests twice must still compute each file's SHA-256 only once.
+        let manifests = list_available_artifacts(
+            tmp.path(),
+            "0.4.0",
+            Some("v0.4.0"),
+            Some("linux"),
+            Some("aarch64"),
+        );
+        let _manifests_again = list_available_artifacts(
+            tmp.path(),
+            "0.4.0",
+            Some("v0.4.0"),
+            Some("linux"),
+            Some("aarch64"),
+        );
+        let cache_manifest = manifests
+            .iter()
+            .find(|m| m.source == "local_cache")
+            .expect("cached manifest should be listed");
+
+        // Read `tmated` across many small chunks (3 bytes each) — must never re-hash any file.
+        let mut offset = 0u64;
+        let mut chunk_count = 0usize;
+        loop {
+            let (chunk, _total, _sha, eof) =
+                read_artifact_chunk(tmp.path(), &cache_manifest.manifest_id, "tmated", offset, 3)
+                    .expect("chunk read should succeed");
+            chunk_count += 1;
+            offset += chunk.len() as u64;
+            if eof {
+                break;
+            }
+        }
+        assert!(
+            chunk_count >= 5,
+            "expected multiple chunks, got {chunk_count}"
+        );
+        assert_eq!(sha256_compute_count_for(&tmated_path), 1);
+        assert_eq!(sha256_compute_count_for(&runner_path), 1);
+        assert_eq!(sha256_compute_count_for(&cli_path), 1);
+
+        // Changing a file invalidates its cache entry and triggers a fresh SHA-256 computation.
+        std::fs::write(&tmated_path, b"modified-tmated-payload-longer").unwrap();
+        let _ = cached_sha256_file(&tmated_path).unwrap();
+        assert_eq!(sha256_compute_count_for(&tmated_path), 2);
     }
 }
