@@ -5,6 +5,7 @@ impl TmatedEngine {
         let _ = self.sync_ssh_config_servers();
         match self.store.list_servers() {
             Ok(servers) => {
+                let isolated = Self::isolated_server_ids_from(&servers);
                 let filtered = self
                     .dedupe_local_servers(servers)
                     .into_iter()
@@ -15,7 +16,7 @@ impl TmatedEngine {
                                 s.node_id.as_deref(),
                                 s.mesh_addr.as_deref(),
                             )
-                            || !self.is_server_isolated(&s.id, s.node_id.as_deref())
+                            || !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref())
                     })
                     .map(|mut s| {
                         if self.mesh.is_peer_foreign(
@@ -35,12 +36,11 @@ impl TmatedEngine {
     }
 
     pub(crate) fn handle_get_status(&self) -> ClientResponse {
-        let servers: Vec<ServerRecord> = self
-            .store
-            .list_servers()
-            .unwrap_or_default()
+        let all_servers = self.store.list_servers().unwrap_or_default();
+        let isolated = Self::isolated_server_ids_from(&all_servers);
+        let servers: Vec<ServerRecord> = all_servers
             .into_iter()
-            .filter(|s| !self.is_server_isolated(&s.id, s.node_id.as_deref()))
+            .filter(|s| !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref()))
             .collect();
         let online_servers = servers
             .iter()
@@ -51,7 +51,7 @@ impl TmatedEngine {
             .list_panes()
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| !self.is_pane_isolated(s))
+            .filter(|s| !self.is_pane_isolated_in(&isolated, s))
             .collect();
         let active_panes = sessions
             .iter()

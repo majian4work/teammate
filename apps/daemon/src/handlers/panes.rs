@@ -4,7 +4,8 @@ impl TmatedEngine {
     pub(crate) async fn handle_list_panes(&self) -> ClientResponse {
         match self.store.list_panes() {
             Ok(mut sessions) => {
-                sessions.retain(|sess| !self.is_pane_isolated(sess));
+                let isolated = self.load_isolated_server_ids();
+                sessions.retain(|sess| !self.is_pane_isolated_in(&isolated, sess));
                 // Probe all running local runners concurrently so N sessions finish in ~1 RTT.
                 let mut probe_set = tokio::task::JoinSet::new();
                 for (idx, sess) in sessions.iter().enumerate() {

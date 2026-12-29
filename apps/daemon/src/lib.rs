@@ -1556,13 +1556,14 @@ impl TmatedEngine {
         // (i.e. NOT explicitly closed by the user or exited normally with `exit`) after an OS
         // reboot, power loss, or runner crash. Restores run concurrently so startup stays fast.
         if let Ok(sessions) = self.store.list_panes() {
+            let isolated = self.load_isolated_server_ids();
             let orphaned: Vec<PaneRecord> = sessions
                 .into_iter()
                 .filter(|sess| {
                     self.is_local_server_id(&sess.server_id)
                         && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
                         && !live_pane_ids.contains(&sess.id)
-                        && !self.is_pane_isolated(sess)
+                        && !self.is_pane_isolated_in(&isolated, sess)
                 })
                 .collect();
 
@@ -2415,9 +2416,12 @@ impl TmatedEngine {
                 }
                 ClientRequest::ListWorkspaces => match self.store.list_workspaces() {
                     Ok(ws) => {
+                        let isolated = self.load_isolated_server_ids();
                         let filtered = ws
                             .into_iter()
-                            .filter(|w| !self.is_server_isolated(&w.primary_server_id, None))
+                            .filter(|w| {
+                                !self.is_server_isolated_in(&isolated, &w.primary_server_id, None)
+                            })
                             .collect();
                         ClientResponse::Workspaces(filtered)
                     }
@@ -2778,13 +2782,15 @@ impl TmatedEngine {
                     self.handle_mark_pane_read(pane_id, is_forwarded).await
                 }
                 ClientRequest::GetAgentDiagnostics => {
+                    let isolated = self.load_isolated_server_ids();
                     let local_sessions: Vec<PaneRecord> = self
                         .store
                         .list_panes()
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|s| {
-                            self.is_local_server_id(&s.server_id) && !self.is_pane_isolated(s)
+                            self.is_local_server_id(&s.server_id)
+                                && !self.is_pane_isolated_in(&isolated, s)
                         })
                         .collect();
                     let endpoint_active = self.has_active_runner_bridge();
@@ -5638,5 +5644,123 @@ mod env_sync_tests {
         assert!(!should_preflight_release_before_ssh(
             "linux", "x86_64", "windows", "x86_64", false, false
         ));
+    }
+
+    #[tokio::test]
+    async fn per_request_isolation_filters_foreign_and_preserves_non_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            ipc_endpoint: dir
+                .path()
+                .join("per-req-iso.sock")
+                .to_string_lossy()
+                .to_string(),
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("per-req-iso-test".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: false,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "foreign-srv".into(),
+                display_name: "foreign-srv".into(),
+                server_slug: Some("foreign-slug".into()),
+                node_id: Some("node-foreign-1".into()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Foreign,
+                mesh_addr: Some("10.0.0.2:47200".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "healthy-srv".into(),
+                display_name: "healthy-srv".into(),
+                server_slug: Some("healthy-slug".into()),
+                node_id: Some("node-healthy-1".into()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.0.0.3:47200".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        for (ws_id, srv_id) in [
+            ("ws-foreign-id", "foreign-srv"),
+            ("ws-foreign-slug", "foreign-slug"),
+            ("ws-healthy", "healthy-srv"),
+        ] {
+            engine
+                .store
+                .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                    id: ws_id.into(),
+                    name: ws_id.into(),
+                    primary_server_id: srv_id.into(),
+                    root_path: format!("/tmp/{ws_id}"),
+                    workspace_num: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        for (pane_id, ws_id, srv_id) in [
+            ("pane-foreign-id", "ws-foreign-id", "foreign-srv"),
+            ("pane-foreign-node", "ws-foreign-slug", "node-foreign-1"),
+            ("pane-healthy", "ws-healthy", "healthy-srv"),
+        ] {
+            engine
+                .store
+                .upsert_pane(&PaneRecord {
+                    id: pane_id.into(),
+                    title: "shell".into(),
+                    workspace_id: ws_id.into(),
+                    workspace_name: ws_id.into(),
+                    workspace_num: 1,
+                    tab_num: 1,
+                    pane_num: 1,
+                    server_id: srv_id.into(),
+                    working_dir: format!("/tmp/{ws_id}"),
+                    runtime: tmate_domain::RuntimeKind::LoginShell,
+                    status: PaneStatus::Running,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let mk_env = |request| tmate_protocol::ClientEnvelope {
+            protocol_version: tmate_protocol::PROTOCOL_VERSION,
+            request_id: "per-req-iso".into(),
+            idempotency_key: None,
+            request,
+        };
+
+        let ClientResponse::Workspaces(workspaces) = engine
+            .handle_request(mk_env(ClientRequest::ListWorkspaces))
+            .await
+        else {
+            panic!("expected Workspaces response");
+        };
+        assert!(!workspaces.iter().any(|w| w.id == "ws-foreign-id"));
+        assert!(!workspaces.iter().any(|w| w.id == "ws-foreign-slug"));
+        assert!(workspaces.iter().any(|w| w.id == "ws-healthy"));
+
+        let ClientResponse::Panes(panes) = engine
+            .handle_request(mk_env(ClientRequest::ListPanes))
+            .await
+        else {
+            panic!("expected Panes response");
+        };
+        assert!(!panes.iter().any(|p| p.id == "pane-foreign-id"));
+        assert!(!panes.iter().any(|p| p.id == "pane-foreign-node"));
+        assert!(panes.iter().any(|p| p.id == "pane-healthy"));
+
+        let _ = engine.shutdown_tx.send(true);
     }
 }

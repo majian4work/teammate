@@ -481,25 +481,67 @@ impl TmatedEngine {
             .any(|r| r.pane_id == pane_id || r.runner_id == pane_id)
     }
 
+    pub(crate) fn isolated_server_ids_from(
+        servers: &[ServerRecord],
+    ) -> std::collections::HashSet<String> {
+        let mut isolated = std::collections::HashSet::new();
+        for s in servers {
+            if s.status == ServerStatus::Foreign {
+                isolated.insert(s.id.clone());
+                if let Some(nid) = s.node_id.as_deref() {
+                    isolated.insert(nid.to_string());
+                }
+                if let Some(slug) = s.server_slug.as_deref() {
+                    isolated.insert(slug.to_string());
+                }
+            }
+        }
+        isolated
+    }
+
+    pub(crate) fn load_isolated_server_ids(&self) -> std::collections::HashSet<String> {
+        // Persisted `ServerRecord.status == Foreign` is the single source of truth across
+        // daemon restarts (in-memory `incompatible_peers` starts empty after restart).
+        self.store
+            .list_servers()
+            .map(|servers| Self::isolated_server_ids_from(&servers))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_server_isolated_in(
+        &self,
+        isolated: &std::collections::HashSet<String>,
+        server_id: &str,
+        node_id: Option<&str>,
+    ) -> bool {
+        self.mesh.is_peer_incompatible(server_id, node_id)
+            || isolated.contains(server_id)
+            || node_id.is_some_and(|nid| isolated.contains(nid))
+    }
+
+    pub(crate) fn is_pane_isolated_in(
+        &self,
+        isolated: &std::collections::HashSet<String>,
+        sess: &PaneRecord,
+    ) -> bool {
+        self.is_runner_incompatible(&sess.id)
+            || self.is_server_isolated_in(isolated, &sess.server_id, None)
+    }
+
     pub fn is_server_isolated(&self, server_id: &str, node_id: Option<&str>) -> bool {
         if self.mesh.is_peer_incompatible(server_id, node_id) {
             return true;
         }
-        // Persisted `ServerRecord.status == Foreign` is the single source of truth across
-        // daemon restarts (in-memory `incompatible_peers` starts empty after restart).
-        self.store.list_servers().ok().is_some_and(|servers| {
-            servers.iter().any(|s| {
-                s.status == ServerStatus::Foreign
-                    && (s.id == server_id
-                        || s.node_id.as_deref() == Some(server_id)
-                        || s.server_slug.as_deref() == Some(server_id)
-                        || node_id.is_some_and(|nid| s.node_id.as_deref() == Some(nid)))
-            })
-        })
+        let isolated = self.load_isolated_server_ids();
+        self.is_server_isolated_in(&isolated, server_id, node_id)
     }
 
     pub fn is_pane_isolated(&self, sess: &PaneRecord) -> bool {
-        self.is_runner_incompatible(&sess.id) || self.is_server_isolated(&sess.server_id, None)
+        if self.is_runner_incompatible(&sess.id) {
+            return true;
+        }
+        let isolated = self.load_isolated_server_ids();
+        self.is_pane_isolated_in(&isolated, sess)
     }
 
     pub fn record_incompatible_runner(&self, info: IncompatibleRunnerInfo) {

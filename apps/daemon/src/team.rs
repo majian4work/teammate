@@ -452,12 +452,14 @@ impl TmatedEngine {
             && hop_depth >= MAX_TEAM_HOP_DEPTH;
 
         let resolved_targets = if !hop_guard_blocked {
+            let isolated = self.load_isolated_server_ids();
             resolve_mention_targets(&mentions, &team, &sessions)
                 .into_iter()
                 // Never self-dispatch a Member post back into the sender's own pane,
                 // and never dispatch to incompatible peers or runners.
                 .filter(|(_, sess)| {
-                    sender_pane_id != Some(sess.id.as_str()) && !self.is_pane_isolated(sess)
+                    sender_pane_id != Some(sess.id.as_str())
+                        && !self.is_pane_isolated_in(&isolated, sess)
                 })
                 .collect()
         } else {
