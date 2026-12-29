@@ -483,6 +483,16 @@ impl MeshSyncEngine {
         frame: &MeshFrame,
     ) -> Result<MeshFrame, MeshSyncError> {
         let pin = self.known_peer_node_id(peer_addr);
+        if !frame.is_l0_control_frame() {
+            let already_compatible = pin
+                .as_deref()
+                .is_some_and(|nid| self.is_peer_business_allowed(nid));
+            if !already_compatible && !self.ensure_peer_hello(peer_addr, pin.as_deref()).await? {
+                return Err(MeshSyncError::Rejected(format!(
+                    "peer {peer_addr} is incompatible with local protocol v{PROTOCOL_VERSION}"
+                )));
+            }
+        }
         let (reply, _) = self
             .transport
             .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
@@ -520,17 +530,78 @@ impl MeshSyncEngine {
             control_capabilities: default_control_capabilities(),
             join_token: None,
         };
-        let (reply, verified_id) = self
+        let (reply, verified_id) = match self
             .transport
             .send_and_recv_pinned(peer_addr, peer_pin, &hello)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(tmate_mesh_transport::MeshTransportError::Protocol(err)) => {
+                // Reachable peer completed mTLS but failed to answer Hello with a valid
+                // MeshFrame (e.g. a legacy v0.2.x peer that predates L0 and drops or returns
+                // an undecodable frame on Hello).
+                let fallback_nid = peer_pin.unwrap_or(peer_addr).to_string();
+                let (sid, dname) = self.resolve_peer_identity(&fallback_nid, peer_addr);
+                self.record_incompatible_peer(IncompatiblePeerInfo {
+                    server_id: sid,
+                    display_name: dname,
+                    node_id: fallback_nid,
+                    mesh_addr: peer_addr.to_string(),
+                    protocol_version: 0,
+                    min_supported_protocol: 0,
+                    app_version: String::new(),
+                    reason: format!("peer predates L0 ({err}); manual/SSH reinstall required"),
+                    detected_at_ms: Utc::now().timestamp_millis(),
+                });
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        };
         match reply {
             MeshFrame::HelloAck {
+                l0_version,
                 control_only: false,
                 node_id,
+                protocol_version,
+                min_supported_protocol,
+                app_version,
+                reason,
                 ..
             } => {
+                let l0_ok = L0_SUPPORTED.contains(&l0_version);
+                let compat = classify_compatibility(
+                    protocol_version,
+                    (min_supported_protocol > 0).then_some(min_supported_protocol),
+                    &self.daemon_version,
+                    &app_version,
+                );
+                if !l0_ok || compat == CompatibilityState::Incompatible {
+                    let effective_nid = if !node_id.is_empty() {
+                        node_id
+                    } else {
+                        verified_id.clone()
+                    };
+                    let (sid, dname) = self.resolve_peer_identity(&effective_nid, peer_addr);
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        server_id: sid,
+                        display_name: dname,
+                        node_id: effective_nid,
+                        mesh_addr: peer_addr.to_string(),
+                        protocol_version,
+                        min_supported_protocol,
+                        app_version,
+                        reason: reason.unwrap_or_else(|| {
+                            "peer predates L0 or protocol has no overlap; manual/SSH reinstall required"
+                                .into()
+                        }),
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                    });
+                    return Ok(false);
+                }
                 self.mark_peer_compatible(&node_id);
+                if !verified_id.is_empty() && verified_id != node_id {
+                    self.mark_peer_compatible(&verified_id);
+                }
                 Ok(true)
             }
             MeshFrame::HelloAck {
@@ -542,13 +613,16 @@ impl MeshSyncEngine {
                 reason,
                 ..
             } => {
-                let sid = self
-                    .resolve_peer_server_id(&node_id, peer_addr)
-                    .unwrap_or_else(|| verified_id.clone());
+                let effective_nid = if !node_id.is_empty() {
+                    node_id
+                } else {
+                    verified_id.clone()
+                };
+                let (sid, dname) = self.resolve_peer_identity(&effective_nid, peer_addr);
                 self.record_incompatible_peer(IncompatiblePeerInfo {
-                    server_id: sid.clone(),
-                    display_name: sid,
-                    node_id,
+                    server_id: sid,
+                    display_name: dname,
+                    node_id: effective_nid,
                     mesh_addr: peer_addr.to_string(),
                     protocol_version,
                     min_supported_protocol,
@@ -558,18 +632,71 @@ impl MeshSyncEngine {
                 });
                 Ok(false)
             }
-            _ => Ok(false),
+            MeshFrame::Reject { reason } => {
+                let nid = if !verified_id.is_empty() {
+                    verified_id
+                } else {
+                    peer_pin.unwrap_or(peer_addr).to_string()
+                };
+                let (sid, dname) = self.resolve_peer_identity(&nid, peer_addr);
+                self.record_incompatible_peer(IncompatiblePeerInfo {
+                    server_id: sid,
+                    display_name: dname,
+                    node_id: nid,
+                    mesh_addr: peer_addr.to_string(),
+                    protocol_version: 0,
+                    min_supported_protocol: 0,
+                    app_version: String::new(),
+                    reason: format!(
+                        "peer rejected Hello ({reason}); manual/SSH reinstall required"
+                    ),
+                    detected_at_ms: Utc::now().timestamp_millis(),
+                });
+                Ok(false)
+            }
+            _ => {
+                let nid = if !verified_id.is_empty() {
+                    verified_id
+                } else {
+                    peer_pin.unwrap_or(peer_addr).to_string()
+                };
+                let (sid, dname) = self.resolve_peer_identity(&nid, peer_addr);
+                self.record_incompatible_peer(IncompatiblePeerInfo {
+                    server_id: sid,
+                    display_name: dname,
+                    node_id: nid,
+                    mesh_addr: peer_addr.to_string(),
+                    protocol_version: 0,
+                    min_supported_protocol: 0,
+                    app_version: String::new(),
+                    reason: "peer predates L0; manual/SSH reinstall required".into(),
+                    detected_at_ms: Utc::now().timestamp_millis(),
+                });
+                Ok(false)
+            }
         }
     }
 
-    fn resolve_peer_server_id(&self, node_id: &str, peer_addr: &str) -> Option<String> {
-        self.store.list_servers().ok()?.into_iter().find_map(|s| {
-            if s.node_id.as_deref() == Some(node_id) || s.mesh_addr.as_deref() == Some(peer_addr) {
-                Some(s.id)
+    fn resolve_peer_identity(&self, node_id: &str, peer_addr: &str) -> (String, String) {
+        if let Ok(servers) = self.store.list_servers()
+            && let Some(s) = servers.into_iter().find(|s| {
+                (!node_id.is_empty() && s.node_id.as_deref() == Some(node_id))
+                    || s.mesh_addr.as_deref() == Some(peer_addr)
+            })
+        {
+            let display = if s.display_name.trim().is_empty() {
+                s.id.clone()
             } else {
-                None
-            }
-        })
+                s.display_name
+            };
+            return (s.id, display);
+        }
+        let fallback = if !node_id.is_empty() {
+            node_id.to_string()
+        } else {
+            peer_addr.to_string()
+        };
+        (fallback.clone(), fallback)
     }
 
     /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
@@ -1365,6 +1492,47 @@ impl MeshSyncEngine {
         };
         let peer_pin = peer.node_id.clone();
         summary.peers_checked = 1;
+
+        // 0. L0 compatibility gate: every peer must complete a compatible Hello/HelloAck
+        //    in THIS daemon process lifetime before receiving any L1/L2 frame or being
+        //    marked Online (prevents legacy v0.2.x peers that answer GossipPeers from
+        //    bypassing protocol classification).
+        let already_compatible = peer_pin
+            .as_deref()
+            .is_some_and(|nid| self.is_peer_business_allowed(nid));
+        if !already_compatible {
+            match tokio::time::timeout(
+                PEER_PROBE_TIMEOUT,
+                self.ensure_peer_hello(&peer_addr, peer_pin.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    if peer.status != ServerStatus::Offline
+                        && !self.is_peer_forgotten(&peer)
+                        && self.store.get_server(&peer.id).ok().flatten().is_some()
+                    {
+                        peer.status = ServerStatus::Offline;
+                        let _ = self.store.upsert_server(&peer);
+                    }
+                    summary.peers_offline = 1;
+                    return summary;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    self.record_peer_failure(&peer_addr);
+                    if peer.status != ServerStatus::Offline
+                        && !self.is_peer_forgotten(&peer)
+                        && self.store.get_server(&peer.id).ok().flatten().is_some()
+                    {
+                        peer.status = ServerStatus::Offline;
+                        let _ = self.store.upsert_server(&peer);
+                    }
+                    summary.peers_offline = 1;
+                    return summary;
+                }
+            }
+        }
 
         // 1. Gossip membership & heartbeat liveness probe (pinned mTLS, pooled keep-alive!).
         //    If the remote restarted and hasn't seen our Hello in this process lifetime, re-send
@@ -2276,6 +2444,163 @@ mod tests {
         };
         engine.handle_incoming(gossip2).unwrap();
         assert!(store.get_server("dvt02").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_marks_legacy_peer_that_answers_gossip_but_not_hello_incompatible() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_legacy = NodeIdentity::generate_ephemeral().unwrap();
+        let legacy_node_id = id_legacy.node_id.clone();
+
+        // Start a mock legacy v0.2.x peer: answers GossipPeers cleanly, but on Hello closes
+        // the connection (simulating a pre-L0 daemon that fails to deserialize MeshFrame::Hello).
+        let (listener, legacy_addr) = bind_tls_mesh_listener("127.0.0.1:0", &id_legacy)
+            .await
+            .unwrap();
+        let gossip_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gossip_seen_srv = Arc::clone(&gossip_seen);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _peer_id)) = listener.accept().await else {
+                    break;
+                };
+                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                    match frame {
+                        MeshFrame::GossipPeers { .. } => {
+                            gossip_seen_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = write_frame(
+                                &mut sock,
+                                &MeshFrame::GossipPeers { peers: Vec::new() },
+                            )
+                            .await;
+                        }
+                        MeshFrame::Hello { .. } => {
+                            // Drop connection without replying, just like a pre-L0 v0.2.4 daemon
+                            // that cannot deserialize the Hello variant.
+                            drop(sock);
+                        }
+                        _ => {
+                            let _ = write_frame(
+                                &mut sock,
+                                &MeshFrame::Unsupported {
+                                    message: "legacy peer".into(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        });
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "dvt02".into(),
+                display_name: "dvt02".into(),
+                node_id: Some(legacy_node_id.clone()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(legacy_addr.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let summary = engine.sync_all_peers_force().await.unwrap();
+        assert_eq!(summary.peers_online, 0);
+        assert_eq!(summary.peers_offline, 1);
+        assert!(
+            !gossip_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "legacy peer must never receive GossipPeers before Hello classification succeeds"
+        );
+
+        let incompat = engine.list_incompatible_peers();
+        assert_eq!(incompat.len(), 1);
+        assert_eq!(incompat[0].server_id, "dvt02");
+        assert_eq!(incompat[0].node_id, legacy_node_id);
+        assert!(
+            incompat[0].reason.contains("predates L0"),
+            "unexpected reason: {}",
+            incompat[0].reason
+        );
+
+        let updated = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(updated.status, ServerStatus::Offline);
+
+        // Business L1/L2 send_frame must also be rejected instead of leaking to the legacy peer.
+        let send_err = engine
+            .send_frame(
+                &legacy_addr.to_string(),
+                &MeshFrame::SyncRequest {
+                    version_vector: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(send_err.is_err());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_marks_peer_that_rejects_hello_incompatible() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_legacy = NodeIdentity::generate_ephemeral().unwrap();
+        let legacy_node_id = id_legacy.node_id.clone();
+
+        let (listener, legacy_addr) = bind_tls_mesh_listener("127.0.0.1:0", &id_legacy)
+            .await
+            .unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _peer_id)) = listener.accept().await else {
+                    break;
+                };
+                if let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                    let reply = match frame {
+                        MeshFrame::Hello { .. } => MeshFrame::Reject {
+                            reason: "protocol v1 only".into(),
+                        },
+                        _ => MeshFrame::GossipPeers { peers: Vec::new() },
+                    };
+                    let _ = write_frame(&mut sock, &reply).await;
+                }
+            }
+        });
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "legacy-reject".into(),
+                display_name: "Legacy Reject".into(),
+                node_id: Some(legacy_node_id.clone()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(legacy_addr.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let summary = engine.sync_all_peers_force().await.unwrap();
+        assert_eq!(summary.peers_online, 0);
+        assert_eq!(summary.peers_offline, 1);
+
+        let incompat = engine.list_incompatible_peers();
+        assert_eq!(incompat.len(), 1);
+        assert_eq!(incompat[0].server_id, "legacy-reject");
+        assert_eq!(incompat[0].display_name, "Legacy Reject");
+        assert!(
+            incompat[0].reason.contains("rejected Hello"),
+            "unexpected reason: {}",
+            incompat[0].reason
+        );
+
+        server_task.abort();
     }
 
     #[tokio::test]
