@@ -1,5 +1,22 @@
 use crate::*;
 
+/// Returns `(os, arch)` when a `Foreign` server already has a known platform in its cached
+/// capabilities, allowing Desktop `connect_server` to skip the pre-bootstrap SSH probe so
+/// daemon-side GitHub release preflight can fast-fail missing assets before opening SSH.
+pub(crate) fn known_platform_for_foreign_update(
+    server: &tmate_domain::ServerRecord,
+) -> Option<(String, String)> {
+    if server.status != tmate_domain::ServerStatus::Foreign {
+        return None;
+    }
+    let os = server.capabilities.os.trim();
+    let arch = server.capabilities.arch.trim();
+    if os.is_empty() || os == "unknown" || arch.is_empty() || arch == "unknown" {
+        return None;
+    }
+    Some((os.to_string(), arch.to_string()))
+}
+
 impl TmateApp {
     /// Resolve the human-friendly display label for a server ID (preserving SSH config aliases
     /// such as `dvt02` instead of exposing raw Mesh peer IDs like `jf-aifw2`).
@@ -743,7 +760,14 @@ impl TmateApp {
             .servers
             .iter()
             .any(|s| s.id == server_id && s.status == tmate_domain::ServerStatus::Foreign);
+        let known_foreign_platform = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .and_then(known_platform_for_foreign_update);
         let label = self.server_display_label(&server_id);
+        let click_started = std::time::Instant::now();
         self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
@@ -777,7 +801,13 @@ impl TmateApp {
                         // Fast path for offline paired Mesh peers: bypass offline backoff
                         // and attempt direct mTLS reconnect before falling back to SSH.
                         if try_mesh_reconnect_first {
+                            let mesh_started = std::time::Instant::now();
                             let _ = client.sync_mesh_now().await;
+                            eprintln!(
+                                "[tmate-desktop] connect_server server={} mesh_reconnect_ms={}",
+                                sid,
+                                mesh_started.elapsed().as_millis()
+                            );
                             if let Ok(servers) = client.list_servers().await
                                 && let Some(srv) = servers.iter().find(|s| s.id == sid)
                             {
@@ -790,32 +820,66 @@ impl TmateApp {
                             }
                         }
 
-                        let probe = client.probe_remote_ssh(sid.clone()).await.ok();
-                        let os = probe
-                            .as_ref()
-                            .and_then(|p| p.detected_os.clone())
-                            .unwrap_or(default_os);
-                        let arch = probe
-                            .as_ref()
-                            .and_then(|p| p.detected_arch.clone())
-                            .unwrap_or(default_arch);
-
-                        if let Some(ref p) = probe
-                            && !p.reachable
+                        // Skip the pre-bootstrap SSH probe for Foreign peers whose OS/arch is
+                        // already known from capabilities so daemon-side release preflight can
+                        // fast-fail missing assets before opening any SSH connection.
+                        let (probe, os, arch) = if let Some((known_os, known_arch)) =
+                            known_foreign_platform
                         {
-                            let err = p.detail.clone();
-                            let plan = client
-                                .build_bootstrap_plan(sid.clone(), os.clone(), arch.clone(), None)
-                                .await
-                                .ok();
-                            return (probe, os, arch, plan, false, Err(err));
-                        }
+                            eprintln!(
+                                "[tmate-desktop] connect_server server={} skipped_ssh_probe=true os={} arch={}",
+                                sid, known_os, known_arch
+                            );
+                            (None, known_os, known_arch)
+                        } else {
+                            let probe_started = std::time::Instant::now();
+                            let probe = client.probe_remote_ssh(sid.clone()).await.ok();
+                            eprintln!(
+                                "[tmate-desktop] connect_server server={} probe_ms={} reachable={:?}",
+                                sid,
+                                probe_started.elapsed().as_millis(),
+                                probe.as_ref().map(|p| p.reachable)
+                            );
+                            let os = probe
+                                .as_ref()
+                                .and_then(|p| p.detected_os.clone())
+                                .unwrap_or(default_os);
+                            let arch = probe
+                                .as_ref()
+                                .and_then(|p| p.detected_arch.clone())
+                                .unwrap_or(default_arch);
 
+                            if let Some(ref p) = probe
+                                && !p.reachable
+                            {
+                                let err = p.detail.clone();
+                                let plan = client
+                                    .build_bootstrap_plan(
+                                        sid.clone(),
+                                        os.clone(),
+                                        arch.clone(),
+                                        None,
+                                    )
+                                    .await
+                                    .ok();
+                                return (probe, os, arch, plan, false, Err(err));
+                            }
+                            (probe, os, arch)
+                        };
+
+                        let bootstrap_started = std::time::Instant::now();
                         let outcome_res = client
                             .execute_remote_bootstrap(sid.clone(), os.clone(), arch.clone(), None)
                             .await
                             .map(Some)
                             .map_err(|e| e.to_string());
+                        eprintln!(
+                            "[tmate-desktop] connect_server server={} bootstrap_ms={} total_ms={} succeeded={}",
+                            sid,
+                            bootstrap_started.elapsed().as_millis(),
+                            click_started.elapsed().as_millis(),
+                            matches!(&outcome_res, Ok(Some(o)) if o.succeeded)
+                        );
                         let plan = match &outcome_res {
                             Ok(Some(o)) => Some(o.plan.clone()),
                             _ => client

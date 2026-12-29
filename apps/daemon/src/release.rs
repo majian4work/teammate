@@ -244,7 +244,34 @@ pub(crate) fn probe_binary_version(bin: &Path) -> Option<String> {
     parse_binary_version_output(&text)
 }
 
+#[cfg(windows)]
+fn download_url_via_powershell(url: &str, dest: &Path) -> Result<(), String> {
+    let ps_cmd = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri '{}' -OutFile '{}'",
+        url.replace('\'', "''"),
+        dest.to_string_lossy().replace('\'', "''"),
+    );
+    let ps_out = hidden_command("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to download {url} (ps: {e})"))?;
+    if ps_out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "Failed to download {url} (ps: {})",
+        String::from_utf8_lossy(&ps_out.stderr).trim()
+    ))
+}
+
 pub(crate) fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if windows_should_prefer_system_proxy() {
+        return download_url_via_powershell(url, dest);
+    }
+
     let curl_res = hidden_command("curl")
         .args([
             "-fsSL",
@@ -267,24 +294,8 @@ pub(crate) fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String>
             if !is_explicit_404 {
                 // Fall back to PowerShell Invoke-WebRequest which honors Windows WPAD/PAC system proxy.
                 // Skip fallback on explicit HTTP 404 to avoid burning 15-30s launching PowerShell for a missing asset.
-                let ps_cmd = format!(
-                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                     Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri '{}' -OutFile '{}'",
-                    url.replace('\'', "''"),
-                    dest.to_string_lossy().replace('\'', "''"),
-                );
-                let ps_out = hidden_command("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("Failed to download {url} (curl: {curl_err}; ps: {e})"))?;
-                if ps_out.status.success() {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "Failed to download {url} (curl: {curl_err}; ps: {})",
-                    String::from_utf8_lossy(&ps_out.stderr).trim()
-                ));
+                return download_url_via_powershell(url, dest)
+                    .map_err(|ps_err| format!("{ps_err}; curl: {curl_err}"));
             }
             let _ = is_explicit_404;
             Err(format!("Failed to download {url}: {curl_err}"))
@@ -292,24 +303,8 @@ pub(crate) fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String>
         Err(e) => {
             #[cfg(windows)]
             {
-                let ps_cmd = format!(
-                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                     Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri '{}' -OutFile '{}'",
-                    url.replace('\'', "''"),
-                    dest.to_string_lossy().replace('\'', "''"),
-                );
-                let ps_out = hidden_command("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|pe| format!("curl failed ({e}); powershell failed ({pe})"))?;
-                if ps_out.status.success() {
-                    return Ok(());
-                }
-                Err(format!(
-                    "Failed to download {url}: {}",
-                    String::from_utf8_lossy(&ps_out.stderr).trim()
-                ))
+                download_url_via_powershell(url, dest)
+                    .map_err(|ps_err| format!("curl failed ({e}); {ps_err}"))
             }
             #[cfg(not(windows))]
             Err(format!("curl failed for {url}: {e}"))
@@ -744,9 +739,89 @@ pub(crate) fn classify_http_head_status(status_text: &str) -> ReleaseAssetProbe 
     }
 }
 
-/// Fast (<4s) HTTP HEAD check for a GitHub Release asset so missing release tags (404)
-/// fail immediately before opening SSH connections or running remote/local downloads.
-pub(crate) fn probe_github_release_asset_status(archive_url: &str) -> ReleaseAssetProbe {
+/// Returns `true` when any explicit HTTPS/ALL proxy environment variable is set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn has_explicit_proxy_env(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| lookup(key).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Parses `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"` output
+/// to detect whether Windows has a manual proxy (`ProxyEnable` != 0) or WPAD/PAC `AutoConfigURL`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_inet_settings_has_proxy(output: &str) -> bool {
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(_reg_type) = parts.next() else {
+            continue;
+        };
+        let value = parts.collect::<Vec<_>>().join(" ");
+        let trimmed = value.trim();
+        if name.eq_ignore_ascii_case("ProxyEnable") {
+            let enabled = if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).unwrap_or(0) != 0
+            } else {
+                trimmed.parse::<u32>().unwrap_or(0) != 0
+            };
+            if enabled {
+                return true;
+            }
+        } else if name.eq_ignore_ascii_case("AutoConfigURL") && !trimmed.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Selects between `curl` and the OS system-proxy probe (Windows WPAD/PAC via PowerShell).
+/// When `prefer_system_proxy` is true, skips `curl` to avoid burning its connect timeout on
+/// corporate networks that require WPAD/PAC; otherwise tries `curl` first and falls back only
+/// on `Unreachable`.
+pub(crate) fn probe_release_asset_with_strategy(
+    prefer_system_proxy: bool,
+    run_curl: impl FnOnce() -> ReleaseAssetProbe,
+    run_system_proxy: impl FnOnce() -> ReleaseAssetProbe,
+) -> ReleaseAssetProbe {
+    if prefer_system_proxy {
+        return run_system_proxy();
+    }
+    let res = run_curl();
+    if res == ReleaseAssetProbe::Unreachable {
+        run_system_proxy()
+    } else {
+        res
+    }
+}
+
+#[cfg(windows)]
+fn windows_should_prefer_system_proxy() -> bool {
+    if has_explicit_proxy_env(|k| std::env::var(k).ok()) {
+        return false;
+    }
+    let Ok(out) = hidden_command("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    parse_windows_inet_settings_has_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn probe_github_release_asset_via_curl(archive_url: &str) -> ReleaseAssetProbe {
     let Ok(out) = hidden_command("curl")
         .args([
             "-sSLI",
@@ -766,6 +841,64 @@ pub(crate) fn probe_github_release_asset_status(archive_url: &str) -> ReleaseAss
         return ReleaseAssetProbe::Unreachable;
     };
     classify_http_head_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(windows)]
+fn probe_github_release_asset_via_powershell(archive_url: &str) -> ReleaseAssetProbe {
+    let ps_cmd = format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         try {{ $r = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 4 -Uri '{}'; [int]$r.StatusCode }} \
+         catch {{ if ($_.Exception.Response) {{ [int]$_.Exception.Response.StatusCode }} else {{ 0 }} }}",
+        archive_url.replace('\'', "''"),
+    );
+    let Ok(out) = hidden_command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_cmd,
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return ReleaseAssetProbe::Unreachable;
+    };
+    classify_http_head_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Fast (<4s) HTTP HEAD check for a GitHub Release asset so missing release tags (404)
+/// fail immediately before opening SSH connections or running remote/local downloads.
+pub(crate) fn probe_github_release_asset_status(archive_url: &str) -> ReleaseAssetProbe {
+    let started = std::time::Instant::now();
+    #[cfg(windows)]
+    let prefer_system_proxy = windows_should_prefer_system_proxy();
+    #[cfg(not(windows))]
+    let prefer_system_proxy = false;
+
+    let result = probe_release_asset_with_strategy(
+        prefer_system_proxy,
+        || probe_github_release_asset_via_curl(archive_url),
+        || {
+            #[cfg(windows)]
+            {
+                probe_github_release_asset_via_powershell(archive_url)
+            }
+            #[cfg(not(windows))]
+            {
+                ReleaseAssetProbe::Unreachable
+            }
+        },
+    );
+    tracing::info!(
+        url = %archive_url,
+        prefer_system_proxy,
+        result = ?result,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "release preflight HEAD completed"
+    );
+    result
 }
 
 /// Returns `true` when we already know the target OS/arch differs from the local daemon and

@@ -2448,6 +2448,45 @@ mod tests {
     use tmate_protocol::CredentialCatalogView;
 
     #[test]
+    fn r5_foreign_known_platform_skips_desktop_ssh_probe() {
+        let make_srv = |status: ServerStatus, os: &str, arch: &str| {
+            let mut srv = ServerRecord {
+                id: "dvt02".into(),
+                status,
+                ..Default::default()
+            };
+            srv.capabilities.os = os.into();
+            srv.capabilities.arch = arch.into();
+            srv
+        };
+
+        let foreign_known = make_srv(ServerStatus::Foreign, "linux", "x86_64");
+        assert_eq!(
+            super::app::servers::known_platform_for_foreign_update(&foreign_known),
+            Some(("linux".to_string(), "x86_64".to_string()))
+        );
+
+        let foreign_unknown_os = make_srv(ServerStatus::Foreign, "unknown", "x86_64");
+        assert_eq!(
+            super::app::servers::known_platform_for_foreign_update(&foreign_unknown_os),
+            None
+        );
+
+        let foreign_empty_arch = make_srv(ServerStatus::Foreign, "linux", "");
+        assert_eq!(
+            super::app::servers::known_platform_for_foreign_update(&foreign_empty_arch),
+            None
+        );
+
+        // Offline/Online peers still run the normal SSH probe path.
+        let offline_known = make_srv(ServerStatus::Offline, "linux", "x86_64");
+        assert_eq!(
+            super::app::servers::known_platform_for_foreign_update(&offline_known),
+            None
+        );
+    }
+
+    #[test]
     fn fuzzy_file_score_ranks_exact_prefix_substring_and_subsequence() {
         let exact = TmateApp::fuzzy_file_score("Cargo.toml", "Cargo.toml").unwrap();
         let prefix = TmateApp::fuzzy_file_score("cargo", "Cargo.toml").unwrap();

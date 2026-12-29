@@ -5763,4 +5763,88 @@ mod env_sync_tests {
 
         let _ = engine.shutdown_tx.send(true);
     }
+
+    #[test]
+    fn r5_windows_system_proxy_detection_and_preflight_strategy() {
+        // Explicit HTTPS/ALL proxy env vars take precedence over system proxy fallback.
+        assert!(has_explicit_proxy_env(
+            |k| (k == "HTTPS_PROXY").then(|| "http://proxy.corp:912".to_string())
+        ));
+        assert!(has_explicit_proxy_env(
+            |k| (k == "all_proxy").then(|| "socks5://127.0.0.1:1080".to_string())
+        ));
+        assert!(!has_explicit_proxy_env(
+            |k| (k == "HTTPS_PROXY").then(|| "   ".to_string())
+        ));
+        assert!(!has_explicit_proxy_env(|_| None));
+
+        // Windows WPAD PAC AutoConfigURL (even with ProxyEnable=0x0) must be detected.
+        let wpad_reg = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x0
+    AutoConfigURL    REG_SZ    http://wpad.intel.com/?ip=127.0.0.94
+"#;
+        assert!(parse_windows_inet_settings_has_proxy(wpad_reg));
+
+        // Manual ProxyEnable=0x1 must be detected.
+        let manual_reg = r#"
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    proxy.corp:912
+"#;
+        assert!(parse_windows_inet_settings_has_proxy(manual_reg));
+
+        // Direct connection (ProxyEnable=0x0, no AutoConfigURL) returns false.
+        let direct_reg = r#"
+    ProxyEnable    REG_DWORD    0x0
+    MigrateProxy    REG_DWORD    0x1
+"#;
+        assert!(!parse_windows_inet_settings_has_proxy(direct_reg));
+
+        // Strategy 1: prefer_system_proxy=true skips curl completely (avoids 3s connect timeout).
+        let mut curl_called = false;
+        let mut sys_called = false;
+        let res = probe_release_asset_with_strategy(
+            true,
+            || {
+                curl_called = true;
+                ReleaseAssetProbe::Unreachable
+            },
+            || {
+                sys_called = true;
+                ReleaseAssetProbe::NotFound
+            },
+        );
+        assert_eq!(res, ReleaseAssetProbe::NotFound);
+        assert!(
+            !curl_called,
+            "must skip curl when Windows system proxy is active"
+        );
+        assert!(sys_called);
+
+        // Strategy 2: direct/env-proxy curl 404 returns immediately without spawning fallback.
+        let mut fallback_called = false;
+        let res = probe_release_asset_with_strategy(
+            false,
+            || ReleaseAssetProbe::NotFound,
+            || {
+                fallback_called = true;
+                ReleaseAssetProbe::Available
+            },
+        );
+        assert_eq!(res, ReleaseAssetProbe::NotFound);
+        assert!(!fallback_called);
+
+        // Strategy 3: curl Unreachable falls back to system proxy probe.
+        let mut fallback_called = false;
+        let res = probe_release_asset_with_strategy(
+            false,
+            || ReleaseAssetProbe::Unreachable,
+            || {
+                fallback_called = true;
+                ReleaseAssetProbe::NotFound
+            },
+        );
+        assert_eq!(res, ReleaseAssetProbe::NotFound);
+        assert!(fallback_called);
+    }
 }
