@@ -296,52 +296,54 @@ impl TmateApp {
                         t(loc, TextKey::ServerStatusIncompatibleVersion).into()
                     };
                     let nav_server_id = server_id.clone();
+                    let ax_label: SharedString = format!("{srv_label} · {tip_text}").into();
                     session_list = session_list.child(
-                        h_flex()
-                            .id(("srv-group-needs-update", srv_idx))
+                        Button::new(("srv-group-needs-update", srv_idx))
+                            .ghost()
+                            .w_full()
+                            .h_auto()
                             .px_2()
                             .py_1()
                             .mt_1()
-                            .rounded(cx.theme().radius)
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(cx.theme().secondary))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
-                                    .build(window, cx)
-                            })
+                            .accessibility_label(ax_label)
+                            .tooltip(tip_text)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate_to_server_card(nav_server_id.clone(), cx);
                             }))
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
                                     .items_center()
-                                    .gap_1p5()
-                                    .overflow_hidden()
+                                    .justify_between()
+                                    .gap_1()
                                     .child(
-                                        Icon::new(srv_icon)
-                                            .size(px(13.0))
-                                            .text_color(cx.theme().muted_foreground),
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .overflow_hidden()
+                                            .child(
+                                                Icon::new(srv_icon)
+                                                    .size(px(13.0))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(srv_label.clone()),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(srv_label.clone()),
+                                            .size(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(cx.theme().warning),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(cx.theme().warning),
                             ),
                     );
                     continue;
