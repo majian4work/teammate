@@ -921,7 +921,7 @@ impl TmateApp {
                             && outcome.artifact_source.as_deref() == Some("delegated_peer")
                         {
                             this.banner_message = Some(
-                                t(this.locale, TextKey::UpdatedViaPeer).replace("{peer}", peer),
+                                t(this.locale, TextKey::UpdatedViaPeer).replace("{server}", peer),
                             );
                         }
                         this.bootstrap_outcome = Some(outcome);
@@ -1097,7 +1097,7 @@ impl TmateApp {
                             if let Some(peer) = outcome.executed_by.as_deref()
                                 && outcome.artifact_source.as_deref() == Some("delegated_peer")
                             {
-                                t(this.locale, TextKey::UpdatedViaPeer).replace("{peer}", peer)
+                                t(this.locale, TextKey::UpdatedViaPeer).replace("{server}", peer)
                             } else {
                                 format!("Updated {}.", outcome.plan.server_id)
                             }

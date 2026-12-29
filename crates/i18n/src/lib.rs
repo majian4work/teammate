@@ -1044,8 +1044,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::UpdateStatusDone) => "Updated",
         (Locale::ZhCn, TextKey::UpdateStatusDone) => "已更新",
 
-        (Locale::En, TextKey::UpdatedViaPeer) => "Updated via {peer}",
-        (Locale::ZhCn, TextKey::UpdatedViaPeer) => "由 {peer} 更新",
+        (Locale::En, TextKey::UpdatedViaPeer) => "Updated via {server}",
+        (Locale::ZhCn, TextKey::UpdatedViaPeer) => "由 {server} 更新",
 
         (Locale::En, TextKey::UpdateStatusFailed) => "Failed",
         (Locale::ZhCn, TextKey::UpdateStatusFailed) => "失败",
