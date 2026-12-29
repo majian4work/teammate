@@ -4842,10 +4842,70 @@ impl TmateApp {
         let loc = self.locale;
         let is_improve = self.self_improve_tab == SelfImproveSubTab::SelfImprove;
         let is_debug = self.self_improve_tab == SelfImproveSubTab::Debug;
+        let evolve_panes = self.self_evolve_panes();
+        let active_evolve = self.active_self_evolve_pane();
 
         let mut actions: Vec<AnyElement> = Vec::new();
         if is_improve {
-            if self.active_self_evolve_pane().is_some() {
+            if !evolve_panes.is_empty() {
+                let current_label = active_evolve
+                    .or_else(|| evolve_panes.first().copied())
+                    .map(|p| crate::format_self_evolve_session_meta(p).0)
+                    .unwrap_or_default();
+                let current_running = active_evolve
+                    .or_else(|| evolve_panes.first().copied())
+                    .map(|p| crate::format_self_evolve_session_meta(p).2)
+                    .unwrap_or(false);
+                actions.push(
+                    h_flex()
+                        .id("evolve-session-switcher-btn")
+                        .h(px(24.0))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(if self.self_improve_switcher_open {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(cx.theme().secondary)
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(t(
+                                loc,
+                                TextKey::SelfImproveSwitchSessionTooltip,
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.self_improve_switcher_open = !this.self_improve_switcher_open;
+                            cx.notify();
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(if current_running {
+                            cx.theme().green
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
+                        .child(
+                            div()
+                                .max_w(px(180.0))
+                                .truncate()
+                                .font_medium()
+                                .child(current_label),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element(),
+                );
+            }
+            if active_evolve.is_some() {
                 actions.push(
                     Button::new("evolve-new-worktree")
                         .outline()
@@ -4854,23 +4914,8 @@ impl TmateApp {
                         .icon(IconName::Plus)
                         .label(t(loc, TextKey::NewSelfImproveWorktree))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.self_improve_menu_open = false;
-                            this.self_improve_confirm_stop = false;
+                            this.self_improve_switcher_open = false;
                             this.launch_interactive_self_evolve(window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                actions.push(
-                    Button::new("evolve-overflow-btn")
-                        .outline()
-                        .small()
-                        .h(px(24.0))
-                        .label("…")
-                        .tooltip(t(loc, TextKey::MoreActionsTooltip))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.self_improve_menu_open = !this.self_improve_menu_open;
-                            this.self_improve_confirm_stop = false;
-                            cx.notify();
                         }))
                         .into_any_element(),
                 );
@@ -4926,8 +4971,7 @@ impl TmateApp {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                    this.self_improve_menu_open = false;
-                    this.self_improve_confirm_stop = false;
+                    this.self_improve_switcher_open = false;
                     this.maybe_auto_launch_self_evolve(window, cx);
                     cx.notify();
                 }),
@@ -4959,8 +5003,7 @@ impl TmateApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.self_improve_tab = SelfImproveSubTab::Debug;
-                    this.self_improve_menu_open = false;
-                    this.self_improve_confirm_stop = false;
+                    this.self_improve_switcher_open = false;
                     this.refresh_async(cx);
                     this.refresh_agent_diagnostics(cx);
                     cx.notify();
@@ -4982,9 +5025,16 @@ impl TmateApp {
             self.render_debug_tab(cx).into_any_element()
         };
 
-        let show_overflow_menu =
-            is_improve && self.self_improve_menu_open && self.active_self_evolve_pane().is_some();
-        let confirm_stop = self.self_improve_confirm_stop;
+        let show_switcher_menu =
+            is_improve && self.self_improve_switcher_open && !evolve_panes.is_empty();
+        let active_evolve_id = active_evolve.map(|p| p.id.clone());
+        let switcher_items: Vec<(String, String, String, bool)> = evolve_panes
+            .iter()
+            .map(|p| {
+                let (slug, agent, is_running) = crate::format_self_evolve_session_meta(p);
+                (p.id.clone(), slug, agent, is_running)
+            })
+            .collect();
 
         v_flex()
             .relative()
@@ -4996,28 +5046,28 @@ impl TmateApp {
             .bg(cx.theme().background)
             .child(top_bar)
             .child(body)
-            .when(show_overflow_menu, |el| {
+            .when(show_switcher_menu, |el| {
                 el.child(
                     div()
-                        .id("evolve-overflow-backdrop")
+                        .id("evolve-switcher-backdrop")
                         .absolute()
                         .inset_0()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.self_improve_menu_open = false;
-                                this.self_improve_confirm_stop = false;
+                                this.self_improve_switcher_open = false;
                                 cx.notify();
                             }),
                         )
                         .child(
                             v_flex()
-                                .id("evolve-overflow-popover")
+                                .id("evolve-switcher-popover")
                                 .absolute()
                                 .top(px(40.0))
                                 .right(px(12.0))
-                                .w(px(176.0))
+                                .w(px(280.0))
                                 .p_1()
+                                .gap_0p5()
                                 .bg(cx.theme().popover)
                                 .text_color(cx.theme().popover_foreground)
                                 .border_1()
@@ -5027,41 +5077,87 @@ impl TmateApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .child(
-                                    h_flex()
-                                        .id("evolve-overflow-stop")
-                                        .w_full()
-                                        .px_2()
-                                        .py_1()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(if confirm_stop {
-                                            cx.theme().danger_foreground
+                                .children(switcher_items.into_iter().enumerate().map(
+                                    |(idx, (pid, slug, agent, is_running))| {
+                                        let is_selected =
+                                            active_evolve_id.as_deref() == Some(pid.as_str());
+                                        let status_text = if is_running {
+                                            t(loc, TextKey::SelfImproveSessionRunning)
                                         } else {
-                                            cx.theme().danger
-                                        })
-                                        .when(confirm_stop, |s| s.bg(cx.theme().danger))
-                                        .when(!confirm_stop, |s| {
-                                            s.hover(|h| h.bg(cx.theme().list_hover))
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.self_improve_confirm_stop {
-                                                this.self_improve_menu_open = false;
-                                                this.self_improve_confirm_stop = false;
-                                                this.stop_self_evolve_pane(cx);
-                                            } else {
-                                                this.self_improve_confirm_stop = true;
+                                            t(loc, TextKey::SelfImproveSessionStopped)
+                                        };
+                                        h_flex()
+                                            .id(("evolve-switcher-item", idx))
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .when(is_selected, |s| s.bg(cx.theme().list_active))
+                                            .when(!is_selected, |s| {
+                                                s.hover(|h| h.bg(cx.theme().list_hover))
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.self_evolve_pane_id = Some(pid.clone());
+                                                this.self_improve_switcher_open = false;
+                                                window.focus(&this.term_focus_handle, cx);
                                                 cx.notify();
-                                            }
-                                        }))
-                                        .child(if confirm_stop {
-                                            t(loc, TextKey::ConfirmStopAction)
-                                        } else {
-                                            t(loc, TextKey::ActionStop)
-                                        }),
-                                ),
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(div().size(px(6.0)).rounded_full().bg(
+                                                        if is_running {
+                                                            cx.theme().green
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        v_flex()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .font_medium()
+                                                                    .text_color(
+                                                                        cx.theme().foreground,
+                                                                    )
+                                                                    .child(slug),
+                                                            )
+                                                            .when(!agent.is_empty(), |col| {
+                                                                col.child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            cx.theme()
+                                                                                .muted_foreground,
+                                                                        )
+                                                                        .child(agent),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(if is_running {
+                                                        cx.theme().green
+                                                    } else {
+                                                        cx.theme().muted_foreground
+                                                    })
+                                                    .child(status_text),
+                                            )
+                                    },
+                                )),
                         ),
                 )
             })

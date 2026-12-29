@@ -267,6 +267,39 @@ pub(crate) fn quick_switcher_item_bounds(
     (y, y + QUICK_SWITCHER_ROW_HEIGHT)
 }
 
+pub(crate) fn select_active_self_evolve_pane<'a>(
+    sessions: &'a [PaneRecord],
+    selected_id: Option<&str>,
+) -> Option<&'a PaneRecord> {
+    if let Some(id) = selected_id
+        && let Some(sess) = sessions
+            .iter()
+            .find(|s| s.id == id && s.workspace_name.starts_with("self-evolve-"))
+    {
+        return Some(sess);
+    }
+    // Re-attach to any already-running Self-Improve session after a desktop restart.
+    sessions.iter().find(|s| {
+        s.workspace_name.starts_with("self-evolve-")
+            && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+    })
+}
+
+pub(crate) fn format_self_evolve_session_meta(pane: &PaneRecord) -> (String, String, bool) {
+    let branch_slug = pane
+        .workspace_name
+        .strip_prefix("self-evolve-")
+        .unwrap_or(&pane.workspace_name)
+        .to_string();
+    let agent = if !pane.agent_label.trim().is_empty() {
+        pane.agent_label.trim().to_string()
+    } else {
+        pane.title.trim().to_string()
+    };
+    let is_running = !matches!(pane.status, PaneStatus::Completed | PaneStatus::Failed);
+    (branch_slug, agent, is_running)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum RowOverflowTarget {
     ServerActions {
@@ -829,8 +862,7 @@ pub struct TmateApp {
     // Self-Improve & Debug panel state
     pub(crate) self_improve_tab: SelfImproveSubTab,
     pub(crate) settings_sub_tab: SettingsSubTab,
-    pub(crate) self_improve_menu_open: bool,
-    pub(crate) self_improve_confirm_stop: bool,
+    pub(crate) self_improve_switcher_open: bool,
     pub(crate) self_evolve_pane_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
     pub(crate) self_evolve_launching: bool,
@@ -1791,9 +1823,8 @@ impl TmateApp {
                         this.row_overflow_menu = None;
                         cx.notify();
                         true
-                    } else if this.self_improve_menu_open {
-                        this.self_improve_menu_open = false;
-                        this.self_improve_confirm_stop = false;
+                    } else if this.self_improve_switcher_open {
+                        this.self_improve_switcher_open = false;
                         cx.notify();
                         true
                     } else if this.notifications_open {
@@ -1920,8 +1951,7 @@ impl TmateApp {
             hindsight_prefix_input,
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             settings_sub_tab: SettingsSubTab::General,
-            self_improve_menu_open: false,
-            self_improve_confirm_stop: false,
+            self_improve_switcher_open: false,
             self_evolve_pane_id: None,
             self_evolve_agent_id: "copilot".to_string(),
             self_evolve_launching: false,
@@ -5658,19 +5688,22 @@ impl TmateApp {
         .detach();
     }
 
+    pub(crate) fn self_evolve_panes(&self) -> Vec<&PaneRecord> {
+        let mut panes: Vec<&PaneRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.workspace_name.starts_with("self-evolve-"))
+            .collect();
+        panes.sort_by_key(|s| {
+            let stopped = matches!(s.status, PaneStatus::Completed | PaneStatus::Failed);
+            (stopped, s.workspace_name.as_str(), s.id.as_str())
+        });
+        panes
+    }
+
     pub(crate) fn active_self_evolve_pane(&self) -> Option<&PaneRecord> {
-        if let Some(id) = self.self_evolve_pane_id.as_deref()
-            && let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-                s.id == id && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-            })
-        {
-            return Some(sess);
-        }
-        // Re-attach to any already-running Self-Improve session after a desktop restart.
-        self.snapshot.sessions.iter().find(|s| {
-            s.workspace_name.starts_with("self-evolve-")
-                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-        })
+        select_active_self_evolve_pane(&self.snapshot.sessions, self.self_evolve_pane_id.as_deref())
     }
 
     /// Return the well-known coding agents currently detected as installed on `local`.
@@ -5801,40 +5834,6 @@ impl TmateApp {
                     Err(e) => {
                         this.banner_message = Some(format!("Self-Improve launch failed: {e}"));
                     }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn stop_self_evolve_pane(&mut self, cx: &mut Context<Self>) {
-        let Some(sid) = self.active_self_evolve_pane().map(|s| s.id.clone()) else {
-            return;
-        };
-        self.terminal_buffers.remove(&sid);
-        if self.self_evolve_pane_id.as_deref() == Some(sid.as_str()) {
-            self.self_evolve_pane_id = None;
-        }
-        cx.notify();
-
-        let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
-        let stop_id = sid;
-        cx.spawn(async move |weak, cx| {
-            let maybe_snap = cx
-                .background_executor()
-                .spawn(async move {
-                    rt.block_on(async move {
-                        let _ = client.stop_pane(stop_id).await;
-                        fetch_snapshot(client).await.ok()
-                    })
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(snap) = maybe_snap {
-                    this.sync_tabs_with_snapshot(&snap);
-                    this.snapshot = snap;
                 }
                 cx.notify();
             });
@@ -9111,6 +9110,64 @@ mod tests {
         assert_eq!(
             super::views::format_no_compatible_release_tooltip(None, Locale::ZhCn),
             "暂无兼容的发布版本"
+        );
+    }
+
+    #[test]
+    fn self_evolve_session_switcher_selects_explicit_or_running_pane_and_formats_meta() {
+        let p1 = PaneRecord {
+            id: "se-1".into(),
+            workspace_name: "self-evolve-interactive-125129".into(),
+            agent_label: "copilot".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let p2 = PaneRecord {
+            id: "se-2".into(),
+            workspace_name: "self-evolve-interactive-021219".into(),
+            agent_label: "claude".into(),
+            status: PaneStatus::Completed,
+            ..Default::default()
+        };
+        let normal = PaneRecord {
+            id: "n-1".into(),
+            workspace_name: "teammate".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let list = vec![normal, p2.clone(), p1.clone()];
+
+        // No explicit selection -> picks the running self-evolve pane.
+        assert_eq!(
+            super::select_active_self_evolve_pane(&list, None).map(|p| p.id.as_str()),
+            Some("se-1")
+        );
+        // Explicit selection of a stopped self-evolve pane -> honors switcher choice.
+        assert_eq!(
+            super::select_active_self_evolve_pane(&list, Some("se-2")).map(|p| p.id.as_str()),
+            Some("se-2")
+        );
+        // Explicit selection of non-self-evolve pane -> falls back to running self-evolve pane.
+        assert_eq!(
+            super::select_active_self_evolve_pane(&list, Some("n-1")).map(|p| p.id.as_str()),
+            Some("se-1")
+        );
+
+        assert_eq!(
+            super::format_self_evolve_session_meta(&p1),
+            (
+                "interactive-125129".to_string(),
+                "copilot".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            super::format_self_evolve_session_meta(&p2),
+            (
+                "interactive-021219".to_string(),
+                "claude".to_string(),
+                false
+            )
         );
     }
 
