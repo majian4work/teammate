@@ -1716,13 +1716,91 @@ impl TmatedEngine {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .contains(&pane_id);
-                                if !still_restoring && cur.runner_socket == observed_socket {
-                                    engine.apply_runner_output_metadata(
-                                        &pane_id, None, None, false, true, None,
-                                    );
-                                } else if still_restoring {
+                                if still_restoring {
                                     consecutive_unreachable = 0;
                                     continue;
+                                }
+                                if cur.runner_socket == observed_socket {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                    if engine.config.runner_binary.is_some()
+                                        && !engine.is_pane_isolated(&cur)
+                                    {
+                                        // Unexpected runner crash (OOM/SIGKILL/vanished socket) is
+                                        // distinct from normal shell exit (which reports
+                                        // exited=true on ReadOutput). Auto-restore with built-in
+                                        // rate limiting; only transition to Failed + pane.exited
+                                        // when restore fails or hits the crash-loop cap.
+                                        let restored =
+                                            engine.restore_orphaned_pane(cur, "runner_crash").await;
+                                        if restored {
+                                            consecutive_unreachable = 0;
+                                            backoff_ms = 100;
+                                            cursor = match engine
+                                                .store
+                                                .get_pane(&pane_id)
+                                                .ok()
+                                                .flatten()
+                                                .and_then(|p| p.runner_socket)
+                                            {
+                                                Some(new_ep) => match send_runner_request(
+                                                    &new_ep,
+                                                    &RunnerRequest::GetInfo,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(RunnerResponse::Info(info)) => {
+                                                        info.total_bytes_written
+                                                    }
+                                                    _ => 0,
+                                                },
+                                                None => 0,
+                                            };
+                                            continue;
+                                        }
+                                        // `restore_orphaned_pane` returns false either because a
+                                        // concurrent caller already holds the restore lock (keep
+                                        // watching) or because restore gave up and already marked
+                                        // the pane Failed/Completed + emitted `pane.exited`.
+                                        let in_flight = engine
+                                            .restoring_sessions
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .contains(&pane_id);
+                                        if in_flight {
+                                            consecutive_unreachable = 0;
+                                            backoff_ms = 100;
+                                            continue;
+                                        }
+                                        if let Ok(Some(after)) = engine.store.get_pane(&pane_id)
+                                            && matches!(
+                                                after.status,
+                                                PaneStatus::Running | PaneStatus::Starting
+                                            )
+                                            && after.runner_socket != observed_socket
+                                            && let Some(new_ep) = after.runner_socket.as_deref()
+                                        {
+                                            consecutive_unreachable = 0;
+                                            backoff_ms = 100;
+                                            cursor = match send_runner_request(
+                                                new_ep,
+                                                &RunnerRequest::GetInfo,
+                                            )
+                                            .await
+                                            {
+                                                Ok(RunnerResponse::Info(info)) => {
+                                                    info.total_bytes_written
+                                                }
+                                                _ => 0,
+                                            };
+                                            continue;
+                                        }
+                                    } else {
+                                        engine.apply_runner_output_metadata(
+                                            &pane_id, None, None, false, true, None,
+                                        );
+                                    }
                                 }
                             }
                             break;
@@ -1845,6 +1923,10 @@ impl TmatedEngine {
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    pub fn subscribe_internal_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.events_tx.subscribe()
     }
 }
 
@@ -2344,6 +2426,47 @@ impl TmatedEngine {
         }
     }
 
+    fn finalize_failed_restore(
+        &self,
+        sess: &mut PaneRecord,
+        expected_socket: &Option<String>,
+        status: PaneStatus,
+        reason: &str,
+        summary: String,
+    ) {
+        // Re-verify the pane wasn't already closed by the user or restored by another task.
+        let Ok(Some(current)) = self.store.get_pane(&sess.id) else {
+            return;
+        };
+        if !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
+            || &current.runner_socket != expected_socket
+        {
+            return;
+        }
+        *sess = current;
+        sess.status = status;
+        sess.runner_socket = None;
+        sess.updated_at = Utc::now();
+        sess.version += 1;
+        let _ = self.store.upsert_pane(sess);
+        if let Ok(payload) = serde_json::to_string(&*sess) {
+            let _ = self
+                .store
+                .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
+        }
+        self.prune_closed_pane_from_teams(&sess.id);
+        self.emit_event(
+            "pane.exited",
+            &sess.id,
+            summary,
+            serde_json::json!({
+                "pane_id": sess.id,
+                "status": status,
+                "reason": reason,
+            }),
+        );
+    }
+
     /// Automatically respawn a detached `tmate-runner` for an unexpectedly terminated local
     /// session (OS reboot, crash, OOM/SIGKILL) while preserving its exact `session.id`,
     /// `workspace_id`, `wX/tY/pZ` address, title, runtime, aliases, and venv.
@@ -2351,6 +2474,7 @@ impl TmatedEngine {
     /// Sessions explicitly closed by the user (`StopSession`) or exited normally (`exit` /
     /// `Ctrl-D`) already have `status = Completed/Failed` and are never passed here.
     pub async fn restore_orphaned_pane(&self, mut sess: PaneRecord, reason: &str) -> bool {
+        let expected_socket = sess.runner_socket.clone();
         // Deduplicate concurrent restore attempts for the same session.
         {
             let mut in_flight = self
@@ -2377,6 +2501,19 @@ impl TmatedEngine {
             id: sess.id.clone(),
         };
 
+        // Re-read the authoritative store record after acquiring the per-pane restore lock so a
+        // stale caller snapshot (e.g. concurrent `ListPanes` + L2 pump, or concurrent `StopPane`)
+        // cannot double-restore, leak a runner, or overwrite a user-closed pane.
+        let Ok(Some(current)) = self.store.get_pane(&sess.id) else {
+            return false;
+        };
+        if !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
+            || current.runner_socket != expected_socket
+        {
+            return false;
+        }
+        sess = current;
+
         // Guard against infinite crash-loops (max 3 automatic respawns within 60 seconds).
         const MAX_RESTORES_PER_WINDOW: usize = 3;
         const RESTORE_WINDOW_SECS: u64 = 60;
@@ -2401,12 +2538,14 @@ impl TmatedEngine {
                 reason,
                 "skipping auto-restore after repeated runner crashes within 60s"
             );
-            sess.status = PaneStatus::Failed;
-            sess.runner_socket = None;
-            sess.updated_at = Utc::now();
-            sess.version += 1;
-            let _ = self.store.upsert_pane(&sess);
-            self.prune_closed_pane_from_teams(&sess.id);
+            let title = sess.title.clone();
+            self.finalize_failed_restore(
+                &mut sess,
+                &expected_socket,
+                PaneStatus::Failed,
+                "restore_rate_limited",
+                format!("Pane {title} failed after repeated runner crashes"),
+            );
             return false;
         }
 
@@ -2417,12 +2556,14 @@ impl TmatedEngine {
                 reason,
                 "no runner binary configured; marking orphaned local pane completed"
             );
-            sess.status = PaneStatus::Completed;
-            sess.runner_socket = None;
-            sess.updated_at = Utc::now();
-            sess.version += 1;
-            let _ = self.store.upsert_pane(&sess);
-            self.prune_closed_pane_from_teams(&sess.id);
+            let title = sess.title.clone();
+            self.finalize_failed_restore(
+                &mut sess,
+                &expected_socket,
+                PaneStatus::Completed,
+                "no_runner_binary",
+                format!("Pane {title} exited (no runner binary configured)"),
+            );
             return false;
         }
 
@@ -2446,12 +2587,14 @@ impl TmatedEngine {
                     working_dir = %sess.working_dir,
                     "orphaned pane directory no longer exists; marking completed"
                 );
-                sess.status = PaneStatus::Completed;
-                sess.runner_socket = None;
-                sess.updated_at = Utc::now();
-                sess.version += 1;
-                let _ = self.store.upsert_pane(&sess);
-                self.prune_closed_pane_from_teams(&sess.id);
+                let title = sess.title.clone();
+                self.finalize_failed_restore(
+                    &mut sess,
+                    &expected_socket,
+                    PaneStatus::Completed,
+                    "working_dir_missing",
+                    format!("Pane {title} exited (working directory removed)"),
+                );
                 return false;
             }
         }
@@ -2463,11 +2606,14 @@ impl TmatedEngine {
             .flatten()
             .or_else(|| self.store.get_server("local").ok().flatten());
         let Some(srv) = srv else {
-            sess.status = PaneStatus::Failed;
-            sess.runner_socket = None;
-            sess.updated_at = Utc::now();
-            sess.version += 1;
-            let _ = self.store.upsert_pane(&sess);
+            let title = sess.title.clone();
+            self.finalize_failed_restore(
+                &mut sess,
+                &expected_socket,
+                PaneStatus::Failed,
+                "server_missing",
+                format!("Pane {title} failed to restore (server record missing)"),
+            );
             return false;
         };
 
@@ -2516,21 +2662,32 @@ impl TmatedEngine {
                     error = %msg,
                     "failed to auto-restore orphaned pane"
                 );
-                sess.status = PaneStatus::Failed;
-                sess.runner_socket = None;
-                sess.updated_at = Utc::now();
-                sess.version += 1;
-                let _ = self.store.upsert_pane(&sess);
-                self.prune_closed_pane_from_teams(&sess.id);
+                let title = sess.title.clone();
+                self.finalize_failed_restore(
+                    &mut sess,
+                    &expected_socket,
+                    PaneStatus::Failed,
+                    "restore_spawn_failed",
+                    format!("Pane {title} failed to auto-restore ({code})"),
+                );
                 return false;
             }
         };
 
-        // Guard against race: if the user explicitly closed this pane while we were respawning,
-        // terminate the freshly spawned runner and honor the user's close.
-        if let Ok(Some(current)) = self.store.get_pane(&sess.id)
-            && !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
-        {
+        // Guard against race: if the user explicitly closed this pane, another task already
+        // replaced the runner socket, or the daemon is shutting down while we were respawning,
+        // terminate the freshly spawned runner cleanly.
+        let still_valid = !*self.shutdown_tx.borrow()
+            && self
+                .store
+                .get_pane(&sess.id)
+                .ok()
+                .flatten()
+                .is_some_and(|current| {
+                    matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
+                        && current.runner_socket == expected_socket
+                });
+        if !still_valid {
             let _ = send_runner_request(&spawned.runner_endpoint, &RunnerRequest::Terminate).await;
             return false;
         }
@@ -2543,6 +2700,11 @@ impl TmatedEngine {
         sess.updated_at = Utc::now();
         sess.version += 1;
         let _ = self.store.upsert_pane(&sess);
+        if let Ok(payload) = serde_json::to_string(&sess) {
+            let _ = self
+                .store
+                .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
+        }
 
         tracing::info!(
             pane_id = %sess.id,
@@ -8786,14 +8948,17 @@ fi
             }
             return remote_resp;
         }
-        if let Some(endpoint) = sess.runner_socket.as_deref() {
-            let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
-        }
+        // Persist Completed + clear runner_socket BEFORE terminating the runner so the always-on
+        // L2 pump or ListPanes cannot mistake an explicit user close for a runner crash.
+        let old_endpoint = sess.runner_socket.take();
         sess.status = PaneStatus::Completed;
         sess.updated_at = Utc::now();
         sess.version += 1;
         let _ = self.store.upsert_pane(&sess);
         self.prune_closed_pane_from_teams(&sess.id);
+        if let Some(endpoint) = old_endpoint.as_deref() {
+            let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
+        }
         let display_server = self.display_server_slug(&sess.server_id);
         let display_addr = format!(
             "{}/w{}/t{}/p{}",

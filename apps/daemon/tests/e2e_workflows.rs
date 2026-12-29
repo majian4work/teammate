@@ -1180,3 +1180,293 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
     client2.shutdown_daemon().await.unwrap();
     daemon_task2.await.unwrap().unwrap();
 }
+
+fn read_runner_process_pid(data_dir: &std::path::Path, runner_id: &str) -> u32 {
+    let path = data_dir.join("runners").join(format!("{runner_id}.json"));
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read runner descriptor {}: {e}", path.display()));
+    let desc: tmate_protocol::RunnerDescriptor =
+        serde_json::from_str(&raw).expect("parse RunnerDescriptor");
+    assert!(desc.pid > 0, "runner descriptor must record a valid OS PID");
+    desc.pid
+}
+
+fn force_kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("invoke taskkill");
+        assert!(status.success(), "taskkill /F /PID {pid} failed: {status}");
+    }
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .expect("invoke kill -9");
+        assert!(status.success(), "kill -9 {pid} failed: {status}");
+    }
+}
+
+#[tokio::test]
+async fn p0_2_r6_killed_live_runner_auto_restores_and_rate_limits_to_exited() {
+    let runner_bin = tmated::find_sibling_runner_binary()
+        .expect("tmate-runner binary must be built before running R6 e2e test");
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ws_dir = tmp.path().join("ws-crash");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: Some(runner_bin),
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+    let mut events_rx = engine.subscribe_internal_events();
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // No L1 subscriber connected: always-on L2 pump must detect the killed runner and auto-restore.
+    let created = client
+        .create_pane(
+            "local".into(),
+            ws_dir.to_string_lossy().to_string(),
+            Some("ws-crash".into()),
+            Some("crash-test".into()),
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let pane_id = created.id.clone();
+    let orig_addr = (created.workspace_num, created.tab_num, created.pane_num);
+    let mut current_runner_id = created.runner_id.clone().expect("initial runner_id");
+    let mut current_socket = created
+        .runner_socket
+        .clone()
+        .expect("initial runner_socket");
+    let mut current_pid = read_runner_process_pid(&data_dir, &current_runner_id);
+
+    // First 3 forced runner kills within 60s MUST auto-restore in place with the same pane id/addr
+    // and MUST NOT emit `pane.exited`.
+    for attempt in 1..=3 {
+        force_kill_pid(current_pid);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_restored = false;
+        while !saw_restored {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for pane.restored on crash attempt {attempt}"
+            );
+            if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events_rx.recv()).await
+                && ev.entity_id == pane_id
+            {
+                assert_ne!(
+                    ev.event_type, "pane.exited",
+                    "crash attempt {attempt} must auto-restore instead of emitting pane.exited"
+                );
+                if ev.event_type == "pane.restored" {
+                    saw_restored = true;
+                }
+            }
+        }
+
+        let stored = engine
+            .store
+            .get_pane(&pane_id)
+            .unwrap()
+            .expect("pane must remain in store");
+        assert_eq!(stored.id, pane_id);
+        assert_eq!(
+            (stored.workspace_num, stored.tab_num, stored.pane_num),
+            orig_addr
+        );
+        assert_eq!(stored.status, tmate_domain::PaneStatus::Running);
+        let next_runner_id = stored.runner_id.clone().expect("restored runner_id");
+        let next_socket = stored
+            .runner_socket
+            .clone()
+            .expect("restored runner_socket");
+        assert_ne!(next_runner_id, current_runner_id);
+        assert_ne!(next_socket, current_socket);
+
+        let info = tmate_protocol::send_runner_request(
+            &next_socket,
+            &tmate_protocol::RunnerRequest::GetInfo,
+        )
+        .await
+        .expect("restored runner must respond to GetInfo");
+        match info {
+            tmate_protocol::RunnerResponse::Info(i) => assert!(i.running),
+            other => panic!("unexpected GetInfo response: {other:?}"),
+        }
+        let next_pid = read_runner_process_pid(&data_dir, &next_runner_id);
+        assert_ne!(next_pid, current_pid);
+
+        current_runner_id = next_runner_id;
+        current_socket = next_socket;
+        current_pid = next_pid;
+    }
+
+    // 4th forced kill within 60s hits MAX_RESTORES_PER_WINDOW=3 -> MUST give up, mark Failed,
+    // and emit `pane.exited`.
+    force_kill_pid(current_pid);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_exited = false;
+    while !saw_exited {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for pane.exited after crash-loop rate limit"
+        );
+        if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events_rx.recv()).await
+            && ev.entity_id == pane_id
+            && ev.event_type == "pane.exited"
+        {
+            saw_exited = true;
+        }
+    }
+
+    let final_pane = engine.store.get_pane(&pane_id).unwrap().unwrap();
+    assert_eq!(final_pane.status, tmate_domain::PaneStatus::Failed);
+
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn p0_2_r6_normal_shell_exit_does_not_trigger_restore() {
+    let runner_bin = tmated::find_sibling_runner_binary()
+        .expect("tmate-runner binary must be built before running R6 e2e test");
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ws_dir = tmp.path().join("ws-normal-exit");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: Some(runner_bin),
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+    let mut events_rx = engine.subscribe_internal_events();
+    let daemon_task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.clone(),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    let shell_args: Vec<String> = if cfg!(windows) {
+        vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "Start-Sleep -Milliseconds 300; exit 0".into(),
+        ]
+    } else {
+        vec!["-c".into(), "sleep 0.3; exit 0".into()]
+    };
+    let created = client
+        .create_pane(
+            "local".into(),
+            ws_dir.to_string_lossy().to_string(),
+            Some("ws-normal-exit".into()),
+            Some("normal-exit".into()),
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            shell_args,
+        )
+        .await
+        .unwrap();
+    let pane_id = created.id.clone();
+    let orig_runner_id = created.runner_id.clone();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_exited = false;
+    while !saw_exited {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for pane.exited after normal shell exit"
+        );
+        if let Ok(Ok(ev)) = tokio::time::timeout(remaining, events_rx.recv()).await
+            && ev.entity_id == pane_id
+        {
+            assert_ne!(
+                ev.event_type, "pane.restored",
+                "normal shell exit must never trigger auto-restore"
+            );
+            if ev.event_type == "pane.exited" {
+                saw_exited = true;
+            }
+        }
+    }
+
+    // Wait briefly to ensure no delayed restore occurs.
+    let settle_until = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < settle_until {
+        let rem = settle_until.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, events_rx.recv()).await {
+            Ok(Ok(ev)) if ev.entity_id == pane_id => {
+                assert_ne!(
+                    ev.event_type, "pane.restored",
+                    "normal shell exit must never trigger delayed auto-restore"
+                );
+            }
+            _ => break,
+        }
+    }
+
+    let final_pane = engine.store.get_pane(&pane_id).unwrap().unwrap();
+    assert_eq!(final_pane.status, tmate_domain::PaneStatus::Completed);
+    assert_eq!(final_pane.runner_id, orig_runner_id);
+
+    // Clean up the exited runner process so the test never leaks a live `tmate-runner`.
+    if let Some(sock) = created.runner_socket.as_deref() {
+        let _ =
+            tmate_protocol::send_runner_request(sock, &tmate_protocol::RunnerRequest::Terminate)
+                .await;
+    }
+
+    client.shutdown_daemon().await.unwrap();
+    daemon_task.await.unwrap().unwrap();
+}
