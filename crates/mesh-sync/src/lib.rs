@@ -1266,8 +1266,12 @@ impl MeshSyncEngine {
                 }
 
                 // First-come-first-served canonical name resolution:
-                let occupied =
-                    self.occupied_server_names(Some(&node_id), Some(&peer_id), accepted_join_token);
+                let reclaim_bound_record = accepted_join_token && token_desired_slug.is_some();
+                let occupied = self.occupied_server_names(
+                    Some(&node_id),
+                    Some(&peer_id),
+                    reclaim_bound_record,
+                );
                 let occupied_refs: Vec<&str> = occupied.iter().map(String::as_str).collect();
                 let (final_slug, final_claimed, assigned_server_slug) =
                     if server_slug_claimed && let Some(ref claimed_slug) = peer_proposed_slug {
@@ -1329,7 +1333,7 @@ impl MeshSyncEngine {
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
                 };
-                let peer = self.upsert_remote_peer_with_reclaim(peer, accepted_join_token)?;
+                let peer = self.upsert_remote_peer_with_reclaim(peer, reclaim_bound_record)?;
                 self.forget_incompatible_peer_matching(
                     Some(&peer.id),
                     Some(&node_id),
