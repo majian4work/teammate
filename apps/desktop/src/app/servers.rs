@@ -771,6 +771,7 @@ impl TmateApp {
         self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
+        self.bootstrap_progress.remove(&server_id);
         self.bootstrap_busy = Some(if is_update {
             format!("Updating {label}")
         } else {
@@ -895,6 +896,7 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 let (probe, os, arch, plan, became_foreign, outcome_res) = result;
                 this.bootstrap_busy = None;
+                this.bootstrap_progress.remove(&server_id);
                 this.bootstrap_os = os;
                 this.bootstrap_arch = arch;
                 this.bootstrap_probe = probe;

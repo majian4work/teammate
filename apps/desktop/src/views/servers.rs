@@ -421,71 +421,100 @@ impl TmateApp {
                         let update_shown_on_button = (needs_rel_update && is_rel_updating)
                             || (needs_dev_sync && is_dev_updating);
 
-                        match self.node_update_status.get(&srv.id) {
-                            Some(crate::NodeUpdateUiStatus::Updating(_))
-                                if !update_shown_on_button =>
-                            {
-                                right = right.child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(
-                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(t(loc, TextKey::UpdateStatusUpdating)),
-                                        ),
-                                );
+                        let is_connecting = matches!(
+                            &self.connect_notice,
+                            Some(crate::ServerConnectNotice::Connecting { server_id, .. })
+                                if server_id == &srv.id
+                        );
+                        let active_bootstrap_stage = if is_connecting || node_is_updating {
+                            self.bootstrap_progress
+                                .get(&srv.id)
+                                .map(|p| crate::format_bootstrap_progress(loc, p))
+                        } else {
+                            None
+                        };
+
+                        if let Some(stage_label) = active_bootstrap_stage {
+                            right = right.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .child(stage_label),
+                            );
+                        } else {
+                            match self.node_update_status.get(&srv.id) {
+                                Some(crate::NodeUpdateUiStatus::Updating(_))
+                                    if !update_shown_on_button =>
+                                {
+                                    right = right.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                gpui_kit::component::spinner::Spinner::new()
+                                                    .xsmall(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(t(loc, TextKey::UpdateStatusUpdating)),
+                                            ),
+                                    );
+                                }
+                                Some(crate::NodeUpdateUiStatus::Updating(_)) => {}
+                                Some(crate::NodeUpdateUiStatus::Restarting) => {
+                                    right = right.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                gpui_kit::component::spinner::Spinner::new()
+                                                    .xsmall(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(t(
+                                                        loc,
+                                                        TextKey::RestartStatusRestarting,
+                                                    )),
+                                            ),
+                                    );
+                                }
+                                Some(crate::NodeUpdateUiStatus::Done(done_detail)) => {
+                                    right = right.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().success)
+                                            .max_w(px(220.))
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {done_detail}",
+                                                t(loc, TextKey::UpdateStatusDone)
+                                            )),
+                                    );
+                                }
+                                Some(crate::NodeUpdateUiStatus::Failed(err)) => {
+                                    right = right.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().danger)
+                                            .max_w(px(240.))
+                                            .truncate()
+                                            .child(format!(
+                                                "{}: {err}",
+                                                t(loc, TextKey::UpdateStatusFailed)
+                                            )),
+                                    );
+                                }
+                                None => {}
                             }
-                            Some(crate::NodeUpdateUiStatus::Updating(_)) => {}
-                            Some(crate::NodeUpdateUiStatus::Restarting) => {
-                                right = right.child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(
-                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(t(loc, TextKey::RestartStatusRestarting)),
-                                        ),
-                                );
-                            }
-                            Some(crate::NodeUpdateUiStatus::Done(done_detail)) => {
-                                right = right.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().success)
-                                        .max_w(px(220.))
-                                        .truncate()
-                                        .child(format!(
-                                            "{} · {done_detail}",
-                                            t(loc, TextKey::UpdateStatusDone)
-                                        )),
-                                );
-                            }
-                            Some(crate::NodeUpdateUiStatus::Failed(err)) => {
-                                right = right.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().danger)
-                                        .max_w(px(240.))
-                                        .truncate()
-                                        .child(format!(
-                                            "{}: {err}",
-                                            t(loc, TextKey::UpdateStatusFailed)
-                                        )),
-                                );
-                            }
-                            None => {}
                         }
 
                         if needs_rel_update {
@@ -540,11 +569,6 @@ impl TmateApp {
                             );
                         }
 
-                        let is_connecting = matches!(
-                            &self.connect_notice,
-                            Some(crate::ServerConnectNotice::Connecting { server_id, .. })
-                                if server_id == &srv.id
-                        );
                         if srv.status != ServerStatus::Online && !foreign_peer_is_newer {
                             right = right.child(
                                 row_action_button(("srv-setup", idx))

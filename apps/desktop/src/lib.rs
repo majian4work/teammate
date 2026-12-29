@@ -755,6 +755,45 @@ pub(crate) enum NodeUpdateUiStatus {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootstrapProgressUi {
+    pub(crate) stage: String,
+    pub(crate) peer: Option<String>,
+    pub(crate) fetched_bytes: Option<u64>,
+    pub(crate) total_bytes: Option<u64>,
+}
+
+pub(crate) fn format_bootstrap_progress(loc: Locale, p: &BootstrapProgressUi) -> String {
+    match p.stage.as_str() {
+        "delegating" => match p.peer.as_deref() {
+            Some(peer) if !peer.is_empty() => {
+                format!("{} {peer}…", t(loc, TextKey::BootstrapStageDelegating))
+            }
+            _ => t(loc, TextKey::UpdateStatusUpdating).to_string(),
+        },
+        "fetching" => {
+            let prefix = t(loc, TextKey::BootstrapStageFetching);
+            let target = p.peer.as_deref().unwrap_or("");
+            match (p.fetched_bytes, p.total_bytes) {
+                (Some(fetched), Some(total)) if total > 0 => {
+                    let f_mib = fetched as f64 / (1024.0 * 1024.0);
+                    let t_mib = total as f64 / (1024.0 * 1024.0);
+                    if target.is_empty() {
+                        format!("{prefix} {f_mib:.1}/{t_mib:.1} MiB")
+                    } else {
+                        format!("{prefix} {target} ({f_mib:.1}/{t_mib:.1} MiB)")
+                    }
+                }
+                _ if !target.is_empty() => format!("{prefix} {target}…"),
+                _ => t(loc, TextKey::UpdateStatusUpdating).to_string(),
+            }
+        }
+        "installing" => t(loc, TextKey::BootstrapStageInstalling).to_string(),
+        "starting" => t(loc, TextKey::BootstrapStageStarting).to_string(),
+        _ => t(loc, TextKey::UpdateStatusUpdating).to_string(),
+    }
+}
+
 pub(crate) struct EnvRowInputs {
     pub(crate) original_key: String,
     pub(crate) key_input: Entity<InputState>,
@@ -881,6 +920,7 @@ pub struct TmateApp {
     pub(crate) status_notice_shown_at: Option<std::time::Instant>,
     pub(crate) last_recorded_banner: Option<String>,
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
+    pub(crate) bootstrap_progress: BTreeMap<String, BootstrapProgressUi>,
     pub(crate) update_check: Option<tmate_protocol::UpdateCheckReport>,
     pub(crate) checking_updates: bool,
 
@@ -1545,6 +1585,7 @@ impl TmateApp {
             status_notice_shown_at: None,
             last_recorded_banner: None,
             node_update_status: BTreeMap::new(),
+            bootstrap_progress: BTreeMap::new(),
             update_check: None,
             checking_updates: false,
             diff_comment_input,
@@ -2802,6 +2843,69 @@ mod tests {
         };
         let decoded_en = super::parse_ui_prefs(&super::serialize_ui_prefs(&en));
         assert_eq!(decoded_en.locale, Locale::En);
+    }
+
+    #[test]
+    fn bootstrap_progress_formats_all_stages_in_en_and_zh() {
+        let delegating = super::BootstrapProgressUi {
+            stage: "delegating".into(),
+            peer: Some("bmg-dev".into()),
+            fetched_bytes: None,
+            total_bytes: None,
+        };
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::En, &delegating),
+            "Delegating to bmg-dev…"
+        );
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::ZhCn, &delegating),
+            "委托给 bmg-dev…"
+        );
+
+        let fetching = super::BootstrapProgressUi {
+            stage: "fetching".into(),
+            peer: Some("bmg-dev".into()),
+            fetched_bytes: Some(12 * 1024 * 1024),
+            total_bytes: Some(28 * 1024 * 1024),
+        };
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::En, &fetching),
+            "Fetching from bmg-dev (12.0/28.0 MiB)"
+        );
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::ZhCn, &fetching),
+            "拉取自 bmg-dev (12.0/28.0 MiB)"
+        );
+
+        let installing = super::BootstrapProgressUi {
+            stage: "installing".into(),
+            peer: None,
+            fetched_bytes: None,
+            total_bytes: None,
+        };
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::En, &installing),
+            "Installing via SSH…"
+        );
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::ZhCn, &installing),
+            "通过 SSH 安装…"
+        );
+
+        let starting = super::BootstrapProgressUi {
+            stage: "starting".into(),
+            peer: None,
+            fetched_bytes: None,
+            total_bytes: None,
+        };
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::En, &starting),
+            "Waiting for startup…"
+        );
+        assert_eq!(
+            super::format_bootstrap_progress(Locale::ZhCn, &starting),
+            "等待启动…"
+        );
     }
 
     #[test]

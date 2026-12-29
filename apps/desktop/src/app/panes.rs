@@ -742,6 +742,8 @@ impl TmateApp {
 
                 let mut terminal_chunks: Vec<tmate_protocol::TerminalChunk> = Vec::new();
                 let mut dirty_panes: Vec<(String, bool)> = Vec::new();
+                let mut bootstrap_progress_updates: Vec<(String, Option<BootstrapProgressUi>)> =
+                    Vec::new();
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -759,15 +761,44 @@ impl TmateApp {
                             need_resync_catchup = false;
                         }
                         DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Event(ev)) => {
-                            need_snapshot_refresh = true;
-                            if matches!(
-                                ev.event_type.as_str(),
-                                "approval.created"
-                                    | "pr.auto_linked"
-                                    | "mesh.peer_joined"
-                                    | "workspace.handed_off"
-                            ) {
-                                latest_banner = Some(ev.summary);
+                            if ev.event_type == "server.bootstrap.progress" {
+                                if let Some(stage) =
+                                    ev.payload.get("stage").and_then(|v| v.as_str())
+                                {
+                                    bootstrap_progress_updates.push((
+                                        ev.entity_id,
+                                        Some(BootstrapProgressUi {
+                                            stage: stage.to_string(),
+                                            peer: ev
+                                                .payload
+                                                .get("peer")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_string),
+                                            fetched_bytes: ev
+                                                .payload
+                                                .get("fetched_bytes")
+                                                .and_then(|v| v.as_u64()),
+                                            total_bytes: ev
+                                                .payload
+                                                .get("total_bytes")
+                                                .and_then(|v| v.as_u64()),
+                                        }),
+                                    ));
+                                }
+                            } else {
+                                if ev.event_type == "server.bootstrap" {
+                                    bootstrap_progress_updates.push((ev.entity_id, None));
+                                }
+                                need_snapshot_refresh = true;
+                                if matches!(
+                                    ev.event_type.as_str(),
+                                    "approval.created"
+                                        | "pr.auto_linked"
+                                        | "mesh.peer_joined"
+                                        | "workspace.handed_off"
+                                ) {
+                                    latest_banner = Some(ev.summary);
+                                }
                             }
                         }
                         DesktopSubSignal::Message(tmate_client::SubscriptionMessage::Resync {
@@ -812,6 +843,21 @@ impl TmateApp {
                         }
                         this.daemon_reconnecting = reconnecting;
                         changed = true;
+                    }
+                    for (sid, progress_opt) in bootstrap_progress_updates {
+                        match progress_opt {
+                            Some(p) => {
+                                if this.bootstrap_progress.get(&sid) != Some(&p) {
+                                    this.bootstrap_progress.insert(sid, p);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if this.bootstrap_progress.remove(&sid).is_some() {
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     let mut visible_catchup_ids: Vec<String> = Vec::new();
                     for (pid, exited) in dirty_panes {

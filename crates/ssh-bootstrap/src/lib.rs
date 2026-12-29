@@ -1155,6 +1155,29 @@ pub fn execute_remote_local_binary_bootstrap(
     join_token: &str,
     timeout_secs: u64,
 ) -> RemoteBootstrapExecution {
+    execute_remote_local_binary_bootstrap_with_progress(
+        ssh,
+        plan,
+        local_binaries,
+        peer_mesh_addr,
+        join_token,
+        timeout_secs,
+        |_| {},
+    )
+}
+
+/// Same as [`execute_remote_local_binary_bootstrap`], invoking `on_stage` with `"installing"`
+/// before staging/uploading binaries and `"starting"` before starting remote `tmated` and waiting
+/// for its IPC socket to become ready.
+pub fn execute_remote_local_binary_bootstrap_with_progress(
+    ssh: Option<&SshEndpoint>,
+    plan: ReleaseBootstrapPlan,
+    local_binaries: &[PathBuf],
+    peer_mesh_addr: &str,
+    join_token: &str,
+    timeout_secs: u64,
+    mut on_stage: impl FnMut(&'static str),
+) -> RemoteBootstrapExecution {
     if local_binaries.is_empty() {
         return RemoteBootstrapExecution {
             succeeded: false,
@@ -1164,6 +1187,8 @@ pub fn execute_remote_local_binary_bootstrap(
             plan,
         };
     }
+
+    on_stage("installing");
 
     // 1. Ensure clean remote staging and data directories exist (never overwrite running binaries
     //    in-place, and never use bare `/*` globs that fail under zsh `nomatch`).
@@ -1228,6 +1253,7 @@ pub fn execute_remote_local_binary_bootstrap(
 
     // 3. Atomically mv staged binaries into ~/.local/bin/, restart tmated (preserving tmate-runner),
     //    wait for IPC socket, and join Mesh.
+    on_stage("starting");
     let (_, mut start_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
     start_args.push(build_ssh_scp_install_remote_cmd(peer_mesh_addr, join_token));
 

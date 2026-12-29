@@ -867,6 +867,80 @@ impl TmatedEngine {
     /// **Option A (Fallback Path)**: Pull verified target-platform binaries from a paired
     /// Epoch-1 Mesh peer over L0 `ListArtifacts` + chunked `FetchArtifactChunk`, verify
     /// SHA-256 on every file, and persist into `<data_dir>/artifacts/<ver>/<os>-<arch>/`.
+    pub(crate) fn emit_bootstrap_progress(
+        &self,
+        server_id: &str,
+        stage: &str,
+        peer: Option<&str>,
+        fetched_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    ) {
+        let summary = match (stage, peer, fetched_bytes, total_bytes) {
+            ("delegating", Some(p), _, _) => format!("Delegating update to {p}"),
+            ("fetching", Some(p), Some(fetched), Some(total)) if total > 0 => {
+                format!(
+                    "Fetching artifacts from {p} ({:.1}/{:.1} MiB)",
+                    fetched as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                )
+            }
+            ("fetching", Some(p), _, _) => format!("Fetching artifacts from {p}"),
+            ("installing", _, _, _) => "Installing via SSH".to_string(),
+            ("starting", _, _, _) => "Waiting for startup".to_string(),
+            _ => format!("Updating ({stage})"),
+        };
+        self.emit_event(
+            "server.bootstrap.progress",
+            server_id,
+            summary,
+            serde_json::json!({
+                "stage": stage,
+                "peer": peer,
+                "fetched_bytes": fetched_bytes,
+                "total_bytes": total_bytes,
+            }),
+        );
+    }
+
+    async fn run_scp_bootstrap_with_progress(
+        &self,
+        ssh: Option<tmate_domain::SshEndpoint>,
+        plan: tmate_ssh_bootstrap::ReleaseBootstrapPlan,
+        bin_paths: Vec<PathBuf>,
+        peer_addr: String,
+        token: String,
+        timeout_secs: u64,
+    ) -> Result<tmate_ssh_bootstrap::RemoteBootstrapExecution, tokio::task::JoinError> {
+        let server_id = plan.server_id.clone();
+        let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            tmate_ssh_bootstrap::execute_remote_local_binary_bootstrap_with_progress(
+                ssh.as_ref(),
+                plan,
+                &bin_paths,
+                &peer_addr,
+                &token,
+                timeout_secs,
+                |stage| {
+                    let _ = stage_tx.send(stage);
+                },
+            )
+        });
+        loop {
+            tokio::select! {
+                Some(stage) = stage_rx.recv() => {
+                    self.emit_bootstrap_progress(&server_id, stage, None, None, None);
+                }
+                res = &mut handle => {
+                    while let Ok(stage) = stage_rx.try_recv() {
+                        self.emit_bootstrap_progress(&server_id, stage, None, None, None);
+                    }
+                    return res;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn fetch_artifact_bundle_from_peer(
         &self,
         peer_slug: &str,
@@ -874,6 +948,7 @@ impl TmatedEngine {
         version: &str,
         target_os: &str,
         target_arch: &str,
+        progress_server_id: Option<&str>,
     ) -> Result<crate::artifacts::LocalArtifactBundle, String> {
         let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
         let req_id = format!("l0-art-{nonce}");
@@ -951,6 +1026,29 @@ impl TmatedEngine {
         std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| format!("create temp dir {}: {e}", tmp_dir.display()))?;
 
+        let bundle_total_bytes: u64 = required
+            .iter()
+            .filter_map(|name| {
+                chosen
+                    .files
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .map(|f| f.size)
+            })
+            .sum();
+        let mut bundle_fetched_bytes: u64 = 0;
+        let mut last_progress_bytes: u64 = 0;
+        let mut last_progress_at = std::time::Instant::now();
+        if let Some(sid) = progress_server_id {
+            self.emit_bootstrap_progress(
+                sid,
+                "fetching",
+                Some(peer_slug),
+                Some(0),
+                Some(bundle_total_bytes),
+            );
+        }
+
         let mut fetched_files: Vec<(String, PathBuf, String)> = Vec::with_capacity(required.len());
         let fetch_res: Result<(), String> = async {
             for bin_name in required {
@@ -1001,6 +1099,24 @@ impl TmatedEngine {
                                     format!("write temp `{bin_name}`: {e}")
                                 })?;
                                 offset += data.len() as u64;
+                                bundle_fetched_bytes += data.len() as u64;
+                                if let Some(sid) = progress_server_id
+                                    && (bundle_fetched_bytes.saturating_sub(last_progress_bytes)
+                                        >= 1024 * 1024
+                                        || last_progress_at.elapsed()
+                                            >= std::time::Duration::from_millis(250)
+                                        || bundle_fetched_bytes >= bundle_total_bytes)
+                                {
+                                    last_progress_bytes = bundle_fetched_bytes;
+                                    last_progress_at = std::time::Instant::now();
+                                    self.emit_bootstrap_progress(
+                                        sid,
+                                        "fetching",
+                                        Some(peer_slug),
+                                        Some(bundle_fetched_bytes),
+                                        Some(bundle_total_bytes),
+                                    );
+                                }
                             }
                             if eof || offset >= total_size {
                                 break;
@@ -1152,6 +1268,7 @@ impl TmatedEngine {
                     known_arch = %known_arch,
                     "attempting delegated SSH bootstrap via same-platform Epoch-1 peer"
                 );
+                self.emit_bootstrap_progress(&server_id, "delegating", Some(peer_slug), None, None);
                 let delegated_req = ClientRequest::ExecuteRemoteBootstrap {
                     server_id: server_id.clone(),
                     target_os: known_os.clone(),
@@ -1514,20 +1631,16 @@ impl TmatedEngine {
                             } else {
                                 let bin_paths: Vec<PathBuf> =
                                     bundle.binaries.into_iter().map(|(_, p)| p).collect();
-                                let ssh_clone = ssh.clone();
-                                let peer_addr_clone = peer_addr.clone();
-                                let token_clone = token.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    execute_remote_local_binary_bootstrap(
-                                        ssh_clone.as_ref(),
+                                match self
+                                    .run_scp_bootstrap_with_progress(
+                                        ssh.clone(),
                                         plan,
-                                        &bin_paths,
-                                        &peer_addr_clone,
-                                        &token_clone,
+                                        bin_paths,
+                                        peer_addr.clone(),
+                                        token.clone(),
                                         15,
                                     )
-                                })
-                                .await
+                                    .await
                                 {
                                     Ok(out) => ("server.bootstrap_artifact_scp", out),
                                     Err(e) => return err_resp("bootstrap_join", e),
@@ -1595,20 +1708,16 @@ impl TmatedEngine {
                             } else {
                                 let bin_paths: Vec<PathBuf> =
                                     named_bins.into_iter().map(|(_, p)| p).collect();
-                                let ssh_clone = ssh.clone();
-                                let peer_addr_clone = peer_addr.clone();
-                                let token_clone = token.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    execute_remote_local_binary_bootstrap(
-                                        ssh_clone.as_ref(),
+                                match self
+                                    .run_scp_bootstrap_with_progress(
+                                        ssh.clone(),
                                         plan,
-                                        &bin_paths,
-                                        &peer_addr_clone,
-                                        &token_clone,
+                                        bin_paths,
+                                        peer_addr.clone(),
+                                        token.clone(),
                                         15,
                                     )
-                                })
-                                .await
+                                    .await
                                 {
                                     Ok(out) => ("server.bootstrap_local_scp", out),
                                     Err(e) => return err_resp("bootstrap_join", e),
@@ -1644,6 +1753,7 @@ impl TmatedEngine {
                                             &tag,
                                             &effective_os,
                                             &effective_arch,
+                                            Some(&server_id),
                                         )
                                         .await
                                     {
@@ -1682,20 +1792,16 @@ impl TmatedEngine {
                                 );
                                 let bin_paths: Vec<PathBuf> =
                                     bundle.binaries.into_iter().map(|(_, p)| p).collect();
-                                let ssh_clone = ssh.clone();
-                                let peer_addr_clone = peer_addr.clone();
-                                let token_clone = token.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    execute_remote_local_binary_bootstrap(
-                                        ssh_clone.as_ref(),
+                                match self
+                                    .run_scp_bootstrap_with_progress(
+                                        ssh.clone(),
                                         plan,
-                                        &bin_paths,
-                                        &peer_addr_clone,
-                                        &token_clone,
+                                        bin_paths,
+                                        peer_addr.clone(),
+                                        token.clone(),
                                         15,
                                     )
-                                })
-                                .await
+                                    .await
                                 {
                                     Ok(out) => ("server.bootstrap_peer_fetch_scp", out),
                                     Err(e) => return err_resp("bootstrap_join", e),
@@ -1749,6 +1855,13 @@ impl TmatedEngine {
                                         },
                                     )
                                 } else {
+                                    self.emit_bootstrap_progress(
+                                        &server_id,
+                                        "installing",
+                                        None,
+                                        None,
+                                        None,
+                                    );
                                     let remote_started = std::time::Instant::now();
                                     let ssh_clone = ssh.clone();
                                     let plan_for_remote = plan.clone();
