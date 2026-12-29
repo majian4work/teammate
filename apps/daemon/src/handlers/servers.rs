@@ -770,8 +770,23 @@ impl TmatedEngine {
         }
     }
 
+    /// Record a peer that successfully reached `target_server_id` during delegated bootstrap
+    /// so subsequent attempts try it first without wasting seconds on unreachable peers.
+    pub(crate) fn record_preferred_delegate_peer(&self, target_server_id: &str, peer_slug: &str) {
+        let mut map = self
+            .preferred_delegate_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(target_server_id.to_string(), peer_slug.to_string());
+        map.insert("*".to_string(), peer_slug.to_string());
+    }
+
     /// Find online, non-isolated Epoch-1 Mesh peers matching `(target_os, target_arch)`
-    /// (excluding `"local"` and the target server itself), ordered by most recently seen.
+    /// (excluding `"local"` and the target server itself), prioritizing:
+    /// 0. Last peer that successfully reached `target_server_id`
+    /// 1. Peer sharing the same host IP/hostname as `target_server_id`'s SSH endpoint
+    /// 2. Most recently successful delegate peer overall
+    /// 3. Remaining peers ordered by most recently seen
     pub(crate) fn find_same_platform_epoch1_peers(
         &self,
         target_server_id: &str,
@@ -788,33 +803,71 @@ impl TmatedEngine {
         let Ok(servers) = self.store.list_servers() else {
             return Vec::new();
         };
+        let target_ssh_host = servers
+            .iter()
+            .find(|s| s.id == target_server_id)
+            .and_then(|s| s.ssh.as_ref())
+            .map(|e| e.hostname.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        let (pref_for_target, pref_global) = {
+            let map = self
+                .preferred_delegate_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (map.get(target_server_id).cloned(), map.get("*").cloned())
+        };
         let isolated = Self::isolated_server_ids_from(&servers);
         let local_slug = self.mesh.local_server_slug();
-        let mut candidates: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, String)> = servers
-            .into_iter()
-            .filter(|s| {
-                s.id != "local"
-                    && s.id != local_slug
-                    && s.id != target_server_id
-                    && s.status == ServerStatus::Online
-                    && !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref())
-                    && !self.mesh.is_peer_foreign(
-                        &s.id,
-                        s.node_id.as_deref(),
-                        s.mesh_addr.as_deref(),
-                    )
-                    && s.capabilities.os.eq_ignore_ascii_case(target_os)
-                    && s.capabilities.arch.eq_ignore_ascii_case(target_arch)
-            })
-            .filter_map(|s| {
-                let addr = s.mesh_addr.filter(|a| !a.trim().is_empty())?;
-                Some((s.last_seen_at, s.id, addr))
-            })
-            .collect();
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut candidates: Vec<(u8, Option<chrono::DateTime<chrono::Utc>>, String, String)> =
+            servers
+                .into_iter()
+                .filter(|s| {
+                    s.id != "local"
+                        && s.id != local_slug
+                        && s.id != target_server_id
+                        && s.status == ServerStatus::Online
+                        && !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref())
+                        && !self.mesh.is_peer_foreign(
+                            &s.id,
+                            s.node_id.as_deref(),
+                            s.mesh_addr.as_deref(),
+                        )
+                        && s.capabilities.os.eq_ignore_ascii_case(target_os)
+                        && s.capabilities.arch.eq_ignore_ascii_case(target_arch)
+                })
+                .filter_map(|s| {
+                    let addr = s.mesh_addr.filter(|a| !a.trim().is_empty())?;
+                    let mesh_host = addr.rsplit_once(':').map(|(h, _)| {
+                        h.trim_matches(|c| c == '[' || c == ']')
+                            .to_ascii_lowercase()
+                    });
+                    let ssh_host = s
+                        .ssh
+                        .as_ref()
+                        .map(|e| e.hostname.trim().to_ascii_lowercase());
+                    let same_host = target_ssh_host.as_deref().is_some_and(|th| {
+                        mesh_host.as_deref() == Some(th) || ssh_host.as_deref() == Some(th)
+                    });
+                    let rank = if pref_for_target.as_deref() == Some(s.id.as_str()) {
+                        0
+                    } else if same_host {
+                        1
+                    } else if pref_global.as_deref() == Some(s.id.as_str()) {
+                        2
+                    } else {
+                        3
+                    };
+                    Some((rank, s.last_seen_at, s.id, addr))
+                })
+                .collect();
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         candidates
             .into_iter()
-            .map(|(_, slug, addr)| (slug, addr))
+            .map(|(_, _, slug, addr)| (slug, addr))
             .collect()
     }
 
@@ -1275,6 +1328,10 @@ impl TmatedEngine {
         };
         let mut delegation_failures: Vec<(String, String)> = Vec::new();
         let mut peer_fetch_failures: Vec<(String, String)> = Vec::new();
+        let mut early_outcome: Option<(
+            &'static str,
+            tmate_ssh_bootstrap::RemoteBootstrapExecution,
+        )> = None;
         let is_cross_platform = !known_os.eq_ignore_ascii_case(std::env::consts::OS)
             || !known_arch.eq_ignore_ascii_case(std::env::consts::ARCH);
         if !delegated && is_cross_platform && !candidate_peers.is_empty() {
@@ -1308,6 +1365,7 @@ impl TmatedEngine {
                     .await
                 {
                     Ok(delegated_outcome) => {
+                        self.record_preferred_delegate_peer(&server_id, peer_slug);
                         let _ = self.sync_mesh_and_refresh_caches().await;
                         self.record_audit(
                             "client",
@@ -1328,6 +1386,40 @@ impl TmatedEngine {
                         return ClientResponse::BootstrapOutcome(delegated_outcome);
                     }
                     Err(err) => {
+                        // If binaries were already installed on the target and remote `tmated`
+                        // failed to start, pushing the exact same binaries via another peer or
+                        // L0 FetchArtifact would fail identically — stop the fallback chain here.
+                        if let Some(summary) =
+                            extract_remote_start_failure_summary(&server_id, &err)
+                        {
+                            self.record_preferred_delegate_peer(&server_id, peer_slug);
+                            tracing::info!(
+                                server_id = %server_id,
+                                peer_slug = %peer_slug,
+                                summary = %summary,
+                                "delegated SSH bootstrap installed binaries but remote tmated failed to start; stopping fallback chain"
+                            );
+                            let fail_plan = build_github_release_plan(
+                                &server_id,
+                                ssh.as_ref(),
+                                &known_os,
+                                &known_arch,
+                                &tag,
+                                &peer_addr,
+                                &token,
+                            );
+                            early_outcome = Some((
+                                "server.bootstrap_delegated_peer",
+                                tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                    succeeded: false,
+                                    fallback_required: false,
+                                    stdout: String::new(),
+                                    stderr: summary,
+                                    plan: fail_plan,
+                                },
+                            ));
+                            break;
+                        }
                         tracing::info!(
                             server_id = %server_id,
                             peer_slug = %peer_slug,
@@ -1345,104 +1437,102 @@ impl TmatedEngine {
         // an online same-platform peer can serve artifacts via L0 FetchArtifact, skip the GitHub
         // 404 preflight; if a local artifact exists but fails SHA-256 verification, fail fast.
         let mut preflight_checked_url: Option<String> = None;
-        let mut early_outcome: Option<(
-            &'static str,
-            tmate_ssh_bootstrap::RemoteBootstrapExecution,
-        )> = None;
-        let known_local_artifact = {
-            let data_dir = self.config.data_dir.clone();
-            let tag_lookup = tag.clone();
-            let os_lookup = known_os.clone();
-            let arch_lookup = known_arch.clone();
-            tokio::task::spawn_blocking(move || {
-                lookup_local_artifact_dir(&data_dir, &tag_lookup, &os_lookup, &arch_lookup)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("local artifact lookup task failed: {e}")))
-        };
-        match known_local_artifact {
-            Err(artifact_err) => {
-                let preflight_plan = build_github_release_plan(
-                    &server_id,
-                    ssh.as_ref(),
-                    &known_os,
-                    &known_arch,
-                    &tag,
-                    &peer_addr,
-                    &token,
-                );
-                early_outcome = Some((
-                    "server.bootstrap_local_artifact",
-                    tmate_ssh_bootstrap::RemoteBootstrapExecution {
-                        succeeded: false,
-                        fallback_required: true,
-                        stdout: String::new(),
-                        stderr: artifact_err,
-                        plan: preflight_plan,
-                    },
-                ));
-            }
-            Ok(Some(_)) => {
-                // Verified local artifact covers this platform; no GitHub HEAD preflight needed.
-            }
-            Ok(None)
-                if candidate_peers.is_empty()
-                    && should_preflight_release_before_ssh(
-                        &known_os,
-                        &known_arch,
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                        is_foreign_peer,
-                        explicit_version_pin,
-                    ) =>
-            {
-                let preflight_started = std::time::Instant::now();
-                let preflight_plan = build_github_release_plan(
-                    &server_id,
-                    ssh.as_ref(),
-                    &known_os,
-                    &known_arch,
-                    &tag,
-                    &peer_addr,
-                    &token,
-                );
-                let check_url = preflight_plan.archive_url.clone();
-                preflight_checked_url = Some(check_url.clone());
-                let probe_res = tokio::task::spawn_blocking(move || {
-                    probe_github_release_asset_status(&check_url)
+        if early_outcome.is_none() {
+            let known_local_artifact = {
+                let data_dir = self.config.data_dir.clone();
+                let tag_lookup = tag.clone();
+                let os_lookup = known_os.clone();
+                let arch_lookup = known_arch.clone();
+                tokio::task::spawn_blocking(move || {
+                    lookup_local_artifact_dir(&data_dir, &tag_lookup, &os_lookup, &arch_lookup)
                 })
                 .await
-                .unwrap_or(ReleaseAssetProbe::Unreachable);
-                tracing::info!(
-                    server_id = %server_id,
-                    known_os = %known_os,
-                    known_arch = %known_arch,
-                    tag = %tag,
-                    result = ?probe_res,
-                    preflight_ms = preflight_started.elapsed().as_millis() as u64,
-                    "bootstrap preflight before SSH finished"
-                );
-                if probe_res == ReleaseAssetProbe::NotFound {
-                    let err_msg = format_bootstrap_download_failure(
-                        &tag,
+                .unwrap_or_else(|e| Err(format!("local artifact lookup task failed: {e}")))
+            };
+            match known_local_artifact {
+                Err(artifact_err) => {
+                    let preflight_plan = build_github_release_plan(
+                        &server_id,
+                        ssh.as_ref(),
                         &known_os,
                         &known_arch,
-                        "HTTP 404 Not Found",
-                        "HTTP 404 Not Found",
+                        &tag,
+                        &peer_addr,
+                        &token,
                     );
                     early_outcome = Some((
-                        "server.bootstrap_github",
+                        "server.bootstrap_local_artifact",
                         tmate_ssh_bootstrap::RemoteBootstrapExecution {
                             succeeded: false,
                             fallback_required: true,
                             stdout: String::new(),
-                            stderr: err_msg,
+                            stderr: artifact_err,
                             plan: preflight_plan,
                         },
                     ));
                 }
+                Ok(Some(_)) => {
+                    // Verified local artifact covers this platform; no GitHub HEAD preflight needed.
+                }
+                Ok(None)
+                    if candidate_peers.is_empty()
+                        && should_preflight_release_before_ssh(
+                            &known_os,
+                            &known_arch,
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            is_foreign_peer,
+                            explicit_version_pin,
+                        ) =>
+                {
+                    let preflight_started = std::time::Instant::now();
+                    let preflight_plan = build_github_release_plan(
+                        &server_id,
+                        ssh.as_ref(),
+                        &known_os,
+                        &known_arch,
+                        &tag,
+                        &peer_addr,
+                        &token,
+                    );
+                    let check_url = preflight_plan.archive_url.clone();
+                    preflight_checked_url = Some(check_url.clone());
+                    let probe_res = tokio::task::spawn_blocking(move || {
+                        probe_github_release_asset_status(&check_url)
+                    })
+                    .await
+                    .unwrap_or(ReleaseAssetProbe::Unreachable);
+                    tracing::info!(
+                        server_id = %server_id,
+                        known_os = %known_os,
+                        known_arch = %known_arch,
+                        tag = %tag,
+                        result = ?probe_res,
+                        preflight_ms = preflight_started.elapsed().as_millis() as u64,
+                        "bootstrap preflight before SSH finished"
+                    );
+                    if probe_res == ReleaseAssetProbe::NotFound {
+                        let err_msg = format_bootstrap_download_failure(
+                            &tag,
+                            &known_os,
+                            &known_arch,
+                            "HTTP 404 Not Found",
+                            "HTTP 404 Not Found",
+                        );
+                        early_outcome = Some((
+                            "server.bootstrap_github",
+                            tmate_ssh_bootstrap::RemoteBootstrapExecution {
+                                succeeded: false,
+                                fallback_required: true,
+                                stdout: String::new(),
+                                stderr: err_msg,
+                                plan: preflight_plan,
+                            },
+                        ));
+                    }
+                }
+                Ok(None) => {}
             }
-            Ok(None) => {}
         }
 
         let (audit_action, mut outcome) = if let Some(early) = early_outcome {

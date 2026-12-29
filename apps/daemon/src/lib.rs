@@ -438,6 +438,8 @@ pub struct TmatedEngine {
     restoring_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Cached GitHub Releases latest version check (10-minute TTL, includes 403/429 backoff).
     cached_release_check: Arc<Mutex<ReleaseCheckCache>>,
+    /// Recently successful delegate peers (`target_server_id -> peer_slug`, plus `"*" -> last peer`).
+    pub(crate) preferred_delegate_peers: Arc<Mutex<std::collections::HashMap<String, String>>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -557,6 +559,7 @@ impl TmatedEngine {
             session_restore_history: Arc::new(Mutex::new(std::collections::HashMap::new())),
             restoring_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             cached_release_check: Arc::new(Mutex::new(ReleaseCheckCache::default())),
+            preferred_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
@@ -5706,6 +5709,8 @@ mod env_sync_tests {
                 target_user: None,
                 target_port: None,
                 delegated: false,
+                initiator_mesh_addr: None,
+                initiator_join_token: None,
             })
             .await;
         match resp {
@@ -6115,5 +6120,89 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             gh_404,
         );
         assert_eq!(err3, gh_404);
+    }
+
+    #[tokio::test]
+    async fn find_same_platform_epoch1_peers_prioritizes_same_host_and_recent_delegate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let now = chrono::Utc::now();
+
+        // Target Foreign server hosted on 10.238.4.56:2224.
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "foreign-024".into(),
+                display_name: "foreign-024".into(),
+                source: ServerSource::Custom,
+                status: ServerStatus::Foreign,
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "foreign-024".into(),
+                    hostname: "10.238.4.56".into(),
+                    user: Some("tmtest".into()),
+                    port: Some(2224),
+                    identity_file: None,
+                    proxy_jump: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // dvt02 was seen MORE recently, but lives on a different host.
+        let caps = tmate_domain::ServerCapabilities {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "dvt02".into(),
+                node_id: Some("node-dvt02".into()),
+                display_name: "dvt02".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.238.4.99:9876".into()),
+                capabilities: caps.clone(),
+                last_seen_at: Some(now),
+                ..Default::default()
+            })
+            .unwrap();
+        // majian-desk shares the same host IP (10.238.4.56) as foreign-024's SSH endpoint.
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "majian-desk".into(),
+                node_id: Some("node-desk".into()),
+                display_name: "majian-desk".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.238.4.56:9876".into()),
+                capabilities: caps,
+                last_seen_at: Some(now - chrono::Duration::seconds(30)),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Cold priority: same-host peer (`majian-desk`) beats more-recently-seen `dvt02`.
+        let cold = engine.find_same_platform_epoch1_peers("foreign-024", "linux", "x86_64");
+        assert_eq!(cold[0].0, "majian-desk");
+        assert_eq!(cold[1].0, "dvt02");
+
+        // Warm priority: recording a preferred delegate peer for the target puts it first.
+        engine.record_preferred_delegate_peer("foreign-024", "dvt02");
+        let warm = engine.find_same_platform_epoch1_peers("foreign-024", "linux", "x86_64");
+        assert_eq!(warm[0].0, "dvt02");
+        assert_eq!(warm[1].0, "majian-desk");
     }
 }
