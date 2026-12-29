@@ -733,6 +733,9 @@ pub struct TmateApp {
     pub(crate) server_sub_tab: ServerSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) compat_modal_dismissed: bool,
+    pub(crate) highlighted_incompatible_node_id: Option<String>,
+    pub(crate) pending_scroll_to_incompat_row: bool,
+    pub(crate) servers_scroll_handle: ScrollHandle,
     pub(crate) selected_pane_id: Option<String>,
     pub(crate) open_terminal_tabs: Vec<String>,
     pub(crate) tabs_initialized: bool,
@@ -1796,10 +1799,11 @@ impl TmateApp {
                         true
                     } else if this.active_modal.is_some() {
                         if matches!(this.active_modal, Some(ActiveModal::IncompatibleEntities)) {
-                            this.compat_modal_dismissed = true;
+                            this.ignore_incompatible_and_continue(cx);
+                        } else {
+                            this.active_modal = None;
+                            cx.notify();
                         }
-                        this.active_modal = None;
-                        cx.notify();
                         true
                     } else if this.term_search_open {
                         this.close_terminal_search(window, cx);
@@ -1840,6 +1844,9 @@ impl TmateApp {
             server_sub_tab: ServerSubTab::Nodes,
             active_modal: None,
             compat_modal_dismissed: false,
+            highlighted_incompatible_node_id: None,
+            pending_scroll_to_incompat_row: false,
+            servers_scroll_handle: ScrollHandle::new(),
             selected_pane_id: None,
             open_terminal_tabs: Vec::new(),
             tabs_initialized: false,
@@ -2305,6 +2312,19 @@ impl TmateApp {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn go_to_servers_to_update_incompatible(&mut self, cx: &mut Context<Self>) {
+        self.highlighted_incompatible_node_id = self
+            .snapshot
+            .incompatible
+            .peers
+            .first()
+            .map(|p| p.node_id.clone());
+        self.pending_scroll_to_incompat_row = self.highlighted_incompatible_node_id.is_some();
+        self.active_view = ActiveView::Servers;
+        self.server_sub_tab = ServerSubTab::Nodes;
+        self.ignore_incompatible_and_continue(cx);
     }
 
     pub(crate) fn cleanup_incompatible_runner_action(

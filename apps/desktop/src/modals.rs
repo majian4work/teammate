@@ -1717,36 +1717,21 @@ impl TmateApp {
                             .xsmall()
                             .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.compat_modal_dismissed = true;
-                                this.active_modal = None;
-                                cx.notify();
+                                this.ignore_incompatible_and_continue(cx);
                             })),
                     ),
             )
             .child(
                 v_flex().p_4().gap_3().child(list).child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            Button::new("compat-modal-exit")
-                                .outline()
-                                .small()
-                                .label(t(loc, TextKey::CompatActionExit))
-                                .on_click(cx.listener(|_this, _, _, cx| {
-                                    cx.quit();
-                                })),
-                        )
-                        .child(
-                            Button::new("compat-modal-ignore")
-                                .primary()
-                                .small()
-                                .label(t(loc, TextKey::CompatActionIgnoreContinue))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ignore_incompatible_and_continue(cx);
-                                })),
-                        ),
+                    h_flex().justify_end().gap_2().pt_1().child(
+                        Button::new("compat-modal-go-servers")
+                            .primary()
+                            .small()
+                            .label(t(loc, TextKey::CompatActionGoToServersUpdate))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go_to_servers_to_update_incompatible(cx);
+                            })),
+                    ),
                 ),
             )
     }

@@ -379,8 +379,7 @@ pub enum TextKey {
     CompatNeedsProtocolLabel,
     CompatModalTitle,
     CompatModalDesc,
-    CompatActionExit,
-    CompatActionIgnoreContinue,
+    CompatActionGoToServersUpdate,
     CompatSectionTitle,
     CompatAllClear,
     CompatRunnersHeading,
@@ -1497,11 +1496,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "部分远端服务器或本机 Runner 使用了不兼容的协议版本，已从主界面中严格隔离。"
         }
 
-        (Locale::En, TextKey::CompatActionExit) => "Exit",
-        (Locale::ZhCn, TextKey::CompatActionExit) => "退出",
-
-        (Locale::En, TextKey::CompatActionIgnoreContinue) => "Ignore incompatible & continue",
-        (Locale::ZhCn, TextKey::CompatActionIgnoreContinue) => "忽略不兼容服务器并继续",
+        (Locale::En, TextKey::CompatActionGoToServersUpdate) => "Go to Servers to update",
+        (Locale::ZhCn, TextKey::CompatActionGoToServersUpdate) => "前往服务器页更新",
 
         (Locale::En, TextKey::CompatSectionTitle) => "Compatibility & Cleanup",
         (Locale::ZhCn, TextKey::CompatSectionTitle) => "协议兼容性与清理",

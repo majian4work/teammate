@@ -3061,13 +3061,18 @@ impl TmateApp {
         }
 
         let mut col = v_flex()
+            .id("servers-nodes-scroll")
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
             .p_4()
             .gap_3()
-            .overflow_y_scrollbar();
+            .overflow_y_scroll()
+            .track_scroll(&self.servers_scroll_handle);
+
+        let mut child_idx: usize = 0;
+        let mut highlighted_child_idx: Option<usize> = None;
 
         match self.server_sub_tab {
             ServerSubTab::Environment => {}
@@ -3414,14 +3419,24 @@ impl TmateApp {
 
                         let sid_ctx = sid_rm.clone();
                         let removable_ctx = srv.id != "local";
+                        let is_highlighted = matched_incompat_node_id.is_some()
+                            && matched_incompat_node_id == self.highlighted_incompatible_node_id;
                         let incompat_nid_ctx = matched_incompat_node_id;
+                        if is_highlighted && highlighted_child_idx.is_none() {
+                            highlighted_child_idx = Some(child_idx);
+                        }
                         let row = h_flex()
                             .px_3()
                             .py_2()
                             .justify_between()
                             .items_center()
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .border_color(if is_highlighted {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().border
+                            })
+                            .when(is_highlighted, |s| s.border_2())
                             .rounded(cx.theme().radius)
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -3466,6 +3481,7 @@ impl TmateApp {
                             )
                             .child(right),
                         );
+                        child_idx += 1;
                     }
                 }
 
@@ -3510,6 +3526,11 @@ impl TmateApp {
                     let peer_ctx_nid = peer.node_id.clone();
                     let peer_menu_target = peer_target.clone();
                     let peer_menu_nid = peer.node_id.clone();
+                    let is_highlighted = self.highlighted_incompatible_node_id.as_deref()
+                        == Some(peer.node_id.as_str());
+                    if is_highlighted && highlighted_child_idx.is_none() {
+                        highlighted_child_idx = Some(child_idx);
+                    }
                     col = col.child(
                         h_flex()
                             .id(SharedString::from(format!(
@@ -3522,7 +3543,12 @@ impl TmateApp {
                             .items_center()
                             .gap_3()
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .border_color(if is_highlighted {
+                                cx.theme().warning
+                            } else {
+                                cx.theme().border
+                            })
+                            .when(is_highlighted, |s| s.border_2())
                             .rounded(cx.theme().radius)
                             .bg(cx.theme().secondary)
                             .on_mouse_down(
@@ -3656,6 +3682,7 @@ impl TmateApp {
                                     ),
                             ),
                     );
+                    child_idx += 1;
                 }
 
                 col = col.child(
@@ -3749,6 +3776,13 @@ impl TmateApp {
                 if !self.snapshot.incompatible.runners.is_empty() {
                     col = col.child(self.render_compatibility_cleanup_card(cx));
                 }
+            }
+        }
+
+        if self.pending_scroll_to_incompat_row {
+            self.pending_scroll_to_incompat_row = false;
+            if let Some(target_idx) = highlighted_child_idx {
+                self.servers_scroll_handle.scroll_to_item(target_idx);
             }
         }
 
