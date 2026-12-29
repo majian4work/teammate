@@ -2192,6 +2192,8 @@ impl TmateApp {
                         let jump_sid = jump_sess.map(|s| s.id.clone());
                         let rm_ws_id = member.workspace_id.clone();
                         let rm_sess_id = member.pane_id.clone();
+                        let rm_ws_id_ctx = rm_ws_id.clone();
+                        let rm_sess_id_ctx = rm_sess_id.clone();
 
                         members_col = members_col.child(
                             h_flex()
@@ -2207,6 +2209,23 @@ impl TmateApp {
                                 .gap_1()
                                 .opacity(if is_live { 1.0 } else { 0.5 })
                                 .hover(|el| el.bg(cx.theme().secondary))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        this.team_context_menu = None;
+                                        this.row_overflow_menu = Some(crate::RowOverflowMenu {
+                                            target: crate::RowOverflowTarget::RemoveTeamMember {
+                                                workspace_id: rm_ws_id_ctx.clone(),
+                                                pane_id: rm_sess_id_ctx.clone(),
+                                            },
+                                            position: ev.position,
+                                            align_right: false,
+                                            confirming: false,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
                                 .when_some(jump_sid, |el, sid| {
                                     el.on_click(cx.listener(move |this, _, _, cx| {
                                         this.jump_to_pane(sid.clone(), cx);
@@ -2238,34 +2257,34 @@ impl TmateApp {
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .id(gpui::SharedString::from(format!(
-                                            "teams-sidebar-member-rm-{}",
-                                            member.id
-                                        )))
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(18.0))
-                                        .rounded_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .hover(|el| {
-                                            el.bg(cx.theme().background)
-                                                .text_color(cx.theme().foreground)
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    Button::new(gpui::SharedString::from(format!(
+                                        "teams-sidebar-member-overflow-{}",
+                                        member.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, ev: &gpui::ClickEvent, _, cx| {
                                             cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.remove_member_from_active_team(
-                                                rm_ws_id.clone(),
-                                                rm_sess_id.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                        .child(Icon::new(IconName::Close).size(px(11.0))),
+                                            this.team_context_menu = None;
+                                            this.row_overflow_menu = Some(crate::RowOverflowMenu {
+                                                target:
+                                                    crate::RowOverflowTarget::RemoveTeamMember {
+                                                        workspace_id: rm_ws_id.clone(),
+                                                        pane_id: rm_sess_id.clone(),
+                                                    },
+                                                position: ev.position(),
+                                                align_right: true,
+                                                confirming: false,
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         );
                     }
@@ -2715,14 +2734,28 @@ impl TmateApp {
                                                 })),
                                             )
                                             .child(
-                                                crate::views::row_action_button(
-                                                    "empty-team-delete-btn",
-                                                )
-                                                .danger()
-                                                .label(t(loc, TextKey::TeamDeleteEmpty))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_team_by_id(del_tid.clone(), cx);
-                                                })),
+                                                Button::new("empty-team-overflow-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Ellipsis)
+                                                    .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                                                    .on_click(cx.listener(
+                                                        move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                            this.team_context_menu = None;
+                                                            this.row_overflow_menu = Some(
+                                                                crate::RowOverflowMenu {
+                                                                    target:
+                                                                        crate::RowOverflowTarget::DeleteTeam(
+                                                                            del_tid.clone(),
+                                                                        ),
+                                                                    position: ev.position(),
+                                                                    align_right: true,
+                                                                    confirming: false,
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             )

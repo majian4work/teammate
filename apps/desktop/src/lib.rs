@@ -316,6 +316,12 @@ pub(crate) enum RowOverflowTarget {
     },
     DeleteBotRule(String),
     RemoveGlobalEnv(String),
+    RemoveTeamMember {
+        workspace_id: String,
+        pane_id: Option<String>,
+    },
+    StopDebugPane(String),
+    DeleteTeam(String),
 }
 
 #[derive(Debug, Clone)]

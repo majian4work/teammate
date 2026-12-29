@@ -4105,6 +4105,18 @@ impl TmateApp {
             (crate::RowOverflowTarget::RemoveGlobalEnv(_), true) => {
                 t(loc, TextKey::ConfirmRemoveAction)
             }
+            (crate::RowOverflowTarget::RemoveTeamMember { .. }, false) => {
+                t(loc, TextKey::ActionRemove)
+            }
+            (crate::RowOverflowTarget::RemoveTeamMember { .. }, true) => {
+                t(loc, TextKey::ConfirmRemoveAction)
+            }
+            (crate::RowOverflowTarget::StopDebugPane(_), false) => t(loc, TextKey::ActionStop),
+            (crate::RowOverflowTarget::StopDebugPane(_), true) => {
+                t(loc, TextKey::ConfirmStopAction)
+            }
+            (crate::RowOverflowTarget::DeleteTeam(_), false) => t(loc, TextKey::TeamDelete),
+            (crate::RowOverflowTarget::DeleteTeam(_), true) => t(loc, TextKey::TeamConfirmDelete),
         };
 
         let destructive_item = show_destructive.then(|| {
@@ -4147,6 +4159,22 @@ impl TmateApp {
                             }
                             crate::RowOverflowTarget::RemoveGlobalEnv(key) => {
                                 this.remove_global_env_var(key.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::RemoveTeamMember {
+                                workspace_id,
+                                pane_id,
+                            } => {
+                                this.remove_member_from_active_team(
+                                    workspace_id.clone(),
+                                    pane_id.clone(),
+                                    cx,
+                                );
+                            }
+                            crate::RowOverflowTarget::StopDebugPane(sid) => {
+                                this.close_terminal_tab(sid.clone(), cx);
+                            }
+                            crate::RowOverflowTarget::DeleteTeam(tid) => {
+                                this.delete_team_by_id(tid.clone(), cx);
                             }
                         }
                     } else if let Some(m) = this.row_overflow_menu.as_mut() {
@@ -6223,6 +6251,7 @@ impl TmateApp {
                 };
                 let srv_label = self.team_server_label(&sess.server_id);
 
+                let sid_stop_ctx = sid_stop.clone();
                 runners_card = runners_card.child(
                     h_flex()
                         .p_2p5()
@@ -6231,6 +6260,21 @@ impl TmateApp {
                         .gap_2()
                         .bg(cx.theme().secondary)
                         .rounded(cx.theme().radius)
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.row_overflow_menu = Some(crate::RowOverflowMenu {
+                                    target: crate::RowOverflowTarget::StopDebugPane(
+                                        sid_stop_ctx.clone(),
+                                    ),
+                                    position: ev.position,
+                                    align_right: false,
+                                    confirming: false,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -6289,12 +6333,26 @@ impl TmateApp {
                                         })),
                                 )
                                 .child(
-                                    row_action_button(("debug-stop-tab", idx))
-                                        .outline()
-                                        .label(t(loc, TextKey::ActionStop))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.close_terminal_tab(sid_stop.clone(), cx);
-                                        })),
+                                    Button::new(("debug-runner-overflow", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Ellipsis)
+                                        .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                this.row_overflow_menu =
+                                                    Some(crate::RowOverflowMenu {
+                                                        target:
+                                                            crate::RowOverflowTarget::StopDebugPane(
+                                                                sid_stop.clone(),
+                                                            ),
+                                                        position: ev.position(),
+                                                        align_right: true,
+                                                        confirming: false,
+                                                    });
+                                                cx.notify();
+                                            },
+                                        )),
                                 ),
                         ),
                 );
