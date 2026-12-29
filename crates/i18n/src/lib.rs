@@ -105,8 +105,10 @@ pub enum TextKey {
     ActionReconnectServer,
     ActionReinstallServer,
     ServerStatusIncompatibleVersion,
+    ServerStatusNewerVersion,
     ConnectingStatus,
     ConnectFailed,
+    UpdateFailed,
     SwitchingToServer,
     SwitchedToServer,
     SwitchServerFailed,
@@ -658,16 +660,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionReconnectServer) => "Reconnect",
         (Locale::ZhCn, TextKey::ActionReconnectServer) => "重连",
-        (Locale::En, TextKey::ActionReinstallServer) => "Reinstall over SSH",
-        (Locale::ZhCn, TextKey::ActionReinstallServer) => "通过 SSH 重装",
-        (Locale::En, TextKey::ServerStatusIncompatibleVersion) => "Incompatible version",
-        (Locale::ZhCn, TextKey::ServerStatusIncompatibleVersion) => "版本不兼容",
-
+        (Locale::En, TextKey::ActionReinstallServer) => "Update over SSH",
+        (Locale::ZhCn, TextKey::ActionReinstallServer) => "通过 SSH 更新",
+        (Locale::En, TextKey::ServerStatusIncompatibleVersion) => "Needs update",
+        (Locale::ZhCn, TextKey::ServerStatusIncompatibleVersion) => "需要更新",
+        (Locale::En, TextKey::ServerStatusNewerVersion) => "Newer version — update this machine",
+        (Locale::ZhCn, TextKey::ServerStatusNewerVersion) => "版本较新 — 请更新本机",
         (Locale::En, TextKey::ConnectingStatus) => "Connecting…",
         (Locale::ZhCn, TextKey::ConnectingStatus) => "连接中…",
-
         (Locale::En, TextKey::ConnectFailed) => "Failed to connect",
         (Locale::ZhCn, TextKey::ConnectFailed) => "连接失败",
+        (Locale::En, TextKey::UpdateFailed) => "Update failed",
+        (Locale::ZhCn, TextKey::UpdateFailed) => "更新失败",
 
         (Locale::En, TextKey::SwitchingToServer) => "Switching to",
         (Locale::ZhCn, TextKey::SwitchingToServer) => "正在切换到",
@@ -1562,12 +1566,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::CompatRunnerLabel) => "Runner",
         (Locale::ZhCn, TextKey::CompatRunnerLabel) => "运行器",
-        (Locale::En, TextKey::CompatPeerForeignReason) => {
-            "Unrecognized / incompatible version — reinstall over SSH"
-        }
-        (Locale::ZhCn, TextKey::CompatPeerForeignReason) => {
-            "无法识别或不兼容的版本，需通过 SSH 重装"
-        }
+        (Locale::En, TextKey::CompatPeerForeignReason) => "Needs update",
+        (Locale::ZhCn, TextKey::CompatPeerForeignReason) => "需要更新",
         (Locale::En, TextKey::CompatNeedsProtocolLabel) => "needs",
         (Locale::ZhCn, TextKey::CompatNeedsProtocolLabel) => "需要",
 
@@ -1741,6 +1741,10 @@ mod tests {
                 continue;
             }
             if let Some(ref key) = current_key {
+                // Explicit user-approved copy for direction-aware newer remote peer.
+                if key == "ServerStatusNewerVersion" {
+                    continue;
+                }
                 // Inspect any quoted string literal on this line.
                 let mut rest = line;
                 while let Some(start) = rest.find('"') {

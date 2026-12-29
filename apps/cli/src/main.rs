@@ -763,11 +763,19 @@ async fn main() -> anyhow::Result<()> {
                             },
                         );
                         if s.status == tmate_domain::ServerStatus::Foreign {
-                            let ver = s
+                            let raw_ver = s
                                 .daemon_version
                                 .as_deref()
-                                .filter(|v| !v.trim().is_empty())
-                                .map(|v| format!("v{v}"))
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty());
+                            let ver = raw_ver
+                                .map(|v| {
+                                    if v.starts_with('v') || v.starts_with('V') {
+                                        v.to_string()
+                                    } else {
+                                        format!("v{v}")
+                                    }
+                                })
                                 .unwrap_or_else(|| "unknown".to_string());
                             let addr = s
                                 .mesh_addr
@@ -775,13 +783,25 @@ async fn main() -> anyhow::Result<()> {
                                 .filter(|a| !a.trim().is_empty())
                                 .map(|a| format!(" ({a})"))
                                 .unwrap_or_default();
+                            let peer_is_newer = raw_ver.is_some_and(|v| {
+                                tmate_protocol::is_version_newer(
+                                    v.trim_start_matches(['v', 'V']),
+                                    env!("CARGO_PKG_VERSION"),
+                                )
+                            });
+                            let hint = if peer_is_newer {
+                                "newer version — update this machine"
+                            } else {
+                                "update over SSH"
+                            };
                             println!(
-                                "{:<20} {:<16} {:<12} version={}{} — reinstall over SSH",
+                                "{:<20} {:<16} {:<12} version={}{} — {}",
                                 display_id,
-                                format!("{:?}", s.status),
+                                "NeedsUpdate",
                                 format!("{:?}", s.source),
                                 ver,
                                 addr,
+                                hint,
                             );
                         } else {
                             println!(
@@ -1457,7 +1477,7 @@ async fn main() -> anyhow::Result<()> {
                             println!("Incompatible Mesh peers ({}):", report.peers.len());
                             for p in &report.peers {
                                 println!(
-                                    "  peer={} addr={} proto=v{} app={} ({})",
+                                    "  peer={} status=NeedsUpdate addr={} proto=v{} app={} ({})",
                                     p.display_name,
                                     p.mesh_addr,
                                     p.protocol_version,

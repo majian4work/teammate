@@ -406,8 +406,15 @@ pub(crate) fn detect_agent_from_title(title: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServerConnectNotice {
-    Connecting { server_id: String },
-    Failed { server_id: String, detail: String },
+    Connecting {
+        server_id: String,
+        is_update: bool,
+    },
+    Failed {
+        server_id: String,
+        detail: String,
+        is_update: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1978,6 +1985,21 @@ impl TmateApp {
         self.active_view = ActiveView::Servers;
         self.server_sub_tab = ServerSubTab::Nodes;
         self.ignore_incompatible_and_continue(cx);
+    }
+
+    pub(crate) fn navigate_to_server_card(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let highlight_key = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .and_then(|s| s.node_id.clone())
+            .unwrap_or(server_id);
+        self.highlighted_incompatible_node_id = Some(highlight_key);
+        self.pending_scroll_to_incompat_row = true;
+        self.active_view = ActiveView::Servers;
+        self.server_sub_tab = ServerSubTab::Nodes;
+        cx.notify();
     }
 
     pub(crate) fn cleanup_incompatible_runner_action(
@@ -5691,19 +5713,29 @@ impl TmateApp {
     pub(crate) fn connect_server(&mut self, server_id: String, cx: &mut Context<Self>) {
         if matches!(
             &self.connect_notice,
-            Some(ServerConnectNotice::Connecting { server_id: cur }) if cur == &server_id
+            Some(ServerConnectNotice::Connecting { server_id: cur, .. }) if cur == &server_id
         ) {
             self.active_modal = None;
             cx.notify();
             return;
         }
+        let is_update = self
+            .snapshot
+            .servers
+            .iter()
+            .any(|s| s.id == server_id && s.status == tmate_domain::ServerStatus::Foreign);
         let label = self.server_display_label(&server_id);
         self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
-        self.bootstrap_busy = Some(format!("Connecting to {label}"));
+        self.bootstrap_busy = Some(if is_update {
+            format!("Updating {label}")
+        } else {
+            format!("Connecting to {label}")
+        });
         self.connect_notice = Some(ServerConnectNotice::Connecting {
             server_id: server_id.clone(),
+            is_update,
         });
         cx.notify();
 
@@ -5821,7 +5853,7 @@ impl TmateApp {
                             || lower_err.contains("hello_ack")
                         {
                             format!(
-                                "Reinstall ended with an incompatible remote daemon — publish a v{} release or provide a local artifact.",
+                                "Update ended with an outdated remote daemon — publish a v{} release or provide a local artifact.",
                                 env!("CARGO_PKG_VERSION")
                             )
                         } else {
@@ -5830,6 +5862,7 @@ impl TmateApp {
                         this.connect_notice = Some(ServerConnectNotice::Failed {
                             server_id: server_id.clone(),
                             detail: display_err,
+                            is_update,
                         });
                     }
                     Err(detail) => {
@@ -5839,7 +5872,7 @@ impl TmateApp {
                             || lower_err.contains("hello_ack")
                         {
                             format!(
-                                "Reinstall ended with an incompatible remote daemon — publish a v{} release or provide a local artifact.",
+                                "Update ended with an outdated remote daemon — publish a v{} release or provide a local artifact.",
                                 env!("CARGO_PKG_VERSION")
                             )
                         } else {
@@ -5848,6 +5881,7 @@ impl TmateApp {
                         this.connect_notice = Some(ServerConnectNotice::Failed {
                             server_id: server_id.clone(),
                             detail: display_err,
+                            is_update,
                         });
                     }
                 }
@@ -7457,12 +7491,21 @@ impl TmateApp {
     }
 
     fn render_connect_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ServerConnectNotice::Failed { server_id, detail } = self.connect_notice.as_ref()?
+        let ServerConnectNotice::Failed {
+            server_id,
+            detail,
+            is_update,
+        } = self.connect_notice.as_ref()?
         else {
             return None;
         };
         let loc = self.locale;
         let label = self.server_display_label(server_id);
+        let title_prefix = if *is_update {
+            t(loc, TextKey::UpdateFailed)
+        } else {
+            t(loc, TextKey::ConnectFailed)
+        };
         let sid_retry = server_id.clone();
         let sid_manual = server_id.clone();
         let card = v_flex()
@@ -7497,7 +7540,10 @@ impl TmateApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
                                     .truncate()
-                                    .child(format!("{}: {label}", t(loc, TextKey::ConnectFailed))),
+                                    .child(match loc {
+                                        Locale::ZhCn => format!("{title_prefix}：{label}"),
+                                        Locale::En => format!("{title_prefix}: {label}"),
+                                    }),
                             ),
                     )
                     .child(
@@ -9300,7 +9346,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_peer_copy_localizes_foreign_and_protocol_mismatch_without_unknown_or_bare_v() {
+    fn incompatible_peer_copy_localizes_needs_update_and_newer_peer_direction() {
         let foreign = tmate_protocol::IncompatiblePeerInfo {
             server_id: "dvt02".into(),
             display_name: "dvt02".into(),
@@ -9308,31 +9354,41 @@ mod tests {
             mesh_addr: "10.23.218.107:47200".into(),
             protocol_version: 0,
             min_supported_protocol: 0,
-            app_version: String::new(),
+            app_version: "0.2.4+abcdef1".into(),
             reason: "foreign protocol epoch 0 (expected 1); SSH reinstall required".into(),
             detected_at_ms: 0,
             foreign: true,
         };
         assert_eq!(
             super::views::format_incompatible_peer_title(&foreign),
-            "dvt02"
+            "dvt02 · v0.2.4+abcdef1"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&foreign, 1, 1, Locale::En),
-            t(Locale::En, TextKey::CompatPeerForeignReason)
+            super::views::format_incompatible_peer_summary_for_version(
+                &foreign,
+                "0.4.0",
+                Locale::En,
+            ),
+            "Needs update"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&foreign, 1, 1, Locale::ZhCn),
-            t(Locale::ZhCn, TextKey::CompatPeerForeignReason)
+            super::views::format_incompatible_peer_summary_for_version(
+                &foreign,
+                "0.4.0",
+                Locale::ZhCn,
+            ),
+            "需要更新"
         );
         let row_zh =
             super::views::format_incompatible_peer_row_detail(&foreign, 1, 1, Locale::ZhCn);
         assert!(!row_zh.contains("v "));
         assert!(!row_zh.contains("unknown"));
+        assert!(!row_zh.contains("Foreign"));
+        assert!(row_zh.contains("v0.2.4"));
         assert!(row_zh.contains("10.23.218.107:47200"));
-        assert!(row_zh.contains(t(Locale::ZhCn, TextKey::CompatPeerForeignReason)));
+        assert!(row_zh.contains("需要更新"));
 
-        let mismatch = tmate_protocol::IncompatiblePeerInfo {
+        let older_epoch1 = tmate_protocol::IncompatiblePeerInfo {
             server_id: "gpu01".into(),
             display_name: "gpu01".into(),
             node_id: "node-2".into(),
@@ -9345,17 +9401,75 @@ mod tests {
             foreign: false,
         };
         assert_eq!(
-            super::views::format_incompatible_peer_title(&mismatch),
-            "gpu01 · v0.4.0"
+            super::views::format_incompatible_peer_summary_for_version(
+                &older_epoch1,
+                "0.5.0",
+                Locale::En,
+            ),
+            "Needs update"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::En),
-            "protocol v1, needs v2–v3"
+            super::views::format_incompatible_peer_summary_for_version(
+                &older_epoch1,
+                "0.5.0",
+                Locale::ZhCn,
+            ),
+            "需要更新"
+        );
+
+        let newer_peer = tmate_protocol::IncompatiblePeerInfo {
+            server_id: "gpu02".into(),
+            display_name: "gpu02".into(),
+            node_id: "node-3".into(),
+            mesh_addr: "10.0.0.6:47200".into(),
+            protocol_version: 2,
+            min_supported_protocol: 2,
+            app_version: "0.9.0".into(),
+            reason: "protocol mismatch".into(),
+            detected_at_ms: 0,
+            foreign: false,
+        };
+        assert_eq!(
+            super::views::format_incompatible_peer_summary_for_version(
+                &newer_peer,
+                "0.4.0",
+                Locale::En,
+            ),
+            "Newer version — update this machine"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary(&mismatch, 2, 3, Locale::ZhCn),
-            "协议 v1，需要 v2–v3"
+            super::views::format_incompatible_peer_summary_for_version(
+                &newer_peer,
+                "0.4.0",
+                Locale::ZhCn,
+            ),
+            "版本较新 — 请更新本机"
         );
+
+        // Direction detection edge cases: older, equal, newer, v-prefix, build metadata, empty/unknown.
+        assert!(!super::views::peer_version_direction_is_newer(
+            Some("0.2.4+deadbee"),
+            "0.4.0"
+        ));
+        assert!(!super::views::peer_version_direction_is_newer(
+            Some("v0.4.0"),
+            "0.4.0"
+        ));
+        assert!(super::views::peer_version_direction_is_newer(
+            Some("v0.5.0+abc1234"),
+            "0.4.0"
+        ));
+        assert!(super::views::peer_version_direction_is_newer(
+            Some("1.0.0"),
+            "0.4.0"
+        ));
+        assert!(!super::views::peer_version_direction_is_newer(
+            None, "0.4.0"
+        ));
+        assert!(!super::views::peer_version_direction_is_newer(
+            Some(""),
+            "0.4.0"
+        ));
     }
 
     #[test]

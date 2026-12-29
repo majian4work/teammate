@@ -917,13 +917,14 @@ impl TmateApp {
 
         // Build per-server workspace rows (Teams live in their own dedicated Teams view).
         {
-            // Layer 1: Servers (local pinned at top, online servers next, then offline paired peers).
+            // Layer 1: Servers (local pinned at top, online servers next, then offline/needs-update peers).
             let mut server_ids: Vec<String> = self
                 .snapshot
                 .servers
                 .iter()
                 .filter(|s| {
                     s.status == ServerStatus::Online
+                        || s.status == ServerStatus::Foreign
                         || (s.source == tmate_domain::ServerSource::MeshPeer
                             && s.status == ServerStatus::Offline)
                 })
@@ -944,12 +945,26 @@ impl TmateApp {
                 let b_rec = self.snapshot.servers.iter().find(|s| &s.id == b);
                 let a_local = a == "local" || a_rec.map(|s| s.is_local_alias).unwrap_or(false);
                 let b_local = b == "local" || b_rec.map(|s| s.is_local_alias).unwrap_or(false);
-                let a_online = a_rec
-                    .map(|s| s.status == ServerStatus::Online)
-                    .unwrap_or(a == "local");
-                let b_online = b_rec
-                    .map(|s| s.status == ServerStatus::Online)
-                    .unwrap_or(b == "local");
+                let a_rank = match a_rec.map(|s| s.status) {
+                    Some(ServerStatus::Online) => 2u8,
+                    Some(
+                        ServerStatus::Offline
+                        | ServerStatus::Upgrading
+                        | ServerStatus::NotInitialized,
+                    ) => 1u8,
+                    Some(ServerStatus::Foreign) => 0u8,
+                    None => u8::from(a == "local") * 2,
+                };
+                let b_rank = match b_rec.map(|s| s.status) {
+                    Some(ServerStatus::Online) => 2u8,
+                    Some(
+                        ServerStatus::Offline
+                        | ServerStatus::Upgrading
+                        | ServerStatus::NotInitialized,
+                    ) => 1u8,
+                    Some(ServerStatus::Foreign) => 0u8,
+                    None => u8::from(b == "local") * 2,
+                };
                 let a_name = a_rec
                     .map(|s| s.display_name.to_lowercase())
                     .unwrap_or_else(|| a.to_lowercase());
@@ -958,7 +973,7 @@ impl TmateApp {
                     .unwrap_or_else(|| b.to_lowercase());
                 b_local
                     .cmp(&a_local)
-                    .then_with(|| b_online.cmp(&a_online))
+                    .then_with(|| b_rank.cmp(&a_rank))
                     .then_with(|| a_name.cmp(&b_name))
                     .then_with(|| a.cmp(b))
             });
@@ -973,6 +988,9 @@ impl TmateApp {
                 });
                 let is_local = self.is_local_server_id(&server_id)
                     || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
+                let srv_foreign = srv_rec
+                    .map(|s| s.status == ServerStatus::Foreign)
+                    .unwrap_or(false);
                 let srv_online = srv_rec
                     .map(|s| s.status == ServerStatus::Online)
                     .unwrap_or(is_local);
@@ -986,9 +1004,86 @@ impl TmateApp {
                 let reconnect_server_id = server_id.clone();
                 let is_reconnecting = matches!(
                     &self.connect_notice,
-                    Some(crate::ServerConnectNotice::Connecting { server_id: cur })
+                    Some(crate::ServerConnectNotice::Connecting { server_id: cur, .. })
                         if cur == &server_id
                 );
+
+                if srv_foreign {
+                    let foreign_ver = srv_rec
+                        .and_then(|s| s.daemon_version.as_deref())
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| {
+                            self.snapshot
+                                .incompatible
+                                .peers
+                                .iter()
+                                .find(|p| {
+                                    srv_rec
+                                        .and_then(|s| s.node_id.as_deref())
+                                        .is_some_and(|nid| nid == p.node_id)
+                                        || p.server_id == server_id
+                                })
+                                .map(|p| p.app_version.as_str())
+                                .filter(|v| !v.trim().is_empty())
+                        });
+                    let peer_is_newer =
+                        peer_version_direction_is_newer(foreign_ver, env!("CARGO_PKG_VERSION"));
+                    let tip_text: SharedString = if peer_is_newer {
+                        t(loc, TextKey::ServerStatusNewerVersion).into()
+                    } else {
+                        t(loc, TextKey::ServerStatusIncompatibleVersion).into()
+                    };
+                    let nav_server_id = server_id.clone();
+                    session_list = session_list.child(
+                        h_flex()
+                            .id(("srv-group-needs-update", srv_idx))
+                            .px_2()
+                            .py_1()
+                            .mt_1()
+                            .rounded(cx.theme().radius)
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_to_server_card(nav_server_id.clone(), cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .overflow_hidden()
+                                    .child(
+                                        Icon::new(srv_icon)
+                                            .size(px(13.0))
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(srv_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(cx.theme().warning),
+                            ),
+                    );
+                    continue;
+                }
 
                 session_list = session_list.child(
                     h_flex()
@@ -3201,19 +3296,8 @@ impl TmateApp {
                             ServerStatus::Upgrading => cx.theme().accent_foreground,
                             ServerStatus::Foreign => cx.theme().warning,
                         };
-                        let detail = if srv.status == ServerStatus::Online {
-                            let ver_prefix = srv
-                                .daemon_version
-                                .as_deref()
-                                .map(|v| format!("v{} · ", format_version_for_display(v)))
-                                .unwrap_or_default();
-                            format!(
-                                "{ver_prefix}{}/{}",
-                                srv.capabilities.os, srv.capabilities.arch,
-                            )
-                        } else if srv.status == ServerStatus::Foreign {
-                            let foreign_ver = srv
-                                .daemon_version
+                        let foreign_ver = if srv.status == ServerStatus::Foreign {
+                            srv.daemon_version
                                 .as_deref()
                                 .filter(|v| !v.trim().is_empty())
                                 .or_else(|| {
@@ -3227,13 +3311,38 @@ impl TmateApp {
                                         })
                                         .map(|p| p.app_version.as_str())
                                         .filter(|v| !v.trim().is_empty())
-                                });
+                                })
+                        } else {
+                            None
+                        };
+                        let foreign_peer_is_newer = srv.status == ServerStatus::Foreign
+                            && peer_version_direction_is_newer(
+                                foreign_ver,
+                                env!("CARGO_PKG_VERSION"),
+                            );
+                        let detail = if srv.status == ServerStatus::Online {
+                            let ver_prefix = srv
+                                .daemon_version
+                                .as_deref()
+                                .map(|v| format!("v{} · ", format_version_for_display(v)))
+                                .unwrap_or_default();
+                            format!(
+                                "{ver_prefix}{}/{}",
+                                srv.capabilities.os, srv.capabilities.arch,
+                            )
+                        } else if srv.status == ServerStatus::Foreign {
                             let mut parts = Vec::with_capacity(3);
                             if let Some(ver) = foreign_ver {
                                 parts.push(format!("v{}", format_version_for_display(ver)));
                             }
-                            parts
-                                .push(t(loc, TextKey::ServerStatusIncompatibleVersion).to_string());
+                            parts.push(
+                                if foreign_peer_is_newer {
+                                    t(loc, TextKey::ServerStatusNewerVersion)
+                                } else {
+                                    t(loc, TextKey::ServerStatusIncompatibleVersion)
+                                }
+                                .to_string(),
+                            );
                             if let Some(addr) =
                                 srv.mesh_addr.as_deref().filter(|a| !a.trim().is_empty())
                             {
@@ -3441,10 +3550,10 @@ impl TmateApp {
 
                         let is_connecting = matches!(
                             &self.connect_notice,
-                            Some(crate::ServerConnectNotice::Connecting { server_id })
+                            Some(crate::ServerConnectNotice::Connecting { server_id, .. })
                                 if server_id == &srv.id
                         );
-                        if srv.status != ServerStatus::Online {
+                        if srv.status != ServerStatus::Online && !foreign_peer_is_newer {
                             right = right.child(
                                 row_action_button(("srv-setup", idx))
                                     .primary()
@@ -3452,7 +3561,11 @@ impl TmateApp {
                                     .loading(is_connecting)
                                     .disabled(is_connecting)
                                     .label(if is_connecting {
-                                        t(loc, TextKey::ConnectingStatus)
+                                        if srv.status == ServerStatus::Foreign {
+                                            t(loc, TextKey::UpdateStatusUpdating)
+                                        } else {
+                                            t(loc, TextKey::ConnectingStatus)
+                                        }
                                     } else if srv.status == ServerStatus::Foreign {
                                         t(loc, TextKey::ActionReinstallServer)
                                     } else if srv.status == ServerStatus::Offline {
@@ -3516,8 +3629,12 @@ impl TmateApp {
 
                         let sid_ctx = sid_rm.clone();
                         let removable_ctx = srv.id != "local";
-                        let is_highlighted = matched_incompat_node_id.is_some()
-                            && matched_incompat_node_id == self.highlighted_incompatible_node_id;
+                        let is_highlighted = (matched_incompat_node_id.is_some()
+                            && matched_incompat_node_id == self.highlighted_incompatible_node_id)
+                            || self.highlighted_incompatible_node_id.as_deref()
+                                == Some(srv.id.as_str())
+                            || (srv.node_id.is_some()
+                                && srv.node_id == self.highlighted_incompatible_node_id);
                         let incompat_nid_ctx = matched_incompat_node_id;
                         if is_highlighted && highlighted_child_idx.is_none() {
                             highlighted_child_idx = Some(child_idx);
@@ -3640,6 +3757,10 @@ impl TmateApp {
                     } else {
                         tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION
                     };
+                    let peer_is_newer = peer_version_direction_is_newer(
+                        Some(peer.app_version.as_str()),
+                        env!("CARGO_PKG_VERSION"),
+                    );
                     let detail =
                         format_incompatible_peer_row_detail(peer, min_proto, proto_ver, loc);
                     let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
@@ -3750,48 +3871,50 @@ impl TmateApp {
                                             );
                                         }))
                                     })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "srv-incompat-upd-wrap-{}",
-                                                peer.node_id
-                                            )))
-                                            .when_some(
-                                                incompat_release_tooltip.clone(),
-                                                |w, tip| {
-                                                    w.tooltip(move |window, cx| {
-                                                        gpui_kit::component::tooltip::Tooltip::new(
-                                                            tip.clone(),
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                },
-                                            )
-                                            .child(
-                                                row_action_button(SharedString::from(format!(
-                                                    "srv-incompat-upd-{}",
+                                    .when(!peer_is_newer, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "srv-incompat-upd-wrap-{}",
                                                     peer.node_id
                                                 )))
-                                                .primary()
-                                                .min_w(px(88.0))
-                                                .loading(is_rel_updating)
-                                                .disabled(is_busy || !latest_release_compatible)
-                                                .label(if is_rel_updating {
-                                                    t(loc, TextKey::UpdateStatusUpdating)
-                                                } else {
-                                                    t(loc, TextKey::UpdateNodeAction)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_upgrade_node(
-                                                        peer_target.clone(),
-                                                        tmate_protocol::UpdateSource::GithubRelease,
-                                                        None,
-                                                        rel_tag.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                            ),
-                                    )
+                                                .when_some(
+                                                    incompat_release_tooltip.clone(),
+                                                    |w, tip| {
+                                                        w.tooltip(move |window, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                tip.clone(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                    },
+                                                )
+                                                .child(
+                                                    row_action_button(SharedString::from(format!(
+                                                        "srv-incompat-upd-{}",
+                                                        peer.node_id
+                                                    )))
+                                                    .primary()
+                                                    .min_w(px(88.0))
+                                                    .loading(is_rel_updating)
+                                                    .disabled(is_busy || !latest_release_compatible)
+                                                    .label(if is_rel_updating {
+                                                        t(loc, TextKey::UpdateStatusUpdating)
+                                                    } else {
+                                                        t(loc, TextKey::UpdateNodeAction)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_upgrade_node(
+                                                            peer_target.clone(),
+                                                            tmate_protocol::UpdateSource::GithubRelease,
+                                                            None,
+                                                            rel_tag.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "srv-incompat-overflow-{}",
@@ -6449,6 +6572,18 @@ pub(crate) fn is_foreign_incompatible_peer(peer: &tmate_protocol::IncompatiblePe
     peer.foreign || peer.protocol_version == 0 || peer.app_version.trim().is_empty()
 }
 
+pub(crate) fn peer_version_direction_is_newer(
+    peer_version: Option<&str>,
+    local_version: &str,
+) -> bool {
+    let Some(raw) = peer_version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let peer_clean = raw.trim_start_matches(['v', 'V']);
+    let local_clean = local_version.trim().trim_start_matches(['v', 'V']);
+    tmate_protocol::is_version_newer(peer_clean, local_clean)
+}
+
 pub(crate) fn format_incompatible_peer_title(
     peer: &tmate_protocol::IncompatiblePeerInfo,
 ) -> String {
@@ -6466,28 +6601,22 @@ pub(crate) fn format_incompatible_peer_title(
 
 pub(crate) fn format_incompatible_peer_summary(
     peer: &tmate_protocol::IncompatiblePeerInfo,
-    min_proto: u32,
-    max_proto: u32,
+    _min_proto: u32,
+    _max_proto: u32,
     loc: tmate_i18n::Locale,
 ) -> String {
-    if is_foreign_incompatible_peer(peer) {
-        return t(loc, TextKey::CompatPeerForeignReason).to_string();
+    format_incompatible_peer_summary_for_version(peer, env!("CARGO_PKG_VERSION"), loc)
+}
+
+pub(crate) fn format_incompatible_peer_summary_for_version(
+    peer: &tmate_protocol::IncompatiblePeerInfo,
+    local_version: &str,
+    loc: tmate_i18n::Locale,
+) -> String {
+    if peer_version_direction_is_newer(Some(peer.app_version.as_str()), local_version) {
+        return t(loc, TextKey::ServerStatusNewerVersion).to_string();
     }
-    let range = if min_proto == max_proto {
-        format!("v{min_proto}")
-    } else {
-        format!("v{min_proto}–v{max_proto}")
-    };
-    let sep = match loc {
-        tmate_i18n::Locale::ZhCn => "，",
-        tmate_i18n::Locale::En => ", ",
-    };
-    format!(
-        "{} v{}{sep}{} {range}",
-        t(loc, TextKey::ProtocolLabel),
-        peer.protocol_version,
-        t(loc, TextKey::CompatNeedsProtocolLabel),
-    )
+    t(loc, TextKey::ServerStatusIncompatibleVersion).to_string()
 }
 
 pub(crate) fn format_incompatible_peer_row_detail(
