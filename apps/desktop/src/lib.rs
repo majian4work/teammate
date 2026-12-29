@@ -272,21 +272,22 @@ pub(crate) fn select_active_self_evolve_pane<'a>(
     selected_id: Option<&str>,
     is_local_server: impl Fn(&str) -> bool,
 ) -> Option<&'a PaneRecord> {
-    if let Some(id) = selected_id
-        && let Some(sess) = sessions.iter().find(|s| {
-            s.id == id
-                && s.workspace_name.starts_with("self-evolve-")
-                && is_local_server(&s.server_id)
-        })
-    {
-        return Some(sess);
-    }
-    // Re-attach to any already-running local Self-Improve session after a desktop restart.
-    sessions.iter().find(|s| {
+    let is_running_local_evolve = |s: &PaneRecord| {
         s.workspace_name.starts_with("self-evolve-")
             && is_local_server(&s.server_id)
             && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-    })
+    };
+    if let Some(id) = selected_id
+        && let Some(sess) = sessions
+            .iter()
+            .find(|s| s.id == id && is_running_local_evolve(s))
+    {
+        return Some(sess);
+    }
+    // Automatically switch to another running local Self-Improve session when the selected
+    // agent exits (e.g. Ctrl-D) or after a desktop restart; returns None when all exited so
+    // the UI cleanly returns to the initial launch screen.
+    sessions.iter().find(|s| is_running_local_evolve(s))
 }
 
 pub(crate) fn format_self_evolve_session_meta(pane: &PaneRecord) -> (String, String, bool) {
@@ -867,8 +868,7 @@ pub struct TmateApp {
     pub(crate) self_improve_tab: SelfImproveSubTab,
     pub(crate) settings_sub_tab: SettingsSubTab,
     pub(crate) self_improve_switcher_open: bool,
-    pub(crate) self_improve_menu_open: bool,
-    pub(crate) self_improve_confirm_delete: bool,
+    pub(crate) self_improve_confirm_delete_ws_id: Option<String>,
     pub(crate) self_improve_deleting_ws_id: Option<String>,
     pub(crate) self_evolve_pane_id: Option<String>,
     pub(crate) self_evolve_agent_id: String,
@@ -1830,10 +1830,9 @@ impl TmateApp {
                         this.row_overflow_menu = None;
                         cx.notify();
                         true
-                    } else if this.self_improve_switcher_open || this.self_improve_menu_open {
+                    } else if this.self_improve_switcher_open {
                         this.self_improve_switcher_open = false;
-                        this.self_improve_menu_open = false;
-                        this.self_improve_confirm_delete = false;
+                        this.self_improve_confirm_delete_ws_id = None;
                         cx.notify();
                         true
                     } else if this.notifications_open {
@@ -1961,8 +1960,7 @@ impl TmateApp {
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             settings_sub_tab: SettingsSubTab::General,
             self_improve_switcher_open: false,
-            self_improve_menu_open: false,
-            self_improve_confirm_delete: false,
+            self_improve_confirm_delete_ws_id: None,
             self_improve_deleting_ws_id: None,
             self_evolve_pane_id: None,
             self_evolve_agent_id: "copilot".to_string(),
@@ -5868,8 +5866,7 @@ impl TmateApp {
         if self.self_improve_deleting_ws_id.is_some() {
             return;
         }
-        self.self_improve_menu_open = false;
-        self.self_improve_confirm_delete = false;
+        self.self_improve_confirm_delete_ws_id = None;
         self.self_improve_switcher_open = false;
         self.self_improve_deleting_ws_id = Some(workspace_id.clone());
         cx.notify();
@@ -9228,11 +9225,17 @@ mod tests {
             super::select_active_self_evolve_pane(&list, None, is_local).map(|p| p.id.as_str()),
             Some("se-1")
         );
-        // Explicit selection of a stopped local self-evolve pane -> honors switcher choice.
+        // Selected pane exited (e.g. Ctrl-D) -> automatically switches to another running local pane.
         assert_eq!(
             super::select_active_self_evolve_pane(&list, Some("se-2"), is_local)
                 .map(|p| p.id.as_str()),
-            Some("se-2")
+            Some("se-1")
+        );
+        // When all local self-evolve panes have exited -> returns None (initial launch screen).
+        let only_stopped = vec![p2.clone()];
+        assert_eq!(
+            super::select_active_self_evolve_pane(&only_stopped, Some("se-2"), is_local),
+            None
         );
         // Explicit selection of remote peer self-evolve pane -> ignored, falls back to local.
         assert_eq!(

@@ -4884,8 +4884,7 @@ impl TmateApp {
                             })
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.self_improve_menu_open = false;
-                            this.self_improve_confirm_delete = false;
+                            this.self_improve_confirm_delete_ws_id = None;
                             this.self_improve_switcher_open = !this.self_improve_switcher_open;
                             cx.notify();
                         }))
@@ -4909,21 +4908,19 @@ impl TmateApp {
                         .into_any_element(),
                 );
             }
-            if let Some(active) = active_evolve {
-                let active_ws_id = active.workspace_id.clone();
-                let is_deleting =
-                    self.self_improve_deleting_ws_id.as_deref() == Some(active_ws_id.as_str());
-                if is_deleting {
-                    actions.push(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t(loc, TextKey::SelfImproveDeletingWorktreeStatus))
-                            .into_any_element(),
-                    );
-                }
+            if self.self_improve_deleting_ws_id.is_some() {
+                actions.push(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::SelfImproveDeletingWorktreeStatus))
+                        .into_any_element(),
+                );
+            }
+            if active_evolve.is_some() {
+                let is_deleting = self.self_improve_deleting_ws_id.is_some();
                 actions.push(
                     Button::new("evolve-new-worktree")
                         .outline()
@@ -4935,25 +4932,8 @@ impl TmateApp {
                         .disabled(is_deleting)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.self_improve_switcher_open = false;
-                            this.self_improve_menu_open = false;
-                            this.self_improve_confirm_delete = false;
+                            this.self_improve_confirm_delete_ws_id = None;
                             this.launch_interactive_self_evolve(window, cx);
-                        }))
-                        .into_any_element(),
-                );
-                actions.push(
-                    Button::new("evolve-overflow-menu-btn")
-                        .ghost()
-                        .small()
-                        .h(px(24.0))
-                        .w(px(24.0))
-                        .icon(IconName::Ellipsis)
-                        .disabled(is_deleting)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.self_improve_switcher_open = false;
-                            this.self_improve_menu_open = !this.self_improve_menu_open;
-                            this.self_improve_confirm_delete = false;
-                            cx.notify();
                         }))
                         .into_any_element(),
                 );
@@ -5010,8 +4990,7 @@ impl TmateApp {
                 cx.listener(|this, _, window, cx| {
                     this.self_improve_tab = SelfImproveSubTab::SelfImprove;
                     this.self_improve_switcher_open = false;
-                    this.self_improve_menu_open = false;
-                    this.self_improve_confirm_delete = false;
+                    this.self_improve_confirm_delete_ws_id = None;
                     this.maybe_auto_launch_self_evolve(window, cx);
                     cx.notify();
                 }),
@@ -5044,8 +5023,7 @@ impl TmateApp {
                 cx.listener(|this, _, _, cx| {
                     this.self_improve_tab = SelfImproveSubTab::Debug;
                     this.self_improve_switcher_open = false;
-                    this.self_improve_menu_open = false;
-                    this.self_improve_confirm_delete = false;
+                    this.self_improve_confirm_delete_ws_id = None;
                     this.refresh_async(cx);
                     this.refresh_agent_diagnostics(cx);
                     cx.notify();
@@ -5069,15 +5047,18 @@ impl TmateApp {
 
         let show_switcher_menu =
             is_improve && self.self_improve_switcher_open && !evolve_panes.is_empty();
-        let active_evolve_ws_id = active_evolve.map(|p| p.workspace_id.clone());
-        let show_overflow_menu =
-            is_improve && self.self_improve_menu_open && active_evolve_ws_id.is_some();
         let active_evolve_id = active_evolve.map(|p| p.id.clone());
-        let switcher_items: Vec<(String, String, String, bool)> = evolve_panes
+        let switcher_items: Vec<(String, String, String, String, bool)> = evolve_panes
             .iter()
             .map(|p| {
                 let (slug, agent, is_running) = crate::format_self_evolve_session_meta(p);
-                (p.id.clone(), slug, agent, is_running)
+                (
+                    p.id.clone(),
+                    p.workspace_id.clone(),
+                    slug,
+                    agent,
+                    is_running,
+                )
             })
             .collect();
 
@@ -5092,6 +5073,8 @@ impl TmateApp {
             .child(top_bar)
             .child(body)
             .when(show_switcher_menu, |el| {
+                let confirm_ws = self.self_improve_confirm_delete_ws_id.clone();
+                let deleting_ws = self.self_improve_deleting_ws_id.clone();
                 el.child(
                     div()
                         .id("evolve-switcher-backdrop")
@@ -5101,6 +5084,7 @@ impl TmateApp {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 this.self_improve_switcher_open = false;
+                                this.self_improve_confirm_delete_ws_id = None;
                                 cx.notify();
                             }),
                         )
@@ -5110,7 +5094,7 @@ impl TmateApp {
                                 .absolute()
                                 .top(px(40.0))
                                 .right(px(12.0))
-                                .w(px(280.0))
+                                .w(px(300.0))
                                 .p_1()
                                 .gap_0p5()
                                 .bg(cx.theme().popover)
@@ -5123,9 +5107,16 @@ impl TmateApp {
                                     cx.stop_propagation();
                                 })
                                 .children(switcher_items.into_iter().enumerate().map(
-                                    |(idx, (pid, slug, agent, is_running))| {
+                                    |(idx, (pid, ws_id, slug, agent, is_running))| {
                                         let is_selected =
                                             active_evolve_id.as_deref() == Some(pid.as_str());
+                                        let is_confirming =
+                                            confirm_ws.as_deref() == Some(ws_id.as_str());
+                                        let is_deleting =
+                                            deleting_ws.as_deref() == Some(ws_id.as_str());
+                                        let any_deleting = deleting_ws.is_some();
+                                        let ws_id_for_confirm = ws_id.clone();
+                                        let ws_id_for_delete = ws_id.clone();
                                         h_flex()
                                             .id(("evolve-switcher-item", idx))
                                             .w_full()
@@ -5137,15 +5128,22 @@ impl TmateApp {
                                             .rounded_sm()
                                             .text_xs()
                                             .when(is_selected, |s| s.bg(cx.theme().list_active))
-                                            .when(!is_selected, |s| {
+                                            .when(!is_selected && is_running, |s| {
                                                 s.hover(|h| h.bg(cx.theme().list_hover))
                                             })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.self_evolve_pane_id = Some(pid.clone());
-                                                this.self_improve_switcher_open = false;
-                                                window.focus(&this.term_focus_handle, cx);
-                                                cx.notify();
-                                            }))
+                                            .when(is_running, |s| {
+                                                s.on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.self_evolve_pane_id =
+                                                            Some(pid.clone());
+                                                        this.self_improve_switcher_open = false;
+                                                        this.self_improve_confirm_delete_ws_id =
+                                                            None;
+                                                        window.focus(&this.term_focus_handle, cx);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
                                             .child(
                                                 h_flex()
                                                     .min_w_0()
@@ -5187,105 +5185,138 @@ impl TmateApp {
                                                             }),
                                                     ),
                                             )
-                                            .when(!is_running, |row| {
-                                                row.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(t(
-                                                            loc,
-                                                            TextKey::SelfImproveSessionStopped,
-                                                        )),
-                                                )
-                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .when(
+                                                        !is_running
+                                                            && !is_confirming
+                                                            && !is_deleting,
+                                                        |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme()
+                                                                            .muted_foreground,
+                                                                    )
+                                                                    .child(t(
+                                                                        loc,
+                                                                        TextKey::SelfImproveSessionStopped,
+                                                                    )),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(is_deleting, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(t(
+                                                                    loc,
+                                                                    TextKey::SelfImproveDeletingWorktreeStatus,
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(!is_deleting && is_confirming, |el| {
+                                                        el.child(
+                                                            h_flex()
+                                                                .id((
+                                                                    "evolve-row-confirm-delete",
+                                                                    idx,
+                                                                ))
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(cx.theme().danger)
+                                                                .text_color(
+                                                                    cx.theme().danger_foreground,
+                                                                )
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .hover(|h| {
+                                                                    h.bg(cx.theme().danger_hover)
+                                                                })
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    },
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.delete_self_evolve_worktree(
+                                                                            ws_id_for_delete.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(t(
+                                                                    loc,
+                                                                    TextKey::ConfirmDeleteAction,
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        !is_deleting
+                                                            && !is_confirming
+                                                            && !any_deleting,
+                                                        |el| {
+                                                            el.child(
+                                                                h_flex()
+                                                                    .id(("evolve-row-delete", idx))
+                                                                    .size(px(20.0))
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .rounded_sm()
+                                                                    .text_color(
+                                                                        cx.theme()
+                                                                            .muted_foreground,
+                                                                    )
+                                                                    .hover(|h| {
+                                                                        h.bg(cx.theme().secondary)
+                                                                            .text_color(
+                                                                                cx.theme().danger,
+                                                                            )
+                                                                    })
+                                                                    .tooltip(move |window, cx| {
+                                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                                            t(
+                                                                                loc,
+                                                                                TextKey::SelfImproveDeleteWorktreeAction,
+                                                                            ),
+                                                                        )
+                                                                        .build(window, cx)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.self_improve_confirm_delete_ws_id =
+                                                                                Some(ws_id_for_confirm.clone());
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(IconName::Close)
+                                                                            .size(px(12.0)),
+                                                                    ),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
                                     },
                                 )),
-                        ),
-                )
-            })
-            .when(show_overflow_menu, |el| {
-                let ws_id = active_evolve_ws_id.clone().unwrap_or_default();
-                let is_confirming = self.self_improve_confirm_delete;
-                let is_deleting =
-                    self.self_improve_deleting_ws_id.as_deref() == Some(ws_id.as_str());
-                let delete_label = if is_deleting {
-                    t(loc, TextKey::SelfImproveDeletingWorktreeStatus)
-                } else if is_confirming {
-                    t(loc, TextKey::SelfImproveConfirmDeleteWorktree)
-                } else {
-                    t(loc, TextKey::SelfImproveDeleteWorktreeAction)
-                };
-                el.child(
-                    div()
-                        .id("evolve-overflow-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.self_improve_menu_open = false;
-                                this.self_improve_confirm_delete = false;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .id("evolve-overflow-popover")
-                                .absolute()
-                                .top(px(40.0))
-                                .right(px(12.0))
-                                .min_w(px(210.0))
-                                .p_1()
-                                .gap_0p5()
-                                .bg(cx.theme().popover)
-                                .text_color(cx.theme().popover_foreground)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .rounded(cx.theme().radius)
-                                .shadow_md()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    h_flex()
-                                        .id("evolve-delete-worktree-item")
-                                        .w_full()
-                                        .px_2()
-                                        .py_1p5()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .when(is_deleting, |s| {
-                                            s.text_color(cx.theme().muted_foreground)
-                                        })
-                                        .when(!is_deleting && is_confirming, |s| {
-                                            s.bg(cx.theme().danger)
-                                                .text_color(cx.theme().danger_foreground)
-                                                .font_semibold()
-                                                .hover(|h| h.bg(cx.theme().danger_hover))
-                                        })
-                                        .when(!is_deleting && !is_confirming, |s| {
-                                            s.text_color(cx.theme().danger)
-                                                .hover(|h| h.bg(cx.theme().list_hover))
-                                        })
-                                        .when(!is_deleting, |s| {
-                                            s.on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.self_improve_confirm_delete {
-                                                    this.delete_self_evolve_worktree(
-                                                        ws_id.clone(),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    this.self_improve_confirm_delete = true;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                        })
-                                        .child(Icon::new(IconName::Close).xsmall())
-                                        .child(delete_label),
-                                ),
                         ),
                 )
             })
