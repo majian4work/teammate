@@ -3568,12 +3568,6 @@ impl TmateApp {
                                     cx.notify();
                                 }),
                             )
-                            .when_some(raw_reason, |el, tip| {
-                                el.tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                        .build(window, cx)
-                                })
-                            })
                             .child(
                                 h_flex()
                                     .gap_2()
@@ -3587,8 +3581,20 @@ impl TmateApp {
                                             )
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!(
+                                                        "srv-incompat-detail-{}",
+                                                        peer.node_id
+                                                    )))
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
+                                                    .when_some(raw_reason, |el, tip| {
+                                                        el.tooltip(move |window, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                tip.clone(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                    })
                                                     .child(detail),
                                             ),
                                     ),
