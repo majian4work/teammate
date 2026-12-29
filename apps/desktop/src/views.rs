@@ -4394,7 +4394,7 @@ impl TmateApp {
                     settings_row(
                         t(loc, TextKey::TerminalFontSizeSetting).to_string(),
                         format!(
-                            "{} ({})",
+                            "{} · {}",
                             t(loc, TextKey::TerminalFontSizeNote),
                             self.terminal_font.family
                         ),

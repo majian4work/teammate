@@ -891,9 +891,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TerminalFontSizeSetting) => "终端字体大小",
 
         (Locale::En, TextKey::TerminalFontSizeNote) => {
-            "Adjust the embedded terminal font size (takes effect immediately)."
+            "Adjust the embedded terminal font size (takes effect immediately)"
         }
-        (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）。",
+        (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）",
 
         (Locale::En, TextKey::LabsSection) => "Labs",
         (Locale::ZhCn, TextKey::LabsSection) => "实验室",
