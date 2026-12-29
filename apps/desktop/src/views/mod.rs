@@ -27,22 +27,14 @@ pub(crate) use tmate_i18n::{Locale, TextKey, t};
 mod automation;
 mod chrome;
 mod debug;
-mod servers;
+pub(crate) mod servers;
 mod settings;
-mod workspaces;
+pub(crate) mod workspaces;
 
-#[cfg(test)]
-pub(crate) use servers::{
-    extract_dev_build_profile_label, format_dev_sync_subtitle, format_incompatible_peer_row_detail,
-    format_incompatible_peer_summary_for_version, format_no_compatible_release_tooltip,
-    format_release_summary, is_release_compatible_with_local,
-};
 pub(crate) use servers::{
     format_incompatible_peer_summary, format_incompatible_peer_title,
     peer_version_direction_is_newer,
 };
-#[cfg(test)]
-pub(crate) use workspaces::format_workspace_row_tooltip;
 
 const LOCAL_DATETIME_FMT: &str = "%Y-%m-%d %H:%M";
 

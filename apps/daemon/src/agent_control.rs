@@ -1929,24 +1929,59 @@ mod tests {
             "workspaces, {sess_deleted} sessions",
             "workspaces & {} sessions",
         ];
+        fn strip_cfg_test_mod(content: &str) -> &str {
+            let mut offset = 0usize;
+            let mut lines = content.split_inclusive('\n').peekable();
+            while let Some(line) = lines.next() {
+                if line.trim_end_matches(['\r', '\n']) == "#[cfg(test)]"
+                    && lines.peek().is_some_and(|next| next.starts_with("mod "))
+                {
+                    return &content[..offset];
+                }
+                offset += line.len();
+            }
+            content
+        }
+
         let mut violations = Vec::new();
+        let mut saw_lib_prod = false;
         for path in files {
             let content = std::fs::read_to_string(&path).expect("read daemon rs");
-            let prod = content
-                .split_once("\n#[cfg(test)]")
-                .map(|(head, _)| head)
-                .unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             let rel = path
                 .strip_prefix(&src_dir)
                 .unwrap_or(&path)
                 .display()
-                .to_string();
+                .to_string()
+                .replace('\\', "/");
+            if rel == "lib.rs" {
+                assert!(
+                    prod.contains("fn handle_request_inner"),
+                    "strip_cfg_test_mod truncated daemon src/lib.rs before production code (retained {}/{} bytes)",
+                    prod.len(),
+                    content.len()
+                );
+                saw_lib_prod = true;
+            } else if !content.contains("#[cfg(test)]\nmod ")
+                && !content.contains("#[cfg(test)]\r\nmod ")
+            {
+                assert!(
+                    prod.len() * 100 >= content.len() * 80,
+                    "strip_cfg_test_mod unexpectedly truncated src/{rel} ({}/{} bytes)",
+                    prod.len(),
+                    content.len()
+                );
+            }
             for needle in BANNED_LITERALS {
                 if prod.contains(needle) {
                     violations.push(format!("src/{rel}: {needle}"));
                 }
             }
         }
+        assert!(
+            saw_lib_prod,
+            "daemon static guard must scan src/lib.rs production code"
+        );
         assert!(
             violations.is_empty(),
             "apps/daemon/src/lib.rs must not emit legacy Session terminology:\n{}",

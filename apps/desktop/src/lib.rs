@@ -2942,16 +2942,27 @@ mod tests {
         files
     }
 
+    fn strip_cfg_test_mod(content: &str) -> &str {
+        let mut offset = 0usize;
+        let mut lines = content.split_inclusive('\n').peekable();
+        while let Some(line) = lines.next() {
+            if line.trim_end_matches(['\r', '\n']) == "#[cfg(test)]"
+                && lines.peek().is_some_and(|next| next.starts_with("mod "))
+            {
+                return &content[..offset];
+            }
+            offset += line.len();
+        }
+        content
+    }
+
     fn collect_desktop_views_source() -> String {
         let mut combined = String::new();
         for (rel, path) in collect_desktop_src_files() {
             if rel == "src/views.rs" || rel.starts_with("src/views/") {
                 let content = std::fs::read_to_string(&path)
                     .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-                let prod = content
-                    .split_once("\n#[cfg(test)]")
-                    .map(|(head, _)| head)
-                    .unwrap_or(&content);
+                let prod = strip_cfg_test_mod(&content);
                 combined.push_str(prod);
                 combined.push('\n');
             }
@@ -2964,12 +2975,87 @@ mod tests {
     }
 
     #[test]
+    fn strip_cfg_test_mod_retains_desktop_production_code() {
+        let mut saw_lib = false;
+        let mut saw_views_mod = false;
+        let mut saw_views_servers = false;
+        let mut saw_views_workspaces = false;
+        for (rel, path) in collect_desktop_src_files() {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = strip_cfg_test_mod(&content);
+            match rel.as_str() {
+                "src/lib.rs" => {
+                    assert!(
+                        prod.contains("impl Render for TmateApp"),
+                        "strip_cfg_test_mod truncated src/lib.rs before production code ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_lib = true;
+                }
+                "src/views/mod.rs" => {
+                    assert!(
+                        prod.contains("pub(crate) fn header_action_button(")
+                            && prod.contains("pub(crate) fn render_page_header("),
+                        "strip_cfg_test_mod truncated src/views/mod.rs before shared view helpers ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    assert!(
+                        prod.len() * 100 >= content.len() * 80,
+                        "src/views/mod.rs retained <80% ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_views_mod = true;
+                }
+                "src/views/servers.rs" => {
+                    assert!(
+                        prod.contains("fn render_servers_view(")
+                            && prod.len() * 100 >= content.len() * 80,
+                        "src/views/servers.rs truncated unexpectedly ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_views_servers = true;
+                }
+                "src/views/workspaces.rs" => {
+                    assert!(
+                        prod.contains("fn render_pane_terminal(")
+                            && prod.len() * 100 >= content.len() * 80,
+                        "src/views/workspaces.rs truncated unexpectedly ({}/{} bytes)",
+                        prod.len(),
+                        content.len()
+                    );
+                    saw_views_workspaces = true;
+                }
+                _ => {
+                    if !content.contains("#[cfg(test)]\nmod ")
+                        && !content.contains("#[cfg(test)]\r\nmod ")
+                    {
+                        assert!(
+                            prod.len() * 100 >= content.len() * 80,
+                            "strip_cfg_test_mod unexpectedly truncated {rel} ({}/{} bytes)",
+                            prod.len(),
+                            content.len()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_lib && saw_views_mod && saw_views_servers && saw_views_workspaces,
+            "missing expected desktop source files in static guard scan"
+        );
+    }
+
+    #[test]
     fn ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync() {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            // Only inspect production code (before `#[cfg(test)]`).
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for (idx, line) in prod.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -2994,7 +3080,7 @@ mod tests {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for (idx, line) in prod.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -3017,25 +3103,31 @@ mod tests {
     #[test]
     fn release_summary_hides_status_text_while_checking_updates() {
         assert!(
-            super::views::format_release_summary(true, Some("v0.3.2"), None, Locale::En).is_empty()
+            super::views::servers::format_release_summary(true, Some("v0.3.2"), None, Locale::En)
+                .is_empty()
         );
         assert!(
-            super::views::format_release_summary(true, None, Some("timeout"), Locale::ZhCn)
-                .is_empty()
+            super::views::servers::format_release_summary(
+                true,
+                None,
+                Some("timeout"),
+                Locale::ZhCn
+            )
+            .is_empty()
         );
     }
 
     #[test]
     fn release_summary_formats_latest_tag_or_error_when_idle() {
         assert_eq!(
-            super::views::format_release_summary(false, Some("v0.3.2"), None, Locale::En),
+            super::views::servers::format_release_summary(false, Some("v0.3.2"), None, Locale::En),
             format!(
                 "{}: v0.3.2",
                 t(Locale::En, TextKey::UpdatesLatestReleaseLabel)
             )
         );
         assert_eq!(
-            super::views::format_release_summary(
+            super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("DNS lookup failed"),
@@ -3044,7 +3136,7 @@ mod tests {
             t(Locale::En, TextKey::UpdatesCheckFailedStatus)
         );
         assert_eq!(
-            super::views::format_release_summary(
+            super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("Failed to check GitHub Releases: Invoke-RestMethod : (403) Forbidden"),
@@ -3053,7 +3145,7 @@ mod tests {
             t(Locale::En, TextKey::UpdatesRateLimitedStatus)
         );
         assert_eq!(
-            super::views::format_release_summary(
+            super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("HTTP 429 Too Many Requests"),
@@ -3061,7 +3153,9 @@ mod tests {
             ),
             t(Locale::ZhCn, TextKey::UpdatesRateLimitedStatus)
         );
-        assert!(super::views::format_release_summary(false, None, None, Locale::En).is_empty());
+        assert!(
+            super::views::servers::format_release_summary(false, None, None, Locale::En).is_empty()
+        );
     }
 
     #[test]
@@ -3083,7 +3177,7 @@ mod tests {
             "dvt02 · v0.2.4+abcdef1"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &foreign,
                 "0.4.0",
                 Locale::En,
@@ -3091,15 +3185,19 @@ mod tests {
             "Needs update"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &foreign,
                 "0.4.0",
                 Locale::ZhCn,
             ),
             "需要更新"
         );
-        let row_zh =
-            super::views::format_incompatible_peer_row_detail(&foreign, 1, 1, Locale::ZhCn);
+        let row_zh = super::views::servers::format_incompatible_peer_row_detail(
+            &foreign,
+            1,
+            1,
+            Locale::ZhCn,
+        );
         assert!(!row_zh.contains("v "));
         assert!(!row_zh.contains("unknown"));
         assert!(!row_zh.contains("Foreign"));
@@ -3120,7 +3218,7 @@ mod tests {
             foreign: false,
         };
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &older_epoch1,
                 "0.5.0",
                 Locale::En,
@@ -3128,7 +3226,7 @@ mod tests {
             "Needs update"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &older_epoch1,
                 "0.5.0",
                 Locale::ZhCn,
@@ -3149,7 +3247,7 @@ mod tests {
             foreign: false,
         };
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &newer_peer,
                 "0.4.0",
                 Locale::En,
@@ -3157,7 +3255,7 @@ mod tests {
             "Newer version — update this machine"
         );
         assert_eq!(
-            super::views::format_incompatible_peer_summary_for_version(
+            super::views::servers::format_incompatible_peer_summary_for_version(
                 &newer_peer,
                 "0.4.0",
                 Locale::ZhCn,
@@ -3263,28 +3361,33 @@ mod tests {
     #[test]
     fn dev_sync_subtitle_shows_only_profile_label_without_absolute_path() {
         assert_eq!(
-            super::views::extract_dev_build_profile_label(Some(
+            super::views::servers::extract_dev_build_profile_label(Some(
                 r"C:\Users\alice\code\teammate\target\debug"
             )),
             Some("debug")
         );
         assert_eq!(
-            super::views::extract_dev_build_profile_label(Some(
+            super::views::servers::extract_dev_build_profile_label(Some(
                 "/home/alice/teammate/target/release/"
             )),
             Some("release")
         );
         assert_eq!(
-            super::views::extract_dev_build_profile_label(Some(r"C:\Users\alice\target\debug\")),
+            super::views::servers::extract_dev_build_profile_label(Some(
+                r"C:\Users\alice\target\debug\"
+            )),
             Some("debug")
         );
-        assert_eq!(super::views::extract_dev_build_profile_label(None), None);
         assert_eq!(
-            super::views::extract_dev_build_profile_label(Some("   ")),
+            super::views::servers::extract_dev_build_profile_label(None),
+            None
+        );
+        assert_eq!(
+            super::views::servers::extract_dev_build_profile_label(Some("   ")),
             None
         );
 
-        let sub = super::views::format_dev_sync_subtitle(
+        let sub = super::views::servers::format_dev_sync_subtitle(
             "0.4.0+bb1db0d",
             "windows",
             "x86_64",
@@ -3293,51 +3396,58 @@ mod tests {
         assert_eq!(sub, "v0.4.0+bb1db0d (windows/x86_64) · debug");
         assert!(!sub.contains("alice"));
 
-        let sub_none =
-            super::views::format_dev_sync_subtitle("0.4.0+bb1db0d", "linux", "x86_64", None);
+        let sub_none = super::views::servers::format_dev_sync_subtitle(
+            "0.4.0+bb1db0d",
+            "linux",
+            "x86_64",
+            None,
+        );
         assert_eq!(sub_none, "v0.4.0+bb1db0d (linux/x86_64)");
     }
 
     #[test]
     fn release_compatibility_helper_enforces_pre_1_0_major_minor_floor() {
-        assert!(!super::views::is_release_compatible_with_local(
+        assert!(!super::views::servers::is_release_compatible_with_local(
             Some("0.2.4"),
             "0.4.0+16c942f (debug)"
         ));
-        assert!(!super::views::is_release_compatible_with_local(
+        assert!(!super::views::servers::is_release_compatible_with_local(
             Some("v0.3.9"),
             "0.4.0"
         ));
-        assert!(!super::views::is_release_compatible_with_local(
+        assert!(!super::views::servers::is_release_compatible_with_local(
             None, "0.4.0"
         ));
-        assert!(super::views::is_release_compatible_with_local(
+        assert!(super::views::servers::is_release_compatible_with_local(
             Some("v0.4.0"),
             "0.4.0+16c942f"
         ));
-        assert!(super::views::is_release_compatible_with_local(
+        assert!(super::views::servers::is_release_compatible_with_local(
             Some("0.4.1"),
             "0.4.0"
         ));
-        assert!(super::views::is_release_compatible_with_local(
+        assert!(super::views::servers::is_release_compatible_with_local(
             Some("1.0.0"),
             "0.4.0"
         ));
 
         assert_eq!(
-            super::views::format_no_compatible_release_tooltip(Some("v0.2.4"), Locale::En),
+            super::views::servers::format_no_compatible_release_tooltip(Some("v0.2.4"), Locale::En),
             "No compatible release available yet (latest v0.2.4)"
         );
         assert_eq!(
-            super::views::format_no_compatible_release_tooltip(Some("v0.2.4"), Locale::ZhCn),
+            super::views::servers::format_no_compatible_release_tooltip(
+                Some("v0.2.4"),
+                Locale::ZhCn
+            ),
             "暂无兼容的发布版本（最新为 v0.2.4）"
         );
         assert_eq!(
-            super::views::format_no_compatible_release_tooltip(None, Locale::En),
+            super::views::servers::format_no_compatible_release_tooltip(None, Locale::En),
             "No compatible release available yet"
         );
         assert_eq!(
-            super::views::format_no_compatible_release_tooltip(None, Locale::ZhCn),
+            super::views::servers::format_no_compatible_release_tooltip(None, Locale::ZhCn),
             "暂无兼容的发布版本"
         );
     }
@@ -3426,21 +3536,25 @@ mod tests {
     #[test]
     fn workspace_row_tooltip_surfaces_lock_status_and_real_root_path() {
         assert_eq!(
-            super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::En),
+            super::views::workspaces::format_workspace_row_tooltip(true, "~/teammate", Locale::En),
             format!(
                 "{} · ~/teammate",
                 t(Locale::En, TextKey::WorkspaceNameLockedTooltip)
             )
         );
         assert_eq!(
-            super::views::format_workspace_row_tooltip(true, "~/teammate", Locale::ZhCn),
+            super::views::workspaces::format_workspace_row_tooltip(
+                true,
+                "~/teammate",
+                Locale::ZhCn
+            ),
             format!(
                 "{} · ~/teammate",
                 t(Locale::ZhCn, TextKey::WorkspaceNameLockedTooltip)
             )
         );
         assert_eq!(
-            super::views::format_workspace_row_tooltip(false, "~/teammate", Locale::En),
+            super::views::workspaces::format_workspace_row_tooltip(false, "~/teammate", Locale::En),
             "~/teammate"
         );
     }
@@ -3607,7 +3721,7 @@ mod tests {
             }
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for (idx, line) in prod.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -3642,7 +3756,7 @@ mod tests {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for (idx, line) in prod.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -3677,7 +3791,7 @@ mod tests {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for needle in [".placeholder(", ".set_placeholder("] {
                 let mut rest = prod;
                 let mut offset = 0usize;
@@ -3723,7 +3837,7 @@ mod tests {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             for (idx, line) in prod.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
@@ -3898,10 +4012,7 @@ mod tests {
         let mut violations = Vec::new();
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path).expect("read desktop source");
-            let prod = content
-                .split_once("\n#[cfg(test)]")
-                .map(|(head, _)| head)
-                .unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             let bytes = prod.as_bytes();
             let n = bytes.len();
 
@@ -4013,10 +4124,7 @@ mod tests {
         let mut violations = Vec::new();
         for (file, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path).expect("read desktop source");
-            let prod = content
-                .split_once("\n#[cfg(test)]")
-                .map(|(head, _)| head)
-                .unwrap_or(&content);
+            let prod = strip_cfg_test_mod(&content);
             // Strip the shared helper definitions themselves before checking call sites.
             let check_body =
                 if let Some(helper_start) = prod.find("pub(crate) fn header_action_button(") {

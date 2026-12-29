@@ -13,8 +13,6 @@ mod release;
 pub use release::UpgradeResultRecord;
 pub(crate) use release::*;
 pub mod team;
-#[cfg(test)]
-use platform::merge_and_expand_windows_path;
 pub use platform::{
     ShellEnvHookPaths, ensure_shell_env_hooks, join_windows_cmdline_args, quote_windows_cmdline_arg,
 };
@@ -3506,6 +3504,7 @@ pub(crate) fn validate_local_self_evolve_ownership(
 #[cfg(test)]
 mod env_sync_tests {
     use super::*;
+    use crate::platform::merge_and_expand_windows_path;
 
     #[test]
     fn merge_and_expand_windows_path_expands_vars_and_deduplicates_preserving_order() {
