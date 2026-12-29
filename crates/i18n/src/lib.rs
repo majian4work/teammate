@@ -383,9 +383,7 @@ pub enum TextKey {
     CompatActionIgnoreContinue,
     CompatSectionTitle,
     CompatAllClear,
-    CompatPeersHeading,
     CompatRunnersHeading,
-    CompatForgetPeer,
     CompatTerminateRunner,
     CompatPolicyIgnored,
     CompatRunnerLabel,
@@ -1515,14 +1513,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "所有已发现服务器与本机 Runner 均在兼容协议窗口内。"
         }
 
-        (Locale::En, TextKey::CompatPeersHeading) => "Incompatible servers (isolated)",
-        (Locale::ZhCn, TextKey::CompatPeersHeading) => "已隔离的不兼容服务器",
-
         (Locale::En, TextKey::CompatRunnersHeading) => "Isolated incompatible runners",
         (Locale::ZhCn, TextKey::CompatRunnersHeading) => "已隔离的不兼容本机 Runner",
-
-        (Locale::En, TextKey::CompatForgetPeer) => "Forget server",
-        (Locale::ZhCn, TextKey::CompatForgetPeer) => "移除服务器",
 
         (Locale::En, TextKey::CompatTerminateRunner) => "Terminate runner",
         (Locale::ZhCn, TextKey::CompatTerminateRunner) => "终止 Runner",

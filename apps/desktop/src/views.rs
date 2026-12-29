@@ -3372,9 +3372,21 @@ impl TmateApp {
                             );
                         }
 
+                        let matched_incompat_node_id = self
+                            .snapshot
+                            .incompatible
+                            .peers
+                            .iter()
+                            .find(|p| {
+                                srv.node_id.as_deref() == Some(p.node_id.as_str())
+                                    || srv.id == p.server_id
+                            })
+                            .map(|p| p.node_id.clone());
+
                         {
                             let sid_menu = sid_rm.clone();
                             let removable = srv.id != "local";
+                            let incompat_nid = matched_incompat_node_id.clone();
                             right = right.child(
                                 Button::new(("srv-overflow", idx))
                                     .ghost()
@@ -3388,6 +3400,7 @@ impl TmateApp {
                                                 target: crate::RowOverflowTarget::ServerActions {
                                                     server_id: sid_menu.clone(),
                                                     removable,
+                                                    incompatible_node_id: incompat_nid.clone(),
                                                 },
                                                 position: ev.position(),
                                                 align_right: true,
@@ -3401,6 +3414,7 @@ impl TmateApp {
 
                         let sid_ctx = sid_rm.clone();
                         let removable_ctx = srv.id != "local";
+                        let incompat_nid_ctx = matched_incompat_node_id;
                         let row = h_flex()
                             .px_3()
                             .py_2()
@@ -3416,6 +3430,7 @@ impl TmateApp {
                                         target: crate::RowOverflowTarget::ServerActions {
                                             server_id: sid_ctx.clone(),
                                             removable: removable_ctx,
+                                            incompatible_node_id: incompat_nid_ctx.clone(),
                                         },
                                         position: ev.position,
                                         align_right: false,
@@ -3489,7 +3504,12 @@ impl TmateApp {
                     let detail =
                         format_incompatible_peer_row_detail(peer, min_proto, proto_ver, loc);
                     let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
+                    let is_legacy = is_legacy_incompatible_peer(peer);
                     let rel_tag = latest_release_tag.clone();
+                    let peer_ctx_target = peer_target.clone();
+                    let peer_ctx_nid = peer.node_id.clone();
+                    let peer_menu_target = peer_target.clone();
+                    let peer_menu_nid = peer.node_id.clone();
                     col = col.child(
                         h_flex()
                             .id(SharedString::from(format!(
@@ -3505,6 +3525,23 @@ impl TmateApp {
                             .border_color(cx.theme().border)
                             .rounded(cx.theme().radius)
                             .bg(cx.theme().secondary)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.row_overflow_menu = Some(crate::RowOverflowMenu {
+                                        target: crate::RowOverflowTarget::ServerActions {
+                                            server_id: peer_ctx_target.clone(),
+                                            removable: true,
+                                            incompatible_node_id: Some(peer_ctx_nid.clone()),
+                                        },
+                                        position: ev.position,
+                                        align_right: false,
+                                        confirming: false,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                             .when_some(raw_reason, |el, tip| {
                                 el.tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(tip.clone())
@@ -3540,32 +3577,32 @@ impl TmateApp {
                                             .text_color(cx.theme().warning)
                                             .child(t(loc, TextKey::StatusNeedsUpdate)),
                                     )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "srv-incompat-restart-{}",
-                                            peer.node_id
-                                        )))
-                                        .outline()
-                                        .small()
-                                        .h(px(24.0))
-                                        .disabled(is_updating)
-                                        .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
-                                        .on_click({
-                                            let peer_restart_target = peer_target.clone();
-                                            cx.listener(move |this, _, _, cx| {
+                                    .when(!is_legacy, |el| {
+                                        let peer_restart_target = peer_target.clone();
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "srv-incompat-restart-{}",
+                                                peer.node_id
+                                            )))
+                                            .outline()
+                                            .small()
+                                            .h(px(24.0))
+                                            .disabled(is_updating)
+                                            .label(t(loc, TextKey::ProtocolMismatchRestartDaemon))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.restart_server_daemon(
                                                     peer_restart_target.clone(),
                                                     cx,
                                                 );
-                                            })
-                                        }),
-                                    )
+                                            })),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "srv-incompat-upd-{}",
                                             peer.node_id
                                         )))
-                                        .outline()
+                                        .primary()
                                         .small()
                                         .h(px(24.0))
                                         .loading(is_updating)
@@ -3586,6 +3623,36 @@ impl TmateApp {
                                                 );
                                             }),
                                         ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "srv-incompat-overflow-{}",
+                                            peer.node_id
+                                        )))
+                                        .ghost()
+                                        .small()
+                                        .h(px(24.0))
+                                        .icon(IconName::Ellipsis)
+                                        .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                                        .on_click(cx.listener(
+                                            move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                this.row_overflow_menu =
+                                                    Some(crate::RowOverflowMenu {
+                                                        target:
+                                                            crate::RowOverflowTarget::ServerActions {
+                                                                server_id: peer_menu_target.clone(),
+                                                                removable: true,
+                                                                incompatible_node_id: Some(
+                                                                    peer_menu_nid.clone(),
+                                                                ),
+                                                            },
+                                                        position: ev.position(),
+                                                        align_right: true,
+                                                        confirming: false,
+                                                    });
+                                                cx.notify();
+                                            },
+                                        )),
                                     ),
                             ),
                     );
@@ -3676,7 +3743,7 @@ impl TmateApp {
                     );
                 }
 
-                if self.snapshot.incompatible.total_count() > 0 {
+                if !self.snapshot.incompatible.runners.is_empty() {
                     col = col.child(self.render_compatibility_cleanup_card(cx));
                 }
             }
@@ -3796,8 +3863,16 @@ impl TmateApp {
                     if confirming {
                         this.row_overflow_menu = None;
                         match &target {
-                            crate::RowOverflowTarget::ServerActions { server_id, .. } => {
-                                this.remove_server(server_id.clone(), cx);
+                            crate::RowOverflowTarget::ServerActions {
+                                server_id,
+                                incompatible_node_id,
+                                ..
+                            } => {
+                                if let Some(nid) = incompatible_node_id {
+                                    this.forget_incompatible_peer_action(nid.clone(), cx);
+                                } else {
+                                    this.remove_server(server_id.clone(), cx);
+                                }
                             }
                             crate::RowOverflowTarget::DeleteBotRule(rid) => {
                                 this.delete_bot_rule_by_id(rid.clone(), cx);
@@ -3908,7 +3983,7 @@ impl TmateApp {
                     ),
             );
 
-        if report.total_count() == 0 {
+        if report.runners.is_empty() {
             card = card.child(
                 div()
                     .text_xs()
@@ -3925,66 +4000,6 @@ impl TmateApp {
                     .text_color(cx.theme().yellow)
                     .child(t(loc, TextKey::CompatPolicyIgnored)),
             );
-        }
-
-        if !report.peers.is_empty() {
-            let mut peers_col = v_flex().gap_1p5().child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::CompatPeersHeading)),
-            );
-            for (idx, peer) in report.peers.iter().enumerate() {
-                let nid = peer.node_id.clone();
-                let title = format_incompatible_peer_title(peer);
-                let summary = format_incompatible_peer_summary(peer, min_proto, proto_ver, loc);
-                let raw_reason = (!peer.reason.trim().is_empty()).then(|| peer.reason.clone());
-                peers_col = peers_col.child(
-                    h_flex()
-                        .id(("compat-peer-card", idx))
-                        .px_2p5()
-                        .py_1p5()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary)
-                        .when_some(raw_reason, |el, tip| {
-                            el.tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                    .build(window, cx)
-                            })
-                        })
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(cx.theme().foreground)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(summary),
-                                ),
-                        )
-                        .child(
-                            Button::new(("compat-forget-peer", idx))
-                                .outline()
-                                .small()
-                                .label(t(loc, TextKey::CompatForgetPeer))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.forget_incompatible_peer_action(nid.clone(), cx);
-                                })),
-                        ),
-                );
-            }
-            card = card.child(peers_col);
         }
 
         if !report.runners.is_empty() {

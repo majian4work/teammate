@@ -269,7 +269,11 @@ pub(crate) fn quick_switcher_item_bounds(
 
 #[derive(Debug, Clone)]
 pub(crate) enum RowOverflowTarget {
-    ServerActions { server_id: String, removable: bool },
+    ServerActions {
+        server_id: String,
+        removable: bool,
+        incompatible_node_id: Option<String>,
+    },
     DeleteBotRule(String),
     RemoveGlobalEnv(String),
 }
