@@ -270,17 +270,21 @@ pub(crate) fn quick_switcher_item_bounds(
 pub(crate) fn select_active_self_evolve_pane<'a>(
     sessions: &'a [PaneRecord],
     selected_id: Option<&str>,
+    is_local_server: impl Fn(&str) -> bool,
 ) -> Option<&'a PaneRecord> {
     if let Some(id) = selected_id
-        && let Some(sess) = sessions
-            .iter()
-            .find(|s| s.id == id && s.workspace_name.starts_with("self-evolve-"))
+        && let Some(sess) = sessions.iter().find(|s| {
+            s.id == id
+                && s.workspace_name.starts_with("self-evolve-")
+                && is_local_server(&s.server_id)
+        })
     {
         return Some(sess);
     }
-    // Re-attach to any already-running Self-Improve session after a desktop restart.
+    // Re-attach to any already-running local Self-Improve session after a desktop restart.
     sessions.iter().find(|s| {
         s.workspace_name.starts_with("self-evolve-")
+            && is_local_server(&s.server_id)
             && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
     })
 }
@@ -5701,7 +5705,10 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .filter(|s| s.workspace_name.starts_with("self-evolve-"))
+            .filter(|s| {
+                s.workspace_name.starts_with("self-evolve-")
+                    && self.is_local_server_id(&s.server_id)
+            })
             .collect();
         panes.sort_by_key(|s| {
             let stopped = matches!(s.status, PaneStatus::Completed | PaneStatus::Failed);
@@ -5711,7 +5718,11 @@ impl TmateApp {
     }
 
     pub(crate) fn active_self_evolve_pane(&self) -> Option<&PaneRecord> {
-        select_active_self_evolve_pane(&self.snapshot.sessions, self.self_evolve_pane_id.as_deref())
+        select_active_self_evolve_pane(
+            &self.snapshot.sessions,
+            self.self_evolve_pane_id.as_deref(),
+            |sid| self.is_local_server_id(sid),
+        )
     }
 
     /// Return the well-known coding agents currently detected as installed on `local`.
@@ -9201,21 +9212,38 @@ mod tests {
             status: PaneStatus::Running,
             ..Default::default()
         };
-        let list = vec![normal, p2.clone(), p1.clone()];
+        let remote = PaneRecord {
+            id: "se-remote".into(),
+            server_id: "peer-1".into(),
+            workspace_name: "self-evolve-peer-work".into(),
+            agent_label: "copilot".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let list = vec![normal, remote, p2.clone(), p1.clone()];
+        let is_local = |sid: &str| sid.is_empty() || sid == "local";
 
-        // No explicit selection -> picks the running self-evolve pane.
+        // No explicit selection -> picks the running local self-evolve pane (skips remote peer).
         assert_eq!(
-            super::select_active_self_evolve_pane(&list, None).map(|p| p.id.as_str()),
+            super::select_active_self_evolve_pane(&list, None, is_local).map(|p| p.id.as_str()),
             Some("se-1")
         );
-        // Explicit selection of a stopped self-evolve pane -> honors switcher choice.
+        // Explicit selection of a stopped local self-evolve pane -> honors switcher choice.
         assert_eq!(
-            super::select_active_self_evolve_pane(&list, Some("se-2")).map(|p| p.id.as_str()),
+            super::select_active_self_evolve_pane(&list, Some("se-2"), is_local)
+                .map(|p| p.id.as_str()),
             Some("se-2")
         );
-        // Explicit selection of non-self-evolve pane -> falls back to running self-evolve pane.
+        // Explicit selection of remote peer self-evolve pane -> ignored, falls back to local.
         assert_eq!(
-            super::select_active_self_evolve_pane(&list, Some("n-1")).map(|p| p.id.as_str()),
+            super::select_active_self_evolve_pane(&list, Some("se-remote"), is_local)
+                .map(|p| p.id.as_str()),
+            Some("se-1")
+        );
+        // Explicit selection of non-self-evolve pane -> falls back to running local self-evolve pane.
+        assert_eq!(
+            super::select_active_self_evolve_pane(&list, Some("n-1"), is_local)
+                .map(|p| p.id.as_str()),
             Some("se-1")
         );
 

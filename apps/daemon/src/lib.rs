@@ -9409,6 +9409,23 @@ fi
                 message: format!("workspace '{}' is not a Self-Evolve workspace", ws.name),
             };
         };
+
+        let panes_in_ws: Vec<PaneRecord> = match self.store.list_panes() {
+            Ok(panes) => panes
+                .into_iter()
+                .filter(|p| p.workspace_id == workspace_id)
+                .collect(),
+            Err(e) => return err_resp("store_error", e),
+        };
+
+        // Ownership guard: never touch Mesh-synced remote peer Self-Evolve workspaces or panes.
+        if let Err(msg) = validate_local_self_evolve_ownership(&self.node_id, &ws, &panes_in_ws) {
+            return ClientResponse::Error {
+                code: "not_local_owner".into(),
+                message: msg,
+            };
+        }
+
         let branch = format!("self-evolve/{slug}");
         if let Err(e) = validate_self_evolve_branch(&branch) {
             return err_resp("invalid_branch", e);
@@ -9422,13 +9439,6 @@ fi
 
         // Stop any live panes inside this worktree first so Windows/Unix processes release
         // open directory handles before `git worktree remove --force`.
-        let panes_in_ws: Vec<PaneRecord> = match self.store.list_panes() {
-            Ok(panes) => panes
-                .into_iter()
-                .filter(|p| p.workspace_id == workspace_id)
-                .collect(),
-            Err(e) => return err_resp("store_error", e),
-        };
         let mut stopped_any = false;
         for pane in &panes_in_ws {
             if pane.status == tmate_domain::PaneStatus::Running {
@@ -10645,6 +10655,33 @@ async fn run_local_ipc_server(engine: Arc<TmatedEngine>) -> Result<(), ServerErr
     Ok(())
 }
 
+/// Verify that a Self-Evolve workspace and all of its panes are owned by this local daemon.
+/// Prevents `DeleteSelfEvolveWorktree` from ever stopping remote panes, deleting a colliding
+/// local git branch, or dropping Mesh-synced peer records.
+pub(crate) fn validate_local_self_evolve_ownership(
+    local_node_id: &str,
+    ws: &tmate_domain::WorkspaceRecord,
+    panes_in_ws: &[PaneRecord],
+) -> Result<(), String> {
+    let is_local = |server_id: &str| {
+        let trimmed = server_id.trim();
+        trimmed.is_empty() || trimmed == "local" || trimmed == local_node_id
+    };
+    if !is_local(&ws.primary_server_id) {
+        return Err(format!(
+            "refusing to delete remote Self-Evolve workspace '{}' owned by server '{}'",
+            ws.name, ws.primary_server_id
+        ));
+    }
+    if let Some(remote_pane) = panes_in_ws.iter().find(|p| !is_local(&p.server_id)) {
+        return Err(format!(
+            "refusing to delete Self-Evolve workspace '{}' containing remote pane '{}' on server '{}'",
+            ws.name, remote_pane.id, remote_pane.server_id
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod env_sync_tests {
     use super::*;
@@ -10957,5 +10994,55 @@ mod env_sync_tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn delete_self_evolve_ownership_rejects_remote_workspace_and_remote_panes() {
+        let local_node = "local-node-1";
+        let local_ws = tmate_domain::WorkspaceRecord {
+            id: "ws-local".into(),
+            name: "self-evolve-fix-ui".into(),
+            primary_server_id: local_node.into(),
+            root_path: "/tmp/self-evolve-worktrees/tmate--fix-ui".into(),
+            ..Default::default()
+        };
+        let remote_ws = tmate_domain::WorkspaceRecord {
+            id: "ws-remote".into(),
+            name: "self-evolve-fix-ui".into(),
+            primary_server_id: "peer-node-2".into(),
+            root_path: "/home/peer/self-evolve-worktrees/tmate--fix-ui".into(),
+            ..Default::default()
+        };
+        let local_pane = PaneRecord {
+            id: "p-local".into(),
+            workspace_id: "ws-local".into(),
+            server_id: local_node.into(),
+            ..Default::default()
+        };
+        let remote_pane = PaneRecord {
+            id: "p-remote".into(),
+            workspace_id: "ws-local".into(),
+            server_id: "peer-node-2".into(),
+            ..Default::default()
+        };
+
+        assert!(
+            validate_local_self_evolve_ownership(
+                local_node,
+                &local_ws,
+                std::slice::from_ref(&local_pane),
+            )
+            .is_ok()
+        );
+
+        // Mesh-synced peer workspace must be rejected before any side effect.
+        let err = validate_local_self_evolve_ownership(local_node, &remote_ws, &[]).unwrap_err();
+        assert!(err.contains("peer-node-2"));
+
+        // Workspace containing any remote pane must also be rejected.
+        let err =
+            validate_local_self_evolve_ownership(local_node, &local_ws, &[local_pane, remote_pane])
+                .unwrap_err();
+        assert!(err.contains("p-remote"));
     }
 }
