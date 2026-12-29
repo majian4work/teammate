@@ -9230,16 +9230,58 @@ mod tests {
         );
     }
 
+    fn collect_desktop_src_files() -> Vec<(String, std::path::PathBuf)> {
+        fn walk(
+            base: &std::path::Path,
+            dir: &std::path::Path,
+            out: &mut Vec<(String, std::path::PathBuf)>,
+        ) {
+            for entry in std::fs::read_dir(dir).expect("read apps/desktop/src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((rel, path));
+                }
+            }
+        }
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = manifest_dir.join("src");
+        let mut files = Vec::new();
+        walk(&manifest_dir, &src_dir, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn collect_desktop_views_source() -> String {
+        let mut combined = String::new();
+        for (rel, path) in collect_desktop_src_files() {
+            if rel == "src/views.rs" || rel.starts_with("src/views/") {
+                let content = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+                let prod = content
+                    .split_once("\n#[cfg(test)]")
+                    .map(|(head, _)| head)
+                    .unwrap_or(&content);
+                combined.push_str(prod);
+                combined.push('\n');
+            }
+        }
+        assert!(
+            !combined.is_empty(),
+            "desktop views source must exist in src/views.rs or src/views/**"
+        );
+        combined
+    }
+
     #[test]
     fn ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in [
-            "src/lib.rs",
-            "src/views.rs",
-            "src/modals.rs",
-            "src/team_chat.rs",
-        ] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             // Only inspect production code (before `#[cfg(test)]`).
@@ -9265,14 +9307,7 @@ mod tests {
 
     #[test]
     fn p0_2_desktop_has_no_periodic_polling_loops() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in [
-            "src/lib.rs",
-            "src/views.rs",
-            "src/modals.rs",
-            "src/team_chat.rs",
-        ] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
@@ -9781,9 +9816,7 @@ mod tests {
 
     #[test]
     fn full_page_views_do_not_render_text_base_title_outside_page_header() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let views_src = std::fs::read_to_string(manifest_dir.join("src/views.rs"))
-            .expect("failed to read src/views.rs");
+        let views_src = collect_desktop_views_source();
         let full_page_fns = [
             "pub(crate) fn render_prs_view(",
             "pub(crate) fn render_bots_view(",
@@ -9796,7 +9829,7 @@ mod tests {
         for sig in full_page_fns {
             let start = views_src
                 .find(sig)
-                .unwrap_or_else(|| panic!("missing {sig} in src/views.rs"));
+                .unwrap_or_else(|| panic!("missing {sig} in desktop views"));
             let rest = &views_src[start + sig.len()..];
             let end = rest
                 .find("\n    pub(crate) fn ")
@@ -9879,9 +9912,10 @@ mod tests {
         }
 
         // Static guard: desktop UI code must not format `st.node_id` into visible UI text.
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for rel in ["src/views.rs", "src/modals.rs"] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
+            if !rel.starts_with("src/views") && rel != "src/modals.rs" {
+                continue;
+            }
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
@@ -9906,7 +9940,6 @@ mod tests {
 
     #[test]
     fn desktop_ui_guards_against_known_hardcoded_english_regressions() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         const BANNED_LITERALS: &[&str] = &[
             "\"Schedule: {cron}\"",
             "\"Event: {event_type}\"",
@@ -9917,13 +9950,7 @@ mod tests {
             "\"tmated (Local Daemon)\"",
             "\"tmated (Local Daemon · SANDBOX)\"",
         ];
-        for rel in [
-            "src/lib.rs",
-            "src/views.rs",
-            "src/modals.rs",
-            "src/team_chat.rs",
-        ] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
@@ -9957,15 +9984,8 @@ mod tests {
 
     #[test]
     fn input_placeholders_never_hardcode_english_locale() {
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut violations = Vec::new();
-        for rel in [
-            "src/lib.rs",
-            "src/views.rs",
-            "src/modals.rs",
-            "src/team_chat.rs",
-        ] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
@@ -10010,15 +10030,8 @@ mod tests {
             "tmjoin-token",
             "owner/repo",
         ];
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut violations = Vec::new();
-        for rel in [
-            "src/lib.rs",
-            "src/views.rs",
-            "src/modals.rs",
-            "src/team_chat.rs",
-        ] {
-            let path = manifest_dir.join(rel);
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
@@ -10193,17 +10206,8 @@ mod tests {
             None
         }
 
-        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut violations = Vec::new();
-        for entry in std::fs::read_dir(&src_dir).expect("read apps/desktop/src") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let rel = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown");
+        for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path).expect("read desktop source");
             let prod = content
                 .split_once("\n#[cfg(test)]")
@@ -10317,35 +10321,24 @@ mod tests {
 
     #[test]
     fn button_size_tiers_use_shared_helpers() {
-        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut violations = Vec::new();
-        for entry in std::fs::read_dir(&src_dir).expect("read apps/desktop/src") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown");
+        for (file, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path).expect("read desktop source");
             let prod = content
                 .split_once("\n#[cfg(test)]")
                 .map(|(head, _)| head)
                 .unwrap_or(&content);
-            // Strip the shared helper definitions themselves in views.rs before checking call sites.
-            let check_body = if file == "views.rs" {
-                let helper_start = prod
-                    .find("pub(crate) fn header_action_button(")
-                    .expect("header_action_button helper must exist");
-                let helper_end = prod[helper_start..]
-                    .find("\npub(crate) enum PageHeaderLeft")
-                    .map(|off| helper_start + off)
-                    .expect("PageHeaderLeft follows button helpers");
-                format!("{}{}", &prod[..helper_start], &prod[helper_end..])
-            } else {
-                prod.to_string()
-            };
+            // Strip the shared helper definitions themselves before checking call sites.
+            let check_body =
+                if let Some(helper_start) = prod.find("pub(crate) fn header_action_button(") {
+                    let helper_end = prod[helper_start..]
+                        .find("\npub(crate) enum PageHeaderLeft")
+                        .map(|off| helper_start + off)
+                        .expect("PageHeaderLeft follows button helpers");
+                    format!("{}{}", &prod[..helper_start], &prod[helper_end..])
+                } else {
+                    prod.to_string()
+                };
 
             // Reject any raw `Button::new(...)` chain combining `.small()`/`.xsmall()` with `.h(px(24...))`
             // regardless of builder method order or intervening calls like `.min_w(...)`.
@@ -10410,13 +10403,9 @@ mod tests {
             }
         }
 
-        // Verify all full-page header sections in views.rs construct header actions exclusively
+        // Verify all full-page header sections in views construct header actions exclusively
         // via `header_action_button(` (never raw `Button::new(`).
-        let views_src = std::fs::read_to_string(src_dir.join("views.rs")).expect("read views.rs");
-        let views_prod = views_src
-            .split_once("\n#[cfg(test)]")
-            .map(|(head, _)| head)
-            .unwrap_or(&views_src);
+        let views_prod = collect_desktop_views_source();
         for (fn_sig, header_end_marker) in [
             ("fn render_prs_view(", "self.render_page_header("),
             ("fn render_bots_view(", "self.render_page_header("),

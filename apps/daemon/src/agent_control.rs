@@ -1896,8 +1896,20 @@ mod tests {
 
     #[test]
     fn daemon_events_and_user_strings_use_canonical_pane_terminology() {
-        let src = include_str!("lib.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read daemon src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        files.sort();
         const BANNED_LITERALS: &[&str] = &[
             "\"session.created\"",
             "\"session.created_remote\"",
@@ -1917,11 +1929,24 @@ mod tests {
             "workspaces, {sess_deleted} sessions",
             "workspaces & {} sessions",
         ];
-        let violations: Vec<&str> = BANNED_LITERALS
-            .iter()
-            .copied()
-            .filter(|needle| prod.contains(needle))
-            .collect();
+        let mut violations = Vec::new();
+        for path in files {
+            let content = std::fs::read_to_string(&path).expect("read daemon rs");
+            let prod = content
+                .split_once("\n#[cfg(test)]")
+                .map(|(head, _)| head)
+                .unwrap_or(&content);
+            let rel = path
+                .strip_prefix(&src_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            for needle in BANNED_LITERALS {
+                if prod.contains(needle) {
+                    violations.push(format!("src/{rel}: {needle}"));
+                }
+            }
+        }
         assert!(
             violations.is_empty(),
             "apps/daemon/src/lib.rs must not emit legacy Session terminology:\n{}",
