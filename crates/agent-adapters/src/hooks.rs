@@ -283,17 +283,26 @@ pub fn materialize_copilot_plugin_dir(
     Ok(vec![manifest_path, hooks_path])
 }
 
+/// Format a string as a TOML single-quoted literal string when safe (no `'`, `\n`, `\r`),
+/// falling back to a TOML basic string only when the value contains a single quote or newline.
+/// Avoiding embedded double quotes keeps `-c` arguments intact when PowerShell invokes `.cmd`/`.bat`
+/// shims (e.g. npm-installed `codex.cmd`) or on Windows PowerShell 5.1.
+fn toml_string_value(s: &str) -> std::io::Result<String> {
+    if !s.contains('\'') && !s.contains('\n') && !s.contains('\r') {
+        Ok(format!("'{s}'"))
+    } else {
+        serde_json::to_string(s).map_err(std::io::Error::other)
+    }
+}
+
 /// Build per-launch Codex CLI `-c` overrides for both MCP (`mcp_servers.teammate.*`) and
 /// lifecycle command hooks (`hooks.<Event>`) via Codex's `SessionFlags` TOML layer.
 pub fn build_codex_prepend_args(mcp_url: &str, runner_cmd: &str) -> std::io::Result<Vec<String>> {
     let mut args = vec![
         "-c".to_string(),
-        format!(
-            "mcp_servers.teammate.url={}",
-            serde_json::to_string(mcp_url)?
-        ),
+        format!("mcp_servers.teammate.url={}", toml_string_value(mcp_url)?),
         "-c".to_string(),
-        "mcp_servers.teammate.bearer_token_env_var=\"TMATE_HOOK_TOKEN\"".to_string(),
+        "mcp_servers.teammate.bearer_token_env_var='TMATE_HOOK_TOKEN'".to_string(),
     ];
 
     let quoted_runner = quote_cmd_arg(runner_cmd);
@@ -307,10 +316,10 @@ pub fn build_codex_prepend_args(mcp_url: &str, runner_cmd: &str) -> std::io::Res
         "Stop",
     ] {
         let cmd = format!("{quoted_runner} hook-emit --agent codex --event {ev}");
-        let cmd_toml = serde_json::to_string(&cmd)?;
+        let cmd_toml = toml_string_value(&cmd)?;
         args.push("-c".to_string());
         args.push(format!(
-            "hooks.{ev}=[{{hooks=[{{type=\"command\",command={cmd_toml},timeout=15}}]}}]"
+            "hooks.{ev}=[{{hooks=[{{type='command',command={cmd_toml},timeout=15}}]}}]"
         ));
     }
 
@@ -718,37 +727,52 @@ mod tests {
         assert!(!w.prepend_args.contains(&"--bare".to_string()));
         assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
 
-        // 3. Codex CLI (must use -c MCP & hooks overrides, never override CODEX_HOME)
+        // 3. Codex CLI (must use -c MCP & hooks overrides with single-quoted TOML literals,
+        // never override CODEX_HOME, and avoid embedded double quotes for Windows .cmd/PS 5.1 safety)
         let ep = sample_endpoints(tmp.path().join("codex"));
         let w = materialize_agent_wiring(RuntimeKind::CodexCli, &ep).unwrap();
         assert!(!w.env.contains_key("CODEX_HOME"));
         assert!(
+            w.prepend_args.iter().all(|a| !a.contains('"')),
+            "Codex -c overrides without spaces/single-quotes must not contain embedded double quotes: {:?}",
             w.prepend_args
-                .iter()
-                .any(|a| a.contains("mcp_servers.teammate.url"))
         );
         assert!(
             w.prepend_args
                 .iter()
-                .any(|a| a.starts_with("hooks.SessionStart=")
-                    && a.contains("hook-emit --agent codex --event SessionStart"))
+                .any(|a| a == "mcp_servers.teammate.url='http://127.0.0.1:41234/mcp'")
         );
         assert!(
             w.prepend_args
                 .iter()
-                .any(|a| a.starts_with("hooks.PreToolUse=")
-                    && a.contains("hook-emit --agent codex --event PreToolUse"))
+                .any(|a| a == "mcp_servers.teammate.bearer_token_env_var='TMATE_HOOK_TOKEN'")
         );
-        assert!(
-            w.prepend_args.iter().any(|a| a.starts_with("hooks.Stop=")
-                && a.contains("hook-emit --agent codex --event Stop"))
-        );
+        assert!(w.prepend_args.iter().any(|a| {
+            a.starts_with("hooks.SessionStart=[{hooks=[{type='command',command='")
+                && a.contains("hook-emit --agent codex --event SessionStart'")
+        }));
+        assert!(w.prepend_args.iter().any(|a| {
+            a.starts_with("hooks.PreToolUse=[{hooks=[{type='command',command='")
+                && a.contains("hook-emit --agent codex --event PreToolUse'")
+        }));
+        assert!(w.prepend_args.iter().any(|a| {
+            a.starts_with("hooks.Stop=[{hooks=[{type='command',command='")
+                && a.contains("hook-emit --agent codex --event Stop'")
+        }));
         assert!(
             w.written_files
                 .iter()
                 .any(|p| p.ends_with("codex-args.txt"))
         );
         assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
+
+        // Single quote in runner path falls back cleanly to TOML basic string escaping.
+        let quoted_args =
+            build_codex_prepend_args("http://127.0.0.1:41234/mcp", "/tmp/o'brien/tmate-runner")
+                .unwrap();
+        assert!(quoted_args.iter().any(|a| {
+            a.contains("command=\"/tmp/o'brien/tmate-runner hook-emit --agent codex --event Stop\"")
+        }));
 
         // 4. Gemini CLI (must wire per-launch GEMINI_CLI_SYSTEM_DEFAULTS_PATH with MCP + hooks)
         let ep = sample_endpoints(tmp.path().join("gemini"));

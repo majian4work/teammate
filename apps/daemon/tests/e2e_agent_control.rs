@@ -1236,15 +1236,25 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
         .unwrap();
     }
 
-    let shell_exe = if std::process::Command::new("pwsh")
+    let mut shells = Vec::new();
+    if std::process::Command::new("pwsh")
         .arg("-Version")
         .output()
         .is_ok()
     {
-        "pwsh"
-    } else {
-        "powershell"
-    };
+        shells.push("pwsh");
+    }
+    if std::process::Command::new("powershell")
+        .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
+        .output()
+        .is_ok()
+    {
+        shells.push("powershell");
+    }
+    assert!(
+        !shells.is_empty(),
+        "expected at least one of pwsh or powershell on Windows"
+    );
 
     let ps_init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
     let script = format!(
@@ -1262,74 +1272,96 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{};{}", bin_dir.display(), orig_path);
-    let output = std::process::Command::new(shell_exe)
-        .args(["-NoLogo", "-NoProfile", "-Command", &script])
-        .env("PATH", test_path)
-        .env("TMATE_AGENT_WIRING_DIR", &state_dir)
-        .env("TMATE_HOOK_URL", "http://127.0.0.1:43210/hook")
-        .env("TMATE_HOOK_TOKEN", "tok-shell-e2e")
-        .env_remove("TMATE_NO_AGENT_WRAP")
-        .output()
-        .expect("run powershell wrapper test");
+    for shell_exe in shells {
+        let output = std::process::Command::new(shell_exe)
+            .args(["-NoLogo", "-NoProfile", "-Command", &script])
+            .env("PATH", &test_path)
+            .env("TMATE_AGENT_WIRING_DIR", &state_dir)
+            .env("TMATE_HOOK_URL", "http://127.0.0.1:43210/hook")
+            .env("TMATE_HOOK_TOKEN", "tok-shell-e2e")
+            .env_remove("TMATE_NO_AGENT_WRAP")
+            .output()
+            .expect("run powershell wrapper test");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "powershell wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{shell_exe} wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
 
-    let copilot_wrapped = stdout
-        .lines()
-        .find(|l| l.starts_with("COPILOT_WRAPPED:"))
-        .expect("COPILOT_WRAPPED line");
-    assert!(copilot_wrapped.contains("--plugin-dir"));
-    assert!(copilot_wrapped.contains("copilot-plugin"));
-    assert!(copilot_wrapped.contains("--additional-mcp-config"));
-    assert!(copilot_wrapped.contains("mcp-config.json"));
-    assert!(copilot_wrapped.contains(r"C:\user\extra"));
-    assert!(copilot_wrapped.contains("--version"));
+        let copilot_wrapped = stdout
+            .lines()
+            .find(|l| l.starts_with("COPILOT_WRAPPED:"))
+            .expect("COPILOT_WRAPPED line");
+        assert!(copilot_wrapped.contains("--plugin-dir"));
+        assert!(copilot_wrapped.contains("copilot-plugin"));
+        assert!(copilot_wrapped.contains("--additional-mcp-config"));
+        assert!(copilot_wrapped.contains("mcp-config.json"));
+        assert!(copilot_wrapped.contains(r"C:\user\extra"));
+        assert!(copilot_wrapped.contains("--version"));
 
-    let claude_wrapped = stdout
-        .lines()
-        .find(|l| l.starts_with("CLAUDE_WRAPPED:"))
-        .expect("CLAUDE_WRAPPED line");
-    assert!(claude_wrapped.contains("--settings"));
-    assert!(claude_wrapped.contains("claude-settings.json"));
-    assert!(claude_wrapped.contains("--mcp-config"));
-    assert!(claude_wrapped.contains("mcp-config.json"));
-    assert!(claude_wrapped.contains("--version"));
+        let claude_wrapped = stdout
+            .lines()
+            .find(|l| l.starts_with("CLAUDE_WRAPPED:"))
+            .expect("CLAUDE_WRAPPED line");
+        assert!(claude_wrapped.contains("--settings"));
+        assert!(claude_wrapped.contains("claude-settings.json"));
+        assert!(claude_wrapped.contains("--mcp-config"));
+        assert!(claude_wrapped.contains("mcp-config.json"));
+        assert!(claude_wrapped.contains("--version"));
 
-    let codex_wrapped = stdout
-        .lines()
-        .find(|l| l.starts_with("CODEX_WRAPPED:"))
-        .expect("CODEX_WRAPPED line");
-    assert!(codex_wrapped.contains("mcp_servers.teammate.url="));
-    assert!(codex_wrapped.contains("hooks.PreToolUse="));
-    assert!(codex_wrapped.contains("--version"));
+        let codex_wrapped = stdout
+            .lines()
+            .find(|l| l.starts_with("CODEX_WRAPPED:"))
+            .expect("CODEX_WRAPPED line");
+        // Assert exact single-quoted TOML values arrived intact through the `.cmd` shim
+        // (no stripped quotes on either pwsh 7+ or Windows PowerShell 5.1).
+        assert!(
+            codex_wrapped.contains("mcp_servers.teammate.url='http://127.0.0.1:43210/mcp'"),
+            "{shell_exe} codex .cmd stub received corrupted url arg: {codex_wrapped}"
+        );
+        assert!(
+            codex_wrapped.contains("mcp_servers.teammate.bearer_token_env_var='TMATE_HOOK_TOKEN'"),
+            "{shell_exe} codex .cmd stub received corrupted token arg: {codex_wrapped}"
+        );
+        assert!(
+            codex_wrapped.contains(
+                r"hooks.PreToolUse=[{hooks=[{type='command',command='C:\tmate\tmate-runner.exe hook-emit --agent codex --event PreToolUse',timeout=15}]}]"
+            ),
+            "{shell_exe} codex .cmd stub received corrupted PreToolUse TOML arg: {codex_wrapped}"
+        );
+        assert!(
+            codex_wrapped.contains(
+                r"hooks.Stop=[{hooks=[{type='command',command='C:\tmate\tmate-runner.exe hook-emit --agent codex --event Stop',timeout=15}]}]"
+            ),
+            "{shell_exe} codex .cmd stub received corrupted Stop TOML arg: {codex_wrapped}"
+        );
+        assert!(codex_wrapped.contains("--version"));
 
-    let gemini_wrapped = stdout
-        .lines()
-        .find(|l| l.starts_with("GEMINI_WRAPPED:"))
-        .expect("GEMINI_WRAPPED line");
-    assert!(gemini_wrapped.contains("gemini-settings.json"));
-    assert!(gemini_wrapped.contains("--version"));
+        let gemini_wrapped = stdout
+            .lines()
+            .find(|l| l.starts_with("GEMINI_WRAPPED:"))
+            .expect("GEMINI_WRAPPED line");
+        assert!(gemini_wrapped.contains("gemini-settings.json"));
+        assert!(gemini_wrapped.contains("--version"));
 
-    let copilot_opt_out = stdout
-        .lines()
-        .find(|l| l.starts_with("COPILOT_OPT_OUT:"))
-        .expect("COPILOT_OPT_OUT line");
-    assert!(!copilot_opt_out.contains("--plugin-dir"));
-    assert!(!copilot_opt_out.contains("--additional-mcp-config"));
-    assert!(copilot_opt_out.contains("--version"));
+        let copilot_opt_out = stdout
+            .lines()
+            .find(|l| l.starts_with("COPILOT_OPT_OUT:"))
+            .expect("COPILOT_OPT_OUT line");
+        assert!(!copilot_opt_out.contains("--plugin-dir"));
+        assert!(!copilot_opt_out.contains("--additional-mcp-config"));
+        assert!(copilot_opt_out.contains("--version"));
 
-    let copilot_no_env = stdout
-        .lines()
-        .find(|l| l.starts_with("COPILOT_NO_ENV:"))
-        .expect("COPILOT_NO_ENV line");
-    assert!(!copilot_no_env.contains("--plugin-dir"));
-    assert!(!copilot_no_env.contains("--additional-mcp-config"));
-    assert!(copilot_no_env.contains("--version"));
+        let copilot_no_env = stdout
+            .lines()
+            .find(|l| l.starts_with("COPILOT_NO_ENV:"))
+            .expect("COPILOT_NO_ENV line");
+        assert!(!copilot_no_env.contains("--plugin-dir"));
+        assert!(!copilot_no_env.contains("--additional-mcp-config"));
+        assert!(copilot_no_env.contains("--version"));
+    }
 }
 
 #[cfg(unix)]
