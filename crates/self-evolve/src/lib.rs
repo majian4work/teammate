@@ -329,14 +329,17 @@ pub fn validate_self_evolve_worktree_path(
 }
 
 fn git_cmd() -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut cmd = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("git");
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new("git")
+    }
 }
 
 /// Safely remove a Self-Evolve worktree and its `self-evolve/<slug>` git branch.
