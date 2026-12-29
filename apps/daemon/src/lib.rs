@@ -6205,4 +6205,21 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(warm[0].0, "dvt02");
         assert_eq!(warm[1].0, "majian-desk");
     }
+
+    #[test]
+    fn delegated_bootstrap_never_takes_existing_join_shortcut() {
+        use crate::handlers::servers::should_try_existing_join_shortcut;
+
+        // Delegated requests MUST always push fresh binaries even when the executor has never
+        // seen the target before (is_foreign_peer = false) and old binaries exist on the target.
+        assert!(!should_try_existing_join_shortcut(true, false, false, true));
+        // Foreign peers and explicit version pins also skip existing-join.
+        assert!(!should_try_existing_join_shortcut(true, false, true, false));
+        assert!(!should_try_existing_join_shortcut(true, true, false, false));
+        // Non-delegated unpinned non-foreign host with binaries installed may take existing-join.
+        assert!(should_try_existing_join_shortcut(true, false, false, false));
+        assert!(!should_try_existing_join_shortcut(
+            false, false, false, false
+        ));
+    }
 }

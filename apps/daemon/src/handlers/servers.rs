@@ -18,6 +18,19 @@ fn strip_ansi_codes(s: &str) -> String {
     out
 }
 
+/// Whether `handle_execute_remote_bootstrap` may take the `existing-join` shortcut instead of
+/// pushing fresh binaries. Delegated bootstraps MUST always reinstall binaries because the
+/// executor's local store may have never seen the target and therefore cannot tell whether the
+/// remote binaries are pre-Epoch-1 / outdated.
+pub(crate) fn should_try_existing_join_shortcut(
+    remote_already_installed: bool,
+    explicit_version_pin: bool,
+    is_foreign_peer: bool,
+    delegated: bool,
+) -> bool {
+    remote_already_installed && !explicit_version_pin && !is_foreign_peer && !delegated
+}
+
 pub(crate) fn extract_remote_start_failure_summary(
     server_id: &str,
     raw_stderr: &str,
@@ -1601,32 +1614,37 @@ impl TmatedEngine {
             if let Some(early) = ssh_unreachable_early {
                 early
             } else {
-                // 0. If the remote host already has tmated + tmate-ctl installed (and no specific version
-                //    upgrade was requested, and the peer is NOT Foreign), try connecting/joining directly
-                //    before downloading anything. Foreign (pre-Epoch-1) peers MUST reinstall fresh binaries.
-                let existing_join_outcome =
-                    if remote_already_installed && !explicit_version_pin && !is_foreign_peer {
-                        let join_plan = build_github_release_plan(
-                            &server_id,
-                            ssh.as_ref(),
-                            &effective_os,
-                            &effective_arch,
-                            &tag,
-                            &peer_addr,
-                            &token,
-                        );
-                        let ssh_join = ssh.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            execute_remote_existing_join(ssh_join.as_ref(), join_plan, 15)
-                        })
-                        .await
-                        {
-                            Ok(exec) if exec.succeeded => Some(exec),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
+                // 0. If the remote host already has tmated + tmate installed (and no specific version
+                //    upgrade was requested, the peer is NOT Foreign, and this is NOT a delegated
+                //    reinstall request), try connecting/joining directly before downloading anything.
+                //    Foreign peers and delegated bootstraps MUST always push fresh binaries.
+                let existing_join_outcome = if should_try_existing_join_shortcut(
+                    remote_already_installed,
+                    explicit_version_pin,
+                    is_foreign_peer,
+                    delegated,
+                ) {
+                    let join_plan = build_github_release_plan(
+                        &server_id,
+                        ssh.as_ref(),
+                        &effective_os,
+                        &effective_arch,
+                        &tag,
+                        &peer_addr,
+                        &token,
+                    );
+                    let ssh_join = ssh.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        execute_remote_existing_join(ssh_join.as_ref(), join_plan, 15)
+                    })
+                    .await
+                    {
+                        Ok(exec) if exec.succeeded => Some(exec),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
 
                 // Helper: try pushing a set of binaries over an existing Mesh connection first.
                 let try_mesh_push = |mesh_peer: String,
