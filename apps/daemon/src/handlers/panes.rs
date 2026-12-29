@@ -1,0 +1,804 @@
+use crate::*;
+
+impl TmatedEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_create_pane(
+        &self,
+        server_id: String,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: tmate_domain::RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        extra_args: Vec<String>,
+        workspace_id: Option<String>,
+        tab_num: Option<u32>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+            let req_workspace_id = workspace_id.clone();
+            let req_working_dir = working_dir.clone();
+            let req_workspace_name = workspace_name.clone();
+            let req_tab_num = tab_num;
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::CreatePane {
+                        server_id: "local".into(),
+                        working_dir,
+                        workspace_name,
+                        title,
+                        runtime,
+                        use_devcontainer,
+                        aliases,
+                        venv,
+                        extra_args,
+                        workspace_id,
+                        tab_num,
+                        cols,
+                        rows,
+                    },
+                )
+                .await;
+            if let ClientResponse::Pane(mut sess) = remote_resp {
+                sess.server_id = server_id.clone();
+                // Runner socket belongs to the remote node's filesystem, never local.
+                sess.runner_socket = None;
+
+                // N-1 rolling compatibility: if the remote peer is an older tmated that did not
+                // populate workspace_id / wX / tY / pZ, allocate them locally so multi-tab
+                // handoffs stay grouped in one Workspace with unique smallest-free addresses.
+                if sess.workspace_id.trim().is_empty()
+                    || sess.workspace_num == 0
+                    || sess.tab_num == 0
+                    || sess.pane_num == 0
+                {
+                    let ws = req_workspace_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                        .and_then(|id| self.store.get_workspace(id).ok().flatten())
+                        .or_else(|| {
+                            let sid = sess.workspace_id.trim();
+                            if sid.is_empty() {
+                                None
+                            } else {
+                                self.store.get_workspace(sid).ok().flatten()
+                            }
+                        })
+                        .or_else(|| {
+                            let dir = if !sess.working_dir.trim().is_empty() {
+                                sess.working_dir.as_str()
+                            } else {
+                                req_working_dir.as_str()
+                            };
+                            self.store
+                                .ensure_workspace(&server_id, dir, req_workspace_name)
+                                .ok()
+                        });
+                    if let Some(ws) = ws {
+                        sess.workspace_id = ws.id.clone();
+                        sess.workspace_num = ws.workspace_num;
+                        if sess.tab_num == 0 {
+                            sess.tab_num = req_tab_num
+                                .filter(|&n| n > 0)
+                                .unwrap_or_else(|| self.store.alloc_tab_num(&ws.id).unwrap_or(1));
+                        }
+                        if sess.pane_num == 0 {
+                            sess.pane_num =
+                                self.store.alloc_pane_num(&ws.id, sess.tab_num).unwrap_or(1);
+                        }
+                    }
+                }
+
+                let _ = self.store.upsert_pane(&sess);
+                let display_server = self.display_server_slug(&sess.server_id);
+                let display_addr = format!(
+                    "{}/w{}/t{}/p{}",
+                    display_server, sess.workspace_num, sess.tab_num, sess.pane_num
+                );
+                self.emit_event(
+                    "pane.created_remote",
+                    &sess.id,
+                    format!(
+                        "Started remote pane {} ({}) on {}",
+                        sess.title, display_addr, display_server
+                    ),
+                    serde_json::json!({ "server_id": display_server, "addr": display_addr }),
+                );
+                return ClientResponse::Pane(sess);
+            }
+            return remote_resp;
+        }
+
+        let Some(srv) = self.resolve_server(&server_id) else {
+            let label = self.display_server_slug(&server_id);
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("server {label} not found"),
+            };
+        };
+        let server_id = self.canonical_server_id(&srv.id);
+        if srv.status != ServerStatus::Online {
+            let label = self.display_server_slug(&server_id);
+            return ClientResponse::Error {
+                code: "server_not_online".into(),
+                message: format!(
+                    "server {label} is {:?}; initialize/connect it first",
+                    srv.status
+                ),
+            };
+        }
+
+        let trimmed_dir = working_dir.trim();
+        let work_path = if trimmed_dir.is_empty() || trimmed_dir == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        } else if let Some(rest) = trimmed_dir.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed_dir))
+        } else {
+            PathBuf::from(trimmed_dir)
+        };
+        let resolved_working_dir = work_path.to_string_lossy().to_string();
+        if !work_path.exists()
+            && let Err(e) = std::fs::create_dir_all(&work_path)
+        {
+            return err_resp("io", e);
+        }
+
+        let selected_aliases: Vec<PathAlias> = srv
+            .path_aliases
+            .iter()
+            .filter(|a| aliases.is_empty() || aliases.contains(&a.name))
+            .cloned()
+            .collect();
+        let selected_venv: Option<LocalVenv> = venv
+            .as_deref()
+            .and_then(|vname| srv.local_venvs.iter().find(|v| v.name == vname).cloned());
+
+        let pane_id = new_id("pane");
+
+        // Resolve the existing Workspace when `workspace_id` is explicitly provided (new Tab/Pane
+        // inside an existing Workspace) or when an existing Workspace already owns
+        // `(server_id, normalized root_path)` so reopening a directory preserves its `ws-*` ID
+        // and `wX` number instead of churning identity.
+        let req_ws_id = workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let workspace = match req_ws_id
+            .as_deref()
+            .and_then(|id| self.store.get_workspace(id).ok().flatten())
+            .or_else(|| {
+                self.store
+                    .find_workspace_by_server_and_path(&server_id, &resolved_working_dir)
+                    .ok()
+                    .flatten()
+            }) {
+            Some(existing) => existing,
+            None => match self.store.create_workspace_with_id(
+                req_ws_id,
+                &server_id,
+                &resolved_working_dir,
+                workspace_name.clone(),
+            ) {
+                Ok(ws) => ws,
+                Err(e) => return err_resp("storage", e),
+            },
+        };
+        let resolved_tab_num = match tab_num.filter(|&n| n > 0) {
+            Some(n) => n,
+            None => match self.store.alloc_tab_num(&workspace.id) {
+                Ok(n) => n,
+                Err(e) => return err_resp("storage", e),
+            },
+        };
+        let resolved_pane_num = match self.store.alloc_pane_num(&workspace.id, resolved_tab_num) {
+            Ok(n) => n,
+            Err(e) => return err_resp("storage", e),
+        };
+        let display_server = self.display_server_slug(&server_id);
+        let tmate_addr = format!(
+            "{}/w{}/t{}/p{}",
+            display_server, workspace.workspace_num, resolved_tab_num, resolved_pane_num
+        );
+
+        let ws_name = workspace_name.unwrap_or_else(|| workspace.name.clone());
+        let initial_cols = cols.unwrap_or(120).max(20);
+        let initial_rows = rows.unwrap_or(32).max(8);
+
+        let spawned = match self
+            .spawn_runner_for_pane(
+                &pane_id,
+                &server_id,
+                &workspace.id,
+                &ws_name,
+                &tmate_addr,
+                &work_path,
+                runtime,
+                use_devcontainer,
+                &srv.capabilities,
+                &selected_aliases,
+                selected_venv.as_ref(),
+                &extra_args,
+                initial_cols,
+                initial_rows,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err((code, message)) => return ClientResponse::Error { code, message },
+        };
+
+        let session_title =
+            title.unwrap_or_else(|| format!("{} · {}", spawned.agent_label, ws_name));
+        let now = Utc::now();
+        let session = PaneRecord {
+            id: pane_id.clone(),
+            title: session_title,
+            workspace_id: workspace.id.clone(),
+            workspace_num: workspace.workspace_num,
+            tab_num: resolved_tab_num,
+            pane_num: resolved_pane_num,
+            workspace_name: ws_name,
+            server_id,
+            working_dir: resolved_working_dir,
+            task_folder_path: None,
+            runtime,
+            agent_label: spawned.agent_label,
+            use_devcontainer,
+            status: PaneStatus::Running,
+            runner_id: Some(spawned.runner_id),
+            runner_socket: Some(spawned.runner_endpoint),
+            attached_aliases: selected_aliases.into_iter().map(|a| a.name).collect(),
+            selected_venv: selected_venv.map(|v| v.name),
+            created_at: now,
+            updated_at: now,
+            version: 1,
+            detected_agent: None,
+            runner_version: None,
+            runner_pid: None,
+            runner_vt_snapshot: None,
+            runner_started_at: None,
+            runner_build_mtime: None,
+            active_tool: None,
+            unread_completed: false,
+        };
+
+        if let Err(e) = self.store.upsert_pane(&session) {
+            return err_resp("storage", e);
+        }
+        self.emit_event(
+            "pane.created",
+            &session.id,
+            format!(
+                "Started {} ({}) on {}",
+                session.title, tmate_addr, display_server
+            ),
+            serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
+        );
+        self.ensure_pane_output_pumps();
+        ClientResponse::Pane(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_runner_for_pane(
+        &self,
+        pane_id: &str,
+        server_id: &str,
+        workspace_id: &str,
+        workspace_name: &str,
+        tmate_addr: &str,
+        work_path: &Path,
+        runtime: tmate_domain::RuntimeKind,
+        use_devcontainer: bool,
+        capabilities: &tmate_domain::ServerCapabilities,
+        selected_aliases: &[PathAlias],
+        selected_venv: Option<&LocalVenv>,
+        extra_args: &[String],
+        initial_cols: u16,
+        initial_rows: u16,
+    ) -> Result<SpawnedRunner, (String, String)> {
+        let runner_id = new_id("run");
+
+        let launch = resolve_launch_command(
+            pane_id,
+            runtime,
+            use_devcontainer,
+            work_path,
+            selected_aliases,
+            capabilities,
+            extra_args,
+        )
+        .map_err(|e| ("runtime_unavailable".to_string(), e.to_string()))?;
+
+        let projection =
+            project_server_local_environment(work_path, selected_aliases, selected_venv)
+                .map_err(|e| ("alias_projection".to_string(), e.to_string()))?;
+
+        let mut launch_args = launch.args.clone();
+        let mut env_vars = projection.env_vars;
+        env_vars.extend(launch.env);
+        env_vars.insert("TMATE_ADDR".to_string(), tmate_addr.to_string());
+        env_vars.insert("TMATE_SERVER_ID".to_string(), server_id.to_string());
+        env_vars.insert("TMATE_WORKSPACE_ID".to_string(), workspace_id.to_string());
+        env_vars.insert("TMATE_PANE_ID".to_string(), pane_id.to_string());
+
+        if let Ok(Some(team)) = self.store.find_team_by_workspace(workspace_id) {
+            env_vars.insert("TMATE_TEAM_ID".to_string(), team.id);
+            let alias = team
+                .members
+                .iter()
+                .find(|m| m.workspace_id == workspace_id)
+                .map(|m| m.alias.clone())
+                .filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| workspace_name.to_string());
+            env_vars.insert("TMATE_TEAM_ALIAS".to_string(), alias);
+            env_vars.insert("TMATE_TEAM_HOP_DEPTH".to_string(), "0".to_string());
+        }
+        let (dotenv_gen, dotenv_token) = {
+            let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
+            if guard.dotenv_enabled {
+                env_vars.extend(guard.dotenv_vars.clone());
+            }
+            (guard.dotenv_generation, guard.dotenv_token.clone())
+        };
+        // Attach Teammate's pane-scoped Login Shell integration (per-launch agent wrappers for
+        // copilot/claude/codex/gemini + zero-fork live `.env` refresh when the proxy is active).
+        if runtime == tmate_domain::RuntimeKind::LoginShell
+            && extra_args.is_empty()
+            && let Ok(hooks) = ensure_shell_env_hooks(&self.config.data_dir)
+        {
+            let prog_stem = Path::new(&launch.program)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_pwsh = matches!(prog_stem.as_str(), "pwsh" | "powershell");
+
+            if let Some(proxy) = &self.cred_proxy {
+                let gen_file = dotenv_gen_file_path(&self.config.data_dir);
+                let _ = write_dotenv_gen_file(&self.config.data_dir, dotenv_gen);
+                env_vars.insert(
+                    "TMATE_ENV_GEN_FILE".to_string(),
+                    gen_file.to_string_lossy().to_string(),
+                );
+                env_vars.insert("TMATE_ENV_GEN".to_string(), dotenv_gen.to_string());
+                env_vars.insert("TMATE_ENV_TOKEN".to_string(), dotenv_token);
+                env_vars.insert(
+                    "TMATE_ENV_URL".to_string(),
+                    format!(
+                        "{}/_tmate/{}",
+                        proxy.proxy_url(),
+                        if is_pwsh { "env.ps1" } else { "env.sh" }
+                    ),
+                );
+            }
+
+            if prog_stem == "zsh" {
+                if let Ok(orig) = std::env::var("ZDOTDIR")
+                    && !orig.is_empty()
+                {
+                    env_vars.insert("TMATE_ORIG_ZDOTDIR".to_string(), orig);
+                }
+                env_vars.insert(
+                    "ZDOTDIR".to_string(),
+                    hooks.zsh_dir.to_string_lossy().to_string(),
+                );
+            } else if prog_stem == "bash" && launch_args == vec!["-l".to_string()] {
+                launch_args = vec![
+                    "--rcfile".to_string(),
+                    hooks.bash_init.to_string_lossy().to_string(),
+                    "-i".to_string(),
+                ];
+            } else if is_pwsh {
+                let ps_init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
+                let dot_source = format!(". '{ps_init}'");
+                if let Some(cmd_pos) = launch_args
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case("-Command"))
+                    && cmd_pos + 1 < launch_args.len()
+                {
+                    launch_args[cmd_pos + 1].push_str("; ");
+                    launch_args[cmd_pos + 1].push_str(&dot_source);
+                } else {
+                    launch_args.push("-NoLogo".to_string());
+                    launch_args.push("-NoExit".to_string());
+                    launch_args.push("-Command".to_string());
+                    launch_args.push(dot_source);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let has_explicit_path = env_vars.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+            if !has_explicit_path && let Some(fresh_path) = rebuild_windows_registry_path() {
+                env_vars.insert("PATH".to_string(), fresh_path);
+            }
+        }
+        let hs_cfg = self.load_hindsight_config();
+        if hs_cfg.enabled {
+            let ws_key = if !workspace_name.trim().is_empty() {
+                workspace_name.to_string()
+            } else {
+                work_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "default".to_string())
+            };
+            let provider = HindsightProvider::new(hs_cfg, None);
+            env_vars.extend(provider.build_agent_env_vars(&ws_key));
+        }
+
+        let runner_endpoint = runner_ipc_endpoint(&self.config.data_dir, &runner_id);
+        let descriptor_path = self
+            .config
+            .data_dir
+            .join("runners")
+            .join(format!("{runner_id}.json"));
+
+        // Always spawn a detached `tmate-runner` binary so live PTYs (and their loopback Agent
+        // HTTP endpoints) survive `tmated` online upgrades.
+        let Some(runner_bin) = &self.config.runner_binary else {
+            return Err((
+                "runner_missing".to_string(),
+                "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".to_string(),
+            ));
+        };
+        // Phase 1: spawn runner in pending mode so it binds its loopback HTTP server & per-runner
+        // token before the agent starts.
+        spawn_detached_runner_pending(
+            runner_bin,
+            &runner_id,
+            pane_id,
+            &runner_endpoint,
+            &descriptor_path,
+            work_path,
+            initial_cols,
+            initial_rows,
+        )
+        .map_err(|e| ("runner_spawn".to_string(), e.to_string()))?;
+        if !wait_for_runner_ready(&runner_endpoint).await {
+            return Err((
+                "runner_timeout".to_string(),
+                format!("detached tmate-runner failed to become ready at {runner_endpoint}"),
+            ));
+        }
+
+        // Phase 2: query runner's loopback Agent HTTP address & per-runner token over L2,
+        // materialize non-invasive per-pane Hook & MCP wiring, attach the L2 Agent Bridge,
+        // and send `RunnerRequest::StartPty`.
+        if let Ok(RunnerResponse::Info(info)) =
+            send_runner_request(&runner_endpoint, &RunnerRequest::GetInfo).await
+            && let (Some(http_addr), Some(agent_token)) = (info.agent_http_addr, info.agent_token)
+        {
+            let runner_bin_str = runner_bin.to_string_lossy().to_string();
+            let endpoints = tmate_agent_adapters::AgentControlEndpoints {
+                hook_url: format!("http://{http_addr}/hook"),
+                mcp_url: format!("http://{http_addr}/mcp"),
+                token: agent_token,
+                pane_id: pane_id.to_string(),
+                runner_bin: Some(runner_bin_str.clone()),
+                state_dir: self.config.data_dir.join("agent-hooks").join(pane_id),
+            };
+            if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
+            {
+                if !wiring.prepend_args.is_empty() {
+                    let mut combined = wiring.prepend_args;
+                    combined.extend(launch_args);
+                    launch_args = combined;
+                }
+                env_vars.extend(wiring.env);
+            }
+        }
+
+        // Ensure agent HTTP clients (MCP / hooks) bypass corporate proxies for loopback.
+        let inherited_env: BTreeMap<String, String> = std::env::vars().collect();
+        merge_loopback_no_proxy(&mut env_vars, &inherited_env);
+
+        self.attach_runner_agent_bridge(
+            runner_id.clone(),
+            pane_id.to_string(),
+            runner_endpoint.clone(),
+        );
+
+        match send_runner_request(
+            &runner_endpoint,
+            &RunnerRequest::StartPty {
+                program: launch.program,
+                args: launch_args,
+                working_dir: work_path.to_string_lossy().to_string(),
+                env: env_vars,
+                cols: initial_cols,
+                rows: initial_rows,
+            },
+        )
+        .await
+        {
+            Ok(RunnerResponse::Ok) => {}
+            Ok(RunnerResponse::Error { message }) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err(("runner_spawn".to_string(), message));
+            }
+            Ok(other) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err((
+                    "runner_spawn".to_string(),
+                    format!("unexpected runner response starting pty: {other:?}"),
+                ));
+            }
+            Err(e) => {
+                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                return Err(("runner_spawn".to_string(), e.to_string()));
+            }
+        }
+
+        Ok(SpawnedRunner {
+            runner_id,
+            runner_endpoint,
+            agent_label: launch.agent_label,
+        })
+    }
+
+    pub(crate) async fn handle_stop_pane(
+        &self,
+        pane_id: String,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(mut sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::StopPane {
+                        pane_id: pane_id.clone(),
+                    },
+                )
+                .await;
+            if let ClientResponse::Pane(mut updated) = remote_resp {
+                updated.server_id = sess.server_id;
+                updated.runner_socket = None;
+                let _ = self.store.upsert_pane(&updated);
+                self.prune_closed_pane_from_teams(&updated.id);
+                return ClientResponse::Pane(updated);
+            }
+            return remote_resp;
+        }
+        // Persist Completed + clear runner_socket BEFORE terminating the runner so the always-on
+        // L2 pump or ListPanes cannot mistake an explicit user close for a runner crash.
+        let old_endpoint = sess.runner_socket.take();
+        sess.status = PaneStatus::Completed;
+        sess.updated_at = Utc::now();
+        sess.version += 1;
+        let _ = self.store.upsert_pane(&sess);
+        self.prune_closed_pane_from_teams(&sess.id);
+        if let Some(endpoint) = old_endpoint.as_deref() {
+            let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
+        }
+        let display_server = self.display_server_slug(&sess.server_id);
+        let display_addr = format!(
+            "{}/w{}/t{}/p{}",
+            display_server, sess.workspace_num, sess.tab_num, sess.pane_num
+        );
+        self.emit_event(
+            "pane.stopped",
+            &pane_id,
+            format!("Stopped pane {pane_id} ({display_addr})"),
+            serde_json::json!({ "addr": display_addr }),
+        );
+        ClientResponse::Pane(sess)
+    }
+
+    pub(crate) async fn handle_read_terminal(
+        &self,
+        pane_id: String,
+        since_offset: u64,
+        wait_ms: Option<u64>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ReadTerminal {
+                        pane_id,
+                        since_offset,
+                        wait_ms,
+                    },
+                )
+                .await;
+        }
+
+        let wait_deadline = wait_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.min(30_000)));
+
+        if let Some(endpoint) = sess.runner_socket.as_deref() {
+            let mut legacy_backoff_ms: u64 = 25;
+            loop {
+                let remaining_ms = wait_deadline.map(|deadline| {
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u64
+                });
+                let req_wait = remaining_ms.filter(|&ms| ms > 0);
+                match send_runner_request(
+                    endpoint,
+                    &RunnerRequest::ReadOutput {
+                        since_offset,
+                        wait_ms: req_wait,
+                    },
+                )
+                .await
+                {
+                    Ok(RunnerResponse::Output {
+                        next_offset,
+                        data,
+                        exited,
+                        exit_code,
+                        working_dir,
+                        detected_agent,
+                        detected_agent_checked,
+                    }) => {
+                        if data.is_empty()
+                            && !exited
+                            && !detected_agent_checked
+                            && working_dir.is_none()
+                            && let Some(deadline) = wait_deadline
+                        {
+                            let now = std::time::Instant::now();
+                            if now < deadline {
+                                // Only reached when talking to an older `tmate-runner` that
+                                // ignores `wait_ms` and returns immediately; use adaptive
+                                // backoff instead of a tight busy-poll loop.
+                                let sleep_ms =
+                                    legacy_backoff_ms
+                                        .min(deadline.saturating_duration_since(now).as_millis()
+                                            as u64);
+                                if sleep_ms > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms))
+                                        .await;
+                                }
+                                legacy_backoff_ms = (legacy_backoff_ms * 2).min(120);
+                                continue;
+                            }
+                        }
+                        if !data.is_empty()
+                            || exited
+                            || detected_agent_checked
+                            || working_dir.is_some()
+                        {
+                            self.apply_runner_output_metadata(
+                                &pane_id,
+                                working_dir,
+                                detected_agent,
+                                detected_agent_checked,
+                                exited,
+                                exit_code,
+                            );
+                        }
+                        self.auto_link_prs_from_terminal_output(&sess, &data);
+                        return ClientResponse::Terminal(TerminalChunk {
+                            pane_id,
+                            next_offset,
+                            data,
+                            exited,
+                            exit_code,
+                        });
+                    }
+                    Ok(RunnerResponse::Error { message }) => {
+                        return ClientResponse::Error {
+                            code: "runner_error".into(),
+                            message,
+                        };
+                    }
+                    Err(e) => return err_resp("runner_unreachable", e),
+                    _ => {
+                        return ClientResponse::Error {
+                            code: "runner_protocol".into(),
+                            message: "unexpected runner response".into(),
+                        };
+                    }
+                }
+            }
+        }
+
+        ClientResponse::Error {
+            code: "pane_inactive".into(),
+            message: format!("pane {pane_id} has no live runner"),
+        }
+    }
+
+    pub(crate) async fn handle_write_terminal(
+        &self,
+        pane_id: String,
+        data: Vec<u8>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            return self
+                .forward_request_to_peer(&peer_addr, ClientRequest::WriteTerminal { pane_id, data })
+                .await;
+        }
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
+            };
+        };
+        match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
+            Ok(RunnerResponse::Ok) => ClientResponse::Ok {
+                message: "written".into(),
+            },
+            Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
+                code: "runner_error".into(),
+                message,
+            },
+            Err(e) => err_resp("runner_unreachable", e),
+            _ => ClientResponse::Ok {
+                message: "written".into(),
+            },
+        }
+    }
+
+    pub(crate) async fn handle_resize_terminal(
+        &self,
+        pane_id: String,
+        cols: u16,
+        rows: u16,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ResizeTerminal {
+                        pane_id,
+                        cols,
+                        rows,
+                    },
+                )
+                .await;
+        }
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
+            };
+        };
+        match send_runner_request(endpoint, &RunnerRequest::Resize { cols, rows }).await {
+            Ok(_) => ClientResponse::Ok {
+                message: "resized".into(),
+            },
+            Err(e) => err_resp("runner_unreachable", e),
+        }
+    }
+}

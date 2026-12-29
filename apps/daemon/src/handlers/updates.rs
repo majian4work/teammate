@@ -1,0 +1,2573 @@
+use crate::*;
+
+impl TmatedEngine {
+    pub(crate) fn resolve_install_bin_dir(&self) -> PathBuf {
+        if is_real_daemon_process()
+            && let Some(parent) = initial_current_exe().and_then(Path::parent)
+        {
+            let parent_str = parent.to_string_lossy();
+            let is_cargo_target = parent_str.ends_with("/target/debug")
+                || parent_str.ends_with("/target/release")
+                || parent_str.ends_with("\\target\\debug")
+                || parent_str.ends_with("\\target\\release");
+            if !is_cargo_target && parent.is_dir() {
+                return parent.to_path_buf();
+            }
+        }
+        if self.config.sandbox_mode {
+            return self.config.data_dir.join("bin");
+        }
+        dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".local")
+            .join("bin")
+    }
+
+    pub(crate) fn discover_upgrade_source_binaries(
+        &self,
+        local_bin_dir: Option<&str>,
+        include_desktop: bool,
+    ) -> Result<(PathBuf, Vec<(String, PathBuf)>), String> {
+        let mut names: Vec<&str> = if cfg!(windows) {
+            vec!["tmated.exe", "tmate-runner.exe", "tmate.exe"]
+        } else {
+            vec!["tmated", "tmate-runner", "tmate"]
+        };
+        if include_desktop {
+            names.push(if cfg!(windows) {
+                "tmate-desktop.exe"
+            } else {
+                "tmate-desktop"
+            });
+        }
+        let tmated_name = names[0];
+
+        let chosen_dir = if let Some(explicit) = local_bin_dir.filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(explicit.trim());
+            if !p.join(tmated_name).is_file() {
+                return Err(format!(
+                    "No `{tmated_name}` found in specified directory {}",
+                    p.display()
+                ));
+            }
+            p
+        } else {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(repo) = &self.config.repo_root_hint {
+                candidates.push(repo.join("target").join("release"));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("target").join("release"));
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                candidates.push(parent.to_path_buf());
+            }
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join(".local").join("bin"));
+            }
+            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+            for dir in candidates {
+                let bin = dir.join(tmated_name);
+                if let Ok(meta) = std::fs::metadata(&bin)
+                    && meta.is_file()
+                {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(b_t, _)| mtime > *b_t) {
+                        best = Some((mtime, dir));
+                    }
+                }
+            }
+            match best {
+                Some((_, dir)) => dir,
+                None => {
+                    return Err(format!(
+                        "Could not locate local `{tmated_name}` binary in target/release or ~/.local/bin"
+                    ));
+                }
+            }
+        };
+
+        let mut found = Vec::new();
+        for name in names {
+            let p = chosen_dir.join(name);
+            if p.is_file() {
+                found.push((name.to_string(), p));
+            }
+        }
+        if found.is_empty() {
+            return Err(format!(
+                "No Teammate binaries found in {}",
+                chosen_dir.display()
+            ));
+        }
+        Ok((chosen_dir, found))
+    }
+
+    pub(crate) fn backup_db_before_upgrade(&self) -> Option<PathBuf> {
+        let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let backup_path = self
+            .config
+            .data_dir
+            .join("backups")
+            .join(format!("tmated-pre-upgrade-{ts}.db"));
+        match self.store.checkpoint_and_backup(&backup_path) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!("pre-upgrade SQLite backup skipped: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn write_daemon_ready_marker(&self) {
+        let ready_path = self.config.data_dir.join("daemon-ready.json");
+        let tmp_path = self
+            .config
+            .data_dir
+            .join(format!(".daemon-ready.{}.tmp", std::process::id()));
+        let payload = serde_json::json!({
+            "pid": std::process::id(),
+            "app_version": DAEMON_VERSION,
+            "started_at": Utc::now().to_rfc3339(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload)
+            && std::fs::write(&tmp_path, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp_path, &ready_path);
+        }
+    }
+
+    pub(crate) fn upgrade_result_path(&self) -> PathBuf {
+        self.config.data_dir.join("upgrade-result.json")
+    }
+
+    pub(crate) fn write_upgrade_result(&self, rec: &UpgradeResultRecord) {
+        let path = self.upgrade_result_path();
+        let tmp = self
+            .config
+            .data_dir
+            .join(format!(".upgrade-result.{}.tmp", std::process::id()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(rec)
+            && std::fs::write(&tmp, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    pub(crate) fn read_upgrade_result(&self) -> Option<UpgradeResultRecord> {
+        let bytes = std::fs::read(self.upgrade_result_path()).ok()?;
+        let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        serde_json::from_slice(clean).ok()
+    }
+
+    pub(crate) fn resolve_peer_mesh_addr(&self, target: &str) -> Option<(String, String)> {
+        if let Some(p) = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .find(|p| p.server_id == target || p.display_name == target || p.node_id == target)
+        {
+            return Some((p.display_name, p.mesh_addr));
+        }
+        self.store.list_servers().ok().and_then(|list| {
+            list.into_iter()
+                .find(|s| {
+                    s.id == target
+                        || s.server_slug.as_deref() == Some(target)
+                        || s.display_name == target
+                        || s.node_id.as_deref() == Some(target)
+                })
+                .and_then(|s| {
+                    let name = s.server_slug.unwrap_or(s.display_name);
+                    s.mesh_addr.map(|addr| (name, addr))
+                })
+        })
+    }
+
+    pub(crate) fn perform_local_rollback(&self) -> Result<(Vec<String>, String), String> {
+        let install_dir = self.resolve_install_bin_dir();
+        let entries = std::fs::read_dir(&install_dir)
+            .map_err(|e| format!("cannot read install dir {}: {e}", install_dir.display()))?;
+        let mut prev_files: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(orig_owned) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".prev"))
+                .filter(|orig| is_allowed_upgrade_binary(orig))
+                .map(ToOwned::to_owned)
+            {
+                let dst = install_dir.join(&orig_owned);
+                prev_files.push((orig_owned, path, dst));
+            }
+        }
+        if prev_files.is_empty() {
+            return Err(format!(
+                "No *.prev binaries found in {} to roll back to",
+                install_dir.display()
+            ));
+        }
+
+        // Bind rollback strictly to the exact DB backup recorded for the last upgrade;
+        // never scan `backups/` with `.max()` and NEVER overwrite the live open WAL DB in-process.
+        let recorded_upgrade = self.read_upgrade_result();
+        let recorded_db_backup: Option<PathBuf> = match recorded_upgrade
+            .as_ref()
+            .and_then(|r| r.db_backup_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(bak_str) => {
+                let bak_path = PathBuf::from(bak_str);
+                if !bak_path.is_file() {
+                    return Err(format!(
+                        "Recorded pre-upgrade DB backup '{}' is missing; refusing rollback",
+                        bak_path.display()
+                    ));
+                }
+                if let Some(rec) = recorded_upgrade.as_ref()
+                    && let Ok(started) = chrono::DateTime::parse_from_rfc3339(&rec.started_at)
+                    && let Ok(meta) = std::fs::metadata(&bak_path)
+                    && let Ok(mtime) = meta.modified()
+                {
+                    let mtime_dt: chrono::DateTime<Utc> = mtime.into();
+                    let boundary = started.with_timezone(&Utc) - chrono::Duration::seconds(120);
+                    if mtime_dt < boundary {
+                        return Err(format!(
+                            "Recorded DB backup '{}' predates the last upgrade boundary ({}); refusing automatic DB rollback",
+                            bak_path.display(),
+                            rec.started_at
+                        ));
+                    }
+                }
+                Some(bak_path)
+            }
+            None => None,
+        };
+
+        let restored_names: Vec<String> = prev_files.iter().map(|(n, _, _)| n.clone()).collect();
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let is_real_daemon = is_real_daemon_process();
+
+        let now = Utc::now().to_rfc3339();
+        if is_real_daemon {
+            let tmated_bin = install_dir.join(daemon_name);
+            let msg = format!(
+                "Scheduled detached rollback for {} binary(ies) ({}){}",
+                restored_names.len(),
+                restored_names.join(", "),
+                if recorded_db_backup.is_some() {
+                    " + recorded DB backup"
+                } else {
+                    ""
+                }
+            );
+            self.write_upgrade_result(&UpgradeResultRecord {
+                target: "local".to_string(),
+                phase: "rolling_back".to_string(),
+                result: "pending".to_string(),
+                rolled_back: false,
+                previous_version: Some(DAEMON_VERSION.to_string()),
+                target_version: recorded_upgrade
+                    .as_ref()
+                    .and_then(|r| r.previous_version.clone()),
+                message: msg.clone(),
+                started_at: now,
+                completed_at: None,
+                db_backup_path: recorded_db_backup
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                swapped_binaries: restored_names.clone(),
+            });
+            self.schedule_detached_rollback(
+                tmated_bin,
+                install_dir,
+                restored_names.clone(),
+                recorded_db_backup,
+                recorded_upgrade
+                    .as_ref()
+                    .and_then(|r| r.previous_version.clone()),
+            );
+            return Ok((restored_names, msg));
+        }
+
+        // In-process test harness path (not a real `tmated` process): restore `*.prev` binaries
+        // without touching the live open SQLite WAL DB.
+        for (orig_name, prev_path, dst_path) in prev_files {
+            #[cfg(windows)]
+            {
+                if dst_path.exists() {
+                    let parked = install_dir
+                        .join(format!(".{orig_name}.rollback-old.{}", std::process::id()));
+                    let _ = std::fs::remove_file(&parked);
+                    std::fs::rename(&dst_path, &parked).map_err(|e| {
+                        format!("failed to park running '{orig_name}' for rollback: {e}")
+                    })?;
+                }
+            }
+            std::fs::rename(&prev_path, &dst_path)
+                .or_else(|_| std::fs::copy(&prev_path, &dst_path).map(|_| ()))
+                .map_err(|e| format!("failed to restore '{orig_name}' from .prev: {e}"))?;
+        }
+
+        let msg = format!(
+            "Restored {} binary(ies) from *.prev ({}) and scheduled restart",
+            restored_names.len(),
+            restored_names.join(", ")
+        );
+        self.write_upgrade_result(&UpgradeResultRecord {
+            target: "local".to_string(),
+            phase: "rolled_back".to_string(),
+            result: "rolled_back".to_string(),
+            rolled_back: true,
+            previous_version: Some(DAEMON_VERSION.to_string()),
+            target_version: recorded_upgrade
+                .as_ref()
+                .and_then(|r| r.previous_version.clone()),
+            message: msg.clone(),
+            started_at: now.clone(),
+            completed_at: Some(now),
+            db_backup_path: recorded_db_backup
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            swapped_binaries: restored_names.clone(),
+        });
+        Ok((restored_names, msg))
+    }
+
+    pub(crate) fn collect_local_diagnostics(
+        &self,
+        tail_lines: Option<u32>,
+    ) -> (u64, Option<String>, Vec<String>) {
+        let uptime_secs = (Utc::now() - self.started_at).num_seconds().max(0) as u64;
+        let last_upgrade = self
+            .read_upgrade_result()
+            .map(|r| format!("{}/{}: {}", r.phase, r.result, r.message));
+        let limit = tail_lines.unwrap_or(100).clamp(1, 500) as usize;
+        let log_candidates = [
+            self.config.data_dir.join("tmated.log"),
+            self.config.data_dir.join("logs").join("tmated.log"),
+        ];
+        let mut lines = Vec::new();
+        for path in log_candidates {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let all: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+                let start = all.len().saturating_sub(limit);
+                lines = all[start..].to_vec();
+                break;
+            }
+        }
+        (uptime_secs, last_upgrade, lines)
+    }
+
+    pub(crate) async fn handle_l0_upgrade_status(&self, server_id: Option<&str>) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "upg-st-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(
+                    &addr,
+                    &MeshFrame::ControlUpgradeStatus { request_id: req_id },
+                )
+                .await
+            {
+                Ok(MeshFrame::ControlUpgradeStatusAck {
+                    accepted: true,
+                    has_record,
+                    phase,
+                    result,
+                    rolled_back,
+                    previous_version,
+                    target_version,
+                    message,
+                    started_at,
+                    completed_at,
+                    ..
+                }) => L0Response::UpgradeStatus {
+                    target: canonical,
+                    has_record,
+                    phase,
+                    result,
+                    rolled_back,
+                    previous_version,
+                    target_version,
+                    message,
+                    started_at,
+                    completed_at,
+                },
+                Ok(MeshFrame::ControlUpgradeStatusAck {
+                    accepted: false,
+                    message,
+                    ..
+                }) => L0Response::Error {
+                    code: "remote_rejected".to_string(),
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        match self.read_upgrade_result() {
+            Some(rec) => L0Response::UpgradeStatus {
+                target: "local".to_string(),
+                has_record: true,
+                phase: rec.phase,
+                result: rec.result,
+                rolled_back: rec.rolled_back,
+                previous_version: rec.previous_version,
+                target_version: rec.target_version,
+                message: rec.message,
+                started_at: Some(rec.started_at),
+                completed_at: rec.completed_at,
+            },
+            None => L0Response::UpgradeStatus {
+                target: "local".to_string(),
+                has_record: false,
+                phase: "idle".to_string(),
+                result: "none".to_string(),
+                rolled_back: false,
+                previous_version: None,
+                target_version: None,
+                message: "no upgrade recorded on this node".to_string(),
+                started_at: None,
+                completed_at: None,
+            },
+        }
+    }
+
+    pub(crate) async fn handle_l0_rollback(&self, server_id: Option<&str>) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "rb-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(&addr, &MeshFrame::ControlRollback { request_id: req_id })
+                .await
+            {
+                Ok(MeshFrame::ControlRollbackAck {
+                    accepted,
+                    restored_binaries,
+                    message,
+                    ..
+                }) => L0Response::RollbackResult {
+                    target: canonical,
+                    rolled_back: accepted,
+                    restored_binaries,
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        match self.perform_local_rollback() {
+            Ok((restored_binaries, message)) => L0Response::RollbackResult {
+                target: "local".to_string(),
+                rolled_back: true,
+                restored_binaries,
+                message,
+            },
+            Err(message) => L0Response::RollbackResult {
+                target: "local".to_string(),
+                rolled_back: false,
+                restored_binaries: Vec::new(),
+                message,
+            },
+        }
+    }
+
+    pub(crate) async fn handle_l0_diagnostics(
+        &self,
+        server_id: Option<&str>,
+        tail_lines: Option<u32>,
+    ) -> L0Response {
+        let target = server_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        if let Some(remote) = target {
+            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+                return L0Response::Error {
+                    code: "server_not_found".to_string(),
+                    message: format!("Server '{remote}' has no reachable Mesh address"),
+                };
+            };
+            let req_id = format!(
+                "diag-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            return match self
+                .mesh
+                .send_frame(
+                    &addr,
+                    &MeshFrame::ControlDiagnostics {
+                        request_id: req_id,
+                        tail_lines,
+                    },
+                )
+                .await
+            {
+                Ok(MeshFrame::ControlDiagnosticsAck {
+                    accepted: true,
+                    app_version,
+                    pid,
+                    uptime_secs,
+                    last_upgrade_result,
+                    log_tail,
+                    ..
+                }) => L0Response::Diagnostics {
+                    target: canonical,
+                    app_version,
+                    pid,
+                    uptime_secs,
+                    last_upgrade_result,
+                    log_tail,
+                },
+                Ok(MeshFrame::ControlDiagnosticsAck {
+                    accepted: false,
+                    message,
+                    ..
+                }) => L0Response::Error {
+                    code: "remote_rejected".to_string(),
+                    message,
+                },
+                Ok(other) => L0Response::Error {
+                    code: "unexpected_mesh_reply".to_string(),
+                    message: format!("unexpected mesh reply: {other:?}"),
+                },
+                Err(e) => L0Response::Error {
+                    code: "mesh_error".to_string(),
+                    message: e.to_string(),
+                },
+            };
+        }
+        let (uptime_secs, last_upgrade_result, log_tail) =
+            self.collect_local_diagnostics(tail_lines);
+        L0Response::Diagnostics {
+            target: "local".to_string(),
+            app_version: DAEMON_VERSION.to_string(),
+            pid: std::process::id(),
+            uptime_secs,
+            last_upgrade_result,
+            log_tail,
+        }
+    }
+
+    pub(crate) fn resolve_self_daemon_binary(&self) -> Result<PathBuf, String> {
+        let daemon_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        if is_real_daemon_process()
+            && let Some(exe) = initial_current_exe()
+            && exe.is_file()
+        {
+            return Ok(exe.to_path_buf());
+        }
+        let installed = self.resolve_install_bin_dir().join(daemon_name);
+        if installed.is_file() {
+            return Ok(installed);
+        }
+        if let Some(exe) = initial_current_exe() {
+            for dir in [
+                exe.parent().map(Path::to_path_buf),
+                exe.parent().and_then(Path::parent).map(Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let cand = dir.join(daemon_name);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+        Err(format!(
+            "cannot locate `{daemon_name}` binary for detached self-restart"
+        ))
+    }
+
+    pub(crate) fn build_self_restart_args(&self) -> Vec<std::ffi::OsString> {
+        let is_real_daemon = is_real_daemon_process();
+
+        let mut args: Vec<std::ffi::OsString> = if is_real_daemon {
+            std::env::args_os().skip(1).collect()
+        } else {
+            let mut v = vec![
+                std::ffi::OsString::from("--data-dir"),
+                self.config.data_dir.clone().into_os_string(),
+                std::ffi::OsString::from("--ipc"),
+                std::ffi::OsString::from(&self.config.ipc_endpoint),
+            ];
+            if self.config.sandbox_mode {
+                v.push(std::ffi::OsString::from("--sandbox"));
+            }
+            if let Some(name) = self
+                .config
+                .node_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                v.push(std::ffi::OsString::from("--node-name"));
+                v.push(std::ffi::OsString::from(name));
+            }
+            v
+        };
+
+        // Preserve the actual bound Mesh port across restarts (critical when launched with
+        // `--sandbox` or `--mesh-listen 127.0.0.1:0` so peers can reconnect to the same port).
+        if let Some(actual_mesh) = self.mesh.mesh_addr().filter(|s| !s.trim().is_empty()) {
+            let mut replaced = false;
+            let mut i = 0;
+            while i < args.len() {
+                let s = args[i].to_string_lossy();
+                if s == "--mesh-listen" && i + 1 < args.len() {
+                    args[i + 1] = std::ffi::OsString::from(&actual_mesh);
+                    replaced = true;
+                    break;
+                } else if s.starts_with("--mesh-listen=") {
+                    args[i] = std::ffi::OsString::from(format!("--mesh-listen={actual_mesh}"));
+                    replaced = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !replaced && self.config.sandbox_mode {
+                args.push(std::ffi::OsString::from("--mesh-listen"));
+                args.push(std::ffi::OsString::from(&actual_mesh));
+            }
+        }
+        args
+    }
+
+    pub(crate) fn schedule_detached_self_restart(&self, new_tmated_bin: PathBuf) {
+        // Never spawn a detached restart helper when running inside an in-process `cargo test`
+        // binary (where `current_exe()` is the test harness, not `tmated`).
+        if !is_real_daemon_process() {
+            return;
+        }
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args = self.build_self_restart_args();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let bin_str = new_tmated_bin.to_string_lossy().to_string();
+            #[cfg(unix)]
+            {
+                let old_pid = std::process::id();
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c")
+                    .arg(format!(
+                        "i=0; while kill -0 {old_pid} 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec \"$0\" \"$@\""
+                    ))
+                    .arg(&bin_str);
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached tmated restart: {e}");
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            {
+                // Wait deterministically for the current tmated PID to exit (releasing `tmated.lock`
+                // and the Named Pipe) before launching the upgraded binary invisibly.
+                // Use ProcessStartInfo with CommandLineToArgvW-quoted Arguments so paths with
+                // spaces, quotes, or trailing backslashes are never split (PowerShell's
+                // `Start-Process -ArgumentList @(...)` joins without quoting).
+                let old_pid = std::process::id();
+                let ps_bin = bin_str.replace('\'', "''");
+                let ps_arg_line = join_windows_cmdline_args(&orig_args).replace('\'', "''");
+                let script = format!(
+                    "Wait-Process -Id {old_pid} -ErrorAction SilentlyContinue; \
+                     Start-Sleep -Milliseconds 150; \
+                     $psi = New-Object System.Diagnostics.ProcessStartInfo; \
+                     $psi.FileName = '{ps_bin}'; \
+                     $psi.Arguments = '{ps_arg_line}'; \
+                     $psi.UseShellExecute = $false; \
+                     $psi.CreateNoWindow = $true; \
+                     [void][System.Diagnostics.Process]::Start($psi)"
+                );
+                let mut cmd = hidden_command("powershell");
+                cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached tmated restart: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    /// R2: Detached upgrade restart helper with 15s health check (`daemon-ready.json` matching
+    /// candidate PID + process liveness). On early exit or timeout, restores every swapped
+    /// `*.prev` binary and the pre-upgrade SQLite backup, relaunches the previous `tmated`,
+    /// and records the outcome in `data_dir/upgrade-result.json`.
+    pub(crate) fn schedule_detached_upgrade_restart(
+        &self,
+        new_tmated_bin: PathBuf,
+        install_dir: PathBuf,
+        swapped_bins: Vec<String>,
+        db_backup_path: Option<PathBuf>,
+        prev_ver: Option<String>,
+        target_ver: Option<String>,
+    ) {
+        let started_at = Utc::now().to_rfc3339();
+        let db_backup_str = db_backup_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        self.write_upgrade_result(&UpgradeResultRecord {
+            target: "local".to_string(),
+            phase: "scheduled".to_string(),
+            result: "pending".to_string(),
+            rolled_back: false,
+            previous_version: prev_ver.clone(),
+            target_version: target_ver.clone(),
+            message: "Upgrade binaries swapped; detached restart and health check scheduled"
+                .to_string(),
+            started_at: started_at.clone(),
+            completed_at: None,
+            db_backup_path: db_backup_str.clone(),
+            swapped_binaries: swapped_bins.clone(),
+        });
+
+        if !is_real_daemon_process() {
+            return;
+        }
+
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args = self.build_self_restart_args();
+        let data_dir = self.config.data_dir.clone();
+        let ready_path = data_dir.join("daemon-ready.json");
+        let result_path = self.upgrade_result_path();
+        let db_path = data_dir.join("tmated.db");
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let old_pid = std::process::id();
+            let bin_str = new_tmated_bin.to_string_lossy().to_string();
+            let prev_ver_s = prev_ver.unwrap_or_default();
+            let target_ver_s = target_ver.unwrap_or_default();
+
+            #[cfg(unix)]
+            {
+                let sh_escape = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let bins_list = swapped_bins
+                    .iter()
+                    .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let db_backup_s = db_backup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let script = format!(
+                    r#"
+OLD_PID={old_pid}
+BIN={bin}
+READY={ready}
+RESULT={result}
+DB={db}
+DB_BAK={db_bak}
+PREV_VER={prev_ver}
+TGT_VER={tgt_ver}
+STARTED={started}
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+NEW_PID=$!
+HEALTHY=0
+j=0
+while [ $j -lt 75 ]; do
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    break
+  fi
+  if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
+    HEALTHY=1
+    break
+  fi
+  sleep 0.2
+  j=$((j+1))
+done
+NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+if [ "$HEALTHY" = "1" ]; then
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+  exit 0
+fi
+kill "$NEW_PID" 2>/dev/null || true
+sleep 0.2
+kill -9 "$NEW_PID" 2>/dev/null || true
+ROLLBACK_ERR=""
+if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+  ROLLBACK_ERR="recorded DB backup missing"
+fi
+SWAPPED=""
+if [ -z "$ROLLBACK_ERR" ]; then
+  for f in {bins_list}; do
+    if [ -f "$f.prev" ]; then
+      d="$(dirname "$f")"
+      n="$(basename "$f")"
+      aside="$d/.$n.rollback-old.$OLD_PID"
+      rm -f "$aside" 2>/dev/null || true
+      HAD_LIVE=0
+      if [ -f "$f" ]; then
+        if ! mv -f "$f" "$aside" 2>/dev/null; then
+          ROLLBACK_ERR="failed to rename live binary $f aside"
+          break
+        fi
+        HAD_LIVE=1
+      fi
+      if ! mv -f "$f.prev" "$f" 2>/dev/null; then
+        if [ "$HAD_LIVE" = "1" ] && [ -f "$aside" ]; then
+          mv -f "$aside" "$f" 2>/dev/null || true
+        fi
+        ROLLBACK_ERR="failed to restore $f.prev"
+        break
+      fi
+      SWAPPED="$f|$aside|$HAD_LIVE
+$SWAPPED"
+    fi
+  done
+fi
+if [ -z "$ROLLBACK_ERR" ] && [ -n "$DB_BAK" ]; then
+  rm -f "$DB-wal" "$DB-shm"
+  if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
+    ROLLBACK_ERR="failed to restore DB backup"
+  fi
+fi
+if [ -n "$ROLLBACK_ERR" ]; then
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    [ -n "$sf" ] || continue
+    mv -f "$sf" "$sf.prev" 2>/dev/null || true
+    if [ "$shad" = "1" ] && [ -f "$saside" ]; then
+      mv -f "$saside" "$sf" 2>/dev/null || true
+    fi
+  done
+else
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    if [ "$shad" = "1" ] && [ -n "$saside" ]; then
+      rm -f "$saside" 2>/dev/null || true
+    fi
+  done
+fi
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+if [ -z "$ROLLBACK_ERR" ]; then
+  printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+else
+  printf '{{"target":"local","phase":"rollback_failed","result":"error","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rollback error: %s","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$ROLLBACK_ERR" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+fi
+"#,
+                    old_pid = old_pid,
+                    bin = sh_escape(&bin_str),
+                    ready = sh_escape(&ready_path.to_string_lossy()),
+                    result = sh_escape(&result_path.to_string_lossy()),
+                    db = sh_escape(&db_path.to_string_lossy()),
+                    db_bak = sh_escape(&db_backup_s),
+                    prev_ver = sh_escape(&prev_ver_s),
+                    tgt_ver = sh_escape(&target_ver_s),
+                    started = sh_escape(&started_at),
+                    bins_list = bins_list,
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(&script).arg("tmated-upgrade-helper");
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached upgrade helper: {e}");
+                    return;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let ps_esc = |s: &str| s.replace('\'', "''");
+                let ps_arg_line = ps_esc(&join_windows_cmdline_args(&orig_args));
+                let ps_bins_array = swapped_bins
+                    .iter()
+                    .map(|b| format!("'{}'", ps_esc(&install_dir.join(b).to_string_lossy())))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let db_backup_s = db_backup_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let script = format!(
+                    "$oldPid = {old_pid}\n\
+                     $bin = '{bin}'\n\
+                     $argLine = '{arg_line}'\n\
+                     $ready = '{ready}'\n\
+                     $result = '{result}'\n\
+                     $db = '{db}'\n\
+                     $dbBak = '{db_bak}'\n\
+                     $prevVer = '{prev_ver}'\n\
+                     $tgtVer = '{tgt_ver}'\n\
+                     $started = '{started}'\n\
+                     $bins = @({bins})\n\
+                     function Start-TmatedDetached($exePath, $argsStr) {{\n\
+                       $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                       $psi.FileName = $exePath\n\
+                       $psi.Arguments = $argsStr\n\
+                       $psi.UseShellExecute = $false\n\
+                       $psi.CreateNoWindow = $true\n\
+                       return [System.Diagnostics.Process]::Start($psi)\n\
+                     }}\n\
+                     function Write-JsonNoBom($path, $obj) {{\n\
+                       $json = $obj | ConvertTo-Json -Compress\n\
+                       [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))\n\
+                     }}\n\
+                     Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
+                     Start-Sleep -Milliseconds 150\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     $proc = $null\n\
+                     try {{ $proc = Start-TmatedDetached $bin $argLine }} catch {{ $proc = $null }}\n\
+                     $healthy = $false\n\
+                     if ($proc) {{\n\
+                       for ($i = 0; $i -lt 75; $i++) {{\n\
+                         if ($proc.HasExited) {{ break }}\n\
+                         if (Test-Path -LiteralPath $ready) {{\n\
+                           try {{\n\
+                             $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
+                             if ($j.pid -eq $proc.Id) {{ $healthy = $true; break }}\n\
+                           }} catch {{}}\n\
+                         }}\n\
+                         Start-Sleep -Milliseconds 200\n\
+                       }}\n\
+                     }}\n\
+                     $now = (Get-Date).ToUniversalTime().ToString('o')\n\
+                     if ($healthy) {{\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                       exit 0\n\
+                     }}\n\
+                     if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
+                     $rbErr = $null\n\
+                     $swapped = New-Object System.Collections.ArrayList\n\
+                     try {{\n\
+                       if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
+                       foreach ($f in $bins) {{\n\
+                         $p = $f + '.prev'\n\
+                         if (Test-Path -LiteralPath $p) {{\n\
+                           $dir = [System.IO.Path]::GetDirectoryName($f)\n\
+                           $name = [System.IO.Path]::GetFileName($f)\n\
+                           $aside = Join-Path $dir ('.' + $name + '.rollback-old.' + $oldPid)\n\
+                           if (Test-Path -LiteralPath $aside) {{ Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }}\n\
+                           $movedLive = $false\n\
+                           if (Test-Path -LiteralPath $f) {{\n\
+                             Move-Item -LiteralPath $f -Destination $aside -Force -ErrorAction Stop\n\
+                             $movedLive = $true\n\
+                           }}\n\
+                           try {{\n\
+                             Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
+                           }} catch {{\n\
+                             if ($movedLive -and (Test-Path -LiteralPath $aside)) {{ Move-Item -LiteralPath $aside -Destination $f -Force -ErrorAction SilentlyContinue }}\n\
+                             throw\n\
+                           }}\n\
+                           [void]$swapped.Add(@{{ Live=$f; Prev=$p; Aside=$aside; HadLive=$movedLive }})\n\
+                         }}\n\
+                       }}\n\
+                       if ($dbBak) {{\n\
+                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                         Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
+                       }}\n\
+                       foreach ($s in $swapped) {{\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Remove-Item -LiteralPath $s.Aside -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
+                     }} catch {{\n\
+                       $rbErr = $_.Exception.Message\n\
+                       for ($idx = $swapped.Count - 1; $idx -ge 0; $idx--) {{\n\
+                         $s = $swapped[$idx]\n\
+                         if (Test-Path -LiteralPath $s.Live) {{ Move-Item -LiteralPath $s.Live -Destination $s.Prev -Force -ErrorAction SilentlyContinue }}\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
+                     }}\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     [void](Start-TmatedDetached $bin $argLine)\n\
+                     if (-not $rbErr) {{\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }} else {{\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Candidate failed health check; rollback error: ' + $rbErr); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }}\n",
+                    old_pid = old_pid,
+                    bin = ps_esc(&bin_str),
+                    arg_line = ps_arg_line,
+                    ready = ps_esc(&ready_path.to_string_lossy()),
+                    result = ps_esc(&result_path.to_string_lossy()),
+                    db = ps_esc(&db_path.to_string_lossy()),
+                    db_bak = ps_esc(&db_backup_s),
+                    prev_ver = ps_esc(&prev_ver_s),
+                    tgt_ver = ps_esc(&target_ver_s),
+                    started = ps_esc(&started_at),
+                    bins = ps_bins_array,
+                );
+                let helper_ps1 = data_dir.join(format!(".upgrade-helper-{old_pid}.ps1"));
+                if let Err(e) = std::fs::write(&helper_ps1, &script) {
+                    tracing::error!("failed to write upgrade helper script: {e}");
+                    return;
+                }
+                let mut cmd = hidden_command("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&helper_ps1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached upgrade helper: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    /// V1: Detached rollback helper — waits for the running `tmated` PID to exit (closing the
+    /// live SQLite WAL store) BEFORE restoring the exact recorded DB backup and swapping `*.prev`
+    /// binaries back in-place, then relaunches `tmated` and writes `upgrade-result.json`.
+    pub(crate) fn schedule_detached_rollback(
+        &self,
+        tmated_bin: PathBuf,
+        install_dir: PathBuf,
+        rollback_bins: Vec<String>,
+        db_backup_path: Option<PathBuf>,
+        target_ver: Option<String>,
+    ) {
+        let shutdown_tx = self.shutdown_tx.clone();
+        let orig_args = self.build_self_restart_args();
+        let data_dir = self.config.data_dir.clone();
+        let ready_path = data_dir.join("daemon-ready.json");
+        let result_path = self.upgrade_result_path();
+        let db_path = data_dir.join("tmated.db");
+        let started_at = Utc::now().to_rfc3339();
+        let prev_ver_s = DAEMON_VERSION.to_string();
+        let target_ver_s = target_ver.unwrap_or_default();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let old_pid = std::process::id();
+            let bin_str = tmated_bin.to_string_lossy().to_string();
+            let db_backup_s = db_backup_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            #[cfg(unix)]
+            {
+                let sh_escape = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let bins_list = rollback_bins
+                    .iter()
+                    .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let script = format!(
+                    r#"
+OLD_PID={old_pid}
+BIN={bin}
+READY={ready}
+RESULT={result}
+DB={db}
+DB_BAK={db_bak}
+PREV_VER={prev_ver}
+TGT_VER={tgt_ver}
+STARTED={started}
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+ERR=""
+if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+  ERR="recorded DB backup missing"
+fi
+SWAPPED=""
+if [ -z "$ERR" ]; then
+  for f in {bins_list}; do
+    if [ -f "$f.prev" ]; then
+      d="$(dirname "$f")"
+      n="$(basename "$f")"
+      aside="$d/.$n.rollback-old.$OLD_PID"
+      rm -f "$aside" 2>/dev/null || true
+      HAD_LIVE=0
+      if [ -f "$f" ]; then
+        if ! mv -f "$f" "$aside" 2>/dev/null; then
+          ERR="failed to rename live binary $f aside"
+          break
+        fi
+        HAD_LIVE=1
+      fi
+      if ! mv -f "$f.prev" "$f" 2>/dev/null; then
+        if [ "$HAD_LIVE" = "1" ] && [ -f "$aside" ]; then
+          mv -f "$aside" "$f" 2>/dev/null || true
+        fi
+        ERR="failed to restore $f.prev"
+        break
+      fi
+      SWAPPED="$f|$aside|$HAD_LIVE
+$SWAPPED"
+    fi
+  done
+fi
+if [ -z "$ERR" ] && [ -n "$DB_BAK" ]; then
+  rm -f "$DB-wal" "$DB-shm"
+  if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
+    ERR="failed to restore DB backup"
+  fi
+fi
+if [ -n "$ERR" ]; then
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    [ -n "$sf" ] || continue
+    mv -f "$sf" "$sf.prev" 2>/dev/null || true
+    if [ "$shad" = "1" ] && [ -f "$saside" ]; then
+      mv -f "$saside" "$sf" 2>/dev/null || true
+    fi
+  done
+else
+  printf '%s' "$SWAPPED" | while IFS='|' read -r sf saside shad; do
+    if [ "$shad" = "1" ] && [ -n "$saside" ]; then
+      rm -f "$saside" 2>/dev/null || true
+    fi
+  done
+fi
+rm -f "$READY"
+"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+if [ -z "$ERR" ]; then
+  printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Rolled back binaries and recorded DB backup after clean shutdown","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+else
+  printf '{{"target":"local","phase":"rollback_failed","result":"error","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Rollback error: %s","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$ERR" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+fi
+"#,
+                    old_pid = old_pid,
+                    bin = sh_escape(&bin_str),
+                    ready = sh_escape(&ready_path.to_string_lossy()),
+                    result = sh_escape(&result_path.to_string_lossy()),
+                    db = sh_escape(&db_path.to_string_lossy()),
+                    db_bak = sh_escape(&db_backup_s),
+                    prev_ver = sh_escape(&prev_ver_s),
+                    tgt_ver = sh_escape(&target_ver_s),
+                    started = sh_escape(&started_at),
+                    bins_list = bins_list,
+                );
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(&script).arg("tmated-rollback-helper");
+                for a in &orig_args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached rollback helper: {e}");
+                    return;
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                let ps_esc = |s: &str| s.replace('\'', "''");
+                let ps_arg_line = ps_esc(&join_windows_cmdline_args(&orig_args));
+                let ps_bins_array = rollback_bins
+                    .iter()
+                    .map(|b| format!("'{}'", ps_esc(&install_dir.join(b).to_string_lossy())))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let script = format!(
+                    "$oldPid = {old_pid}\n\
+                     $bin = '{bin}'\n\
+                     $argLine = '{arg_line}'\n\
+                     $ready = '{ready}'\n\
+                     $result = '{result}'\n\
+                     $db = '{db}'\n\
+                     $dbBak = '{db_bak}'\n\
+                     $prevVer = '{prev_ver}'\n\
+                     $tgtVer = '{tgt_ver}'\n\
+                     $started = '{started}'\n\
+                     $bins = @({bins})\n\
+                     Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
+                     Start-Sleep -Milliseconds 150\n\
+                     $err = $null\n\
+                     $swapped = New-Object System.Collections.ArrayList\n\
+                     try {{\n\
+                       if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
+                       foreach ($f in $bins) {{\n\
+                         $p = $f + '.prev'\n\
+                         if (Test-Path -LiteralPath $p) {{\n\
+                           $dir = [System.IO.Path]::GetDirectoryName($f)\n\
+                           $name = [System.IO.Path]::GetFileName($f)\n\
+                           $aside = Join-Path $dir ('.' + $name + '.rollback-old.' + $oldPid)\n\
+                           if (Test-Path -LiteralPath $aside) {{ Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }}\n\
+                           $movedLive = $false\n\
+                           if (Test-Path -LiteralPath $f) {{\n\
+                             Move-Item -LiteralPath $f -Destination $aside -Force -ErrorAction Stop\n\
+                             $movedLive = $true\n\
+                           }}\n\
+                           try {{\n\
+                             Move-Item -LiteralPath $p -Destination $f -Force -ErrorAction Stop\n\
+                           }} catch {{\n\
+                             if ($movedLive -and (Test-Path -LiteralPath $aside)) {{ Move-Item -LiteralPath $aside -Destination $f -Force -ErrorAction SilentlyContinue }}\n\
+                             throw\n\
+                           }}\n\
+                           [void]$swapped.Add(@{{ Live=$f; Prev=$p; Aside=$aside; HadLive=$movedLive }})\n\
+                         }}\n\
+                       }}\n\
+                       if ($dbBak) {{\n\
+                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                         Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
+                       }}\n\
+                       foreach ($s in $swapped) {{\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Remove-Item -LiteralPath $s.Aside -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
+                     }} catch {{\n\
+                       $err = $_.Exception.Message\n\
+                       for ($idx = $swapped.Count - 1; $idx -ge 0; $idx--) {{\n\
+                         $s = $swapped[$idx]\n\
+                         if (Test-Path -LiteralPath $s.Live) {{ Move-Item -LiteralPath $s.Live -Destination $s.Prev -Force -ErrorAction SilentlyContinue }}\n\
+                         if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
+                       }}\n\
+                     }}\n\
+                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                     $psi.FileName = $bin\n\
+                     $psi.Arguments = $argLine\n\
+                     $psi.UseShellExecute = $false\n\
+                     $psi.CreateNoWindow = $true\n\
+                     [void][System.Diagnostics.Process]::Start($psi)\n\
+                     $now = (Get-Date).ToUniversalTime().ToString('o')\n\
+                     if (-not $err) {{\n\
+                       $obj = @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Rolled back binaries and recorded DB backup after clean shutdown'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }} else {{\n\
+                       $obj = @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Rollback error: ' + $err); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }}\n\
+                     [System.IO.File]::WriteAllText($result, ($obj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))\n",
+                    old_pid = old_pid,
+                    bin = ps_esc(&bin_str),
+                    arg_line = ps_arg_line,
+                    ready = ps_esc(&ready_path.to_string_lossy()),
+                    result = ps_esc(&result_path.to_string_lossy()),
+                    db = ps_esc(&db_path.to_string_lossy()),
+                    db_bak = ps_esc(&db_backup_s),
+                    prev_ver = ps_esc(&prev_ver_s),
+                    tgt_ver = ps_esc(&target_ver_s),
+                    started = ps_esc(&started_at),
+                    bins = ps_bins_array,
+                );
+                let helper_ps1 = data_dir.join(format!(".rollback-helper-{old_pid}.ps1"));
+                if let Err(e) = std::fs::write(&helper_ps1, &script) {
+                    tracing::error!("failed to write rollback helper script: {e}");
+                    return;
+                }
+                let mut cmd = hidden_command("powershell");
+                cmd.args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                ])
+                .arg(&helper_ps1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("failed to spawn detached rollback helper: {e}");
+                    return;
+                }
+            }
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    pub(crate) fn handle_stage_binary_chunk(
+        &self,
+        transfer_id: String,
+        binary_name: String,
+        offset: u64,
+        total_size: u64,
+        data: Vec<u8>,
+    ) -> MeshFrame {
+        const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+        if !validate_transfer_id(&transfer_id) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some("invalid transfer_id".to_string()),
+            };
+        }
+        if !is_allowed_upgrade_binary(&binary_name) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("binary '{binary_name}' is not allowed")),
+            };
+        }
+        if total_size == 0 || total_size > MAX_BINARY_BYTES {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("invalid total_size {total_size}")),
+            };
+        }
+        let end = match offset.checked_add(data.len() as u64) {
+            Some(v) if v <= total_size => v,
+            _ => {
+                return MeshFrame::StageBinaryChunkAck {
+                    transfer_id,
+                    bytes_written: 0,
+                    error: Some("chunk range exceeds total_size".to_string()),
+                };
+            }
+        };
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+            return MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("create stage dir: {e}")),
+            };
+        }
+        let part_path = stage_dir.join(format!("{binary_name}.part"));
+        let res = (|| -> std::io::Result<u64> {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(offset == 0)
+                .open(&part_path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(&data)?;
+            Ok(end)
+        })();
+        match res {
+            Ok(written) => MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: written,
+                error: None,
+            },
+            Err(e) => MeshFrame::StageBinaryChunkAck {
+                transfer_id,
+                bytes_written: 0,
+                error: Some(format!("write chunk failed: {e}")),
+            },
+        }
+    }
+
+    pub(crate) fn handle_commit_binary_upgrade(
+        &self,
+        transfer_id: String,
+        files: Vec<StagedBinaryDigest>,
+        restart_daemon: bool,
+    ) -> MeshFrame {
+        let install_dir = self.resolve_install_bin_dir();
+        if !validate_transfer_id(&transfer_id) || files.is_empty() {
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some("invalid transfer_id or empty file list".to_string()),
+            };
+        }
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        let mut verified: Vec<(String, PathBuf)> = Vec::with_capacity(files.len());
+        for spec in &files {
+            if !is_allowed_upgrade_binary(&spec.binary_name) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!("disallowed binary '{}'", spec.binary_name)),
+                };
+            }
+            let part_path = stage_dir.join(format!("{}.part", spec.binary_name));
+            let meta = match std::fs::metadata(&part_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!("missing staged '{}': {e}", spec.binary_name)),
+                    };
+                }
+            };
+            if meta.len() != spec.total_size {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!(
+                        "size mismatch for '{}': got {}, expected {}",
+                        spec.binary_name,
+                        meta.len(),
+                        spec.total_size
+                    )),
+                };
+            }
+            match sha256_file(&part_path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&spec.sha256) => {
+                    verified.push((spec.binary_name.clone(), part_path));
+                }
+                Ok(actual) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!(
+                            "SHA-256 mismatch for '{}': got {actual}, expected {}",
+                            spec.binary_name, spec.sha256
+                        )),
+                    };
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        installed_dir: install_dir.to_string_lossy().to_string(),
+                        new_version: None,
+                        restarting: false,
+                        error: Some(format!("hash '{}': {e}", spec.binary_name)),
+                    };
+                }
+            }
+        }
+
+        let db_backup = self.backup_db_before_upgrade();
+
+        if let Err(e) = std::fs::create_dir_all(&install_dir) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(format!("create install dir: {e}")),
+            };
+        }
+        let mut installed_tmated: Option<PathBuf> = None;
+        let mut swapped_bins: Vec<String> = Vec::new();
+        for (name, part_path) in &verified {
+            let dst = install_dir.join(name);
+            if let Err(e) = atomic_install_binary(part_path, &dst) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    installed_dir: install_dir.to_string_lossy().to_string(),
+                    new_version: None,
+                    restarting: false,
+                    error: Some(format!("install '{name}' failed: {e}")),
+                };
+            }
+            swapped_bins.push(name.clone());
+            if name == "tmated" || name == "tmated.exe" {
+                installed_tmated = Some(dst);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+
+        let new_version = installed_tmated.as_deref().and_then(probe_binary_version);
+        let restarting = restart_daemon && installed_tmated.is_some();
+        if restarting && let Some(bin) = installed_tmated {
+            self.schedule_detached_upgrade_restart(
+                bin,
+                install_dir.clone(),
+                swapped_bins,
+                db_backup,
+                Some(DAEMON_VERSION.to_string()),
+                new_version.clone(),
+            );
+        }
+
+        self.record_audit(
+            "mesh",
+            "node.ota_commit",
+            &install_dir.to_string_lossy(),
+            &format!(
+                "Installed {} binaries via Mesh mTLS (restarting={restarting})",
+                verified.len()
+            ),
+        );
+
+        MeshFrame::CommitBinaryUpgradeAck {
+            succeeded: true,
+            installed_dir: install_dir.to_string_lossy().to_string(),
+            new_version,
+            restarting,
+            error: None,
+        }
+    }
+
+    pub(crate) fn is_github_cli_fallback_allowed(&self) -> bool {
+        self.store
+            .list_dynamic_credentials()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.kind == tmate_domain::DynamicCredentialKind::GithubCli)
+            .map(|c| c.detected_locally && c.enabled)
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn handle_check_updates(&self, force_refresh: bool) -> ClientResponse {
+        let mut report = self
+            .cached_release_check
+            .lock()
+            .expect("cached_release_check lock")
+            .cached_response(std::time::Instant::now(), force_refresh);
+
+        if report.is_none() {
+            let allow_gh = self.is_github_cli_fallback_allowed();
+            let fetched =
+                tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("release check task failed: {e}")));
+            let rep = self
+                .cached_release_check
+                .lock()
+                .expect("cached_release_check lock")
+                .record_fetch_result(std::time::Instant::now(), Utc::now(), fetched);
+            self.emit_event(
+                "update.checked",
+                "local",
+                "Completed release update check",
+                serde_json::json!({
+                    "latest_release_version": rep.latest_release_version,
+                    "error": rep.error,
+                }),
+            );
+            report = Some(rep);
+        }
+
+        let mut report = report.unwrap_or_default();
+
+        // Always inspect local developer build artifacts so newly compiled `target/release` or
+        // `target/debug` binaries surface the Dev Build Sync section immediately.
+        let (local_dir, local_ver) = match self.discover_upgrade_source_binaries(None, false) {
+            Ok((dir, bins)) => {
+                let ver = bins
+                    .iter()
+                    .find(|(n, _)| n == "tmated" || n == "tmated.exe")
+                    .and_then(|(_, p)| probe_binary_version(p))
+                    .or_else(|| Some(DAEMON_VERSION.to_string()));
+                (Some(dir.to_string_lossy().to_string()), ver)
+            }
+            Err(_) => (None, Some(DAEMON_VERSION.to_string())),
+        };
+        let has_newer_dev = match (
+            local_ver.as_deref(),
+            report.latest_release_version.as_deref(),
+        ) {
+            (Some(dev_v), Some(rel_v)) => {
+                is_version_newer(dev_v, rel_v) || is_version_newer(DAEMON_VERSION, rel_v)
+            }
+            _ => false,
+        };
+        report.local_dev_build_dir = local_dir;
+        report.local_dev_build_version = local_ver;
+        report.has_newer_local_dev_build = has_newer_dev;
+
+        ClientResponse::UpdateCheck(report)
+    }
+
+    pub(crate) async fn handle_upgrade_node(
+        &self,
+        server_id: String,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, (String, String)> {
+        self.emit_event(
+            "update.progress",
+            &server_id,
+            format!("Starting upgrade for {server_id}"),
+            serde_json::json!({ "stage": "starting" }),
+        );
+        if server_id == "local" || server_id == self.node_id {
+            let res = self
+                .handle_upgrade_local_node(source, local_bin_dir, release_tag)
+                .await;
+            match &res {
+                Ok(out) => self.emit_event(
+                    "update.progress",
+                    &server_id,
+                    format!("Upgrade staged for {server_id}"),
+                    serde_json::json!({ "stage": "completed", "new_version": out.new_version }),
+                ),
+                Err((code, msg)) => self.emit_event(
+                    "update.progress",
+                    &server_id,
+                    format!("Upgrade failed for {server_id}: {msg}"),
+                    serde_json::json!({ "stage": "failed", "code": code }),
+                ),
+            }
+            return res;
+        }
+
+        let _ = self.sync_ssh_config_servers();
+        let srv = match self.store.list_servers() {
+            Ok(list) => match self
+                .dedupe_local_servers(list)
+                .into_iter()
+                .find(|s| s.id == server_id)
+            {
+                Some(s) => s,
+                None => {
+                    return Err((
+                        "server_not_found".into(),
+                        format!("Unknown server '{server_id}'"),
+                    ));
+                }
+            },
+            Err(e) => return Err(("storage".into(), e.to_string())),
+        };
+        let prev_ver = srv.daemon_version.clone();
+        let mut remote_os = srv.capabilities.os.clone();
+        let mut remote_arch = srv.capabilities.arch.clone();
+        if (remote_os.is_empty() || remote_arch.is_empty()) && srv.ssh.is_some() {
+            let sid = server_id.clone();
+            let ssh = srv.ssh.clone();
+            if let Ok(probe) =
+                tokio::task::spawn_blocking(move || probe_remote_ssh_host(&sid, ssh.as_ref(), 10))
+                    .await
+                && probe.reachable
+            {
+                if let Some(os) = probe.detected_os {
+                    remote_os = os;
+                }
+                if let Some(arch) = probe.detected_arch {
+                    remote_arch = arch;
+                }
+            }
+        }
+        let same_platform =
+            remote_os == std::env::consts::OS && remote_arch == std::env::consts::ARCH;
+
+        let use_github = match source {
+            UpdateSource::GithubRelease => true,
+            UpdateSource::LocalCopy => {
+                if !same_platform {
+                    return Ok(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!(
+                            "Platform mismatch: local is {}/{}, remote is {}/{}. Use Auto or GitHub Release.",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                            remote_os,
+                            remote_arch
+                        ),
+                    });
+                }
+                false
+            }
+            UpdateSource::Auto => !same_platform,
+        };
+
+        if use_github {
+            let target_os = if remote_os.is_empty() {
+                "linux".to_string()
+            } else {
+                remote_os
+            };
+            let target_arch = if remote_arch.is_empty() {
+                "x86_64".to_string()
+            } else {
+                remote_arch
+            };
+            let resp = self
+                .handle_execute_remote_bootstrap(
+                    server_id.clone(),
+                    target_os,
+                    target_arch,
+                    release_tag,
+                )
+                .await;
+            return match resp {
+                ClientResponse::BootstrapOutcome(out) => {
+                    let new_ver = self
+                        .store
+                        .get_server(&server_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.daemon_version);
+                    Ok(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: out.succeeded,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: new_ver,
+                        restarted_daemon: out.succeeded,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: if out.succeeded {
+                            format!("Updated from GitHub Release ({})", out.plan.release_tag)
+                        } else {
+                            format!("GitHub Release update failed: {}", out.stderr)
+                        },
+                    })
+                }
+                ClientResponse::Error { message, .. } => Ok(NodeUpgradeOutcome {
+                    server_id,
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message,
+                }),
+                _ => Err(("upgrade".into(), "unexpected bootstrap response".into())),
+            };
+        }
+
+        let (src_dir, bins) =
+            match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), false) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "mesh_local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: e,
+                    });
+                }
+            };
+
+        if let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+            match self
+                .upgrade_remote_via_mesh(&server_id, &peer_addr, &src_dir, &bins, prev_ver.clone())
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(MeshOtaError::UnsupportedByPeer(reason)) => {
+                    tracing::info!(
+                        "remote node '{server_id}' does not support Mesh OTA yet ({reason}); falling back to SSH/SCP"
+                    );
+                }
+                Err(MeshOtaError::Failed(msg)) => {
+                    return Ok(NodeUpgradeOutcome {
+                        server_id,
+                        succeeded: false,
+                        method: "mesh_local_copy".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: msg,
+                    });
+                }
+            }
+        }
+
+        let ssh = srv.ssh.clone();
+        let token = self
+            .mesh
+            .create_join_token_for(self.desired_slug_for_server(&server_id));
+        let peer_addr = self.advertise_mesh_addr();
+        let plan = build_github_release_plan(
+            &server_id,
+            ssh.as_ref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            "local-dev",
+            &peer_addr,
+            &token,
+        );
+        let bin_paths: Vec<PathBuf> = bins.into_iter().map(|(_, p)| p).collect();
+        let res = tokio::task::spawn_blocking(move || {
+            execute_remote_local_binary_bootstrap(
+                ssh.as_ref(),
+                plan,
+                &bin_paths,
+                &peer_addr,
+                &token,
+                20,
+            )
+        })
+        .await;
+        match res {
+            Ok(out) => {
+                if out.succeeded {
+                    let _ = self.sync_mesh_and_refresh_caches().await;
+                } else {
+                    tracing::warn!(
+                        server_id = %server_id,
+                        stderr = %out.stderr,
+                        "SSH/SCP upgrade fallback failed"
+                    );
+                }
+                let new_ver = self
+                    .store
+                    .get_server(&server_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.daemon_version);
+                Ok(NodeUpgradeOutcome {
+                    server_id,
+                    succeeded: out.succeeded,
+                    method: "ssh_local_fallback".to_string(),
+                    previous_version: prev_ver,
+                    new_version: new_ver,
+                    restarted_daemon: out.succeeded,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: if out.succeeded {
+                        format!(
+                            "Updated via SSH/SCP fallback from {} (next update will use Mesh)",
+                            src_dir.display()
+                        )
+                    } else {
+                        format!("SSH/SCP fallback failed: {}", out.stderr)
+                    },
+                })
+            }
+            Err(e) => Err(("upgrade_join".into(), e.to_string())),
+        }
+    }
+
+    pub(crate) async fn upgrade_remote_via_mesh(
+        &self,
+        server_id: &str,
+        peer_addr: &str,
+        src_dir: &Path,
+        bins: &[(String, PathBuf)],
+        prev_ver: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, MeshOtaError> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        let transfer_id = new_id("ota");
+        let mut manifests = Vec::with_capacity(bins.len());
+
+        for (bin_idx, (name, path)) in bins.iter().enumerate() {
+            let bytes = std::fs::read(path)
+                .map_err(|e| MeshOtaError::Failed(format!("read {}: {e}", path.display())))?;
+            let total_size = bytes.len() as u64;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let digest = hex::encode(hasher.finalize());
+
+            let mut offset: u64 = 0;
+            for chunk in bytes.chunks(CHUNK_BYTES) {
+                let frame = MeshFrame::StageBinaryChunk {
+                    transfer_id: transfer_id.clone(),
+                    binary_name: name.clone(),
+                    offset,
+                    total_size,
+                    data: chunk.to_vec(),
+                };
+                match self.mesh.send_frame(peer_addr, &frame).await {
+                    Ok(MeshFrame::StageBinaryChunkAck { error: None, .. }) => {}
+                    Ok(MeshFrame::StageBinaryChunkAck {
+                        error: Some(err), ..
+                    }) => return Err(MeshOtaError::Failed(format!("stage '{name}': {err}"))),
+                    Ok(MeshFrame::Reject { reason }) => {
+                        if bin_idx == 0 && offset == 0 {
+                            return Err(MeshOtaError::UnsupportedByPeer(reason));
+                        }
+                        return Err(MeshOtaError::Failed(format!(
+                            "peer rejected chunk: {reason}"
+                        )));
+                    }
+                    Ok(other) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "unexpected stage reply: {other:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        if bin_idx == 0 && offset == 0 {
+                            return Err(MeshOtaError::UnsupportedByPeer(format!(
+                                "first chunk rejected/closed by peer ({e})"
+                            )));
+                        }
+                        return Err(MeshOtaError::Failed(format!(
+                            "Mesh chunk transfer to {peer_addr} failed: {e}"
+                        )));
+                    }
+                }
+                offset += chunk.len() as u64;
+            }
+            manifests.push(StagedBinaryDigest {
+                binary_name: name.clone(),
+                sha256: digest,
+                total_size,
+            });
+        }
+
+        let commit = MeshFrame::CommitBinaryUpgrade {
+            transfer_id,
+            files: manifests,
+            restart_daemon: true,
+        };
+        let (installed_dir, mut new_version, restarting) =
+            match self.mesh.send_frame(peer_addr, &commit).await {
+                Ok(MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: true,
+                    installed_dir,
+                    new_version,
+                    restarting,
+                    ..
+                }) => (installed_dir, new_version, restarting),
+                Ok(MeshFrame::CommitBinaryUpgradeAck {
+                    succeeded: false,
+                    error,
+                    ..
+                }) => {
+                    return Err(MeshOtaError::Failed(
+                        error.unwrap_or_else(|| "remote commit failed".to_string()),
+                    ));
+                }
+                Ok(MeshFrame::Reject { reason }) => {
+                    return Err(MeshOtaError::UnsupportedByPeer(reason));
+                }
+                Ok(other) => {
+                    return Err(MeshOtaError::Failed(format!(
+                        "unexpected commit reply: {other:?}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(MeshOtaError::Failed(format!(
+                        "Mesh commit to {peer_addr} failed: {e}"
+                    )));
+                }
+            };
+
+        if restarting {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            for _ in 0..18 {
+                let _ = self.sync_mesh_and_refresh_caches().await;
+                if let Ok(Some(s)) = self.store.get_server(server_id)
+                    && s.status == ServerStatus::Online
+                {
+                    if s.daemon_version.is_some() {
+                        new_version = s.daemon_version;
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+
+        self.record_audit(
+            "client",
+            "server.upgrade_mesh",
+            server_id,
+            &format!("Pushed {} binaries over mTLS Mesh", bins.len()),
+        );
+
+        Ok(NodeUpgradeOutcome {
+            server_id: server_id.to_string(),
+            succeeded: true,
+            method: "mesh_local_copy".to_string(),
+            previous_version: prev_ver,
+            new_version,
+            restarted_daemon: restarting,
+            desktop_updated: false,
+            desktop_bin_path: None,
+            message: format!(
+                "Updated {} binaries over Mesh mTLS from {} -> {}",
+                bins.len(),
+                src_dir.display(),
+                installed_dir
+            ),
+        })
+    }
+
+    pub(crate) async fn handle_remote_control_restart(&self, target: &str) -> L0Response {
+        // Resolve target against both incompatible Mesh peers (control_only) and stored servers
+        // (matching id, formal server_slug, ssh_alias, or node_id).
+        let incomp = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .find(|p| p.server_id == target || p.display_name == target || p.node_id == target);
+        if let Some(peer) = incomp.as_ref().filter(|p| p.foreign) {
+            return L0Response::Error {
+                code: "foreign_peer".to_string(),
+                message: format!(
+                    "Server '{}' is running an unrecognized / foreign version — reinstall over SSH instead of restarting",
+                    peer.display_name
+                ),
+            };
+        }
+        let stored = self.store.list_servers().ok().and_then(|list| {
+            list.into_iter().find(|s| {
+                s.id == target
+                    || s.server_slug.as_deref() == Some(target)
+                    || s.display_name == target
+                    || s.node_id.as_deref() == Some(target)
+            })
+        });
+
+        let canonical_target = stored
+            .as_ref()
+            .map(|s| {
+                s.server_slug
+                    .clone()
+                    .unwrap_or_else(|| s.display_name.clone())
+            })
+            .or_else(|| incomp.as_ref().map(|p| p.display_name.clone()))
+            .unwrap_or_else(|| target.to_string());
+        let mesh_addr = incomp
+            .as_ref()
+            .map(|p| p.mesh_addr.clone())
+            .or_else(|| stored.as_ref().and_then(|s| s.mesh_addr.clone()));
+        let prev_ver = incomp
+            .as_ref()
+            .map(|p| p.app_version.clone())
+            .or_else(|| stored.as_ref().and_then(|s| s.daemon_version.clone()));
+        let ssh_endpoint = stored.as_ref().and_then(|s| s.ssh.clone());
+        let ssh_alias = stored
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| target.to_string());
+
+        if mesh_addr.is_none() && ssh_endpoint.is_none() {
+            return L0Response::Error {
+                code: "server_not_found".to_string(),
+                message: format!("Server '{target}' has neither a Mesh address nor SSH endpoint"),
+            };
+        }
+
+        let mut mesh_err: Option<String> = None;
+        if let Some(addr) = mesh_addr.as_deref() {
+            let req_id = format!(
+                "restart-{}",
+                Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            let frame = MeshFrame::ControlRestart { request_id: req_id };
+            match self.mesh.send_frame(addr, &frame).await {
+                Ok(MeshFrame::ControlRestartAck {
+                    accepted: true,
+                    strategy,
+                    pid: old_pid,
+                    app_version,
+                    message,
+                    ..
+                }) => {
+                    // Give the detached self-restart helper time to cycle the daemon, then probe L0 Heartbeat briefly
+                    // so we confirm the peer is responsive again when possible.
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                    let mut back_online = false;
+                    while tokio::time::Instant::now() < deadline {
+                        let hb = MeshFrame::Heartbeat {
+                            node_id: self.node_id.clone(),
+                            timestamp: Utc::now(),
+                        };
+                        if matches!(
+                            self.mesh.send_frame(addr, &hb).await,
+                            Ok(MeshFrame::Heartbeat { .. })
+                        ) {
+                            back_online = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    self.record_audit(
+                        "local",
+                        "daemon.remote_control_restart",
+                        &canonical_target,
+                        &format!("via=mesh strategy={strategy} back_online={back_online}"),
+                    );
+                    let detail = if back_online {
+                        format!("{message}; peer reconnected over Mesh")
+                    } else {
+                        format!("{message}; peer restart scheduled")
+                    };
+                    return L0Response::RestartResult {
+                        target: canonical_target,
+                        restarted: true,
+                        method: "mesh".to_string(),
+                        mode: "graceful".to_string(),
+                        pid: old_pid,
+                        app_version: app_version.or(prev_ver),
+                        message: detail,
+                    };
+                }
+                Ok(MeshFrame::ControlRestartAck {
+                    accepted: false,
+                    strategy,
+                    message,
+                    ..
+                }) => {
+                    if strategy == L0_STRATEGY_REJECTED {
+                        return L0Response::Error {
+                            code: "remote_restart_rejected".to_string(),
+                            message,
+                        };
+                    }
+                    mesh_err = Some(format!("{strategy}: {message}"));
+                }
+                Ok(other) => {
+                    mesh_err = Some(format!("unexpected mesh reply: {other:?}"));
+                }
+                Err(e) => {
+                    mesh_err = Some(e.to_string());
+                }
+            }
+        }
+
+        // Fallback: SSH restart when Mesh is unreachable/offline or remote self-restart was unavailable.
+        if let Some(ssh) = ssh_endpoint {
+            let ssh_target = ssh_alias.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                tmate_ssh_bootstrap::restart_remote_daemon_via_ssh(&ssh_target, &ssh, 20)
+            })
+            .await;
+            match res {
+                Ok(Ok((pid, detail))) => {
+                    self.record_audit(
+                        "local",
+                        "daemon.remote_control_restart",
+                        &canonical_target,
+                        &format!("via=ssh pid={pid:?}"),
+                    );
+                    return L0Response::RestartResult {
+                        target: canonical_target,
+                        restarted: true,
+                        method: "ssh".to_string(),
+                        mode: "graceful".to_string(),
+                        pid,
+                        app_version: prev_ver,
+                        message: detail,
+                    };
+                }
+                Ok(Err(ssh_err)) => {
+                    let combined = match mesh_err {
+                        Some(m) => {
+                            format!("Mesh restart failed ({m}); SSH fallback failed: {ssh_err}")
+                        }
+                        None => format!("SSH restart failed: {ssh_err}"),
+                    };
+                    return L0Response::Error {
+                        code: "remote_restart_failed".to_string(),
+                        message: combined,
+                    };
+                }
+                Err(join_err) => {
+                    return L0Response::Error {
+                        code: "remote_restart_failed".to_string(),
+                        message: format!("SSH restart task panicked: {join_err}"),
+                    };
+                }
+            }
+        }
+
+        L0Response::Error {
+            code: "remote_restart_failed".to_string(),
+            message: mesh_err.unwrap_or_else(|| {
+                format!("Failed to restart '{canonical_target}': Mesh unreachable and no SSH endpoint configured")
+            }),
+        }
+    }
+
+    pub(crate) async fn handle_local_release_upgrade(
+        &self,
+        release_tag: Option<String>,
+        artifact_url: Option<String>,
+        expected_sha256: Option<String>,
+    ) -> NodeUpgradeOutcome {
+        let prev_ver = Some(DAEMON_VERSION.to_string());
+        let install_dir = self.resolve_install_bin_dir();
+        let explicit_url = artifact_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let raw_tag = release_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("latest")
+            .to_string();
+
+        // R1: Resolve "latest" to a concrete release tag before downloading (when not using an
+        // explicit artifact_url).
+        let resolved_tag = if raw_tag.eq_ignore_ascii_case("latest") && explicit_url.is_none() {
+            let allow_gh = self.is_github_cli_fallback_allowed();
+            match tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh)).await {
+                Ok(Ok((tag, _))) => tag,
+                Ok(Err(e)) => {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("Failed to resolve 'latest' release tag: {e}"),
+                    };
+                }
+                Err(e) => {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "github_release".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("Failed to resolve 'latest' release tag: {e}"),
+                    };
+                }
+            }
+        } else {
+            raw_tag
+        };
+
+        // R1: Refuse downgrades below the running daemon version (use ControlRollback for `*.prev`).
+        if let (Some(cur), Some(tgt)) = (
+            parse_semver_tuple(DAEMON_VERSION),
+            parse_semver_tuple(&resolved_tag),
+        ) && tgt < cur
+        {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: "github_release".to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: format!(
+                    "Refusing downgrade from v{DAEMON_VERSION} to {resolved_tag}; use ControlRollback to restore *.prev"
+                ),
+            };
+        }
+
+        let (archive_url, checksums_url) = if let Some(url) = explicit_url {
+            (url, None)
+        } else {
+            let plan = build_github_release_plan(
+                "local",
+                None,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                &resolved_tag,
+                &self.advertise_mesh_addr(),
+                "",
+            );
+            let desktop_bin = if cfg!(windows) {
+                "tmate-desktop.exe"
+            } else {
+                "tmate-desktop"
+            };
+            let url = if install_dir.join(desktop_bin).is_file() {
+                plan.archive_url.replace("tmate-server-", "tmate-desktop-")
+            } else {
+                plan.archive_url
+            };
+            (url, Some(plan.checksums_url))
+        };
+
+        let tmp_dir = self
+            .config
+            .data_dir
+            .join("ota-stage")
+            .join(new_id("gh-local"));
+        let tmp_clone = tmp_dir.clone();
+        let dl = tokio::task::spawn_blocking(move || {
+            download_and_extract_github_release(
+                &archive_url,
+                checksums_url.as_deref(),
+                expected_sha256.as_deref(),
+                &tmp_clone,
+            )
+        })
+        .await;
+        let extracted_bins = match dl {
+            Ok(Ok(bins)) => bins,
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return NodeUpgradeOutcome {
+                    server_id: "local".to_string(),
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: e,
+                };
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return NodeUpgradeOutcome {
+                    server_id: "local".to_string(),
+                    succeeded: false,
+                    method: "github_release".to_string(),
+                    previous_version: prev_ver,
+                    new_version: None,
+                    restarted_daemon: false,
+                    desktop_updated: false,
+                    desktop_bin_path: None,
+                    message: format!("upgrade task failed: {e}"),
+                };
+            }
+        };
+        let res = self.install_local_binaries_atomic(
+            &install_dir,
+            &extracted_bins,
+            prev_ver,
+            "github_release",
+            &format!("GitHub Release ({resolved_tag})"),
+            Some(resolved_tag),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    }
+
+    pub(crate) async fn handle_upgrade_local_node(
+        &self,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, (String, String)> {
+        let prev_ver = Some(DAEMON_VERSION.to_string());
+        let install_dir = self.resolve_install_bin_dir();
+
+        if source == UpdateSource::GithubRelease {
+            return Ok(self
+                .handle_local_release_upgrade(release_tag, None, None)
+                .await);
+        }
+
+        let (src_dir, bins) =
+            match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), true) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: "local_atomic".to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: e,
+                    });
+                }
+            };
+
+        let outcome = self.install_local_binaries_atomic(
+            &install_dir,
+            &bins,
+            prev_ver,
+            "local_atomic",
+            &src_dir.to_string_lossy(),
+            None,
+        );
+        Ok(outcome)
+    }
+
+    pub(crate) fn install_local_binaries_atomic(
+        &self,
+        install_dir: &Path,
+        bins: &[(String, PathBuf)],
+        prev_ver: Option<String>,
+        method: &str,
+        source_label: &str,
+        explicit_target_ver: Option<String>,
+    ) -> NodeUpgradeOutcome {
+        if let Err(e) = std::fs::create_dir_all(install_dir) {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: format!("create {}: {e}", install_dir.display()),
+            };
+        }
+
+        let db_backup = self.backup_db_before_upgrade();
+
+        let mut installed_count = 0usize;
+        let mut daemon_changed = false;
+        let mut desktop_updated = false;
+        let mut desktop_bin_path: Option<String> = None;
+        let mut installed_tmated: Option<PathBuf> = None;
+        let mut swapped_bins: Vec<String> = Vec::new();
+
+        for (name, src) in bins {
+            let dst = install_dir.join(name);
+            let same_path = std::fs::canonicalize(src)
+                .ok()
+                .zip(std::fs::canonicalize(&dst).ok())
+                .is_some_and(|(a, b)| a == b);
+            let src_hash = sha256_file(src).ok();
+            let dst_hash = if dst.is_file() {
+                sha256_file(&dst).ok()
+            } else {
+                None
+            };
+            let changed = !same_path && src_hash != dst_hash;
+
+            if changed {
+                if let Err(e) = atomic_install_binary(src, &dst) {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: method.to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("install '{name}' failed: {e}"),
+                    };
+                }
+                swapped_bins.push(name.clone());
+                installed_count += 1;
+            }
+            if name == "tmated" || name == "tmated.exe" {
+                installed_tmated = Some(dst.clone());
+                if changed {
+                    daemon_changed = true;
+                }
+            }
+            if name == "tmate-desktop" || name == "tmate-desktop.exe" {
+                desktop_bin_path = Some(dst.to_string_lossy().to_string());
+                if changed {
+                    desktop_updated = true;
+                }
+            }
+        }
+
+        let new_version = installed_tmated
+            .as_deref()
+            .and_then(probe_binary_version)
+            .or(explicit_target_ver)
+            .or_else(|| Some(DAEMON_VERSION.to_string()));
+        let version_differs = new_version.as_deref().is_some_and(|v| v != DAEMON_VERSION);
+        let restarting = daemon_changed || version_differs;
+        if restarting && let Some(bin) = installed_tmated {
+            self.schedule_detached_upgrade_restart(
+                bin,
+                install_dir.to_path_buf(),
+                swapped_bins,
+                db_backup,
+                prev_ver.clone(),
+                new_version.clone(),
+            );
+        }
+
+        self.record_audit(
+            "client",
+            "node.upgrade_local",
+            "local",
+            &format!("Updated {installed_count} local binaries from {source_label}"),
+        );
+
+        NodeUpgradeOutcome {
+            server_id: "local".to_string(),
+            succeeded: true,
+            method: method.to_string(),
+            previous_version: prev_ver,
+            new_version,
+            restarted_daemon: restarting,
+            desktop_updated,
+            desktop_bin_path,
+            message: if installed_count == 0 {
+                format!(
+                    "Local binaries in {} are already up to date",
+                    install_dir.display()
+                )
+            } else {
+                format!(
+                    "Updated {installed_count} binaries from {source_label} -> {}",
+                    install_dir.display()
+                )
+            },
+        }
+    }
+}
