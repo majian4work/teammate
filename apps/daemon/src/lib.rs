@@ -6360,20 +6360,68 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .try_delegate_bootstrap_to_peer_with_timeouts(
                 "dvt02",
                 &stalled_addr,
-                req,
+                req.clone(),
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(250),
             )
             .await;
         let elapsed = started.elapsed();
-        assert!(res.is_err());
+        let err = res.expect_err("stalled peer must time out");
         assert!(
-            res.unwrap_err().contains("timed out"),
+            matches!(
+                err,
+                crate::handlers::servers::DelegateBootstrapError::AcceptedTimedOut(_)
+            ),
+            "accepted-then-stalled peer must return AcceptedTimedOut, got: {err:?}"
+        );
+        assert!(
+            err.message().contains("timed out"),
             "stalled peer must fail with explicit timeout"
+        );
+        // An accepted-then-timed-out delegation MUST abort the fallback chain so we never
+        // launch a second concurrent installer against the same target.
+        assert!(
+            crate::handlers::servers::should_abort_fallback_after_delegation_error(
+                "foreign-024",
+                &err
+            )
+            .is_some(),
+            "accepted timeout must abort fallback chain"
         );
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "stalled peer must not hang: elapsed={elapsed:?}"
+        );
+
+        // Conversely, a peer unreachable at the TCP pre-probe stage never accepted the request
+        // and MUST remain retryable so the fallback chain can try the next peer / L0+SSH.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap().to_string();
+        drop(closed_listener);
+        let unreachable_err = engine
+            .try_delegate_bootstrap_to_peer_with_timeouts(
+                "dead-peer",
+                &closed_addr,
+                req,
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(250),
+            )
+            .await
+            .expect_err("unreachable peer must fail pre-probe");
+        assert!(
+            matches!(
+                unreachable_err,
+                crate::handlers::servers::DelegateBootstrapError::Retryable(_)
+            ),
+            "TCP pre-probe failure must be Retryable, got: {unreachable_err:?}"
+        );
+        assert!(
+            crate::handlers::servers::should_abort_fallback_after_delegation_error(
+                "foreign-024",
+                &unreachable_err
+            )
+            .is_none(),
+            "unreachable peer pre-probe failure must allow fallback"
         );
     }
 }

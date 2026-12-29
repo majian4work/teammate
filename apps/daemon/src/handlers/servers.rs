@@ -21,12 +21,49 @@ fn strip_ansi_codes(s: &str) -> String {
 /// Fast TCP reachability probe before delegating a bootstrap over Mesh L3 so an unreachable
 /// peer fails in <=3s instead of blocking on the OS TCP SYN timeout (~127s).
 const DELEGATE_TCP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Overall deadline for a delegated `ExecuteRemoteBootstrap` RPC to a reachable peer.
-const DELEGATE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Overall deadline for an accepted delegated `ExecuteRemoteBootstrap` RPC. Healthy slow
+/// installs (scp ~28MiB + stop old daemon + wait for socket + Mesh join) routinely exceed 30s,
+/// so once the peer is reachable we allow up to 180s before treating the status as unknown.
+const DELEGATE_BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Deadline for the initial L0 `ListArtifacts` RPC when falling back to peer artifact fetch.
 const L0_LIST_ARTIFACTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Tight SSH/SCP connect timeout used on the delegated executor side.
 const DELEGATED_SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// Outcome error of a single delegated bootstrap attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DelegateBootstrapError {
+    /// Peer was unreachable during the fast pre-probe, or returned a definite failure.
+    /// Safe to try the next delegate peer or fall back to L0 + SSH.
+    Retryable(String),
+    /// The peer passed the TCP reachability check and accepted the `ForwardRequest`, then
+    /// timed out before returning a response. Because the remote executor may still be running
+    /// `scp` / `mv -f` / `pkill tmated` against the target, callers MUST NOT start another
+    /// concurrent installer via another peer or local L0+SSH fallback.
+    AcceptedTimedOut(String),
+}
+
+impl DelegateBootstrapError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Retryable(m) | Self::AcceptedTimedOut(m) => m,
+        }
+    }
+}
+
+/// Decide whether a delegated bootstrap error must stop the entire fallback chain instead of
+/// trying another peer or L0+SSH fallback.
+pub(crate) fn should_abort_fallback_after_delegation_error(
+    server_id: &str,
+    err: &DelegateBootstrapError,
+) -> Option<String> {
+    match err {
+        DelegateBootstrapError::AcceptedTimedOut(msg) => Some(msg.clone()),
+        DelegateBootstrapError::Retryable(msg) => {
+            extract_remote_start_failure_summary(server_id, msg)
+        }
+    }
+}
 
 /// Whether `handle_execute_remote_bootstrap` may take the `existing-join` shortcut instead of
 /// pushing fresh binaries. Delegated bootstraps MUST always reinstall binaries because the
@@ -902,7 +939,7 @@ impl TmatedEngine {
         peer_slug: &str,
         peer_mesh_addr: &str,
         req: ClientRequest,
-    ) -> Result<RemoteBootstrapOutcome, String> {
+    ) -> Result<RemoteBootstrapOutcome, DelegateBootstrapError> {
         self.try_delegate_bootstrap_to_peer_with_timeouts(
             peer_slug,
             peer_mesh_addr,
@@ -920,7 +957,7 @@ impl TmatedEngine {
         req: ClientRequest,
         tcp_probe_timeout: std::time::Duration,
         rpc_timeout: std::time::Duration,
-    ) -> Result<RemoteBootstrapOutcome, String> {
+    ) -> Result<RemoteBootstrapOutcome, DelegateBootstrapError> {
         // Fast TCP reachability pre-check so an unreachable Mesh peer never stalls for 120+s.
         match tokio::time::timeout(
             tcp_probe_timeout,
@@ -930,33 +967,35 @@ impl TmatedEngine {
         {
             Ok(Ok(_stream)) => {}
             Ok(Err(e)) => {
-                return Err(format!(
+                return Err(DelegateBootstrapError::Retryable(format!(
                     "peer `{peer_slug}` ({peer_mesh_addr}) unreachable for delegation: {e}"
-                ));
+                )));
             }
             Err(_) => {
-                return Err(format!(
+                return Err(DelegateBootstrapError::Retryable(format!(
                     "peer `{peer_slug}` ({peer_mesh_addr}) timed out after {}s during delegation reachability probe",
                     tcp_probe_timeout.as_secs()
-                ));
+                )));
             }
         }
         let frame = MeshFrame::ForwardRequest {
             origin_node_id: self.node_id.clone(),
             request: Box::new(req),
         };
-        let send_res =
-            match tokio::time::timeout(rpc_timeout, self.mesh.send_frame(peer_mesh_addr, &frame))
-                .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    return Err(format!(
-                        "delegated bootstrap to peer `{peer_slug}` timed out after {}s",
-                        rpc_timeout.as_secs()
-                    ));
-                }
-            };
+        let send_res = match tokio::time::timeout(
+            rpc_timeout,
+            self.mesh.send_frame(peer_mesh_addr, &frame),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(DelegateBootstrapError::AcceptedTimedOut(format!(
+                    "delegated bootstrap accepted by peer `{peer_slug}` timed out after {}s; remote installation may still be in progress — check target status before retrying",
+                    rpc_timeout.as_secs()
+                )));
+            }
+        };
         match send_res {
             Ok(MeshFrame::ForwardResponse { response }) => match *response {
                 ClientResponse::BootstrapOutcome(mut outcome) if outcome.succeeded => {
@@ -966,29 +1005,31 @@ impl TmatedEngine {
                     outcome.artifact_source = Some("delegated_peer".to_string());
                     Ok(outcome)
                 }
-                ClientResponse::BootstrapOutcome(outcome) => Err(format!(
-                    "delegated peer `{peer_slug}` SSH bootstrap failed: {}",
-                    outcome.stderr.trim()
+                ClientResponse::BootstrapOutcome(outcome) => {
+                    Err(DelegateBootstrapError::Retryable(format!(
+                        "delegated peer `{peer_slug}` SSH bootstrap failed: {}",
+                        outcome.stderr.trim()
+                    )))
+                }
+                ClientResponse::Error { code, message } => Err(DelegateBootstrapError::Retryable(
+                    format!("delegated peer `{peer_slug}` returned error ({code}): {message}"),
                 )),
-                ClientResponse::Error { code, message } => Err(format!(
-                    "delegated peer `{peer_slug}` returned error ({code}): {message}"
-                )),
-                other => Err(format!(
+                other => Err(DelegateBootstrapError::Retryable(format!(
                     "delegated peer `{peer_slug}` returned unexpected response: {other:?}"
-                )),
+                ))),
             },
-            Ok(MeshFrame::Unsupported { message }) => Err(format!(
-                "peer `{peer_slug}` does not support delegated bootstrap: {message}"
+            Ok(MeshFrame::Unsupported { message }) => Err(DelegateBootstrapError::Retryable(
+                format!("peer `{peer_slug}` does not support delegated bootstrap: {message}"),
             )),
-            Ok(MeshFrame::Reject { reason }) => {
-                Err(format!("peer `{peer_slug}` rejected delegation: {reason}"))
-            }
-            Ok(other) => Err(format!(
+            Ok(MeshFrame::Reject { reason }) => Err(DelegateBootstrapError::Retryable(format!(
+                "peer `{peer_slug}` rejected delegation: {reason}"
+            ))),
+            Ok(other) => Err(DelegateBootstrapError::Retryable(format!(
                 "peer `{peer_slug}` returned unexpected Mesh frame: {other:?}"
-            )),
-            Err(e) => Err(format!(
+            ))),
+            Err(e) => Err(DelegateBootstrapError::Retryable(format!(
                 "peer `{peer_slug}` ({peer_mesh_addr}) unreachable: {e}"
-            )),
+            ))),
         }
     }
 
@@ -1481,18 +1522,20 @@ impl TmatedEngine {
                         return ClientResponse::BootstrapOutcome(delegated_outcome);
                     }
                     Err(err) => {
-                        // If binaries were already installed on the target and remote `tmated`
-                        // failed to start, pushing the exact same binaries via another peer or
-                        // L0 FetchArtifact would fail identically — stop the fallback chain here.
+                        // Stop the fallback chain if (a) the peer already accepted the request and
+                        // timed out (avoid launching a concurrent installer against the same target)
+                        // or (b) binaries were already installed and remote `tmated` failed to start.
                         if let Some(summary) =
-                            extract_remote_start_failure_summary(&server_id, &err)
+                            should_abort_fallback_after_delegation_error(&server_id, &err)
                         {
-                            self.record_preferred_delegate_peer(&server_id, peer_slug);
+                            if matches!(err, DelegateBootstrapError::Retryable(_)) {
+                                self.record_preferred_delegate_peer(&server_id, peer_slug);
+                            }
                             tracing::info!(
                                 server_id = %server_id,
                                 peer_slug = %peer_slug,
                                 summary = %summary,
-                                "delegated SSH bootstrap installed binaries but remote tmated failed to start; stopping fallback chain"
+                                "delegated SSH bootstrap aborted fallback chain"
                             );
                             let fail_plan = build_github_release_plan(
                                 &server_id,
@@ -1518,10 +1561,10 @@ impl TmatedEngine {
                         tracing::info!(
                             server_id = %server_id,
                             peer_slug = %peer_slug,
-                            error = %err,
+                            error = %err.message(),
                             "delegated SSH bootstrap failed; will try next peer or fall back to L0 FetchArtifact"
                         );
-                        delegation_failures.push((peer_slug.clone(), err));
+                        delegation_failures.push((peer_slug.clone(), err.message().to_string()));
                     }
                 }
             }
