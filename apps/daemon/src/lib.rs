@@ -286,19 +286,13 @@ pub(crate) fn extract_mesh_host(mesh_addr: &str) -> Option<String> {
         .filter(|h| !h.is_empty())
 }
 
-pub(crate) fn ssh_matches_peer(
+pub(crate) fn ssh_host_matches_peer(
     ep: &tmate_domain::SshEndpoint,
     peer_host: Option<&str>,
     peer_hostname: &str,
-    peer_ssh_port: Option<u16>,
 ) -> bool {
     let ssh_host = ep.hostname.trim();
     if ssh_host.is_empty() {
-        return false;
-    }
-    let candidate_port = ep.port.unwrap_or(22);
-    let expected_port = peer_ssh_port.unwrap_or(22);
-    if candidate_port != expected_port {
         return false;
     }
     if let Some(ph) = peer_host
@@ -317,6 +311,62 @@ pub(crate) fn ssh_matches_peer(
         }
     }
     false
+}
+
+#[cfg(test)]
+pub(crate) fn ssh_matches_peer(
+    ep: &tmate_domain::SshEndpoint,
+    peer_host: Option<&str>,
+    peer_hostname: &str,
+    peer_ssh_port: Option<u16>,
+) -> bool {
+    if !ssh_host_matches_peer(ep, peer_host, peer_hostname) {
+        return false;
+    }
+    let candidate_port = ep.port.unwrap_or(22);
+    let expected_port = peer_ssh_port.unwrap_or(22);
+    candidate_port == expected_port
+}
+
+/// Match `SshConfig` candidates to a `MeshPeer`.
+///
+/// Only filter by SSH port when it can disambiguate:
+/// - the peer already has a known `peer_ssh_port`, OR
+/// - multiple `SshConfig` aliases share the same host on different ports (prefer default 22).
+///
+/// Otherwise, a single `~/.ssh/config` alias with a custom `Port` (e.g. `Port 2222`) still
+/// links cleanly to its `MeshPeer` before `srv.ssh` is populated.
+fn match_ssh_aliases_for_peer<'a>(
+    candidates: &'a [(String, ServerSource, tmate_domain::SshEndpoint)],
+    peer_host: Option<&str>,
+    peer_hostname: &str,
+    peer_ssh_port: Option<u16>,
+) -> Vec<&'a (String, ServerSource, tmate_domain::SshEndpoint)> {
+    let host_matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
+        .iter()
+        .filter(|(_, _, ep)| ssh_host_matches_peer(ep, peer_host, peer_hostname))
+        .collect();
+    if host_matched.is_empty() {
+        return host_matched;
+    }
+    if let Some(expected_port) = peer_ssh_port {
+        return host_matched
+            .into_iter()
+            .filter(|(_, _, ep)| ep.port.unwrap_or(22) == expected_port)
+            .collect();
+    }
+    let first_port = host_matched[0].2.port.unwrap_or(22);
+    let has_distinct_ports = host_matched
+        .iter()
+        .any(|(_, _, ep)| ep.port.unwrap_or(22) != first_port);
+    if has_distinct_ports {
+        host_matched
+            .into_iter()
+            .filter(|(_, _, ep)| ep.port.unwrap_or(22) == 22)
+            .collect()
+    } else {
+        host_matched
+    }
 }
 
 /// Link paired `MeshPeer` records with matching `~/.ssh/config` entries:
@@ -349,12 +399,12 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
             srv.id.clone()
         };
 
-        let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
-            .iter()
-            .filter(|(_, _, ep)| {
-                ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname, peer_ssh_port)
-            })
-            .collect();
+        let mut matched = match_ssh_aliases_for_peer(
+            &candidates,
+            peer_host.as_deref(),
+            &peer_hostname,
+            peer_ssh_port,
+        );
 
         if matched.is_empty() {
             continue;
@@ -1273,12 +1323,12 @@ impl TmatedEngine {
                 srv.id.clone()
             };
 
-            let mut matched: Vec<&(String, ServerSource, tmate_domain::SshEndpoint)> = candidates
-                .iter()
-                .filter(|(_, _, ep)| {
-                    ssh_matches_peer(ep, peer_host.as_deref(), &peer_hostname, peer_ssh_port)
-                })
-                .collect();
+            let mut matched = match_ssh_aliases_for_peer(
+                &candidates,
+                peer_host.as_deref(),
+                &peer_hostname,
+                peer_ssh_port,
+            );
             if matched.is_empty() {
                 continue;
             }
@@ -6070,6 +6120,38 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             !ids.contains(&"bmg-dev"),
             "ssh_config entry on same IP+port should still link as alias"
         );
+
+        // Single `~/.ssh/config` alias with non-default Port 2222 must still link cleanly to its
+        // MeshPeer when the peer has no SSH endpoint yet and no competing alias shares that host.
+        let ep_port_2222 = tmate_domain::SshEndpoint {
+            host_alias: "gpu-2222".to_string(),
+            hostname: "10.238.4.77".to_string(),
+            user: Some("ops".to_string()),
+            port: Some(2222),
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let peer_2222 = make_srv(
+            "gpu-box",
+            ServerSource::MeshPeer,
+            ServerStatus::Online,
+            Some("10.238.4.77:9876"),
+            None,
+            "gpu-box",
+        );
+        let ssh_cfg_2222 = make_srv(
+            "gpu-2222",
+            ServerSource::SshConfig,
+            ServerStatus::NotInitialized,
+            None,
+            Some(ep_port_2222),
+            "",
+        );
+        let linked_2222 = link_mesh_peer_aliases(vec![peer_2222, ssh_cfg_2222]);
+        assert_eq!(linked_2222.len(), 1);
+        assert_eq!(linked_2222[0].id, "gpu-box");
+        assert_eq!(linked_2222[0].display_name, "gpu-2222");
+        assert_eq!(linked_2222[0].ssh.as_ref().and_then(|s| s.port), Some(2222));
     }
 
     #[test]
