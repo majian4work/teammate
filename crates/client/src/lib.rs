@@ -2142,6 +2142,11 @@ mod tests {
         let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&server_ep);
+            tokio::net::UnixListener::bind(&server_ep).expect("bind mock unix socket")
+        };
         let server_task = tokio::spawn(async move {
             let reply = L0Response::ControlHelloAck {
                 l0_version: 1,
@@ -2169,15 +2174,12 @@ mod tests {
             }
             #[cfg(unix)]
             {
-                let _ = std::fs::remove_file(&server_ep);
-                let listener =
-                    tokio::net::UnixListener::bind(&server_ep).expect("bind mock unix socket");
-                let (mut stream, _) = listener.accept().await.expect("accept mock client");
+                let _ = &server_ep;
+                let (mut stream, _) = unix_listener.accept().await.expect("accept mock client");
                 let _req: L0Envelope = read_frame(&mut stream).await.expect("read ControlHello");
                 write_frame(&mut stream, &reply)
                     .await
                     .expect("write ControlHelloAck");
-                let _ = std::fs::remove_file(&server_ep);
             }
         });
 
@@ -2231,10 +2233,17 @@ mod tests {
         let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&server_ep);
+            tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
+        };
         let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<u32>();
 
         let server_task = tokio::spawn(async move {
             let mut stopped_tx = Some(stopped_tx);
+            #[cfg(unix)]
+            let _ = &server_ep;
             loop {
                 #[cfg(windows)]
                 let mut stream = {
@@ -2247,9 +2256,7 @@ mod tests {
                 };
                 #[cfg(unix)]
                 let mut stream = {
-                    let _ = std::fs::remove_file(&server_ep);
-                    let listener = tokio::net::UnixListener::bind(&server_ep).expect("bind unix");
-                    let (s, _) = listener.accept().await.expect("accept unix");
+                    let (s, _) = unix_listener.accept().await.expect("accept unix");
                     s
                 };
 
@@ -2349,10 +2356,17 @@ mod tests {
         let endpoint = ep_guard.endpoint();
 
         let server_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&server_ep);
+            tokio::net::UnixListener::bind(&server_ep).expect("bind unix")
+        };
         let (protos_tx, protos_rx) = tokio::sync::oneshot::channel::<Vec<u32>>();
 
         let server_task = tokio::spawn(async move {
             let mut seen_protos = Vec::new();
+            #[cfg(unix)]
+            let _ = &server_ep;
             loop {
                 #[cfg(windows)]
                 let mut stream = {
@@ -2365,9 +2379,7 @@ mod tests {
                 };
                 #[cfg(unix)]
                 let mut stream = {
-                    let _ = std::fs::remove_file(&server_ep);
-                    let listener = tokio::net::UnixListener::bind(&server_ep).expect("bind unix");
-                    let (s, _) = listener.accept().await.expect("accept unix");
+                    let (s, _) = unix_listener.accept().await.expect("accept unix");
                     s
                 };
 
