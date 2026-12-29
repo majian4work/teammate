@@ -168,7 +168,8 @@ pub enum TextKey {
     BootstrapFallbackOptionB,
     SendReviewNote,
     RecentRunsTitle,
-    EnvShortLabel,
+    EnvVariablesMenuAction,
+    EnvVariablesMenuActionEnabled,
     SelfImprovePreparingWorktree,
     SelfImproveStartingAgentHint,
     SelfImproveStartingTerminal,
@@ -846,8 +847,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::SendReviewNote) => "发送审查意见",
         (Locale::En, TextKey::RecentRunsTitle) => "Recent runs",
         (Locale::ZhCn, TextKey::RecentRunsTitle) => "最近运行记录",
-        (Locale::En, TextKey::EnvShortLabel) => "Env",
-        (Locale::ZhCn, TextKey::EnvShortLabel) => "环境变量",
+        (Locale::En, TextKey::EnvVariablesMenuAction) => "Environment variables",
+        (Locale::ZhCn, TextKey::EnvVariablesMenuAction) => "环境变量",
+        (Locale::En, TextKey::EnvVariablesMenuActionEnabled) => "Environment variables (on)",
+        (Locale::ZhCn, TextKey::EnvVariablesMenuActionEnabled) => "环境变量（已启用）",
         (Locale::En, TextKey::SelfImprovePreparingWorktree) => {
             "Preparing isolated Self-Improve worktree…"
         }

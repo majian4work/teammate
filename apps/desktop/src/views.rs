@@ -3355,46 +3355,6 @@ impl TmateApp {
                             }
                         }
 
-                        let env_btn = Button::new(("srv-env-edit", idx))
-                            .outline()
-                            .small()
-                            .h(px(NODE_CHIP_H))
-                            .label(t(loc, TextKey::EnvShortLabel))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_server_env_modal(
-                                    sid_custom.clone(),
-                                    srv_label_env.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }));
-                        let env_btn = if env_hook_on {
-                            env_btn
-                                .border_color(cx.theme().primary)
-                                .text_color(cx.theme().foreground)
-                        } else {
-                            env_btn.text_color(cx.theme().muted_foreground)
-                        };
-                        right = right.child(env_btn);
-
-                        if !srv.is_local_alias {
-                            let sid_rename = srv.id.clone();
-                            right = right.child(
-                                Button::new(("srv-rename", idx))
-                                    .outline()
-                                    .small()
-                                    .h(px(NODE_CHIP_H))
-                                    .label(t(loc, TextKey::RenamePane))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_rename_server_modal(
-                                            sid_rename.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            );
-                        }
-
                         let matched_incompat_node_id = self
                             .snapshot
                             .incompatible
@@ -3406,10 +3366,15 @@ impl TmateApp {
                             })
                             .map(|p| p.node_id.clone());
 
+                        let env_action_meta = Some((srv_label_env.clone(), env_hook_on));
+                        let can_rename_srv = !srv.is_local_alias;
+                        let _ = &sid_custom;
+
                         {
                             let sid_menu = sid_rm.clone();
                             let removable = srv.id != "local";
                             let incompat_nid = matched_incompat_node_id.clone();
+                            let env_meta = env_action_meta.clone();
                             right = right.child(
                                 Button::new(("srv-overflow", idx))
                                     .ghost()
@@ -3424,6 +3389,9 @@ impl TmateApp {
                                                     server_id: sid_menu.clone(),
                                                     removable,
                                                     incompatible_node_id: incompat_nid.clone(),
+                                                    allow_restart: true,
+                                                    env_action: env_meta.clone(),
+                                                    can_rename: can_rename_srv,
                                                 },
                                                 position: ev.position(),
                                                 align_right: true,
@@ -3464,6 +3432,9 @@ impl TmateApp {
                                             server_id: sid_ctx.clone(),
                                             removable: removable_ctx,
                                             incompatible_node_id: incompat_nid_ctx.clone(),
+                                            allow_restart: true,
+                                            env_action: env_action_meta.clone(),
+                                            can_rename: can_rename_srv,
                                         },
                                         position: ev.position,
                                         align_right: false,
@@ -3577,6 +3548,9 @@ impl TmateApp {
                                             server_id: peer_ctx_target.clone(),
                                             removable: true,
                                             incompatible_node_id: Some(peer_ctx_nid.clone()),
+                                            allow_restart: !is_legacy,
+                                            env_action: None,
+                                            can_rename: false,
                                         },
                                         position: ev.position,
                                         align_right: false,
@@ -3704,6 +3678,9 @@ impl TmateApp {
                                                                 incompatible_node_id: Some(
                                                                     peer_menu_nid.clone(),
                                                                 ),
+                                                                allow_restart: !is_legacy,
+                                                                env_action: None,
+                                                                can_rename: false,
                                                             },
                                                         position: ev.position(),
                                                         align_right: true,
@@ -3843,15 +3820,113 @@ impl TmateApp {
         let target = menu.target.clone();
         let confirming = menu.confirming;
         let pos = menu.position;
-        let menu_w = px(180.0);
+        let menu_w = if matches!(&target, crate::RowOverflowTarget::ServerActions { .. }) {
+            px(210.0)
+        } else {
+            px(180.0)
+        };
         let left_x = if menu.align_right {
             (pos.x - menu_w + px(12.0)).max(px(8.0))
         } else {
             pos.x
         };
 
+        let env_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                env_action: Some((srv_label, env_on)),
+                ..
+            } => {
+                let sid = server_id.clone();
+                let label_arg = srv_label.clone();
+                let env_on = *env_on;
+                Some(
+                    h_flex()
+                        .id("row-overflow-server-env")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(if env_on {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .hover(|h| h.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.row_overflow_menu = None;
+                            this.open_server_env_modal(sid.clone(), label_arg.clone(), window, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::Settings)
+                                .size(px(12.0))
+                                .text_color(if env_on {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        )
+                        .child(if env_on {
+                            t(loc, TextKey::EnvVariablesMenuActionEnabled)
+                        } else {
+                            t(loc, TextKey::EnvVariablesMenuAction)
+                        }),
+                )
+            }
+            _ => None,
+        };
+
+        let rename_server_item = match &target {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                can_rename: true,
+                ..
+            } => {
+                let sid = server_id.clone();
+                Some(
+                    h_flex()
+                        .id("row-overflow-server-rename")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .hover(|h| h.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.row_overflow_menu = None;
+                            this.open_rename_server_modal(sid.clone(), window, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(t(loc, TextKey::RenamePane)),
+                )
+            }
+            _ => None,
+        };
+
         let restart_server_item = match &target {
-            crate::RowOverflowTarget::ServerActions { server_id, .. } => {
+            crate::RowOverflowTarget::ServerActions {
+                server_id,
+                allow_restart: true,
+                ..
+            } => {
                 let sid = server_id.clone();
                 let busy = self.is_node_updating(&sid);
                 Some(
@@ -4010,6 +4085,8 @@ impl TmateApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .children(env_server_item)
+                        .children(rename_server_item)
                         .children(restart_server_item)
                         .children(destructive_item),
                 )
