@@ -173,3 +173,222 @@ async fn l0_pinned_fixtures_hello_list_incompatible_and_dry_run_upgrade() {
 
     daemon_task.abort();
 }
+
+#[tokio::test]
+async fn l0_mesh_artifact_fetch_and_stage_activate_split_enforce_pairing_and_sha256() {
+    use sha2::{Digest, Sha256};
+    use tmate_protocol::{MeshFrame, StagedBinaryDigest};
+
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let ipc = default_ipc_endpoint(&data_dir, true);
+
+    // Seed a verified local artifact bundle for linux/aarch64 on this daemon.
+    let art_dir = data_dir
+        .join("artifacts")
+        .join("0.4.0")
+        .join("linux-aarch64");
+    std::fs::create_dir_all(&art_dir).unwrap();
+    let mut sums = String::new();
+    for name in ["tmated", "tmate-runner", "tmate"] {
+        let payload = format!("fake-aarch64-binary-{name}-0123456789abcdef");
+        std::fs::write(art_dir.join(name), payload.as_bytes()).unwrap();
+        let mut h = Sha256::new();
+        h.update(payload.as_bytes());
+        sums.push_str(&format!("{}  {name}\n", hex::encode(h.finalize())));
+    }
+    std::fs::write(art_dir.join("SHA256SUMS"), sums).unwrap();
+
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: config_dir.clone(),
+        ipc_endpoint: ipc,
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("l0-artifact-host".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+    // 1. Unauthenticated peer is rejected for ListArtifacts / FetchArtifactChunk / StageUpgrade / ActivateUpgrade.
+    let unauth_list = engine
+        .handle_mesh_frame(
+            MeshFrame::ListArtifacts {
+                request_id: "r1".into(),
+                version: Some("0.4.0".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            unauth_list,
+            MeshFrame::ListArtifactsAck {
+                accepted: false,
+                ..
+            }
+        ),
+        "unauthenticated ListArtifacts must be rejected, got {unauth_list:?}"
+    );
+
+    let unauth_stage = engine
+        .handle_mesh_frame(
+            MeshFrame::StageUpgrade {
+                request_id: "r2".into(),
+                transfer_id: "tx-unauth".into(),
+                files: vec![],
+                target_version: None,
+            },
+            Some("unknown-unpaired-node"),
+        )
+        .await;
+    assert!(
+        matches!(
+            unauth_stage,
+            MeshFrame::StageUpgradeAck { staged: false, .. }
+        ),
+        "unpaired StageUpgrade must be rejected, got {unauth_stage:?}"
+    );
+
+    // 2. Pair a peer node and verify pinned raw JSON `mesh_list_artifacts.json` + chunked fetch.
+    let paired_node = "node-paired-peer";
+    let srv = tmate_domain::ServerRecord {
+        id: "paired-peer".into(),
+        display_name: "paired-peer".into(),
+        node_id: Some(paired_node.into()),
+        source: tmate_domain::ServerSource::MeshPeer,
+        status: tmate_domain::ServerStatus::Online,
+        ..Default::default()
+    };
+    engine.store.upsert_server(&srv).unwrap();
+
+    let raw_list_frame: MeshFrame =
+        serde_json::from_slice(&load_l0_fixture_bytes("mesh_list_artifacts"))
+            .expect("pinned mesh_list_artifacts.json must decode");
+    assert!(raw_list_frame.is_l0_control_frame());
+
+    let list_reply = engine
+        .handle_mesh_frame(
+            MeshFrame::ListArtifacts {
+                request_id: "r-list".into(),
+                version: Some("v0.4.0".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+            },
+            Some(paired_node),
+        )
+        .await;
+    let manifest_id = match list_reply {
+        MeshFrame::ListArtifactsAck {
+            accepted: true,
+            manifests,
+            ..
+        } => {
+            assert_eq!(manifests.len(), 1);
+            assert_eq!(manifests[0].files.len(), 3);
+            manifests[0].manifest_id.clone()
+        }
+        other => panic!("expected accepted ListArtifactsAck, got {other:?}"),
+    };
+
+    // Fetch `tmated` in two 16-byte chunks and verify SHA-256 matches.
+    let mut fetched = Vec::new();
+    let mut offset = 0u64;
+    let advertised_sha = loop {
+        let reply = engine
+            .handle_mesh_frame(
+                MeshFrame::FetchArtifactChunk {
+                    request_id: format!("r-chunk-{offset}"),
+                    manifest_id: manifest_id.clone(),
+                    file_name: "tmated".into(),
+                    offset,
+                    max_len: 16,
+                },
+                Some(paired_node),
+            )
+            .await;
+        match reply {
+            MeshFrame::FetchArtifactChunkAck {
+                error: None,
+                data,
+                sha256,
+                eof,
+                ..
+            } => {
+                offset += data.len() as u64;
+                fetched.extend_from_slice(&data);
+                if eof {
+                    break sha256;
+                }
+            }
+            other => panic!("unexpected FetchArtifactChunkAck: {other:?}"),
+        }
+    };
+    let mut h = Sha256::new();
+    h.update(&fetched);
+    assert_eq!(hex::encode(h.finalize()), advertised_sha);
+
+    // 3. StageUpgrade rejects corrupted SHA-256 before ActivateUpgrade can run.
+    let chunk_ack = engine
+        .handle_mesh_frame(
+            MeshFrame::StageBinaryChunk {
+                transfer_id: "tx-bad-sha".into(),
+                binary_name: "tmate".into(),
+                offset: 0,
+                total_size: 4,
+                data: b"abcd".to_vec(),
+            },
+            Some(paired_node),
+        )
+        .await;
+    assert!(matches!(
+        chunk_ack,
+        MeshFrame::StageBinaryChunkAck { error: None, .. }
+    ));
+
+    let bad_stage = engine
+        .handle_mesh_frame(
+            MeshFrame::StageUpgrade {
+                request_id: "r-stage-bad".into(),
+                transfer_id: "tx-bad-sha".into(),
+                files: vec![StagedBinaryDigest {
+                    binary_name: "tmate".into(),
+                    sha256: "0".repeat(64),
+                    total_size: 4,
+                }],
+                target_version: Some("0.4.0".into()),
+            },
+            Some(paired_node),
+        )
+        .await;
+    assert!(
+        matches!(bad_stage, MeshFrame::StageUpgradeAck { staged: false, .. }),
+        "StageUpgrade with bad SHA-256 must fail, got {bad_stage:?}"
+    );
+
+    // ActivateUpgrade without a valid staged manifest must fail cleanly.
+    let bad_activate = engine
+        .handle_mesh_frame(
+            MeshFrame::ActivateUpgrade {
+                request_id: "r-act-bad".into(),
+                transfer_id: "tx-bad-sha".into(),
+                restart_daemon: false,
+            },
+            Some(paired_node),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_activate,
+            MeshFrame::ActivateUpgradeAck {
+                activated: false,
+                ..
+            }
+        ),
+        "ActivateUpgrade without staged manifest must fail, got {bad_activate:?}"
+    );
+}

@@ -397,6 +397,175 @@ impl TmatedEngine {
                 }
                 self.handle_commit_binary_upgrade(transfer_id, files, restart_daemon)
             }
+            MeshFrame::ListArtifacts {
+                request_id,
+                version,
+                os,
+                arch,
+            } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ListArtifactsAck {
+                        request_id,
+                        accepted: false,
+                        manifests: Vec::new(),
+                        error: Some("unauthenticated peer rejected for ListArtifacts".to_string()),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ListArtifactsAck {
+                        request_id,
+                        accepted: false,
+                        manifests: Vec::new(),
+                        error: Some(format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ListArtifacts"
+                        )),
+                    };
+                }
+                let manifests = crate::artifacts::list_available_artifacts(
+                    &self.config.data_dir,
+                    DAEMON_VERSION,
+                    version.as_deref(),
+                    os.as_deref(),
+                    arch.as_deref(),
+                );
+                MeshFrame::ListArtifactsAck {
+                    request_id,
+                    accepted: true,
+                    manifests,
+                    error: None,
+                }
+            }
+            MeshFrame::FetchArtifactChunk {
+                request_id,
+                manifest_id,
+                file_name,
+                offset,
+                max_len,
+            } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::FetchArtifactChunkAck {
+                        request_id,
+                        manifest_id,
+                        file_name,
+                        offset,
+                        total_size: 0,
+                        sha256: String::new(),
+                        data: Vec::new(),
+                        eof: true,
+                        error: Some(
+                            "unauthenticated peer rejected for FetchArtifactChunk".to_string(),
+                        ),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::FetchArtifactChunkAck {
+                        request_id,
+                        manifest_id,
+                        file_name,
+                        offset,
+                        total_size: 0,
+                        sha256: String::new(),
+                        data: Vec::new(),
+                        eof: true,
+                        error: Some(format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for FetchArtifactChunk"
+                        )),
+                    };
+                }
+                match crate::artifacts::read_artifact_chunk(
+                    &self.config.data_dir,
+                    &manifest_id,
+                    &file_name,
+                    offset,
+                    max_len,
+                ) {
+                    Ok((data, total_size, sha256, eof)) => MeshFrame::FetchArtifactChunkAck {
+                        request_id,
+                        manifest_id,
+                        file_name,
+                        offset,
+                        total_size,
+                        sha256,
+                        data,
+                        eof,
+                        error: None,
+                    },
+                    Err(err) => MeshFrame::FetchArtifactChunkAck {
+                        request_id,
+                        manifest_id,
+                        file_name,
+                        offset,
+                        total_size: 0,
+                        sha256: String::new(),
+                        data: Vec::new(),
+                        eof: true,
+                        error: Some(err),
+                    },
+                }
+            }
+            MeshFrame::StageUpgrade {
+                request_id,
+                transfer_id,
+                files,
+                target_version,
+            } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::StageUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        staged: false,
+                        verified_files: Vec::new(),
+                        error: Some("unauthenticated peer rejected for StageUpgrade".to_string()),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::StageUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        staged: false,
+                        verified_files: Vec::new(),
+                        error: Some(format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for StageUpgrade"
+                        )),
+                    };
+                }
+                self.handle_stage_upgrade(request_id, transfer_id, files, target_version)
+            }
+            MeshFrame::ActivateUpgrade {
+                request_id,
+                transfer_id,
+                restart_daemon,
+            } => {
+                let Some(auth_id) = authenticated_peer_node_id else {
+                    return MeshFrame::ActivateUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        activated: false,
+                        installed_dir: String::new(),
+                        new_version: None,
+                        restarting: false,
+                        rolled_back: false,
+                        error: Some(
+                            "unauthenticated peer rejected for ActivateUpgrade".to_string(),
+                        ),
+                    };
+                };
+                if !self.mesh.is_paired_peer_node(auth_id) {
+                    return MeshFrame::ActivateUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        activated: false,
+                        installed_dir: String::new(),
+                        new_version: None,
+                        restarting: false,
+                        rolled_back: false,
+                        error: Some(format!(
+                            "unpaired mTLS peer '{auth_id}' rejected for ActivateUpgrade"
+                        )),
+                    };
+                }
+                self.handle_activate_upgrade(request_id, transfer_id, restart_daemon)
+            }
             other => match self
                 .mesh
                 .handle_incoming_authenticated_with_applied(other, authenticated_peer_node_id)

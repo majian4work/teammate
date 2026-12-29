@@ -1,7 +1,13 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::release::sha256_file;
+use tmate_protocol::l0::{ArtifactFileInfo, ArtifactManifest};
+
+use crate::release::{find_local_server_binaries, sha256_file};
+
+pub(crate) const MAX_ARTIFACT_CHUNK_LEN: u32 = 512 * 1024;
+pub(crate) const DEFAULT_ARTIFACT_CHUNK_LEN: u32 = 256 * 1024;
 
 /// Verified local artifact bundle stored under
 /// `<data_dir>/artifacts/<version>/<os>-<arch>/`.
@@ -270,6 +276,301 @@ pub(crate) fn resolve_bootstrap_artifact_source(
     Ok(BootstrapArtifactSource::GitHubRelease)
 }
 
+fn normalize_version_tag(version: &str) -> String {
+    let trimmed = version.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn versions_match_filter(candidate: &str, filter: Option<&str>) -> bool {
+    let Some(f) = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "latest")
+    else {
+        return true;
+    };
+    normalize_version_tag(candidate).eq_ignore_ascii_case(&normalize_version_tag(f))
+}
+
+fn is_allowed_artifact_file_name(name: &str) -> bool {
+    matches!(
+        name,
+        "tmated" | "tmate-runner" | "tmate" | "tmated.exe" | "tmate-runner.exe" | "tmate.exe"
+    )
+}
+
+fn build_manifest_files(binaries: &[(String, PathBuf)]) -> Result<Vec<ArtifactFileInfo>, String> {
+    let mut files = Vec::with_capacity(binaries.len());
+    for (name, path) in binaries {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("stat artifact `{name}` ({}): {e}", path.display()))?;
+        let sha256 = sha256_file(path)
+            .map_err(|e| format!("sha256 artifact `{name}` ({}): {e}", path.display()))?;
+        files.push(ArtifactFileInfo {
+            name: name.clone(),
+            sha256,
+            size: meta.len(),
+        });
+    }
+    Ok(files)
+}
+
+/// List all verified artifact manifests available on this daemon:
+/// 1. Verified bundles under `<data_dir>/artifacts/<version>/<os>-<arch>/`
+/// 2. Live running local server binaries (`tmated`, `tmate-runner`, `tmate`) when matching filters.
+pub(crate) fn list_available_artifacts(
+    data_dir: &Path,
+    local_version: &str,
+    version_filter: Option<&str>,
+    os_filter: Option<&str>,
+    arch_filter: Option<&str>,
+) -> Vec<ArtifactManifest> {
+    let mut out = Vec::new();
+    let artifacts_root = data_dir.join("artifacts");
+    if let Ok(ver_entries) = std::fs::read_dir(&artifacts_root) {
+        let mut ver_dirs: Vec<String> = ver_entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                if e.path().is_dir() && is_safe_artifact_segment(&name) {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ver_dirs.sort();
+        for ver in ver_dirs {
+            if !versions_match_filter(&ver, version_filter) {
+                continue;
+            }
+            let ver_path = artifacts_root.join(&ver);
+            let Ok(plat_entries) = std::fs::read_dir(&ver_path) else {
+                continue;
+            };
+            let mut plat_dirs: Vec<String> = plat_entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_string();
+                    if e.path().is_dir() && is_safe_artifact_segment(&name) {
+                        Some(name)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            plat_dirs.sort();
+            for plat in plat_dirs {
+                let Some((os, arch)) = plat.split_once('-') else {
+                    continue;
+                };
+                if let Some(of) = os_filter.map(str::trim).filter(|s| !s.is_empty())
+                    && !os.eq_ignore_ascii_case(of)
+                {
+                    continue;
+                }
+                if let Some(af) = arch_filter.map(str::trim).filter(|s| !s.is_empty())
+                    && !arch.eq_ignore_ascii_case(af)
+                {
+                    continue;
+                }
+                if let Ok(Some(bundle)) = lookup_local_artifact_dir(data_dir, &ver, os, arch)
+                    && let Ok(files) = build_manifest_files(&bundle.binaries)
+                {
+                    out.push(ArtifactManifest {
+                        manifest_id: format!("cache:{}:{}-{}", bundle.version, os, arch),
+                        version: normalize_version_tag(&bundle.version),
+                        os: os.to_string(),
+                        arch: arch.to_string(),
+                        source: "local_cache".to_string(),
+                        files,
+                    });
+                }
+            }
+        }
+    }
+
+    let host_os = std::env::consts::OS;
+    let host_arch = std::env::consts::ARCH;
+    let os_ok = os_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|f| host_os.eq_ignore_ascii_case(f));
+    let arch_ok = arch_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|f| host_arch.eq_ignore_ascii_case(f));
+    if os_ok && arch_ok && versions_match_filter(local_version, version_filter) {
+        let bins = find_local_server_binaries();
+        let required = required_server_binary_names(host_os);
+        let named: Vec<(String, PathBuf)> = bins
+            .into_iter()
+            .filter_map(|p| {
+                let name = p.file_name()?.to_str()?.to_string();
+                if required.contains(&name.as_str()) {
+                    Some((name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if required
+            .iter()
+            .all(|req| named.iter().any(|(n, _)| n == req))
+            && let Ok(files) = build_manifest_files(&named)
+        {
+            out.push(ArtifactManifest {
+                manifest_id: format!("running:{host_os}-{host_arch}"),
+                version: normalize_version_tag(local_version),
+                os: host_os.to_string(),
+                arch: host_arch.to_string(),
+                source: "running_binaries".to_string(),
+                files,
+            });
+        }
+    }
+
+    out
+}
+
+fn resolve_artifact_file_path(
+    data_dir: &Path,
+    manifest_id: &str,
+    file_name: &str,
+) -> Result<PathBuf, String> {
+    if !is_allowed_artifact_file_name(file_name) {
+        return Err(format!("disallowed artifact file name `{file_name}`"));
+    }
+    if let Some(plat) = manifest_id.strip_prefix("running:") {
+        let expected_plat = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        if plat != expected_plat {
+            return Err(format!(
+                "running artifact manifest `{manifest_id}` does not match host `{expected_plat}`"
+            ));
+        }
+        return find_local_server_binaries()
+            .into_iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name))
+            .ok_or_else(|| format!("running binary `{file_name}` not found on peer"));
+    }
+    if let Some(rest) = manifest_id.strip_prefix("cache:") {
+        let Some((ver, plat)) = rest.split_once(':') else {
+            return Err(format!("malformed cache manifest_id `{manifest_id}`"));
+        };
+        let Some((os, arch)) = plat.split_once('-') else {
+            return Err(format!("malformed cache platform in `{manifest_id}`"));
+        };
+        let Some(bundle) = lookup_local_artifact_dir(data_dir, ver, os, arch)? else {
+            return Err(format!("artifact manifest `{manifest_id}` not found"));
+        };
+        return bundle
+            .binaries
+            .into_iter()
+            .find(|(n, _)| n == file_name)
+            .map(|(_, p)| p)
+            .ok_or_else(|| format!("file `{file_name}` missing in manifest `{manifest_id}`"));
+    }
+    Err(format!("unknown artifact manifest_id `{manifest_id}`"))
+}
+
+/// Read a bounded byte chunk from a verified artifact binary.
+/// Returns `(chunk_bytes, total_size, file_sha256, eof)`.
+pub(crate) fn read_artifact_chunk(
+    data_dir: &Path,
+    manifest_id: &str,
+    file_name: &str,
+    offset: u64,
+    max_len: u32,
+) -> Result<(Vec<u8>, u64, String, bool), String> {
+    let path = resolve_artifact_file_path(data_dir, manifest_id, file_name)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("stat artifact `{file_name}`: {e}"))?;
+    let total_size = meta.len();
+    let sha256 = sha256_file(&path).map_err(|e| format!("hash artifact `{file_name}`: {e}"))?;
+    if offset > total_size {
+        return Err(format!(
+            "offset {offset} exceeds total_size {total_size} for `{file_name}`"
+        ));
+    }
+    let want = if max_len == 0 {
+        DEFAULT_ARTIFACT_CHUNK_LEN
+    } else {
+        max_len.min(MAX_ARTIFACT_CHUNK_LEN)
+    } as usize;
+    let remaining = (total_size - offset) as usize;
+    let to_read = remaining.min(want);
+    let mut buf = vec![0u8; to_read];
+    if to_read > 0 {
+        let mut f =
+            std::fs::File::open(&path).map_err(|e| format!("open artifact `{file_name}`: {e}"))?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek artifact `{file_name}`: {e}"))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("read artifact `{file_name}`: {e}"))?;
+    }
+    let eof = offset + (to_read as u64) >= total_size;
+    Ok((buf, total_size, sha256, eof))
+}
+
+/// Persist verified binaries fetched from a peer into
+/// `<data_dir>/artifacts/<version>/<os>-<arch>/` with a `SHA256SUMS` file and return the
+/// verified [`LocalArtifactBundle`].
+pub(crate) fn persist_verified_artifact_bundle(
+    data_dir: &Path,
+    version: &str,
+    target_os: &str,
+    target_arch: &str,
+    files: &[(String, PathBuf, String)],
+) -> Result<LocalArtifactBundle, String> {
+    let clean_ver = normalize_version_tag(version);
+    if !is_safe_artifact_segment(&clean_ver)
+        || !is_safe_artifact_segment(target_os)
+        || !is_safe_artifact_segment(target_arch)
+    {
+        return Err("invalid version/os/arch segment for artifact cache".to_string());
+    }
+    let dest_dir = data_dir
+        .join("artifacts")
+        .join(&clean_ver)
+        .join(format!("{target_os}-{target_arch}"));
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("create artifact cache dir {}: {e}", dest_dir.display()))?;
+
+    let mut sums_lines = Vec::with_capacity(files.len());
+    for (name, src_path, expected_sha256) in files {
+        if !is_allowed_artifact_file_name(name) {
+            return Err(format!("disallowed fetched artifact file `{name}`"));
+        }
+        let actual = sha256_file(src_path).map_err(|e| format!("hash fetched `{name}`: {e}"))?;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(format!(
+                "SHA-256 mismatch for fetched `{name}`: expected {expected_sha256}, got {actual}"
+            ));
+        }
+        let dst = dest_dir.join(name);
+        std::fs::copy(src_path, &dst)
+            .map_err(|e| format!("cache artifact `{name}` to {}: {e}", dst.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+        }
+        sums_lines.push(format!("{actual}  {name}"));
+    }
+    let sums_path = dest_dir.join("SHA256SUMS");
+    std::fs::write(&sums_path, format!("{}\n", sums_lines.join("\n")))
+        .map_err(|e| format!("write {}: {e}", sums_path.display()))?;
+
+    lookup_local_artifact_dir(data_dir, &clean_ver, target_os, target_arch)?.ok_or_else(|| {
+        format!(
+            "cached artifact bundle {} failed re-verification",
+            dest_dir.display()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +735,87 @@ mod tests {
             lookup_local_artifact_dir(tmp.path(), "0.4.0", "linux/..", "x86_64")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn list_available_artifacts_chunked_read_and_persist_verified_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = write_fake_artifact_dir(tmp.path(), "v0.4.0", "linux", "aarch64", true);
+        let manifests = list_available_artifacts(
+            tmp.path(),
+            "0.4.0",
+            Some("v0.4.0"),
+            Some("linux"),
+            Some("aarch64"),
+        );
+        let cache_manifest = manifests
+            .iter()
+            .find(|m| m.source == "local_cache")
+            .expect("cached linux/aarch64 manifest should be listed");
+        assert_eq!(cache_manifest.version, "0.4.0");
+        assert_eq!(cache_manifest.files.len(), 3);
+
+        // Read `tmated` in tiny 5-byte chunks and verify full reassembly + SHA-256.
+        let expected_bytes = std::fs::read(src_dir.join("tmated")).unwrap();
+        let mut reassembled = Vec::new();
+        let mut offset = 0u64;
+        let last_sha = loop {
+            let (chunk, total, sha, eof) =
+                read_artifact_chunk(tmp.path(), &cache_manifest.manifest_id, "tmated", offset, 5)
+                    .expect("chunk read should succeed");
+            assert_eq!(total, expected_bytes.len() as u64);
+            reassembled.extend_from_slice(&chunk);
+            offset += chunk.len() as u64;
+            if eof {
+                break sha;
+            }
+        };
+        assert_eq!(reassembled, expected_bytes);
+        assert_eq!(last_sha, sha256_bytes(&expected_bytes));
+
+        // Disallowed file name and malformed manifest IDs are rejected.
+        assert!(
+            read_artifact_chunk(
+                tmp.path(),
+                &cache_manifest.manifest_id,
+                "../etc/passwd",
+                0,
+                16
+            )
+            .is_err()
+        );
+        assert!(
+            read_artifact_chunk(tmp.path(), "cache:../0.4.0:linux-aarch64", "tmated", 0, 16)
+                .is_err()
+        );
+
+        // Persist fetched files into a fresh cache dir with SHA-256 verification.
+        let dst_tmp = tempfile::tempdir().unwrap();
+        let fetched: Vec<(String, PathBuf, String)> = ["tmated", "tmate-runner", "tmate"]
+            .into_iter()
+            .map(|name| {
+                let p = src_dir.join(name);
+                let sha = sha256_bytes(&std::fs::read(&p).unwrap());
+                (name.to_string(), p, sha)
+            })
+            .collect();
+        let persisted = persist_verified_artifact_bundle(
+            dst_tmp.path(),
+            "v0.4.0",
+            "linux",
+            "aarch64",
+            &fetched,
+        )
+        .expect("verified bundle should persist");
+        assert_eq!(persisted.binaries.len(), 3);
+        assert!(persisted.dir.join("SHA256SUMS").exists());
+
+        // Tampered expected SHA-256 must fail before caching.
+        let bad = vec![("tmated".to_string(), src_dir.join("tmated"), "0".repeat(64))];
+        assert!(
+            persist_verified_artifact_bundle(dst_tmp.path(), "v0.4.1", "linux", "aarch64", &bad)
+                .is_err()
         );
     }
 }

@@ -1565,6 +1565,328 @@ fi
         }
     }
 
+    /// **L0 Stage/Activate Split (Phase 1: Stage)**:
+    /// Validate previously streamed `ota-stage/<transfer_id>/*.part` files against their
+    /// expected sizes and SHA-256 digests and persist `staged-manifest.json` without touching
+    /// the live install directory or restarting `tmated`.
+    pub(crate) fn handle_stage_upgrade(
+        &self,
+        request_id: String,
+        transfer_id: String,
+        files: Vec<StagedBinaryDigest>,
+        target_version: Option<String>,
+    ) -> MeshFrame {
+        if !validate_transfer_id(&transfer_id) || files.is_empty() {
+            return MeshFrame::StageUpgradeAck {
+                request_id,
+                transfer_id,
+                staged: false,
+                verified_files: Vec::new(),
+                error: Some("invalid transfer_id or empty file list".to_string()),
+            };
+        }
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        let mut verified_files = Vec::with_capacity(files.len());
+        for spec in &files {
+            if !is_allowed_upgrade_binary(&spec.binary_name) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::StageUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    staged: false,
+                    verified_files: Vec::new(),
+                    error: Some(format!("disallowed binary '{}'", spec.binary_name)),
+                };
+            }
+            let part_path = stage_dir.join(format!("{}.part", spec.binary_name));
+            let meta = match std::fs::metadata(&part_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::StageUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        staged: false,
+                        verified_files: Vec::new(),
+                        error: Some(format!("missing staged '{}': {e}", spec.binary_name)),
+                    };
+                }
+            };
+            if meta.len() != spec.total_size {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::StageUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    staged: false,
+                    verified_files: Vec::new(),
+                    error: Some(format!(
+                        "size mismatch for '{}': got {}, expected {}",
+                        spec.binary_name,
+                        meta.len(),
+                        spec.total_size
+                    )),
+                };
+            }
+            match sha256_file(&part_path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&spec.sha256) => {
+                    verified_files.push(spec.binary_name.clone());
+                }
+                Ok(actual) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::StageUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        staged: false,
+                        verified_files: Vec::new(),
+                        error: Some(format!(
+                            "SHA-256 mismatch for '{}': got {actual}, expected {}",
+                            spec.binary_name, spec.sha256
+                        )),
+                    };
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::StageUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        staged: false,
+                        verified_files: Vec::new(),
+                        error: Some(format!("hash '{}': {e}", spec.binary_name)),
+                    };
+                }
+            }
+        }
+
+        #[derive(serde::Serialize)]
+        struct StagedUpgradeManifest<'a> {
+            transfer_id: &'a str,
+            target_version: Option<&'a str>,
+            files: &'a [StagedBinaryDigest],
+        }
+        let manifest_path = stage_dir.join("staged-manifest.json");
+        let manifest_json = match serde_json::to_vec_pretty(&StagedUpgradeManifest {
+            transfer_id: &transfer_id,
+            target_version: target_version.as_deref(),
+            files: &files,
+        }) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return MeshFrame::StageUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    staged: false,
+                    verified_files: Vec::new(),
+                    error: Some(format!("serialize staged manifest: {e}")),
+                };
+            }
+        };
+        if let Err(e) = std::fs::write(&manifest_path, manifest_json) {
+            return MeshFrame::StageUpgradeAck {
+                request_id,
+                transfer_id,
+                staged: false,
+                verified_files: Vec::new(),
+                error: Some(format!("write staged manifest: {e}")),
+            };
+        }
+
+        MeshFrame::StageUpgradeAck {
+            request_id,
+            transfer_id,
+            staged: true,
+            verified_files,
+            error: None,
+        }
+    }
+
+    /// **L0 Stage/Activate Split (Phase 2: Activate)**:
+    /// Atomically install previously staged & verified binaries with `*.prev` + DB WAL backup.
+    /// If installing any binary fails midway, immediately rolls back already-swapped binaries
+    /// from `*.prev` (`rolled_back = true`).
+    pub(crate) fn handle_activate_upgrade(
+        &self,
+        request_id: String,
+        transfer_id: String,
+        restart_daemon: bool,
+    ) -> MeshFrame {
+        let install_dir = self.resolve_install_bin_dir();
+        let install_dir_str = install_dir.to_string_lossy().to_string();
+        if !validate_transfer_id(&transfer_id) {
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some("invalid transfer_id".to_string()),
+            };
+        }
+
+        let stage_dir = self.config.data_dir.join("ota-stage").join(&transfer_id);
+        let manifest_path = stage_dir.join("staged-manifest.json");
+        #[derive(serde::Deserialize)]
+        struct StagedUpgradeManifestOwned {
+            files: Vec<StagedBinaryDigest>,
+        }
+        let manifest: StagedUpgradeManifestOwned = match std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+        {
+            Some(m) => m,
+            None => {
+                let err_msg = format!(
+                    "missing or unreadable staged manifest for transfer `{transfer_id}` (run StageUpgrade first)"
+                );
+                return MeshFrame::ActivateUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    activated: false,
+                    installed_dir: install_dir_str,
+                    new_version: None,
+                    restarting: false,
+                    rolled_back: false,
+                    error: Some(err_msg),
+                };
+            }
+        };
+
+        let mut verified: Vec<(String, PathBuf)> = Vec::with_capacity(manifest.files.len());
+        for spec in &manifest.files {
+            if !is_allowed_upgrade_binary(&spec.binary_name) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::ActivateUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    activated: false,
+                    installed_dir: install_dir_str,
+                    new_version: None,
+                    restarting: false,
+                    rolled_back: false,
+                    error: Some(format!("disallowed binary '{}'", spec.binary_name)),
+                };
+            }
+            let part_path = stage_dir.join(format!("{}.part", spec.binary_name));
+            match sha256_file(&part_path) {
+                Ok(actual) if actual.eq_ignore_ascii_case(&spec.sha256) => {
+                    verified.push((spec.binary_name.clone(), part_path));
+                }
+                Ok(actual) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::ActivateUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        activated: false,
+                        installed_dir: install_dir_str,
+                        new_version: None,
+                        restarting: false,
+                        rolled_back: false,
+                        error: Some(format!(
+                            "staged SHA-256 mismatch for '{}': got {actual}, expected {}",
+                            spec.binary_name, spec.sha256
+                        )),
+                    };
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return MeshFrame::ActivateUpgradeAck {
+                        request_id,
+                        transfer_id,
+                        activated: false,
+                        installed_dir: install_dir_str,
+                        new_version: None,
+                        restarting: false,
+                        rolled_back: false,
+                        error: Some(format!("missing staged '{}': {e}", spec.binary_name)),
+                    };
+                }
+            }
+        }
+
+        let db_backup = self.backup_db_before_upgrade();
+        if let Err(e) = std::fs::create_dir_all(&install_dir) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some(format!("create install dir: {e}")),
+            };
+        }
+
+        let mut installed_tmated: Option<PathBuf> = None;
+        let mut swapped_bins: Vec<String> = Vec::new();
+        for (name, part_path) in &verified {
+            let dst = install_dir.join(name);
+            if let Err(e) = atomic_install_binary(part_path, &dst) {
+                let mut rolled_back = false;
+                for prev_name in &swapped_bins {
+                    let prev_dst = install_dir.join(prev_name);
+                    let prev_bak = install_dir.join(format!("{prev_name}.prev"));
+                    if prev_bak.exists() && std::fs::rename(&prev_bak, &prev_dst).is_ok() {
+                        rolled_back = true;
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return MeshFrame::ActivateUpgradeAck {
+                    request_id,
+                    transfer_id,
+                    activated: false,
+                    installed_dir: install_dir_str,
+                    new_version: None,
+                    restarting: false,
+                    rolled_back,
+                    error: Some(format!("install '{name}' failed: {e}")),
+                };
+            }
+            swapped_bins.push(name.clone());
+            if name == "tmated" || name == "tmated.exe" {
+                installed_tmated = Some(dst);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+
+        let new_version = installed_tmated.as_deref().and_then(probe_binary_version);
+        let restarting = restart_daemon && installed_tmated.is_some();
+        if restarting && let Some(bin) = installed_tmated {
+            self.schedule_detached_upgrade_restart(
+                bin,
+                install_dir.clone(),
+                swapped_bins,
+                db_backup,
+                Some(DAEMON_VERSION.to_string()),
+                new_version.clone(),
+            );
+        }
+
+        self.record_audit(
+            "mesh",
+            "node.ota_activate",
+            &install_dir_str,
+            &format!(
+                "Activated {} staged binaries via Mesh L0 (restarting={restarting})",
+                verified.len()
+            ),
+        );
+
+        MeshFrame::ActivateUpgradeAck {
+            request_id,
+            transfer_id,
+            activated: true,
+            installed_dir: install_dir_str,
+            new_version,
+            restarting,
+            rolled_back: false,
+            error: None,
+        }
+    }
+
     pub(crate) fn is_github_cli_fallback_allowed(&self) -> bool {
         self.store
             .list_dynamic_credentials()
@@ -1753,6 +2075,10 @@ fi
                     target_os,
                     target_arch,
                     release_tag,
+                    None,
+                    None,
+                    None,
+                    false,
                 )
                 .await;
             return match resp {
@@ -1972,40 +2298,115 @@ fi
             });
         }
 
-        let commit = MeshFrame::CommitBinaryUpgrade {
-            transfer_id,
-            files: manifests,
-            restart_daemon: true,
+        // Prefer L0 Stage/Activate split; fall back to legacy CommitBinaryUpgrade when talking
+        // to an N-1 peer that responds with Unsupported.
+        let stage_req = MeshFrame::StageUpgrade {
+            request_id: format!("stage-{transfer_id}"),
+            transfer_id: transfer_id.clone(),
+            files: manifests.clone(),
+            target_version: Some(DAEMON_VERSION.to_string()),
         };
         let (installed_dir, mut new_version, restarting) =
-            match self.mesh.send_frame(peer_addr, &commit).await {
-                Ok(MeshFrame::CommitBinaryUpgradeAck {
-                    succeeded: true,
-                    installed_dir,
-                    new_version,
-                    restarting,
-                    ..
-                }) => (installed_dir, new_version, restarting),
-                Ok(MeshFrame::CommitBinaryUpgradeAck {
-                    succeeded: false,
+            match self.mesh.send_frame(peer_addr, &stage_req).await {
+                Ok(MeshFrame::StageUpgradeAck { staged: true, .. }) => {
+                    let activate_req = MeshFrame::ActivateUpgrade {
+                        request_id: format!("activate-{transfer_id}"),
+                        transfer_id: transfer_id.clone(),
+                        restart_daemon: true,
+                    };
+                    match self.mesh.send_frame(peer_addr, &activate_req).await {
+                        Ok(MeshFrame::ActivateUpgradeAck {
+                            activated: true,
+                            installed_dir,
+                            new_version,
+                            restarting,
+                            ..
+                        }) => (installed_dir, new_version, restarting),
+                        Ok(MeshFrame::ActivateUpgradeAck {
+                            activated: false,
+                            rolled_back,
+                            error,
+                            ..
+                        }) => {
+                            let suffix = if rolled_back { " (rolled back)" } else { "" };
+                            return Err(MeshOtaError::Failed(format!(
+                                "{}{suffix}",
+                                error.unwrap_or_else(|| "remote activate failed".to_string())
+                            )));
+                        }
+                        Ok(MeshFrame::Reject { reason }) => {
+                            return Err(MeshOtaError::UnsupportedByPeer(reason));
+                        }
+                        Ok(other) => {
+                            return Err(MeshOtaError::Failed(format!(
+                                "unexpected activate reply: {other:?}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(MeshOtaError::Failed(format!(
+                                "Mesh activate to {peer_addr} failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                Ok(MeshFrame::StageUpgradeAck {
+                    staged: false,
                     error,
                     ..
                 }) => {
                     return Err(MeshOtaError::Failed(
-                        error.unwrap_or_else(|| "remote commit failed".to_string()),
+                        error.unwrap_or_else(|| "remote stage verification failed".to_string()),
                     ));
+                }
+                Ok(MeshFrame::Unsupported { .. }) => {
+                    let commit = MeshFrame::CommitBinaryUpgrade {
+                        transfer_id,
+                        files: manifests,
+                        restart_daemon: true,
+                    };
+                    match self.mesh.send_frame(peer_addr, &commit).await {
+                        Ok(MeshFrame::CommitBinaryUpgradeAck {
+                            succeeded: true,
+                            installed_dir,
+                            new_version,
+                            restarting,
+                            ..
+                        }) => (installed_dir, new_version, restarting),
+                        Ok(MeshFrame::CommitBinaryUpgradeAck {
+                            succeeded: false,
+                            error,
+                            ..
+                        }) => {
+                            return Err(MeshOtaError::Failed(
+                                error.unwrap_or_else(|| "remote commit failed".to_string()),
+                            ));
+                        }
+                        Ok(MeshFrame::Reject { reason }) => {
+                            return Err(MeshOtaError::UnsupportedByPeer(reason));
+                        }
+                        Ok(other) => {
+                            return Err(MeshOtaError::Failed(format!(
+                                "unexpected commit reply: {other:?}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(MeshOtaError::Failed(format!(
+                                "Mesh commit to {peer_addr} failed: {e}"
+                            )));
+                        }
+                    }
                 }
                 Ok(MeshFrame::Reject { reason }) => {
                     return Err(MeshOtaError::UnsupportedByPeer(reason));
                 }
                 Ok(other) => {
                     return Err(MeshOtaError::Failed(format!(
-                        "unexpected commit reply: {other:?}"
+                        "unexpected stage reply: {other:?}"
                     )));
                 }
                 Err(e) => {
                     return Err(MeshOtaError::Failed(format!(
-                        "Mesh commit to {peer_addr} failed: {e}"
+                        "Mesh stage to {peer_addr} failed: {e}"
                     )));
                 }
             };

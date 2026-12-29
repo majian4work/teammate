@@ -2401,13 +2401,20 @@ impl TmatedEngine {
                     target_os,
                     target_arch,
                     release_tag,
-                    ..
+                    target_host,
+                    target_user,
+                    target_port,
+                    delegated,
                 } => {
                     self.handle_execute_remote_bootstrap(
                         server_id,
                         target_os,
                         target_arch,
                         release_tag,
+                        target_host,
+                        target_user,
+                        target_port,
+                        delegated,
                     )
                     .await
                 }
@@ -5695,6 +5702,10 @@ mod env_sync_tests {
                 "linux".into(),
                 "aarch64".into(),
                 None,
+                None,
+                None,
+                None,
+                false,
             )
             .await;
         match resp {
