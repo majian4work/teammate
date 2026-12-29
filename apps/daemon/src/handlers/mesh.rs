@@ -563,9 +563,7 @@ impl TmatedEngine {
                     protocol_version: 0,
                     min_supported_protocol: 0,
                     app_version: srv.daemon_version.clone().unwrap_or_default(),
-                    reason:
-                        "unrecognized / foreign peer (pre-Epoch-1 daemon); SSH reinstall required"
-                            .to_string(),
+                    reason: "older version; needs update over SSH".to_string(),
                     detected_at_ms: srv.name_updated_at_ms,
                     foreign: true,
                 });

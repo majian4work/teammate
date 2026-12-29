@@ -608,7 +608,7 @@ impl MeshSyncEngine {
                             protocol_version: 0,
                             min_supported_protocol: 0,
                             app_version: String::new(),
-                            reason: "unrecognized / foreign peer closed connection after mTLS Hello (pre-Epoch-1 daemon); SSH reinstall required".to_string(),
+                            reason: "older version (closed connection after mTLS Hello); needs update over SSH".to_string(),
                             detected_at_ms: Utc::now().timestamp_millis(),
                             foreign: true,
                         });
@@ -631,9 +631,7 @@ impl MeshSyncEngine {
                         protocol_version: 0,
                         min_supported_protocol: 0,
                         app_version: String::new(),
-                        reason: format!(
-                            "unrecognized / foreign peer ({err}); SSH reinstall required"
-                        ),
+                        reason: format!("older version ({err}); needs update over SSH"),
                         detected_at_ms: Utc::now().timestamp_millis(),
                         foreign: true,
                     });
@@ -674,13 +672,11 @@ impl MeshSyncEngine {
                     let (sid, dname) = self.resolve_peer_identity(&effective_nid, peer_addr);
                     let detail = if is_foreign {
                         format!(
-                            "foreign / unrecognized peer epoch {epoch} (expected epoch {EPOCH}); SSH reinstall required"
+                            "older version (epoch {epoch}, expected {EPOCH}); needs update over SSH"
                         )
                     } else {
-                        reason.unwrap_or_else(|| {
-                            "incompatible protocol or L0 range; upgrade or SSH reinstall required"
-                                .into()
-                        })
+                        reason
+                            .unwrap_or_else(|| "incompatible protocol version; needs update".into())
                     };
                     self.record_incompatible_peer(IncompatiblePeerInfo {
                         server_id: sid,
@@ -733,11 +729,11 @@ impl MeshSyncEngine {
                     reason: reason.unwrap_or_else(|| {
                         if is_foreign {
                             format!(
-                                "foreign / unrecognized peer epoch {epoch} (expected epoch {EPOCH}); SSH reinstall required"
+                                "older version (epoch {epoch}, expected {EPOCH}); needs update over SSH"
                             )
                         } else if !l0_ok {
                             format!(
-                                "no overlapping L0 control version (peer={l0_supported:?}, local={L0_SUPPORTED:?}); SSH reinstall required"
+                                "no overlapping L0 control version (peer={l0_supported:?}, local={L0_SUPPORTED:?}); needs update over SSH"
                             )
                         } else {
                             "protocol mismatch (control-only)".into()
@@ -763,9 +759,7 @@ impl MeshSyncEngine {
                     protocol_version: 0,
                     min_supported_protocol: 0,
                     app_version: String::new(),
-                    reason: format!(
-                        "peer rejected Hello ({reason}); manual/SSH reinstall required"
-                    ),
+                    reason: format!("peer rejected Hello ({reason}); needs update over SSH"),
                     detected_at_ms: Utc::now().timestamp_millis(),
                     foreign: true,
                 });
@@ -786,8 +780,7 @@ impl MeshSyncEngine {
                     protocol_version: 0,
                     min_supported_protocol: 0,
                     app_version: String::new(),
-                    reason: "unrecognized / foreign peer response to Hello; SSH reinstall required"
-                        .into(),
+                    reason: "unexpected Hello response; needs update over SSH".into(),
                     detected_at_ms: Utc::now().timestamp_millis(),
                     foreign: true,
                 });
@@ -1086,11 +1079,11 @@ impl MeshSyncEngine {
                 {
                     let reason = if is_foreign {
                         format!(
-                            "foreign / unrecognized peer epoch {epoch} (expected epoch {EPOCH}; SSH reinstall required)"
+                            "older version (epoch {epoch}, expected {EPOCH}); needs update over SSH"
                         )
                     } else if negotiated_l0.is_none() {
                         format!(
-                            "no overlapping L0 control version (peer={l0_supported:?}, local={L0_SUPPORTED:?}; manual/SSH reinstall to {MIN_COMPAT_VERSION} required)"
+                            "no overlapping L0 control version (peer={l0_supported:?}, local={L0_SUPPORTED:?}); needs update over SSH to {MIN_COMPAT_VERSION}"
                         )
                     } else {
                         format!(
@@ -1529,7 +1522,7 @@ impl MeshSyncEngine {
                 {
                     let msg = if is_foreign {
                         format!(
-                            "foreign / unrecognized peer epoch {epoch} (expected epoch {EPOCH}; SSH reinstall required)"
+                            "older version (epoch {epoch}, expected {EPOCH}); needs update over SSH"
                         )
                     } else {
                         reason.unwrap_or_else(|| {
@@ -2966,7 +2959,12 @@ mod tests {
             "HelloAck with missing epoch must be classified Foreign"
         );
         assert!(
-            incompat[0].reason.contains("foreign"),
+            incompat[0].reason.contains("needs update over SSH")
+                && !incompat[0].reason.to_ascii_lowercase().contains("foreign")
+                && !incompat[0]
+                    .reason
+                    .to_ascii_lowercase()
+                    .contains("reinstall"),
             "unexpected reason: {}",
             incompat[0].reason
         );
