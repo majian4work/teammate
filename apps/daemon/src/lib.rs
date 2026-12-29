@@ -348,6 +348,48 @@ pub struct UpgradeResultRecord {
     pub swapped_binaries: Vec<String>,
 }
 
+/// Parse the stdout of `<binary> --version` into a canonical version string matching
+/// `DAEMON_VERSION` (`TMATE_BUILD_VERSION`, e.g. `0.4.0+abcdef1 (2026-12-28 15:46Z)`).
+///
+/// Handles:
+/// - `tmated 0.4.0+abcdef1 (debug, 2026-12-28 15:46Z)` -> `0.4.0+abcdef1 (2026-12-28 15:46Z)`
+/// - `tmated 0.4.0+abcdef1 (2026-12-28 15:46Z)` -> `0.4.0+abcdef1 (2026-12-28 15:46Z)`
+/// - `tmated 0.3.1` -> `0.3.1`
+/// - `tmated.exe v0.3.1+abcdef1` -> `0.3.1+abcdef1`
+/// - `0.4.0` -> `0.4.0`
+fn parse_binary_version_output(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut rest = line;
+    if let Some((first, after)) = line.split_once(char::is_whitespace) {
+        let starts_like_version = first.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || (first.starts_with('v') && first.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+        if !starts_like_version {
+            rest = after.trim_start();
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('v') && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        rest = &rest[1..];
+    }
+    // Strip the optional build profile inside the trailing metadata paren
+    // (`0.4.0+abc (debug, 2026-12-28 15:46Z)` -> `0.4.0+abc (2026-12-28 15:46Z)`)
+    // so equality comparisons against `DAEMON_VERSION` (`TMATE_BUILD_VERSION`) match.
+    if let Some(open) = rest.rfind(" (")
+        && rest.ends_with(')')
+    {
+        let inner = &rest[open + 2..rest.len() - 1];
+        if let Some((_profile, date)) = inner.split_once(", ") {
+            let date = date.trim();
+            if !date.is_empty() {
+                return Some(format!("{} ({date})", &rest[..open]));
+            }
+        }
+    }
+    Some(rest.to_string())
+}
+
 fn probe_binary_version(bin: &Path) -> Option<String> {
     let out = hidden_command(bin)
         .arg("--version")
@@ -357,8 +399,8 @@ fn probe_binary_version(bin: &Path) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    text.split_whitespace().last().map(|s| s.to_string())
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_binary_version_output(&text)
 }
 
 /// Quote a single command-line argument according to Microsoft's `CommandLineToArgvW`
@@ -10265,5 +10307,44 @@ mod env_sync_tests {
             join_windows_cmdline_args(&args),
             r#"--data-dir "C:\Users\John Doe\tmate data\\" --name "box \"alpha\"" --sandbox"#
         );
+    }
+
+    #[test]
+    fn parse_binary_version_output_matches_daemon_version_and_legacy_forms() {
+        // Current `tmated --version` format with profile + UTC date suffix must equal DAEMON_VERSION.
+        let full = format!("tmated {}\n", tmate_domain::FULL_VERSION);
+        assert_eq!(
+            parse_binary_version_output(&full).as_deref(),
+            Some(DAEMON_VERSION)
+        );
+        assert_eq!(
+            parse_binary_version_output("tmated 0.4.0+16c942f (debug, 2026-12-28 15:46Z)")
+                .as_deref(),
+            Some("0.4.0+16c942f (2026-12-28 15:46Z)")
+        );
+        assert_eq!(
+            parse_binary_version_output("tmated.exe 0.4.0+16c942f (release, 2026-12-28 15:46Z)")
+                .as_deref(),
+            Some("0.4.0+16c942f (2026-12-28 15:46Z)")
+        );
+        // Without profile in parens
+        assert_eq!(
+            parse_binary_version_output("tmated 0.4.0+16c942f (2026-12-28 15:46Z)").as_deref(),
+            Some("0.4.0+16c942f (2026-12-28 15:46Z)")
+        );
+        // Legacy forms without date suffix
+        assert_eq!(
+            parse_binary_version_output("tmated 0.3.1\r\n").as_deref(),
+            Some("0.3.1")
+        );
+        assert_eq!(
+            parse_binary_version_output("tmated.exe v0.2.4+7d9f023").as_deref(),
+            Some("0.2.4+7d9f023")
+        );
+        assert_eq!(
+            parse_binary_version_output("0.4.0").as_deref(),
+            Some("0.4.0")
+        );
+        assert_eq!(parse_binary_version_output("   \n  "), None);
     }
 }
