@@ -3814,7 +3814,7 @@ impl TmateApp {
             .filter(|id| !self.is_node_updating(id))
             .collect();
         if !local_needs_update && remote_ids.is_empty() {
-            self.banner_message = Some("All nodes are already up to date.".to_string());
+            self.banner_message = Some(t(self.locale, TextKey::AllServersUpToDate).to_string());
             cx.notify();
             return;
         }
@@ -4852,7 +4852,7 @@ impl TmateApp {
                     return srv.display_name.clone();
                 }
                 if self.is_local_server_id(server_id) {
-                    "Local".to_string()
+                    t(loc, TextKey::LocalServerLabel).to_string()
                 } else {
                     server_id.to_string()
                 }
@@ -9775,8 +9775,64 @@ mod tests {
                     "{rel}:{} renders internal `st.node_id` in UI text; use `self.local_server_slug()` instead.",
                     idx + 1
                 );
+                assert!(
+                    !trimmed.contains("sess.server_id, dir_short"),
+                    "{rel}:{} formats raw `sess.server_id` into UI text; use `self.team_server_label(&sess.server_id)` instead.",
+                    idx + 1
+                );
             }
         }
+    }
+
+    #[test]
+    fn desktop_ui_guards_against_known_hardcoded_english_regressions() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        const BANNED_LITERALS: &[&str] = &[
+            "\"Schedule: {cron}\"",
+            "\"Event: {event_type}\"",
+            "\"Manual Setup: {server_label}\"",
+            "\"not attached\"",
+            "\"All nodes are already up to date.\"",
+            "\"Copied Mesh join command.\"",
+            "\"tmated (Local Daemon)\"",
+            "\"tmated (Local Daemon · SANDBOX)\"",
+        ];
+        for rel in [
+            "src/lib.rs",
+            "src/views.rs",
+            "src/modals.rs",
+            "src/team_chat.rs",
+        ] {
+            let path = manifest_dir.join(rel);
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for banned in BANNED_LITERALS {
+                    assert!(
+                        !trimmed.contains(banned),
+                        "{rel}:{} contains hardcoded English UI literal {banned}; move it to crates/i18n.",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strip_embedded_utc_timestamp_removes_duplicate_utc_build_suffix() {
+        assert_eq!(
+            crate::views::strip_embedded_utc_timestamp("0.4.0+c087a44 (2026-12-29 13:03Z)"),
+            "0.4.0+c087a44"
+        );
+        assert_eq!(
+            crate::views::strip_embedded_utc_timestamp("0.4.0+c087a44"),
+            "0.4.0+c087a44"
+        );
     }
 
     #[test]

@@ -416,6 +416,28 @@ pub enum TextKey {
     PairMeshMtlsListenerLabel,
     TeamHopLabel,
     StatusReconnecting,
+    BotStatusActive,
+    BotStatusPaused,
+    BotTriggerSchedulePrefix,
+    BotTriggerEventPrefix,
+    BotTriggerManual,
+    LocalServerLabel,
+    ManualSetupModalTitle,
+    CopiedMeshJoinCommand,
+    AllServersUpToDate,
+    PreviewTruncatedNotice,
+    DebugLocalDaemonTitle,
+    DebugLocalDaemonSandboxTitle,
+    DebugBuildUnknownOlder,
+    DebugMeshDisabled,
+    DebugViewportUnmeasured,
+    DebugUnknownLabel,
+    DebugOffsetLabel,
+    DebugGridLabel,
+    DebugNotAttached,
+    DebugRunnerVersionUnknown,
+    DebugRemoteUnknown,
+    ConfirmStopAction,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1617,6 +1639,74 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::StatusReconnecting) => "Reconnecting…",
         (Locale::ZhCn, TextKey::StatusReconnecting) => "正在重连…",
+
+        (Locale::En, TextKey::BotStatusActive) => "Active",
+        (Locale::ZhCn, TextKey::BotStatusActive) => "运行中",
+
+        (Locale::En, TextKey::BotStatusPaused) => "Paused",
+        (Locale::ZhCn, TextKey::BotStatusPaused) => "已暂停",
+
+        (Locale::En, TextKey::BotTriggerSchedulePrefix) => "Schedule",
+        (Locale::ZhCn, TextKey::BotTriggerSchedulePrefix) => "定时",
+
+        (Locale::En, TextKey::BotTriggerEventPrefix) => "Event",
+        (Locale::ZhCn, TextKey::BotTriggerEventPrefix) => "事件",
+
+        (Locale::En, TextKey::BotTriggerManual) => "Manual",
+        (Locale::ZhCn, TextKey::BotTriggerManual) => "手动",
+
+        (Locale::En, TextKey::LocalServerLabel) => "Local",
+        (Locale::ZhCn, TextKey::LocalServerLabel) => "本机",
+
+        (Locale::En, TextKey::ManualSetupModalTitle) => "Manual Setup",
+        (Locale::ZhCn, TextKey::ManualSetupModalTitle) => "手动配置",
+
+        (Locale::En, TextKey::CopiedMeshJoinCommand) => "Copied Mesh join command.",
+        (Locale::ZhCn, TextKey::CopiedMeshJoinCommand) => "已复制 Mesh 加入命令。",
+
+        (Locale::En, TextKey::AllServersUpToDate) => "All servers are already up to date.",
+        (Locale::ZhCn, TextKey::AllServersUpToDate) => "所有服务器均已是最新版本。",
+
+        (Locale::En, TextKey::PreviewTruncatedNotice) => {
+            "(Preview truncated at 256 KiB to preserve low memory)"
+        }
+        (Locale::ZhCn, TextKey::PreviewTruncatedNotice) => "（为节省内存，预览已截断至 256 KiB）",
+
+        (Locale::En, TextKey::DebugLocalDaemonTitle) => "tmated (Local Daemon)",
+        (Locale::ZhCn, TextKey::DebugLocalDaemonTitle) => "tmated（本机守护进程）",
+
+        (Locale::En, TextKey::DebugLocalDaemonSandboxTitle) => "tmated (Local Daemon · SANDBOX)",
+        (Locale::ZhCn, TextKey::DebugLocalDaemonSandboxTitle) => "tmated（本机守护进程 · 沙箱）",
+
+        (Locale::En, TextKey::DebugBuildUnknownOlder) => "unknown (older tmated)",
+        (Locale::ZhCn, TextKey::DebugBuildUnknownOlder) => "未知（旧版 tmated）",
+
+        (Locale::En, TextKey::DebugMeshDisabled) => "disabled",
+        (Locale::ZhCn, TextKey::DebugMeshDisabled) => "未启用",
+
+        (Locale::En, TextKey::DebugViewportUnmeasured) => "unmeasured",
+        (Locale::ZhCn, TextKey::DebugViewportUnmeasured) => "未测量",
+
+        (Locale::En, TextKey::DebugUnknownLabel) => "unknown",
+        (Locale::ZhCn, TextKey::DebugUnknownLabel) => "未知",
+
+        (Locale::En, TextKey::DebugOffsetLabel) => "offset",
+        (Locale::ZhCn, TextKey::DebugOffsetLabel) => "偏移",
+
+        (Locale::En, TextKey::DebugGridLabel) => "grid",
+        (Locale::ZhCn, TextKey::DebugGridLabel) => "网格",
+
+        (Locale::En, TextKey::DebugNotAttached) => "not attached",
+        (Locale::ZhCn, TextKey::DebugNotAttached) => "未附着",
+
+        (Locale::En, TextKey::DebugRunnerVersionUnknown) => "legacy/unknown",
+        (Locale::ZhCn, TextKey::DebugRunnerVersionUnknown) => "旧版/未知",
+
+        (Locale::En, TextKey::DebugRemoteUnknown) => "Remote / Unknown",
+        (Locale::ZhCn, TextKey::DebugRemoteUnknown) => "远程/未知",
+
+        (Locale::En, TextKey::ConfirmStopAction) => "Confirm stop?",
+        (Locale::ZhCn, TextKey::ConfirmStopAction) => "确认停止？",
     }
 }
 

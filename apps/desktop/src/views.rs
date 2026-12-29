@@ -67,6 +67,37 @@ pub(crate) fn format_version_for_display(ver: &str) -> String {
     ver.to_string()
 }
 
+/// Strip an embedded ` (YYYY-MM-DD HH:MMZ)` UTC timestamp from a version string
+/// when the caller renders the local build timestamp separately.
+pub(crate) fn strip_embedded_utc_timestamp(ver: &str) -> String {
+    let bytes = ver.as_bytes();
+    if bytes.len() < 19 {
+        return ver.to_string();
+    }
+    for i in 0..=bytes.len() - 19 {
+        let slice = &bytes[i..i + 19];
+        if slice[0] == b'('
+            && slice[5] == b'-'
+            && slice[8] == b'-'
+            && slice[11] == b' '
+            && slice[14] == b':'
+            && slice[17] == b'Z'
+            && slice[18] == b')'
+        {
+            let start = if i > 0 && bytes[i - 1] == b' ' {
+                i - 1
+            } else {
+                i
+            };
+            let mut out = String::with_capacity(ver.len());
+            out.push_str(&ver[..start]);
+            out.push_str(&ver[i + 19..]);
+            return out.trim().to_string();
+        }
+    }
+    ver.to_string()
+}
+
 /// Pick a distinct semantic theme color for a detected coding agent tab.
 ///
 /// The first instance of each known agent gets its signature accent color; if multiple tabs
@@ -1516,7 +1547,7 @@ impl TmateApp {
                             .pt_2()
                             .text_xs()
                             .text_color(cx.theme().yellow)
-                            .child("(Preview truncated at 256 KiB to preserve low memory)"),
+                            .child(t(loc, TextKey::PreviewTruncatedNotice)),
                     );
                 }
                 (
@@ -2720,11 +2751,15 @@ impl TmateApp {
                 let rule_toggle = rule.clone();
                 let enabled = rule.enabled;
                 let trigger_label = match &rule.trigger {
-                    tmate_domain::BotTrigger::Schedule { cron } => format!("Schedule: {cron}"),
-                    tmate_domain::BotTrigger::Event { event_type } => {
-                        format!("Event: {event_type}")
+                    tmate_domain::BotTrigger::Schedule { cron } => {
+                        format!("{}: {cron}", t(loc, TextKey::BotTriggerSchedulePrefix))
                     }
-                    tmate_domain::BotTrigger::Manual => "Manual".to_string(),
+                    tmate_domain::BotTrigger::Event { event_type } => {
+                        format!("{}: {event_type}", t(loc, TextKey::BotTriggerEventPrefix))
+                    }
+                    tmate_domain::BotTrigger::Manual => {
+                        t(loc, TextKey::BotTriggerManual).to_string()
+                    }
                 };
                 let rid_ctx = rid_del.clone();
                 rows.push(
@@ -2753,7 +2788,11 @@ impl TmateApp {
                                 .child(div().text_sm().font_semibold().child(format!(
                                     "{}  [{}]",
                                     rule.name,
-                                    if rule.enabled { "Active" } else { "Paused" }
+                                    if rule.enabled {
+                                        t(loc, TextKey::BotStatusActive)
+                                    } else {
+                                        t(loc, TextKey::BotStatusPaused)
+                                    }
                                 )))
                                 .child(
                                     div()
@@ -4679,8 +4718,9 @@ impl TmateApp {
             let app_ver = env!("CARGO_PKG_VERSION");
             let version_line = if let Some(st) = self.snapshot.status.as_ref() {
                 format!(
-                    "v{app_ver} · tmated v{} · protocol v{}",
+                    "v{app_ver} · tmated v{} · {} v{}",
                     format_version_for_display(&st.daemon_version),
+                    t(loc, TextKey::ProtocolLabel),
                     st.protocol_version
                 )
             } else {
@@ -5609,7 +5649,7 @@ impl TmateApp {
         let viewport_str = self
             .last_viewport_size
             .map(|(c, r)| format!("{c}x{r}"))
-            .unwrap_or_else(|| "unmeasured".to_string());
+            .unwrap_or_else(|| t(loc, TextKey::DebugViewportUnmeasured).to_string());
 
         let mut col = v_flex()
             .flex_1()
@@ -5666,7 +5706,9 @@ impl TmateApp {
                             .child(format!(
                                 "{}: {} · {}: {} · {}: {} · {}: {}",
                                 t(loc, TextKey::DebugBuildLabel),
-                                desktop_mtime.as_deref().unwrap_or("unknown"),
+                                desktop_mtime
+                                    .as_deref()
+                                    .unwrap_or(t(loc, TextKey::DebugUnknownLabel)),
                                 t(loc, TextKey::DebugViewportLabel),
                                 viewport_str,
                                 t(loc, TextKey::DebugBuffersLabel),
@@ -5693,7 +5735,7 @@ impl TmateApp {
             let build_local = st
                 .build_mtime
                 .map(format_local_datetime)
-                .unwrap_or_else(|| "unknown (older tmated)".to_string());
+                .unwrap_or_else(|| t(loc, TextKey::DebugBuildUnknownOlder).to_string());
             let mesh_str = st
                 .mesh_listen_addr
                 .as_deref()
@@ -5704,7 +5746,7 @@ impl TmateApp {
                         addr.to_string()
                     }
                 })
-                .unwrap_or_else(|| "disabled".to_string());
+                .unwrap_or_else(|| t(loc, TextKey::DebugMeshDisabled).to_string());
 
             versions_card = versions_card.child(
                 v_flex()
@@ -5717,9 +5759,9 @@ impl TmateApp {
                             .justify_between()
                             .items_center()
                             .child(div().text_xs().font_semibold().child(if st.sandbox_mode {
-                                "tmated (Local Daemon · SANDBOX)"
+                                t(loc, TextKey::DebugLocalDaemonSandboxTitle)
                             } else {
-                                "tmated (Local Daemon)"
+                                t(loc, TextKey::DebugLocalDaemonTitle)
                             }))
                             .child(
                                 h_flex()
@@ -6149,12 +6191,20 @@ impl TmateApp {
                     .get(&sess.id)
                     .map(|b| {
                         format!(
-                            "offset {} · grid {}x{}",
-                            b.next_offset, b.negotiated_cols, b.negotiated_rows
+                            "{} {} · {} {}x{}",
+                            t(loc, TextKey::DebugOffsetLabel),
+                            b.next_offset,
+                            t(loc, TextKey::DebugGridLabel),
+                            b.negotiated_cols,
+                            b.negotiated_rows
                         )
                     })
-                    .unwrap_or_else(|| "not attached".to_string());
-                let runner_ver = sess.runner_version.as_deref().unwrap_or("legacy/unknown");
+                    .unwrap_or_else(|| t(loc, TextKey::DebugNotAttached).to_string());
+                let runner_ver = sess
+                    .runner_version
+                    .as_deref()
+                    .map(strip_embedded_utc_timestamp)
+                    .unwrap_or_else(|| t(loc, TextKey::DebugRunnerVersionUnknown).to_string());
                 let runner_pid = sess
                     .runner_pid
                     .map(|p| p.to_string())
@@ -6166,8 +6216,12 @@ impl TmateApp {
                 let (vt_label, vt_color) = match sess.runner_vt_snapshot {
                     Some(true) => (t(loc, TextKey::DebugVtSnapshotReady), cx.theme().green),
                     Some(false) => (t(loc, TextKey::DebugLegacyRunner), cx.theme().yellow),
-                    None => ("Remote / Unknown", cx.theme().muted_foreground),
+                    None => (
+                        t(loc, TextKey::DebugRemoteUnknown),
+                        cx.theme().muted_foreground,
+                    ),
                 };
+                let srv_label = self.team_server_label(&sess.server_id);
 
                 runners_card = runners_card.child(
                     h_flex()
@@ -6187,10 +6241,7 @@ impl TmateApp {
                                         .items_center()
                                         .gap_2()
                                         .child(div().text_xs().font_semibold().truncate().child(
-                                            format!(
-                                                "[{}] {}{}",
-                                                sess.server_id, dir_short, agent_part
-                                            ),
+                                            format!("[{srv_label}] {dir_short}{agent_part}"),
                                         ))
                                         .child(
                                             div()

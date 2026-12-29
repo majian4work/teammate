@@ -155,7 +155,7 @@ impl TmateApp {
             if srv.is_local_alias {
                 format!("{} {}", srv.id, t(loc, TextKey::ServerLocalAliasSuffix))
             } else if srv.id == "local" {
-                "Local".to_string()
+                t(loc, TextKey::LocalServerLabel).to_string()
             } else {
                 srv.display_name.clone()
             }
@@ -1108,7 +1108,10 @@ impl TmateApp {
         v_flex()
             .w_full()
             .overflow_hidden()
-            .child(self.render_modal_header(format!("Manual Setup: {server_label}"), cx))
+            .child(self.render_modal_header(
+                format!("{}: {server_label}", t(loc, TextKey::ManualSetupModalTitle)),
+                cx,
+            ))
             .child(os_tab_bar)
             .child(
                 div()
@@ -2022,8 +2025,10 @@ impl TmateApp {
                                                 .icon(IconName::Copy)
                                                 .label(t(loc, TextKey::ActionCopy))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.banner_message =
-                                                        Some("Copied Mesh join command.".into());
+                                                    this.banner_message = Some(
+                                                        t(loc, TextKey::CopiedMeshJoinCommand)
+                                                            .to_string(),
+                                                    );
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(cmd_copy.clone()),
                                                     );

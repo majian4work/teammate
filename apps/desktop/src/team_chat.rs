@@ -2144,19 +2144,50 @@ impl TmateApp {
                         let live_sess = self.member_live_pane(member, team.kind);
                         let is_live = live_sess.is_some();
                         let jump_sess = live_sess.or_else(|| self.member_jump_pane(member));
-                        let alias = if !member.alias.is_empty() {
-                            member.alias.clone()
+                        let raw_alias = member.alias.trim();
+                        let alias_is_internal_id = raw_alias.is_empty()
+                            || raw_alias.starts_with("pane-")
+                            || raw_alias.starts_with("ws-");
+                        let display_name = if !alias_is_internal_id {
+                            raw_alias.to_string()
+                        } else if let Some(sess) = jump_sess {
+                            let detected_agent = self.pane_detected_agent(sess);
+                            let clean_title = crate::clean_terminal_tab_title(&sess.title);
+                            let short_addr = format!(
+                                "{}/{}/{}",
+                                sess.workspace_label(),
+                                sess.tab_label(),
+                                sess.pane_label()
+                            );
+                            if let Some(agent) = detected_agent {
+                                format!("{agent} ({short_addr})")
+                            } else if !clean_title.is_empty() {
+                                format!("{clean_title} ({short_addr})")
+                            } else {
+                                short_addr
+                            }
                         } else {
-                            member.workspace_id.clone()
+                            let ws_name = self
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .find(|s| s.workspace_id == member.workspace_id)
+                                .map(|s| s.workspace_name.clone())
+                                .filter(|n| !n.trim().is_empty());
+                            ws_name.unwrap_or_else(|| member.workspace_id.clone())
                         };
-                        let label_text = if alias.contains('/') {
-                            format!("@{alias}")
+                        let label_text = if !alias_is_internal_id && display_name.contains('/') {
+                            format!("@{display_name}")
                         } else {
                             let effective_srv_id = jump_sess
                                 .map(|s| s.server_id.as_str())
                                 .unwrap_or(member.server_id.as_str());
                             let srv_label = self.team_server_label(effective_srv_id);
-                            format!("@{alias} · {srv_label}")
+                            if !alias_is_internal_id {
+                                format!("@{display_name} · {srv_label}")
+                            } else {
+                                format!("{display_name} · {srv_label}")
+                            }
                         };
                         let jump_sid = jump_sess.map(|s| s.id.clone());
                         let rm_ws_id = member.workspace_id.clone();
