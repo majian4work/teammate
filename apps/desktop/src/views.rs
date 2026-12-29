@@ -3135,6 +3135,7 @@ impl TmateApp {
                             ServerStatus::NotInitialized => cx.theme().yellow,
                             ServerStatus::Offline => cx.theme().red,
                             ServerStatus::Upgrading => cx.theme().accent_foreground,
+                            ServerStatus::Foreign => cx.theme().warning,
                         };
                         let detail = if srv.status == ServerStatus::Online {
                             let ver_prefix = srv
@@ -3146,6 +3147,38 @@ impl TmateApp {
                                 "{ver_prefix}{}/{}",
                                 srv.capabilities.os, srv.capabilities.arch,
                             )
+                        } else if srv.status == ServerStatus::Foreign {
+                            let foreign_ver = srv
+                                .daemon_version
+                                .as_deref()
+                                .filter(|v| !v.trim().is_empty())
+                                .or_else(|| {
+                                    self.snapshot
+                                        .incompatible
+                                        .peers
+                                        .iter()
+                                        .find(|p| {
+                                            srv.node_id.as_deref() == Some(p.node_id.as_str())
+                                                || srv.id == p.server_id
+                                        })
+                                        .map(|p| p.app_version.as_str())
+                                        .filter(|v| !v.trim().is_empty())
+                                });
+                            if let Some(ver) = foreign_ver {
+                                let short_ver = format_version_for_display(ver);
+                                match loc {
+                                    Locale::En => format!(
+                                        "{} runs incompatible v{short_ver} — reinstall over SSH",
+                                        self.server_display_label(&srv.id)
+                                    ),
+                                    Locale::ZhCn => format!(
+                                        "{} 运行不兼容的 v{short_ver} — 请通过 SSH 重装",
+                                        self.server_display_label(&srv.id)
+                                    ),
+                                }
+                            } else {
+                                t(loc, TextKey::CompatPeerForeignReason).to_string()
+                            }
                         } else if srv.status == ServerStatus::Offline {
                             if let Some(addr) = &srv.mesh_addr {
                                 format!("Offline · {addr}")
@@ -3336,6 +3369,17 @@ impl TmateApp {
                                         )
                                         .child(t(loc, TextKey::ConnectingToServer)),
                                 );
+                            } else if srv.status == ServerStatus::Foreign {
+                                right = right.child(
+                                    Button::new(("srv-setup", idx))
+                                        .primary()
+                                        .small()
+                                        .h(px(NODE_CHIP_H))
+                                        .label(t(loc, TextKey::ActionReinstallServer))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.connect_server(sid.clone(), cx);
+                                        })),
+                                );
                             } else {
                                 right = right.child(
                                     Button::new(("srv-setup", idx))
@@ -3370,6 +3414,7 @@ impl TmateApp {
                         let can_rename_srv = !srv.is_local_alias;
                         let _ = &sid_custom;
 
+                        let allow_restart = srv.status != ServerStatus::Foreign;
                         {
                             let sid_menu = sid_rm.clone();
                             let removable = srv.id != "local";
@@ -3389,7 +3434,7 @@ impl TmateApp {
                                                     server_id: sid_menu.clone(),
                                                     removable,
                                                     incompatible_node_id: incompat_nid.clone(),
-                                                    allow_restart: true,
+                                                    allow_restart,
                                                     env_action: env_meta.clone(),
                                                     can_rename: can_rename_srv,
                                                 },
@@ -3432,7 +3477,7 @@ impl TmateApp {
                                             server_id: sid_ctx.clone(),
                                             removable: removable_ctx,
                                             incompatible_node_id: incompat_nid_ctx.clone(),
-                                            allow_restart: true,
+                                            allow_restart,
                                             env_action: env_action_meta.clone(),
                                             can_rename: can_rename_srv,
                                         },
@@ -3480,6 +3525,8 @@ impl TmateApp {
                     let already_listed = self.snapshot.servers.iter().any(|s| {
                         s.node_id.as_deref() == Some(peer.node_id.as_str())
                             || s.id == peer.server_id
+                            || (!peer.mesh_addr.is_empty()
+                                && s.mesh_addr.as_deref() == Some(peer.mesh_addr.as_str()))
                     });
                     if already_listed {
                         continue;
@@ -3615,48 +3662,72 @@ impl TmateApp {
                                             })),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "srv-incompat-upd-wrap-{}",
+                                    .when(is_foreign, |el| {
+                                        let peer_reinstall_target = peer_target.clone();
+                                        el.child(
+                                            Button::new(SharedString::from(format!(
+                                                "srv-incompat-reinstall-{}",
                                                 peer.node_id
                                             )))
-                                            .when_some(incompat_release_tooltip.clone(), |w, tip| {
-                                                w.tooltip(move |window, cx| {
-                                                    gpui_kit::component::tooltip::Tooltip::new(
-                                                        tip.clone(),
-                                                    )
-                                                    .build(window, cx)
-                                                })
-                                            })
-                                            .child(
-                                                Button::new(SharedString::from(format!(
-                                                    "srv-incompat-upd-{}",
+                                            .primary()
+                                            .small()
+                                            .h(px(24.0))
+                                            .label(t(loc, TextKey::ActionReinstallServer))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.connect_server(
+                                                    peer_reinstall_target.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    })
+                                    .when(!is_foreign, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "srv-incompat-upd-wrap-{}",
                                                     peer.node_id
                                                 )))
-                                                .primary()
-                                                .small()
-                                                .h(px(24.0))
-                                                .loading(is_updating)
-                                                .disabled(
-                                                    is_updating || !latest_release_compatible,
+                                                .when_some(
+                                                    incompat_release_tooltip.clone(),
+                                                    |w, tip| {
+                                                        w.tooltip(move |window, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                tip.clone(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                    },
                                                 )
-                                                .label(if is_updating {
-                                                    t(loc, TextKey::UpdateStatusUpdating)
-                                                } else {
-                                                    t(loc, TextKey::UpdateNodeAction)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_upgrade_node(
-                                                        peer_target.clone(),
-                                                        tmate_protocol::UpdateSource::GithubRelease,
-                                                        None,
-                                                        rel_tag.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                            ),
-                                    )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "srv-incompat-upd-{}",
+                                                        peer.node_id
+                                                    )))
+                                                    .primary()
+                                                    .small()
+                                                    .h(px(24.0))
+                                                    .loading(is_updating)
+                                                    .disabled(
+                                                        is_updating || !latest_release_compatible,
+                                                    )
+                                                    .label(if is_updating {
+                                                        t(loc, TextKey::UpdateStatusUpdating)
+                                                    } else {
+                                                        t(loc, TextKey::UpdateNodeAction)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_upgrade_node(
+                                                            peer_target.clone(),
+                                                            tmate_protocol::UpdateSource::GithubRelease,
+                                                            None,
+                                                            rel_tag.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!(
                                             "srv-incompat-overflow-{}",
@@ -5785,6 +5856,7 @@ impl TmateApp {
                 let status_color = match srv.status {
                     ServerStatus::Online => cx.theme().green,
                     ServerStatus::Upgrading => cx.theme().yellow,
+                    ServerStatus::Foreign => cx.theme().warning,
                     ServerStatus::NotInitialized | ServerStatus::Offline => {
                         cx.theme().muted_foreground
                     }

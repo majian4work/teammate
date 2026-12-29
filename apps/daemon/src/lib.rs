@@ -3337,20 +3337,27 @@ impl TmatedEngine {
             events_pulled: sum.events_pulled,
             events_pushed: sum.events_pushed,
         };
-        if report.events_pulled > 0 || report.events_pushed > 0 || report.peers_offline > 0 {
+        if report.events_pulled > 0
+            || report.events_pushed > 0
+            || report.peers_offline > 0
+            || sum.peers_foreign > 0
+            || sum.status_changed
+        {
             self.emit_event(
                 "mesh.synced",
                 &self.node_id,
                 format!(
-                    "Mesh sync: {}/{} online (pulled {}, pushed {})",
+                    "Mesh sync: {}/{} online (foreign {}, pulled {}, pushed {})",
                     report.peers_online,
                     report.peers_checked,
+                    sum.peers_foreign,
                     report.events_pulled,
                     report.events_pushed
                 ),
                 serde_json::json!({
                     "online": report.peers_online,
                     "offline": report.peers_offline,
+                    "foreign": sum.peers_foreign,
                     "pulled": report.events_pulled,
                     "pushed": report.events_pushed
                 }),
@@ -8022,30 +8029,40 @@ fi
         let same_arch =
             effective_os == std::env::consts::OS && effective_arch == std::env::consts::ARCH;
 
-        // 0. If the remote host already has tmated + tmate-ctl installed (and no specific version
-        //    upgrade was requested), try connecting/joining directly before downloading anything.
-        let existing_join_outcome = if remote_already_installed && !explicit_version_pin {
-            let join_plan = build_github_release_plan(
+        let is_foreign_peer = srv_record
+            .as_ref()
+            .is_some_and(|s| s.status == ServerStatus::Foreign)
+            || self.mesh.is_peer_foreign(
                 &server_id,
-                ssh.as_ref(),
-                &effective_os,
-                &effective_arch,
-                &tag,
-                &peer_addr,
-                &token,
+                srv_record.as_ref().and_then(|s| s.node_id.as_deref()),
+                existing_mesh_peer.as_deref(),
             );
-            let ssh_join = ssh.clone();
-            match tokio::task::spawn_blocking(move || {
-                execute_remote_existing_join(ssh_join.as_ref(), join_plan, 15)
-            })
-            .await
-            {
-                Ok(exec) if exec.succeeded => Some(exec),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // 0. If the remote host already has tmated + tmate-ctl installed (and no specific version
+        //    upgrade was requested, and the peer is NOT Foreign), try connecting/joining directly
+        //    before downloading anything. Foreign (pre-Epoch-1) peers MUST reinstall fresh binaries.
+        let existing_join_outcome =
+            if remote_already_installed && !explicit_version_pin && !is_foreign_peer {
+                let join_plan = build_github_release_plan(
+                    &server_id,
+                    ssh.as_ref(),
+                    &effective_os,
+                    &effective_arch,
+                    &tag,
+                    &peer_addr,
+                    &token,
+                );
+                let ssh_join = ssh.clone();
+                match tokio::task::spawn_blocking(move || {
+                    execute_remote_existing_join(ssh_join.as_ref(), join_plan, 15)
+                })
+                .await
+                {
+                    Ok(exec) if exec.succeeded => Some(exec),
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
         // Helper: try pushing a set of binaries over an existing Mesh connection first.
         let try_mesh_push = |mesh_peer: String,

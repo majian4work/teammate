@@ -2073,14 +2073,8 @@ impl TmateApp {
     }
 
     pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
-        if snap.incompatible.total_count() > 0
-            && !snap.incompatible.ignore_incompatible
-            && !self.compat_modal_dismissed
-            && self.active_modal.is_none()
-        {
-            self.active_modal = Some(ActiveModal::IncompatibleEntities);
-        }
-
+        // Incompatible / Foreign servers are surfaced inline on their server cards
+        // rather than auto-opening a modal dialog over the current view.
         self.open_terminal_tabs.retain(|id| {
             snap.sessions.iter().any(|s| {
                 &s.id == id
@@ -5737,11 +5731,14 @@ impl TmateApp {
                         if try_mesh_reconnect_first {
                             let _ = client.sync_mesh_now().await;
                             if let Ok(servers) = client.list_servers().await
-                                && servers.iter().any(|s| {
-                                    s.id == sid && s.status == tmate_domain::ServerStatus::Online
-                                })
+                                && let Some(srv) = servers.iter().find(|s| s.id == sid)
                             {
-                                return (None, default_os, default_arch, None, Ok(None));
+                                if srv.status == tmate_domain::ServerStatus::Online {
+                                    return (None, default_os, default_arch, None, false, Ok(None));
+                                }
+                                if srv.status == tmate_domain::ServerStatus::Foreign {
+                                    return (None, default_os, default_arch, None, true, Ok(None));
+                                }
                             }
                         }
 
@@ -5763,7 +5760,7 @@ impl TmateApp {
                                 .build_bootstrap_plan(sid.clone(), os.clone(), arch.clone(), None)
                                 .await
                                 .ok();
-                            return (probe, os, arch, plan, Err(err));
+                            return (probe, os, arch, plan, false, Err(err));
                         }
 
                         let outcome_res = client
@@ -5778,20 +5775,29 @@ impl TmateApp {
                                 .await
                                 .ok(),
                         };
-                        (probe, os, arch, plan, outcome_res)
+                        (probe, os, arch, plan, false, outcome_res)
                     })
                 })
                 .await;
 
             let mut succeeded_sid: Option<String> = None;
             let _ = weak.update(cx, |this, cx| {
-                let (probe, os, arch, plan, outcome_res) = result;
+                let (probe, os, arch, plan, became_foreign, outcome_res) = result;
                 this.bootstrap_busy = None;
                 this.bootstrap_os = os;
                 this.bootstrap_arch = arch;
                 this.bootstrap_probe = probe;
                 if let Some(p) = plan {
                     this.bootstrap_plan = Some(p);
+                }
+
+                if became_foreign {
+                    // Peer was classified as Foreign during reconnect; refresh so the
+                    // card switches to the inline "Reinstall over SSH" state without a toast.
+                    this.refresh_async(cx);
+                    this.connect_notice = None;
+                    cx.notify();
+                    return;
                 }
 
                 match outcome_res {
@@ -5819,16 +5825,34 @@ impl TmateApp {
                             .trim()
                             .to_string();
                         this.bootstrap_outcome = Some(outcome);
-                        this.connect_notice = Some(ServerConnectNotice::Failed {
-                            server_id: server_id.clone(),
-                            detail: first_err,
-                        });
+                        this.refresh_async(cx);
+                        let lower_err = first_err.to_ascii_lowercase();
+                        let is_raw_foreign_protocol_err = lower_err.contains("unknown variant")
+                            || lower_err.contains("hello_ack");
+                        if is_raw_foreign_protocol_err {
+                            // Never leak raw serde mismatch errors from pre-Epoch-1 peers;
+                            // the card inline Foreign state is the single source of truth.
+                            this.connect_notice = None;
+                        } else {
+                            this.connect_notice = Some(ServerConnectNotice::Failed {
+                                server_id: server_id.clone(),
+                                detail: first_err,
+                            });
+                        }
                     }
                     Err(detail) => {
-                        this.connect_notice = Some(ServerConnectNotice::Failed {
-                            server_id: server_id.clone(),
-                            detail,
-                        });
+                        this.refresh_async(cx);
+                        let lower_err = detail.to_ascii_lowercase();
+                        let is_raw_foreign_protocol_err = lower_err.contains("unknown variant")
+                            || lower_err.contains("hello_ack");
+                        if is_raw_foreign_protocol_err {
+                            this.connect_notice = None;
+                        } else {
+                            this.connect_notice = Some(ServerConnectNotice::Failed {
+                                server_id: server_id.clone(),
+                                detail,
+                            });
+                        }
                     }
                 }
                 cx.notify();

@@ -103,6 +103,7 @@ pub enum TextKey {
     NoMatchingSshServers,
     SetupServer,
     ActionReconnectServer,
+    ActionReinstallServer,
     ConnectingToServer,
     ConnectedToServer,
     ConnectFailed,
@@ -635,6 +636,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionReconnectServer) => "Reconnect",
         (Locale::ZhCn, TextKey::ActionReconnectServer) => "重连",
+        (Locale::En, TextKey::ActionReinstallServer) => "Reinstall over SSH",
+        (Locale::ZhCn, TextKey::ActionReinstallServer) => "通过 SSH 重装",
 
         (Locale::En, TextKey::ConnectingToServer) => "Connecting to",
         (Locale::ZhCn, TextKey::ConnectingToServer) => "正在连接",

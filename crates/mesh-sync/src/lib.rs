@@ -28,6 +28,10 @@ pub struct MeshSyncSummary {
     pub peers_checked: usize,
     pub peers_online: usize,
     pub peers_offline: usize,
+    #[serde(default)]
+    pub peers_foreign: usize,
+    #[serde(default)]
+    pub status_changed: bool,
     pub events_pulled: usize,
     pub events_pushed: usize,
 }
@@ -194,12 +198,26 @@ impl MeshSyncEngine {
     }
 
     pub fn forget_incompatible_peer(&self, node_id: &str) -> bool {
+        self.forget_incompatible_peer_matching(Some(node_id), Some(node_id), None)
+    }
+
+    pub fn forget_incompatible_peer_matching(
+        &self,
+        server_id: Option<&str>,
+        node_id: Option<&str>,
+        mesh_addr: Option<&str>,
+    ) -> bool {
         let mut guard = self
             .incompatible_peers
             .lock()
             .expect("incompatible_peers lock");
         let before = guard.len();
-        guard.retain(|p| p.node_id != node_id && p.server_id != node_id);
+        guard.retain(|p| {
+            let match_sid = server_id.is_some_and(|sid| !sid.is_empty() && p.server_id == sid);
+            let match_nid = node_id.is_some_and(|nid| !nid.is_empty() && p.node_id == nid);
+            let match_addr = mesh_addr.is_some_and(|addr| !addr.is_empty() && p.mesh_addr == addr);
+            !(match_sid || match_nid || match_addr)
+        });
         guard.len() != before
     }
 
@@ -211,6 +229,24 @@ impl MeshSyncEngine {
         guard.iter().any(|p| {
             (!server_id.is_empty() && p.server_id == server_id)
                 || node_id.is_some_and(|nid| !nid.is_empty() && p.node_id == nid)
+        })
+    }
+
+    pub fn is_peer_foreign(
+        &self,
+        server_id: &str,
+        node_id: Option<&str>,
+        mesh_addr: Option<&str>,
+    ) -> bool {
+        let guard = self
+            .incompatible_peers
+            .lock()
+            .expect("incompatible_peers lock");
+        guard.iter().any(|p| {
+            p.foreign
+                && ((!server_id.is_empty() && p.server_id == server_id)
+                    || node_id.is_some_and(|nid| !nid.is_empty() && p.node_id == nid)
+                    || mesh_addr.is_some_and(|addr| !addr.is_empty() && p.mesh_addr == addr))
         })
     }
 
@@ -531,17 +567,37 @@ impl MeshSyncEngine {
             control_capabilities: default_control_capabilities(),
             join_token: None,
         };
-        let (reply, verified_id) = match self
+        let is_hello_closed_after_mtls = |err: &tmate_mesh_transport::MeshTransportError| match err
+        {
+            tmate_mesh_transport::MeshTransportError::Protocol(
+                tmate_protocol::ProtocolError::Eof,
+            ) => true,
+            tmate_mesh_transport::MeshTransportError::Protocol(
+                tmate_protocol::ProtocolError::Io(io_err),
+            ) => matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            _ => false,
+        };
+        let first_attempt = self
             .transport
             .send_and_recv_pinned(peer_addr, peer_pin, &hello)
-            .await
-        {
+            .await;
+        let (reply, verified_id) = match first_attempt {
             Ok(pair) => pair,
-            Err(tmate_mesh_transport::MeshTransportError::Protocol(err)) => {
-                match &err {
-                    tmate_protocol::ProtocolError::Serde(_)
-                    | tmate_protocol::ProtocolError::VersionMismatch { .. } => {
-                        // Positive decode / protocol-version failure on Hello -> Foreign peer.
+            Err(ref err) if is_hello_closed_after_mtls(err) => {
+                // Pre-Epoch-1 peers (e.g. tmated 0.2.x whose MeshFrame::Hello required
+                // `capabilities`) accept mTLS and then close the connection immediately
+                // upon failing to decode our Epoch 1 Hello frame. Confirm with one retry
+                // so a single transient connection drop is not misclassified as Foreign.
+                match self
+                    .transport
+                    .send_and_recv_pinned(peer_addr, peer_pin, &hello)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(ref second_err) if is_hello_closed_after_mtls(second_err) => {
                         let fallback_nid = peer_pin.unwrap_or(peer_addr).to_string();
                         let (sid, dname) = self.resolve_peer_identity(&fallback_nid, peer_addr);
                         self.record_incompatible_peer(IncompatiblePeerInfo {
@@ -552,19 +608,41 @@ impl MeshSyncEngine {
                             protocol_version: 0,
                             min_supported_protocol: 0,
                             app_version: String::new(),
-                            reason: format!(
-                                "unrecognized / foreign peer ({err}); SSH reinstall required"
-                            ),
+                            reason: "unrecognized / foreign peer closed connection after mTLS Hello (pre-Epoch-1 daemon); SSH reinstall required".to_string(),
                             detected_at_ms: Utc::now().timestamp_millis(),
                             foreign: true,
                         });
                         return Ok(false);
                     }
-                    _ => {
-                        return Err(tmate_mesh_transport::MeshTransportError::Protocol(err).into());
-                    }
+                    Err(err) => return Err(err.into()),
                 }
             }
+            Err(tmate_mesh_transport::MeshTransportError::Protocol(err)) => match &err {
+                tmate_protocol::ProtocolError::Serde(_)
+                | tmate_protocol::ProtocolError::VersionMismatch { .. } => {
+                    // Positive decode / protocol-version failure on Hello -> Foreign peer.
+                    let fallback_nid = peer_pin.unwrap_or(peer_addr).to_string();
+                    let (sid, dname) = self.resolve_peer_identity(&fallback_nid, peer_addr);
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        server_id: sid,
+                        display_name: dname,
+                        node_id: fallback_nid,
+                        mesh_addr: peer_addr.to_string(),
+                        protocol_version: 0,
+                        min_supported_protocol: 0,
+                        app_version: String::new(),
+                        reason: format!(
+                            "unrecognized / foreign peer ({err}); SSH reinstall required"
+                        ),
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                        foreign: true,
+                    });
+                    return Ok(false);
+                }
+                _ => {
+                    return Err(tmate_mesh_transport::MeshTransportError::Protocol(err).into());
+                }
+            },
             Err(err) => return Err(err.into()),
         };
         match reply {
@@ -1019,18 +1097,71 @@ impl MeshSyncEngine {
                             "incompatible protocol version {protocol_version} (supported: {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}; peer needs upgrade to {MIN_COMPAT_VERSION})"
                         )
                     };
+                    let peer_is_foreign = is_foreign || negotiated_l0.is_none();
+                    // Preserve user-configured local name / server_id from servers.toml / SQLite;
+                    // a Foreign peer's Hello (which may lack `server_slug`) must never overwrite
+                    // the local server name or turn it into `node-...` / `"remote"`.
+                    let existing_local = self.store.list_servers().ok().and_then(|servers| {
+                        servers.into_iter().find(|s| {
+                            s.id != "local"
+                                && (s.node_id.as_deref() == Some(node_id.as_str())
+                                    || (!mesh_addr.is_empty()
+                                        && s.mesh_addr.as_deref() == Some(mesh_addr.as_str()))
+                                    || token_desired_slug.as_deref().is_some_and(|slug| {
+                                        s.id.eq_ignore_ascii_case(slug)
+                                            || s.display_name.eq_ignore_ascii_case(slug)
+                                    }))
+                        })
+                    });
+                    let (resolved_server_id, resolved_display_name) =
+                        if let Some(ref existing) = existing_local {
+                            let dname = if existing.display_name.trim().is_empty() {
+                                existing.id.clone()
+                            } else {
+                                existing.display_name.clone()
+                            };
+                            (existing.id.clone(), dname)
+                        } else if let Some(ref desired) = token_desired_slug {
+                            (tmate_domain::normalize_server_id(desired), desired.clone())
+                        } else {
+                            (
+                                tmate_domain::normalize_server_id(&peer_label),
+                                peer_label.clone(),
+                            )
+                        };
                     self.record_incompatible_peer(IncompatiblePeerInfo {
                         node_id: node_id.clone(),
-                        server_id: tmate_domain::normalize_server_id(&peer_label),
-                        display_name: peer_label,
+                        server_id: resolved_server_id,
+                        display_name: resolved_display_name,
                         mesh_addr: mesh_addr.clone(),
                         protocol_version,
                         min_supported_protocol,
                         app_version: daemon_version.clone(),
                         reason: reason.clone(),
                         detected_at_ms: Utc::now().timestamp_millis(),
-                        foreign: is_foreign || negotiated_l0.is_none(),
+                        foreign: peer_is_foreign,
                     });
+                    if peer_is_foreign && let Some(mut existing) = existing_local {
+                        let mut changed = false;
+                        if existing.status != ServerStatus::Foreign {
+                            existing.status = ServerStatus::Foreign;
+                            changed = true;
+                        }
+                        if existing.node_id.is_none() {
+                            existing.node_id = Some(node_id.clone());
+                            changed = true;
+                        }
+                        if !daemon_version.is_empty()
+                            && existing.daemon_version.as_deref() != Some(daemon_version.as_str())
+                        {
+                            existing.daemon_version = Some(daemon_version.clone());
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = self.store.upsert_server(&existing);
+                            *applied += 1;
+                        }
+                    }
                     // Keep authenticated session open in L0 control-only mode (heartbeat + upgrade).
                     return Ok(MeshFrame::HelloAck {
                         epoch: EPOCH,
@@ -1124,6 +1255,11 @@ impl MeshSyncEngine {
                     is_local_alias: false,
                 };
                 let peer = self.upsert_remote_peer(peer)?;
+                self.forget_incompatible_peer_matching(
+                    Some(&peer.id),
+                    Some(&node_id),
+                    peer.mesh_addr.as_deref(),
+                );
                 if compat == CompatibilityState::CompatibleUpgradeAvailable {
                     self.queue_upgrade_candidate(peer.id.clone());
                 }
@@ -1564,6 +1700,13 @@ impl MeshSyncEngine {
 
         if !force_all {
             peers.retain(|p| {
+                // Never spam periodic reconnects against Foreign (pre-Epoch-1 / unsupported-epoch)
+                // peers; they require explicit SSH reinstall (or explicit SyncMeshNow).
+                if p.status == ServerStatus::Foreign
+                    || self.is_peer_foreign(&p.id, p.node_id.as_deref(), p.mesh_addr.as_deref())
+                {
+                    return false;
+                }
                 p.mesh_addr
                     .as_deref()
                     .map(|addr| !self.is_in_offline_backoff(addr))
@@ -1595,6 +1738,8 @@ impl MeshSyncEngine {
                 summary.peers_checked += part.peers_checked;
                 summary.peers_online += part.peers_online;
                 summary.peers_offline += part.peers_offline;
+                summary.peers_foreign += part.peers_foreign;
+                summary.status_changed |= part.status_changed;
                 summary.events_pulled += part.events_pulled;
                 summary.events_pushed += part.events_pushed;
             }
@@ -1608,6 +1753,8 @@ impl MeshSyncEngine {
                 summary.peers_checked += part.peers_checked;
                 summary.peers_online += part.peers_online;
                 summary.peers_offline += part.peers_offline;
+                summary.peers_foreign += part.peers_foreign;
+                summary.status_changed |= part.status_changed;
                 summary.events_pulled += part.events_pulled;
                 summary.events_pushed += part.events_pushed;
             }
@@ -1660,15 +1807,33 @@ impl MeshSyncEngine {
                     }
                 }
                 Ok(Ok(false)) => {
-                    self.record_peer_failure(&peer_addr);
-                    if peer.status != ServerStatus::Offline
-                        && !self.is_peer_forgotten(&peer)
-                        && self.store.get_server(&peer.id).ok().flatten().is_some()
-                    {
-                        peer.status = ServerStatus::Offline;
-                        let _ = self.store.upsert_server(&peer);
+                    let is_foreign = self.is_peer_foreign(
+                        &peer.id,
+                        peer_pin.as_deref(),
+                        Some(peer_addr.as_str()),
+                    );
+                    if is_foreign {
+                        if peer.status != ServerStatus::Foreign
+                            && !self.is_peer_forgotten(&peer)
+                            && self.store.get_server(&peer.id).ok().flatten().is_some()
+                        {
+                            peer.status = ServerStatus::Foreign;
+                            let _ = self.store.upsert_server(&peer);
+                            summary.status_changed = true;
+                        }
+                        summary.peers_foreign = 1;
+                    } else {
+                        self.record_peer_failure(&peer_addr);
+                        if peer.status != ServerStatus::Offline
+                            && !self.is_peer_forgotten(&peer)
+                            && self.store.get_server(&peer.id).ok().flatten().is_some()
+                        {
+                            peer.status = ServerStatus::Offline;
+                            let _ = self.store.upsert_server(&peer);
+                            summary.status_changed = true;
+                        }
+                        summary.peers_offline = 1;
                     }
-                    summary.peers_offline = 1;
                     return summary;
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -1679,6 +1844,7 @@ impl MeshSyncEngine {
                     {
                         peer.status = ServerStatus::Offline;
                         let _ = self.store.upsert_server(&peer);
+                        summary.status_changed = true;
                     }
                     summary.peers_offline = 1;
                     return summary;
@@ -1743,6 +1909,9 @@ impl MeshSyncEngine {
                         rp.mesh_addr = Some(peer_addr.clone());
                     }
                     let _ = self.upsert_remote_peer(rp);
+                }
+                if peer.status != ServerStatus::Online {
+                    summary.status_changed = true;
                 }
                 peer.status = ServerStatus::Online;
                 peer.last_seen_at = Some(Utc::now());
@@ -1809,6 +1978,9 @@ impl MeshSyncEngine {
             }
             Ok(Ok(_)) => {
                 self.record_peer_success(&peer_addr);
+                if peer.status != ServerStatus::Online {
+                    summary.status_changed = true;
+                }
                 peer.status = ServerStatus::Online;
                 peer.last_seen_at = Some(Utc::now());
                 if !self.is_peer_forgotten(&peer)
@@ -1826,6 +1998,7 @@ impl MeshSyncEngine {
                 {
                     peer.status = ServerStatus::Offline;
                     let _ = self.store.upsert_server(&peer);
+                    summary.status_changed = true;
                 }
                 summary.peers_offline = 1;
             }
@@ -2650,7 +2823,9 @@ mod tests {
         let id_foreign = NodeIdentity::generate_ephemeral().unwrap();
         let foreign_node_id = id_foreign.node_id.clone();
 
-        // 1. Peer that drops on Hello (bare EOF) must NOT receive any K1 GossipPeers probe.
+        // 1. Pre-Epoch-1 0.2.x peer that accepts mTLS and closes immediately on Hello
+        //    (e.g. missing `capabilities` field) is classified as Foreign (NOT Offline),
+        //    never receives K1 GossipPeers, and is NOT periodically re-probed.
         let id_eof = NodeIdentity::generate_ephemeral().unwrap();
         let eof_node_id = id_eof.node_id.clone();
         let (eof_listener, eof_addr) = bind_tls_mesh_listener("127.0.0.1:0", &id_eof)
@@ -2658,6 +2833,8 @@ mod tests {
             .unwrap();
         let gossip_probe_seen = Arc::new(AtomicBool::new(false));
         let gossip_probe_srv = Arc::clone(&gossip_probe_seen);
+        let hello_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hello_count_srv = Arc::clone(&hello_count);
         let eof_task = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = eof_listener.accept().await else {
@@ -2669,6 +2846,7 @@ mod tests {
                             gossip_probe_srv.store(true, Ordering::SeqCst);
                         }
                         MeshFrame::Hello { .. } => {
+                            hello_count_srv.fetch_add(1, Ordering::SeqCst);
                             drop(sock);
                         }
                         _ => {}
@@ -2681,7 +2859,7 @@ mod tests {
             .upsert_server(&ServerRecord {
                 id: "eof-peer".into(),
                 display_name: "eof-peer".into(),
-                node_id: Some(eof_node_id),
+                node_id: Some(eof_node_id.clone()),
                 source: ServerSource::MeshPeer,
                 status: ServerStatus::Online,
                 mesh_addr: Some(eof_addr.to_string()),
@@ -2692,16 +2870,38 @@ mod tests {
         let engine =
             MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
         let s_eof = engine.sync_all_peers_force().await.unwrap();
-        assert_eq!(s_eof.peers_offline, 1);
+        assert_eq!(s_eof.peers_foreign, 1);
+        assert_eq!(s_eof.peers_offline, 0);
+        assert!(s_eof.status_changed);
         assert!(
             !gossip_probe_seen.load(Ordering::SeqCst),
             "K1 legacy GossipPeers probe must be removed"
         );
-        assert!(
-            engine.list_incompatible_peers().is_empty(),
-            "bare EOF must be treated as transient offline, not Foreign"
+        assert_eq!(
+            store.get_server("eof-peer").unwrap().unwrap().status,
+            ServerStatus::Foreign,
+            "pre-Epoch-1 0.2.x peer must persist as ServerStatus::Foreign, not Offline"
+        );
+        let incompat_02 = engine.list_incompatible_peers();
+        assert_eq!(incompat_02.len(), 1);
+        assert!(incompat_02[0].foreign);
+        let probes_after_detect = hello_count.load(Ordering::SeqCst);
+        assert_eq!(
+            probes_after_detect, 2,
+            "initial Hello + 1 confirmation retry"
+        );
+
+        // Subsequent non-forced periodic sync must skip Foreign peers (no reconnect spam).
+        let s_periodic = engine.sync_all_peers().await.unwrap();
+        assert_eq!(s_periodic.peers_checked, 0);
+        assert_eq!(
+            hello_count.load(Ordering::SeqCst),
+            probes_after_detect,
+            "periodic sync_all_peers must not keep re-probing Foreign peers"
         );
         eof_task.abort();
+        engine.forget_incompatible_peer("eof-peer");
+        engine.forget_incompatible_peer(&eof_node_id);
 
         // 2. Peer whose HelloAck omits epoch (epoch == 0) is classified as Foreign.
         let (foreign_listener, foreign_addr) = bind_tls_mesh_listener("127.0.0.1:0", &id_foreign)
@@ -2750,7 +2950,12 @@ mod tests {
 
         let summary = engine.sync_all_peers_force().await.unwrap();
         assert_eq!(summary.peers_online, 0);
-        assert_eq!(summary.peers_offline, 1);
+        assert_eq!(summary.peers_foreign, 1);
+        assert_eq!(summary.peers_offline, 0);
+        assert_eq!(
+            store.get_server("foreign-box").unwrap().unwrap().status,
+            ServerStatus::Foreign
+        );
 
         let incompat = engine.list_incompatible_peers();
         assert_eq!(incompat.len(), 1);
@@ -2823,7 +3028,12 @@ mod tests {
 
         let summary = engine.sync_all_peers_force().await.unwrap();
         assert_eq!(summary.peers_online, 0);
-        assert_eq!(summary.peers_offline, 1);
+        assert_eq!(summary.peers_foreign, 1);
+        assert_eq!(summary.peers_offline, 0);
+        assert_eq!(
+            store.get_server("legacy-reject").unwrap().unwrap().status,
+            ServerStatus::Foreign
+        );
 
         let incompat = engine.list_incompatible_peers();
         assert_eq!(incompat.len(), 1);
@@ -2930,16 +3140,22 @@ mod tests {
         let engine =
             MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
 
-        // First pass: transient EOF on Hello must NOT flag the peer as incompatible.
+        // First pass: transient single EOF on Hello triggers one confirmation retry,
+        // recovers directly to Online, and must NOT flag the peer as incompatible/Foreign.
         let s1 = engine.sync_all_peers_force().await.unwrap();
-        assert_eq!(s1.peers_online, 0);
-        assert_eq!(s1.peers_offline, 1);
+        assert_eq!(s1.peers_online, 1);
+        assert_eq!(s1.peers_offline, 0);
+        assert_eq!(s1.peers_foreign, 0);
         assert!(
             engine.list_incompatible_peers().is_empty(),
             "transient Hello drop must not mark a compatible peer incompatible"
         );
+        assert_eq!(
+            store.get_server("peer-v04").unwrap().unwrap().status,
+            ServerStatus::Online
+        );
 
-        // Second pass: peer answers HelloAck -> recovers to Online cleanly.
+        // Second pass: remains cleanly Online.
         let s2 = engine.sync_all_peers_force().await.unwrap();
         assert_eq!(s2.peers_online, 1);
         assert_eq!(s2.peers_offline, 0);
@@ -3266,5 +3482,108 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r2_inbound_foreign_hello_preserves_local_server_name_and_marks_foreign() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_dvt = NodeIdentity::generate_ephemeral().unwrap();
+        let dvt_node_id = id_dvt.node_id.clone();
+
+        // User-configured server in servers.toml / SQLite (NotInitialized, no node_id yet).
+        store
+            .upsert_server(&ServerRecord {
+                id: "dvt02".into(),
+                display_name: "dvt02".into(),
+                node_id: None,
+                source: ServerSource::SshConfig,
+                status: ServerStatus::NotInitialized,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let tok = engine.create_join_token_for(Some("dvt02".into()));
+
+        // Simulate pre-Epoch-1 0.2.4 inbound Hello (epoch=0, server_slug=None).
+        let (reply, applied) = engine
+            .handle_incoming_authenticated_with_applied(
+                MeshFrame::Hello {
+                    epoch: 0,
+                    l0_supported: [0, 0],
+                    protocol_version: 2,
+                    min_supported_protocol: 0,
+                    node_id: dvt_node_id.clone(),
+                    server_slug: None,
+                    server_slug_claimed: false,
+                    daemon_version: "0.2.4".into(),
+                    mesh_addr: "10.0.0.22:47200".into(),
+                    control_capabilities: Vec::new(),
+                    join_token: Some(tok),
+                },
+                Some(&dvt_node_id),
+            )
+            .unwrap();
+        assert!(matches!(
+            reply,
+            MeshFrame::HelloAck {
+                control_only: true,
+                ..
+            }
+        ));
+        assert!(applied >= 1, "marking dvt02 Foreign should emit change");
+
+        // User-configured name `dvt02` must be preserved (never overwritten by node-... or "remote").
+        let srv = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(srv.id, "dvt02");
+        assert_eq!(srv.display_name, "dvt02");
+        assert_eq!(srv.status, ServerStatus::Foreign);
+        assert_eq!(srv.daemon_version.as_deref(), Some("0.2.4"));
+
+        let incompat = engine.list_incompatible_peers();
+        assert_eq!(incompat.len(), 1);
+        assert_eq!(incompat[0].server_id, "dvt02");
+        assert_eq!(incompat[0].display_name, "dvt02");
+        assert!(incompat[0].foreign);
+
+        // After SSH reinstall, dvt02 reconnects with a fresh node_id and Epoch 1 Hello.
+        // The stale Foreign entry (keyed by server_id/mesh_addr/old node_id) must be cleared.
+        let new_node_id = "node-newepoch1reinstalled".to_string();
+        let tok2 = engine.create_join_token_for(Some("dvt02".into()));
+        let (reply2, _) = engine
+            .handle_incoming_authenticated_with_applied(
+                MeshFrame::Hello {
+                    epoch: EPOCH,
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: new_node_id.clone(),
+                    server_slug: Some("dvt02".into()),
+                    server_slug_claimed: true,
+                    daemon_version: env!("CARGO_PKG_VERSION").into(),
+                    mesh_addr: "10.0.0.22:47200".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok2),
+                },
+                Some(&new_node_id),
+            )
+            .unwrap();
+        assert!(matches!(
+            reply2,
+            MeshFrame::HelloAck {
+                control_only: false,
+                ..
+            }
+        ));
+        assert!(
+            engine.list_incompatible_peers().is_empty(),
+            "compatible Hello after reinstall must clear stale Foreign entry"
+        );
+        assert!(
+            !engine.is_peer_foreign("dvt02", Some(&new_node_id), Some("10.0.0.22:47200")),
+            "recovered peer must no longer be skipped as Foreign"
+        );
     }
 }

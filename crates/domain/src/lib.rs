@@ -115,6 +115,7 @@ pub enum ServerStatus {
     NotInitialized,
     Offline,
     Upgrading,
+    Foreign,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

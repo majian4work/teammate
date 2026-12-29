@@ -596,13 +596,14 @@ pub fn build_github_release_plan(
             )
     } else {
         let remote_sh = format!(
-            "set -euo pipefail; mkdir -p ~/.local/bin; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C ~/.local/bin; ~/.local/bin/tmate join '{join_peer_addr}' --token '{join_token}'"
+            "set -eu; mkdir -p \"$HOME/.local/bin\"; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; curl -fsSL '{archive_url}' -o \"$tmp/{archive_filename}\"; curl -fsSL '{checksums_url}' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/{archive_filename}\" -C \"$HOME/.local/bin\"; \"$HOME/.local/bin/tmate\" join '{join_peer_addr}' --token '{join_token}'"
         );
+        // Quote the `sh -c '...'` wrapper for the user's local shell so OpenSSH
+        // receives it as one remote command string instead of splitting on spaces.
+        let remote_wrapped = wrap_posix_sh(&remote_sh);
+        let local_quoted_remote = format!("'{}'", remote_wrapped.replace('\'', r"'\''"));
         (
-            format!(
-                "ssh {ssh_target} bash -lc \"{}\"",
-                remote_sh.replace('"', "\\\"")
-            ),
+            format!("ssh {ssh_target} {local_quoted_remote}"),
             vec![
                 format!(
                     "# Option A (if {server_id} cannot reach GitHub Releases): download locally & scp"
@@ -794,6 +795,24 @@ pub fn parse_remote_probe_output(
     }
 }
 
+/// Wrap a POSIX shell script in `sh -c '...'` (escaping embedded single quotes as `'\''`)
+/// so remote execution never depends on the remote user's login shell (zsh, fish, csh, etc.).
+pub(crate) fn wrap_posix_sh(script: &str) -> String {
+    let escaped = script.replace('\'', r"'\''");
+    format!("sh -c '{escaped}'")
+}
+
+pub(crate) fn build_ssh_probe_remote_cmd() -> String {
+    wrap_posix_sh(
+        r#"printf 'TM_OS=%s\nTM_ARCH=%s\nTM_HOST=%s\nTM_DAEMON=%s\nTM_CLI=%s\n' \
+  "$(uname -s 2>/dev/null || echo unknown)" \
+  "$(uname -m 2>/dev/null || echo unknown)" \
+  "$(hostname 2>/dev/null || echo unknown)" \
+  "$(command -v tmated 2>/dev/null || { [ -x "$HOME/.local/bin/tmated" ] && echo "$HOME/.local/bin/tmated"; } || true)" \
+  "$(command -v tmate 2>/dev/null || { [ -x "$HOME/.local/bin/tmate" ] && echo "$HOME/.local/bin/tmate"; } || command -v tmate-ctl 2>/dev/null || { [ -x "$HOME/.local/bin/tmate-ctl" ] && echo "$HOME/.local/bin/tmate-ctl"; } || true)""#,
+    )
+}
+
 /// Probe a remote host's OS, CPU architecture, and existing Teammate binaries read-only over SSH.
 pub fn probe_remote_ssh_host(
     server_id: &str,
@@ -801,13 +820,7 @@ pub fn probe_remote_ssh_host(
     timeout_secs: u64,
 ) -> RemoteSshProbe {
     let (target, mut args) = build_ssh_base_args(server_id, ssh, timeout_secs);
-    let remote_probe = "printf 'TM_OS=%s\\nTM_ARCH=%s\\nTM_HOST=%s\\nTM_DAEMON=%s\\nTM_CLI=%s\\n' \
-        \"$(uname -s 2>/dev/null || echo unknown)\" \
-        \"$(uname -m 2>/dev/null || echo unknown)\" \
-        \"$(hostname 2>/dev/null || echo unknown)\" \
-        \"$(command -v tmated || ls ~/.local/bin/tmated 2>/dev/null || true)\" \
-        \"$(command -v tmate || ls ~/.local/bin/tmate 2>/dev/null || command -v tmate-ctl || ls ~/.local/bin/tmate-ctl 2>/dev/null || true)\"";
-    args.push(remote_probe.to_string());
+    args.push(build_ssh_probe_remote_cmd());
 
     match hidden_command("ssh").args(&args).output() {
         Ok(out) if out.status.success() => {
@@ -846,6 +859,50 @@ pub fn probe_remote_ssh_host(
     }
 }
 
+pub(crate) fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
+    let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+        format!(
+            "; \"$HOME/.local/bin/tmate\" join '{}' --token '{}'",
+            plan.join_peer_addr, plan.join_token
+        )
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "set -eu; mkdir -p \"$HOME/.local/bin\" \"$HOME/.local/share/tmate\"; \
+         tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
+         curl -fsSL --connect-timeout 10 --max-time 60 '{}' -o \"$tmp/{}\"; \
+         curl -fsSL --connect-timeout 10 --max-time 30 '{}' -o \"$tmp/SHA256SUMS.txt\"; \
+         (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); \
+         mkdir -p \"$tmp/bin\"; \
+         tar -xzf \"$tmp/{}\" -C \"$tmp/bin\"; \
+         find \"$tmp/bin\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
+         pkill -x tmated 2>/dev/null || true; \
+         sleep 0.3; \
+         rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+         if command -v setsid >/dev/null 2>&1; then \
+           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+         else \
+           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+         fi; \
+         for i in $(seq 1 75); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
+         if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+           echo 'tmated socket did not become ready within 15s:' >&2; \
+           tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
+           exit 1; \
+         fi{}; \
+         echo 'BOOTSTRAP_INSTALLED_OK'",
+        plan.archive_url,
+        plan.archive_filename,
+        plan.checksums_url,
+        plan.archive_filename,
+        join_step
+    );
+    wrap_posix_sh(&script)
+}
+
 /// Attempt automatic GitHub Releases download, SHA-256 verification, install, and `tmate join` over SSH.
 /// On any failure (firewalled/air-gapped host or missing release asset), returns `fallback_required = true`
 /// alongside copyable Option A (Desktop + SCP) and Option B (Direct) manual commands.
@@ -863,47 +920,7 @@ pub fn execute_remote_github_bootstrap(
             .collect::<Vec<_>>()
             .join("; ")
     } else {
-        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
-            format!(
-                "; ~/.local/bin/tmate join '{}' --token '{}'",
-                plan.join_peer_addr, plan.join_token
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "set -euo pipefail; mkdir -p ~/.local/bin ~/.local/share/tmate; \
-             tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
-             curl -fsSL --connect-timeout 10 --max-time 60 '{}' -o \"$tmp/{}\"; \
-             curl -fsSL --connect-timeout 10 --max-time 30 '{}' -o \"$tmp/SHA256SUMS.txt\"; \
-             (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); \
-             mkdir -p \"$tmp/bin\"; \
-             tar -xzf \"$tmp/{}\" -C \"$tmp/bin\"; \
-             chmod +x \"$tmp/bin/\"* 2>/dev/null || true; \
-             mv -f \"$tmp/bin/\"* ~/.local/bin/; \
-             pkill -x tmated 2>/dev/null || true; \
-             sleep 0.3; \
-             rm -f ~/.local/share/tmate/tmated.sock; \
-             if command -v setsid >/dev/null 2>&1; then \
-               setsid -f ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-                 </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
-             else \
-               nohup ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-                 </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
-             fi; \
-             for i in $(seq 1 75); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
-             if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
-               echo 'tmated socket did not become ready within 15s:' >&2; \
-               tail -n 20 ~/.local/share/tmate/tmated.log >&2 || true; \
-               exit 1; \
-             fi{}; \
-             echo 'BOOTSTRAP_INSTALLED_OK'",
-            plan.archive_url,
-            plan.archive_filename,
-            plan.checksums_url,
-            plan.archive_filename,
-            join_step
-        )
+        build_ssh_bootstrap_remote_cmd(&plan)
     };
     args.push(remote_cmd);
 
@@ -928,6 +945,42 @@ pub fn execute_remote_github_bootstrap(
             plan,
         },
     }
+}
+
+/// Build the POSIX `sh -c` command to start/join an existing remote installation.
+pub(crate) fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
+    let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+        format!(
+            "; \"$ctl\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join --peer '{}' --token '{}'",
+            plan.join_peer_addr, plan.join_token
+        )
+    } else {
+        String::new()
+    };
+    let script = format!(
+        "set -eu; \
+         mkdir -p \"$HOME/.local/share/tmate\"; \
+         tmated=$(command -v tmated 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmated\" ] && echo \"$HOME/.local/bin/tmated\"; }} || true); \
+         ctl=$(command -v tmate 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmate\" ] && echo \"$HOME/.local/bin/tmate\"; }} || command -v tmate-ctl 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmate-ctl\" ] && echo \"$HOME/.local/bin/tmate-ctl\"; }} || true); \
+         if [ -z \"$tmated\" ] || [ -z \"$ctl\" ]; then echo 'existing binaries not found' >&2; exit 1; fi; \
+         if ! \"$ctl\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" status >/dev/null 2>&1; then \
+           rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+           if command -v setsid >/dev/null 2>&1; then \
+             setsid -f \"$tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+               </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+           else \
+             nohup \"$tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+               </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+           fi; \
+           for i in $(seq 1 50); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
+           if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+             echo 'existing tmated socket did not become ready' >&2; exit 1; \
+           fi; \
+         fi{}; \
+         echo 'EXISTING_JOIN_OK'",
+        join_step
+    );
+    wrap_posix_sh(&script)
 }
 
 /// Attempt to connect/join a remote host that already has `tmated` and `tmate` (or legacy `tmate-ctl`) installed,
@@ -963,37 +1016,7 @@ pub fn execute_remote_existing_join(
             join_step
         )
     } else {
-        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
-            format!(
-                "; \"$ctl\" --ipc ~/.local/share/tmate/tmated.sock join --peer '{}' --token '{}'",
-                plan.join_peer_addr, plan.join_token
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "set -euo pipefail; \
-             mkdir -p ~/.local/share/tmate; \
-             tmated=$(command -v tmated 2>/dev/null || ls ~/.local/bin/tmated 2>/dev/null || true); \
-             ctl=$(command -v tmate 2>/dev/null || ls ~/.local/bin/tmate 2>/dev/null || command -v tmate-ctl 2>/dev/null || ls ~/.local/bin/tmate-ctl 2>/dev/null || true); \
-             if [ -z \"$tmated\" ] || [ -z \"$ctl\" ]; then echo 'existing binaries not found' >&2; exit 1; fi; \
-             if ! \"$ctl\" --ipc ~/.local/share/tmate/tmated.sock status >/dev/null 2>&1; then \
-               rm -f ~/.local/share/tmate/tmated.sock; \
-               if command -v setsid >/dev/null 2>&1; then \
-                 setsid -f \"$tmated\" --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-                   </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
-               else \
-                 nohup \"$tmated\" --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-                   </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
-               fi; \
-               for i in $(seq 1 50); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
-               if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
-                 echo 'existing tmated socket did not become ready' >&2; exit 1; \
-               fi; \
-             fi{}; \
-             echo 'EXISTING_JOIN_OK'",
-            join_step
-        )
+        build_ssh_existing_join_remote_cmd(&plan)
     };
     args.push(remote_cmd);
 
@@ -1090,12 +1113,10 @@ pub fn execute_remote_local_binary_bootstrap(
         };
     }
 
-    // 1. Ensure remote staging and data directories exist (never overwrite running binaries in-place).
+    // 1. Ensure clean remote staging and data directories exist (never overwrite running binaries
+    //    in-place, and never use bare `/*` globs that fail under zsh `nomatch`).
     let (_, mut prep_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
-    prep_args.push(
-        "mkdir -p ~/.local/bin/.tmate-scp-stage ~/.local/share/tmate && rm -f ~/.local/bin/.tmate-scp-stage/*"
-            .to_string(),
-    );
+    prep_args.push(build_ssh_scp_prep_remote_cmd());
     match hidden_command("ssh").args(&prep_args).output() {
         Ok(out) if !out.status.success() => {
             return RemoteBootstrapExecution {
@@ -1156,31 +1177,7 @@ pub fn execute_remote_local_binary_bootstrap(
     // 3. Atomically mv staged binaries into ~/.local/bin/, restart tmated (preserving tmate-runner),
     //    wait for IPC socket, and join Mesh.
     let (_, mut start_args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
-    let remote_start = format!(
-        "set -euo pipefail; \
-         chmod +x ~/.local/bin/.tmate-scp-stage/* 2>/dev/null || true; \
-         mv -f ~/.local/bin/.tmate-scp-stage/* ~/.local/bin/; \
-         rmdir ~/.local/bin/.tmate-scp-stage 2>/dev/null || true; \
-         pkill -x tmated 2>/dev/null || true; \
-         sleep 0.3; \
-         rm -f ~/.local/share/tmate/tmated.sock; \
-         if command -v setsid >/dev/null 2>&1; then \
-           setsid -f ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-             </dev/null >> ~/.local/share/tmate/tmated.log 2>&1; \
-         else \
-           nohup ~/.local/bin/tmated --data-dir ~/.local/share/tmate --ipc ~/.local/share/tmate/tmated.sock \
-             </dev/null >> ~/.local/share/tmate/tmated.log 2>&1 & \
-         fi; \
-         for i in $(seq 1 75); do [ -S ~/.local/share/tmate/tmated.sock ] && break; sleep 0.2; done; \
-         if [ ! -S ~/.local/share/tmate/tmated.sock ]; then \
-           echo 'tmated socket did not become ready within 15s:' >&2; \
-           tail -n 20 ~/.local/share/tmate/tmated.log >&2 || true; \
-           exit 1; \
-         fi; \
-         ~/.local/bin/tmate join '{}' --token '{}'",
-        peer_mesh_addr, join_token
-    );
-    start_args.push(remote_start);
+    start_args.push(build_ssh_scp_install_remote_cmd(peer_mesh_addr, join_token));
 
     match hidden_command("ssh").args(&start_args).output() {
         Ok(out) => {
@@ -1205,13 +1202,49 @@ pub fn execute_remote_local_binary_bootstrap(
     }
 }
 
+pub(crate) fn build_ssh_scp_prep_remote_cmd() -> String {
+    wrap_posix_sh(
+        r#"set -eu
+rm -rf "$HOME/.local/bin/.tmate-scp-stage"
+mkdir -p "$HOME/.local/bin/.tmate-scp-stage" "$HOME/.local/share/tmate""#,
+    )
+}
+
+pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token: &str) -> String {
+    let script = format!(
+        "set -eu; \
+         find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
+         rmdir \"$HOME/.local/bin/.tmate-scp-stage\" 2>/dev/null || true; \
+         pkill -x tmated 2>/dev/null || true; \
+         sleep 0.3; \
+         rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+         if command -v setsid >/dev/null 2>&1; then \
+           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+         else \
+           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
+             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+         fi; \
+         for i in $(seq 1 75); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
+         if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+           echo 'tmated socket did not become ready within 15s:' >&2; \
+           tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
+           exit 1; \
+         fi; \
+         \"$HOME/.local/bin/tmate\" join '{}' --token '{}'",
+        peer_mesh_addr, join_token
+    );
+    wrap_posix_sh(&script)
+}
+
 /// Build the POSIX remote shell script used by `restart_remote_daemon_via_ssh`.
 ///
 /// Records `OLD_PID` before attempting any restart, invokes only the `tmate` CLI
 /// binary sitting next to `tmated` (never an unrelated `tmate.io` binary on `PATH`),
 /// and requires exit 0 + a **different** live `tmated` PID before reporting `TM_RESTART_OK`.
-pub(crate) fn build_ssh_restart_remote_cmd() -> &'static str {
-    r#"set -e
+pub(crate) fn build_ssh_restart_remote_cmd() -> String {
+    wrap_posix_sh(
+        r#"set -e
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 OLD_PID="$(pgrep -n -x tmated 2>/dev/null || true)"
 TMATED_BIN="$(command -v tmated 2>/dev/null || true)"
@@ -1260,7 +1293,8 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 0.3
 done
 echo "tmated did not come up with a new PID after SSH restart (old_pid=${OLD_PID:-none})" >&2
-exit 1"#
+exit 1"#,
+    )
 }
 
 /// Restart (or start if offline) `tmated` on a remote host over SSH without touching
@@ -1298,6 +1332,40 @@ pub fn restart_remote_daemon_via_ssh(
     }
 }
 
+pub(crate) fn build_ssh_teardown_remote_cmd() -> String {
+    wrap_posix_sh(
+        r#"systemctl --user stop tmated.service 2>/dev/null || true
+systemctl --user stop teammated.service 2>/dev/null || true
+pkill -x tmated 2>/dev/null || true
+pkill -x teammated 2>/dev/null || true
+pkill -x tmate-runner 2>/dev/null || true
+pkill -x teammate-runner 2>/dev/null || true
+sleep 0.3
+pkill -9 -x tmated 2>/dev/null || true
+pkill -9 -x teammated 2>/dev/null || true
+pkill -9 -x tmate-runner 2>/dev/null || true
+pkill -9 -x teammate-runner 2>/dev/null || true
+rm -rf "$HOME/.local/share/tmate/runners" \
+       "$HOME/.local/share/tmate/tmated.db" \
+       "$HOME/.local/share/tmate/tmated.db-wal" \
+       "$HOME/.local/share/tmate/tmated.db-shm" \
+       "$HOME/.local/share/tmate/tmate.db" \
+       "$HOME/.local/share/tmate/tmate.db-wal" \
+       "$HOME/.local/share/tmate/tmate.db-shm" \
+       "$HOME/.local/share/tmate/tmated.sock" \
+       "$HOME/.local/share/teammate/runners" \
+       "$HOME/.local/share/teammate/tmated.db" \
+       "$HOME/.local/share/teammate/tmated.db-wal" \
+       "$HOME/.local/share/teammate/tmated.db-shm" \
+       "$HOME/.local/share/teammate/teammated.db" \
+       "$HOME/.local/share/teammate/teammated.db-wal" \
+       "$HOME/.local/share/teammate/teammated.db-shm" \
+       "$HOME/.local/share/teammate/tmated.sock" \
+       "$HOME/.local/share/teammate/teammated.sock" 2>/dev/null || true
+echo TM_TEARDOWN_OK"#,
+    )
+}
+
 /// Best-effort remote teardown when removing a server from Teammate:
 /// stops all remote Teammate daemon/runner processes and clears Teammate's
 /// workspace/pane/runner state on the remote host without touching user projects
@@ -1316,37 +1384,7 @@ pub fn teardown_remote_server(
     }
 
     let (_, mut args) = build_ssh_base_args(server_id, Some(ssh), timeout_secs);
-    let remote_cmd = "\
-        systemctl --user stop tmated.service 2>/dev/null || true; \
-        systemctl --user stop teammated.service 2>/dev/null || true; \
-        pkill -x tmated 2>/dev/null || true; \
-        pkill -x teammated 2>/dev/null || true; \
-        pkill -x tmate-runner 2>/dev/null || true; \
-        pkill -x teammate-runner 2>/dev/null || true; \
-        sleep 0.3; \
-        pkill -9 -x tmated 2>/dev/null || true; \
-        pkill -9 -x teammated 2>/dev/null || true; \
-        pkill -9 -x tmate-runner 2>/dev/null || true; \
-        pkill -9 -x teammate-runner 2>/dev/null || true; \
-        rm -rf ~/.local/share/tmate/runners \
-               ~/.local/share/tmate/tmated.db \
-               ~/.local/share/tmate/tmated.db-wal \
-               ~/.local/share/tmate/tmated.db-shm \
-               ~/.local/share/tmate/tmate.db \
-               ~/.local/share/tmate/tmate.db-wal \
-               ~/.local/share/tmate/tmate.db-shm \
-               ~/.local/share/tmate/tmated.sock \
-               ~/.local/share/teammate/runners \
-               ~/.local/share/teammate/tmated.db \
-               ~/.local/share/teammate/tmated.db-wal \
-               ~/.local/share/teammate/tmated.db-shm \
-               ~/.local/share/teammate/teammated.db \
-               ~/.local/share/teammate/teammated.db-wal \
-               ~/.local/share/teammate/teammated.db-shm \
-               ~/.local/share/teammate/tmated.sock \
-               ~/.local/share/teammate/teammated.sock 2>/dev/null || true; \
-        echo TM_TEARDOWN_OK";
-    args.push(remote_cmd.to_string());
+    args.push(build_ssh_teardown_remote_cmd());
 
     match hidden_command("ssh").args(&args).output() {
         Ok(out) if out.status.success() => {
@@ -1593,6 +1631,73 @@ Host gpu-02 gpu-03 *.internal
         assert!(
             script.contains("pkill -9 -x tmated"),
             "fallback branch must escalate to SIGKILL if OLD_PID is hung"
+        );
+    }
+
+    #[test]
+    fn r3_all_remote_posix_ssh_commands_wrapped_in_sh_without_bare_globs_or_pipefail() {
+        let plan = build_github_release_plan(
+            "bmg-dev",
+            None,
+            "linux",
+            "x86_64",
+            "v0.4.0",
+            "10.0.0.1:47200",
+            "tok-123",
+        );
+        let cmds = [
+            ("probe", build_ssh_probe_remote_cmd()),
+            ("bootstrap", build_ssh_bootstrap_remote_cmd(&plan)),
+            ("existing_join", build_ssh_existing_join_remote_cmd(&plan)),
+            ("scp_prep", build_ssh_scp_prep_remote_cmd()),
+            (
+                "scp_install",
+                build_ssh_scp_install_remote_cmd("10.0.0.1:47200", "tok-123"),
+            ),
+            ("restart", build_ssh_restart_remote_cmd()),
+            ("teardown", build_ssh_teardown_remote_cmd()),
+        ];
+
+        for (name, cmd) in cmds {
+            assert!(
+                cmd.starts_with("sh -c '") && cmd.ends_with('\''),
+                "remote command `{name}` must be wrapped in POSIX `sh -c '...'`, got: {cmd}"
+            );
+            assert!(
+                !cmd.contains("/*"),
+                "remote command `{name}` must not contain bare `/*` glob (fails under zsh nomatch): {cmd}"
+            );
+            assert!(
+                !cmd.contains("/\"*"),
+                "remote command `{name}` must not contain quoted `\"/*` glob: {cmd}"
+            );
+            assert!(
+                !cmd.contains("pipefail"),
+                "remote command `{name}` must not use bashism `pipefail` inside POSIX sh: {cmd}"
+            );
+        }
+
+        // Copy-pasteable auto_ssh_command must quote the `sh -c '...'` wrapper for the local shell
+        // so OpenSSH receives it as a single remote command string.
+        let plan = build_github_release_plan(
+            "bmg-dev",
+            None,
+            "linux",
+            "x86_64",
+            "v0.4.0",
+            "10.0.0.1:47200",
+            "tok-123",
+        );
+        assert!(
+            plan.auto_ssh_command.contains(" 'sh -c '\\''set -eu;")
+                && plan.auto_ssh_command.ends_with('\''),
+            "auto_ssh_command must single-quote `sh -c '...'` for local shell: {}",
+            plan.auto_ssh_command
+        );
+        assert!(
+            !plan.auto_ssh_command.contains("pipefail") && !plan.auto_ssh_command.contains("/*"),
+            "auto_ssh_command must be POSIX-safe without bare globs: {}",
+            plan.auto_ssh_command
         );
     }
 }
