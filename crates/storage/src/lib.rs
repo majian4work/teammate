@@ -382,6 +382,118 @@ impl Store {
         self.db_path.as_deref()
     }
 
+    /// Read `(epoch, schema_version)` from an existing SQLite DB file in read-only mode
+    /// without mutating or migrating it.
+    pub fn read_schema_version(path: impl AsRef<Path>) -> Result<Option<i64>, StorageError> {
+        let p = path.as_ref();
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            p,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_meta {
+            return Ok(None);
+        }
+        let epoch: Option<i64> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'epoch'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok());
+        if let Some(ep) = epoch
+            && ep != STORAGE_EPOCH
+        {
+            return Err(StorageError::IncompatibleSchema(format!(
+                "backup/database epoch `{ep}` does not match expected epoch {STORAGE_EPOCH}"
+            )));
+        }
+        let ver = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok());
+        Ok(ver)
+    }
+
+    /// Search `backups_dir` (newest mtime first) for a valid Epoch 1 SQLite backup whose
+    /// `schema_version <= target_schema`.
+    pub fn find_matching_backup_for_schema(
+        backups_dir: impl AsRef<Path>,
+        target_schema: i64,
+    ) -> Option<PathBuf> {
+        let dir = backups_dir.as_ref();
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("db") {
+                continue;
+            }
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            candidates.push((mtime, p));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in candidates {
+            if let Ok(Some(ver)) = Self::read_schema_version(&path)
+                && ver <= target_schema
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Enforce Epoch 1 P0-6 storage schema downgrade guard:
+    /// - If `target_schema >= current_db_schema`, no downgrade is occurring (`Ok(None)`).
+    /// - If `target_schema < current_db_schema`, a matching pre-upgrade SQLite backup with
+    ///   `schema_version <= target_schema` MUST exist (`recorded_backup` preferred, else newest
+    ///   matching backup in `backups_dir`), otherwise downgrade is rejected with a clear error.
+    pub fn validate_downgrade_backup(
+        db_path: impl AsRef<Path>,
+        target_schema: i64,
+        backups_dir: impl AsRef<Path>,
+        recorded_backup: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        let current_schema = Self::read_schema_version(&db_path)
+            .map_err(|e| format!("failed to inspect current database schema: {e}"))?
+            .unwrap_or(SCHEMA_VERSION);
+        if target_schema >= current_schema {
+            return Ok(None);
+        }
+        if let Some(rec) = recorded_backup
+            && rec.is_file()
+            && let Ok(Some(ver)) = Self::read_schema_version(rec)
+            && ver <= target_schema
+        {
+            return Ok(Some(rec.to_path_buf()));
+        }
+        if let Some(found) = Self::find_matching_backup_for_schema(&backups_dir, target_schema) {
+            return Ok(Some(found));
+        }
+        Err(format!(
+            "refusing downgrade from storage_schema v{current_schema} to v{target_schema}: no matching pre-upgrade SQLite backup (schema <= v{target_schema}) found in {}",
+            backups_dir.as_ref().display()
+        ))
+    }
+
     // --- Servers ---
     pub fn upsert_server(&self, server: &ServerRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -2234,6 +2346,58 @@ mod tests {
             .expect("downgrade from schema v2 to v1 must fail");
         assert!(matches!(err, StorageError::IncompatibleSchema(_)));
         assert!(err.to_string().contains("schema_version"), "err={err}");
+    }
+
+    #[test]
+    fn schema_downgrade_rejected_without_matching_backup_and_allowed_with_matching_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tmated.db");
+        let backups_dir = dir.path().join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+
+        // Create a valid v1 backup first.
+        let v1_backup = backups_dir.join("tmated-pre-upgrade-v1.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.set_meta("node_id", "node-downgrade-test").unwrap();
+            store.checkpoint_and_backup(&v1_backup).unwrap();
+        }
+        // Simulate DB upgraded to schema v2.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(Store::read_schema_version(&db_path).unwrap(), Some(2));
+
+        // Same-or-higher schema is not a downgrade -> Ok(None).
+        assert_eq!(
+            Store::validate_downgrade_backup(&db_path, 2, &backups_dir, None).unwrap(),
+            None
+        );
+
+        // Downgrade v2 -> v1 with an empty backup dir -> rejected with clear error.
+        let empty_backups = dir.path().join("empty_backups");
+        std::fs::create_dir_all(&empty_backups).unwrap();
+        let err = Store::validate_downgrade_backup(&db_path, 1, &empty_backups, None)
+            .expect_err("downgrade without matching backup must be rejected");
+        assert!(err.contains("storage_schema v2 to v1"), "err={err}");
+
+        // Backup that is also v2 does NOT qualify for downgrading to v1.
+        let v2_backup = empty_backups.join("tmated-v2.db");
+        std::fs::copy(&db_path, &v2_backup).unwrap();
+        assert!(
+            Store::validate_downgrade_backup(&db_path, 1, &empty_backups, Some(&v2_backup))
+                .is_err()
+        );
+
+        // With matching v1 backup -> allowed and returns the backup path.
+        let matched = Store::validate_downgrade_backup(&db_path, 1, &backups_dir, None)
+            .expect("matching v1 backup must allow downgrade");
+        assert_eq!(matched.as_deref(), Some(v1_backup.as_path()));
     }
 
     #[test]
