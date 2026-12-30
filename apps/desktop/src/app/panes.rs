@@ -3134,35 +3134,198 @@ impl TmateApp {
         self.ns_selected_aliases.clear();
         self.ns_advanced_expanded = false;
         let cwd = self.default_cwd_for_server(&self.ns_server_id);
-        self.ns_cwd_input
-            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        let focus_cwd = cwd.is_empty();
+        self.ns_cwd_input.update(cx, |s, cx| {
+            s.set_value(cwd, window, cx);
+            if focus_cwd {
+                s.focus(window, cx);
+            }
+        });
         self.active_modal = Some(ActiveModal::NewSession);
         cx.notify();
     }
 
-    pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
-        if let Some(active) = self.active_pane()
-            && active.server_id == server_id
-            && !active.working_dir.is_empty()
-        {
-            return active.working_dir.clone();
+    pub(crate) fn cached_local_home_dir() -> Option<&'static str> {
+        static LOCAL_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        LOCAL_HOME
+            .get_or_init(|| {
+                std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .as_deref()
+    }
+
+    pub(crate) fn normalize_workspace_path_for_compare(
+        path: &str,
+        home_dir: Option<&str>,
+        is_windows: bool,
+    ) -> String {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return String::new();
         }
-        if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
-            && let Some(root) = srv.default_workspace_root.clone()
-            && !root.is_empty()
-        {
-            return root;
-        }
-        if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-            s.server_id == server_id && !s.working_dir.is_empty() && !Self::is_self_evolve_pane(s)
-        }) {
-            return sess.working_dir.clone();
-        }
-        if server_id == "local" {
-            self.active_working_dir()
+        let expanded = if let Some(home) = home_dir {
+            let home_trimmed = home.trim().trim_end_matches(['/', '\\']);
+            if trimmed == "~" {
+                home_trimmed.to_string()
+            } else if let Some(rest) = trimmed
+                .strip_prefix("~/")
+                .or_else(|| trimmed.strip_prefix("~\\"))
+            {
+                let sep = if is_windows || home_trimmed.contains('\\') {
+                    '\\'
+                } else {
+                    '/'
+                };
+                format!("{home_trimmed}{sep}{rest}")
+            } else {
+                trimmed.to_string()
+            }
         } else {
-            "~".to_string()
+            trimmed.to_string()
+        };
+
+        let bytes = expanded.as_bytes();
+        let has_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_unc = expanded.starts_with("\\\\");
+        let windows_style = is_windows || has_drive_prefix || is_unc;
+
+        if windows_style {
+            let unified = expanded.replace('\\', "/");
+            let stripped = unified.trim_end_matches('/');
+            if stripped.is_empty() && !unified.is_empty() {
+                "/".to_string()
+            } else {
+                stripped.to_ascii_lowercase()
+            }
+        } else {
+            let stripped = expanded.trim_end_matches(['/', '\\']);
+            if stripped.is_empty() && !expanded.is_empty() {
+                "/".to_string()
+            } else {
+                stripped.to_string()
+            }
         }
+    }
+
+    fn server_matches_workspace_owner(
+        servers: &[tmate_domain::ServerRecord],
+        server_id: &str,
+        ws_server_id: &str,
+    ) -> bool {
+        if ws_server_id == server_id {
+            return true;
+        }
+        let selected = servers.iter().find(|s| s.id == server_id);
+        if let Some(srv) = selected
+            && (srv.node_id.as_deref() == Some(ws_server_id)
+                || srv.server_slug.as_deref() == Some(ws_server_id))
+        {
+            return true;
+        }
+        let is_local = server_id == "local" || selected.is_some_and(|s| s.is_local_alias);
+        if is_local {
+            if ws_server_id == "local" {
+                return true;
+            }
+            return servers.iter().any(|s| {
+                (s.id == "local" || s.is_local_alias)
+                    && (s.id == ws_server_id
+                        || s.node_id.as_deref() == Some(ws_server_id)
+                        || s.server_slug.as_deref() == Some(ws_server_id))
+            });
+        }
+        false
+    }
+
+    pub(crate) fn find_existing_workspace_for_dir<'a>(
+        workspaces: &'a [tmate_domain::WorkspaceRecord],
+        servers: &[tmate_domain::ServerRecord],
+        server_id: &str,
+        dir: &str,
+        local_home: Option<&str>,
+    ) -> Option<&'a tmate_domain::WorkspaceRecord> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let srv = servers.iter().find(|s| s.id == server_id);
+        let is_local = server_id == "local" || srv.is_some_and(|s| s.is_local_alias);
+        let is_windows = srv.is_some_and(|s| s.capabilities.os.eq_ignore_ascii_case("windows"))
+            || (srv.map(|s| s.capabilities.os.is_empty()).unwrap_or(true)
+                && is_local
+                && cfg!(windows));
+        let home_dir = if is_local { local_home } else { None };
+        let target_norm = Self::normalize_workspace_path_for_compare(trimmed, home_dir, is_windows);
+        if target_norm.is_empty() {
+            return None;
+        }
+
+        workspaces.iter().find(|ws| {
+            if !Self::server_matches_workspace_owner(servers, server_id, &ws.primary_server_id) {
+                return false;
+            }
+            let ws_norm =
+                Self::normalize_workspace_path_for_compare(&ws.root_path, home_dir, is_windows);
+            if ws_norm == target_norm {
+                return true;
+            }
+            home_dir.is_none() && trimmed == "~" && !ws.name_pinned && ws.name == "~"
+        })
+    }
+
+    pub(crate) fn existing_workspace_for_dir(
+        &self,
+        server_id: &str,
+        dir: &str,
+    ) -> Option<&tmate_domain::WorkspaceRecord> {
+        Self::find_existing_workspace_for_dir(
+            &self.snapshot.workspaces,
+            &self.snapshot.servers,
+            server_id,
+            dir,
+            Self::cached_local_home_dir(),
+        )
+    }
+
+    pub(crate) fn default_cwd_for_server_with_home(
+        workspaces: &[tmate_domain::WorkspaceRecord],
+        servers: &[tmate_domain::ServerRecord],
+        server_id: &str,
+        local_home: Option<&str>,
+    ) -> String {
+        if let Some(srv) = servers.iter().find(|s| s.id == server_id)
+            && let Some(root) = srv.default_workspace_root.as_deref()
+        {
+            let trimmed = root.trim();
+            if !trimmed.is_empty()
+                && Self::find_existing_workspace_for_dir(
+                    workspaces, servers, server_id, trimmed, local_home,
+                )
+                .is_none()
+            {
+                return trimmed.to_string();
+            }
+        }
+        if Self::find_existing_workspace_for_dir(workspaces, servers, server_id, "~", local_home)
+            .is_none()
+        {
+            return "~".to_string();
+        }
+        String::new()
+    }
+
+    pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
+        Self::default_cwd_for_server_with_home(
+            &self.snapshot.workspaces,
+            &self.snapshot.servers,
+            server_id,
+            Self::cached_local_home_dir(),
+        )
     }
 
     pub(crate) fn recent_dirs_for_server(&self, server_id: &str) -> Vec<String> {
@@ -3285,14 +3448,30 @@ impl TmateApp {
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();
         let cwd = self.default_cwd_for_server(&server_id);
-        self.ns_cwd_input
-            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        let focus_cwd = cwd.is_empty();
+        self.ns_cwd_input.update(cx, |s, cx| {
+            s.set_value(cwd, window, cx);
+            if focus_cwd {
+                s.focus(window, cx);
+            }
+        });
         cx.notify();
     }
 
     pub(crate) fn submit_new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let server_id = self.ns_server_id.clone();
         let cwd = self.ns_cwd_input.read(cx).value().trim().to_string();
+        if cwd.is_empty() {
+            return;
+        }
+        let server_online = self
+            .snapshot
+            .servers
+            .iter()
+            .any(|s| s.id == server_id && s.status == tmate_domain::ServerStatus::Online);
+        if !server_online {
+            return;
+        }
         let title_raw = self.ns_title_input.read(cx).value().trim().to_string();
         let title = if title_raw.is_empty() {
             None

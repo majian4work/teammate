@@ -1511,6 +1511,20 @@ impl TmateApp {
                 .placeholder("/path/to/workspace")
                 .default_value(default_cwd)
         });
+        let ns_cwd_sub = cx.subscribe_in(
+            &ns_cwd_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| {
+                if this.active_modal != Some(ActiveModal::NewSession) {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit_new_pane(window, cx),
+                    _ => {}
+                }
+            },
+        );
         let ns_title_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, TextKey::WorkspaceTitlePlaceholder))
@@ -2325,6 +2339,7 @@ impl TmateApp {
             last_saved_window_state: window_state::capture_window_state(window, cx),
             _subscriptions: vec![
                 search_sub,
+                ns_cwd_sub,
                 rename_sub,
                 rename_server_sub,
                 add_srv_search_sub,
@@ -5990,5 +6005,276 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
+    }
+
+    #[test]
+    fn new_workspace_default_cwd_prefers_root_and_skips_existing_workspaces() {
+        let mut local_srv = tmate_domain::ServerRecord {
+            id: "local".into(),
+            status: tmate_domain::ServerStatus::Online,
+            default_workspace_root: Some("C:\\Users\\dev\\code".into()),
+            ..Default::default()
+        };
+        local_srv.capabilities.os = "windows".into();
+
+        let mut remote_srv = tmate_domain::ServerRecord {
+            id: "bmg-dev".into(),
+            status: tmate_domain::ServerStatus::Online,
+            default_workspace_root: None,
+            ..Default::default()
+        };
+        remote_srv.capabilities.os = "linux".into();
+
+        let servers = vec![local_srv.clone(), remote_srv.clone()];
+        let local_home = Some("C:\\Users\\dev");
+
+        // 1. Neither default_workspace_root nor ~ is a workspace -> picks default_workspace_root.
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(&[], &servers, "local", local_home),
+            "C:\\Users\\dev\\code"
+        );
+
+        // 2. Remote without default_workspace_root and no workspaces -> picks "~".
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(&[], &servers, "bmg-dev", local_home),
+            "~"
+        );
+
+        // 3. default_workspace_root is already an existing workspace (case/slash variant) -> falls back to "~".
+        let ws_code = tmate_domain::WorkspaceRecord {
+            id: "ws-1".into(),
+            workspace_num: 1,
+            name: "code".into(),
+            primary_server_id: "local".into(),
+            root_path: "c:/users/dev/code/".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(
+                std::slice::from_ref(&ws_code),
+                &servers,
+                "local",
+                local_home,
+            ),
+            "~"
+        );
+
+        // 4. Both default_workspace_root and home (~) are already workspaces -> empty string.
+        let ws_home = tmate_domain::WorkspaceRecord {
+            id: "ws-2".into(),
+            workspace_num: 2,
+            name: "~".into(),
+            primary_server_id: "local".into(),
+            root_path: "C:\\Users\\dev".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(
+                &[ws_code, ws_home.clone()],
+                &servers,
+                "local",
+                local_home,
+            ),
+            ""
+        );
+
+        // 5. No default_workspace_root and home (~) is already a workspace -> empty string.
+        let mut local_no_root = local_srv;
+        local_no_root.default_workspace_root = None;
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(
+                &[ws_home],
+                &[local_no_root],
+                "local",
+                local_home,
+            ),
+            ""
+        );
+
+        // 6. Remote server where home (~) is already an unpinned workspace -> empty string.
+        let remote_home_ws = tmate_domain::WorkspaceRecord {
+            id: "ws-r1".into(),
+            workspace_num: 1,
+            name: "~".into(),
+            name_pinned: false,
+            primary_server_id: "bmg-dev".into(),
+            root_path: "/home/dev".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            TmateApp::default_cwd_for_server_with_home(
+                &[remote_home_ws],
+                &servers,
+                "bmg-dev",
+                local_home,
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn new_workspace_conflict_detection_handles_normalization_and_remote_servers() {
+        let mut local_srv = tmate_domain::ServerRecord {
+            id: "local".into(),
+            node_id: Some("node-2232e8d7d1ae".into()),
+            server_slug: Some("majian-mobl".into()),
+            status: tmate_domain::ServerStatus::Online,
+            ..Default::default()
+        };
+        local_srv.capabilities.os = "windows".into();
+
+        let mut remote_linux = tmate_domain::ServerRecord {
+            id: "bmg-dev".into(),
+            status: tmate_domain::ServerStatus::Online,
+            ..Default::default()
+        };
+        remote_linux.capabilities.os = "linux".into();
+
+        let mut other_linux = tmate_domain::ServerRecord {
+            id: "dvt02".into(),
+            status: tmate_domain::ServerStatus::Online,
+            ..Default::default()
+        };
+        other_linux.capabilities.os = "linux".into();
+
+        let servers = vec![local_srv, remote_linux, other_linux];
+        let local_home = Some("C:\\Users\\Dev");
+
+        let workspaces = vec![
+            tmate_domain::WorkspaceRecord {
+                id: "ws-win-home".into(),
+                workspace_num: 1,
+                name: "~".into(),
+                primary_server_id: "node-2232e8d7d1ae".into(),
+                root_path: "C:\\Users\\Dev".into(),
+                ..Default::default()
+            },
+            tmate_domain::WorkspaceRecord {
+                id: "ws-win-repo".into(),
+                workspace_num: 2,
+                name: "teammate".into(),
+                primary_server_id: "local".into(),
+                root_path: "C:\\Users\\Dev\\code\\teammate".into(),
+                ..Default::default()
+            },
+            tmate_domain::WorkspaceRecord {
+                id: "ws-win-drive".into(),
+                workspace_num: 3,
+                name: "D:\\".into(),
+                primary_server_id: "local".into(),
+                root_path: "D:\\".into(),
+                ..Default::default()
+            },
+            tmate_domain::WorkspaceRecord {
+                id: "ws-remote-app".into(),
+                workspace_num: 1,
+                name: "app".into(),
+                primary_server_id: "bmg-dev".into(),
+                root_path: "/srv/work/app".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Windows case, slash direction, trailing slash, and ~ expansion.
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "c:/users/dev/code/teammate/",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-win-repo")
+        );
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "~/code/teammate\\",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-win-repo")
+        );
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "~",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-win-home")
+        );
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "d:/",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-win-drive")
+        );
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "d:",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-win-drive")
+        );
+
+        // Remote Linux server: trailing slash matches, case difference does NOT match, other server does NOT match.
+        assert_eq!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "bmg-dev",
+                "/srv/work/app/",
+                local_home,
+            )
+            .map(|w| w.id.as_str()),
+            Some("ws-remote-app")
+        );
+        assert!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "bmg-dev",
+                "/srv/work/App",
+                local_home,
+            )
+            .is_none()
+        );
+        assert!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "dvt02",
+                "/srv/work/app",
+                local_home,
+            )
+            .is_none()
+        );
+
+        // Empty / whitespace input never matches.
+        assert!(
+            TmateApp::find_existing_workspace_for_dir(
+                &workspaces,
+                &servers,
+                "local",
+                "   ",
+                local_home,
+            )
+            .is_none()
+        );
     }
 }

@@ -165,6 +165,7 @@ impl TmateApp {
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| self.ns_server_id.clone());
+        let picker_server_id = current_server_id.clone();
 
         let server_picker =
             Button::new("ns-srv-picker")
@@ -180,7 +181,7 @@ impl TmateApp {
                         let weak = weak.clone();
                         menu = menu.item(
                             PopupMenuItem::new(format!("● {}", server_short_name(loc, srv)))
-                                .checked(sid == current_server_id)
+                                .checked(sid == picker_server_id)
                                 .on_click(move |_, window, cx| {
                                     let sid = sid.clone();
                                     _ = weak.update(cx, |this, cx| {
@@ -205,6 +206,10 @@ impl TmateApp {
             .map(|s| s.id == "local" || s.is_local_alias)
             .unwrap_or(self.ns_server_id == "local");
         let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
+        let raw_cwd = self.ns_cwd_input.read(cx).value().to_string();
+        let cwd_trimmed = raw_cwd.trim();
+        let existing_ws = self.existing_workspace_for_dir(&current_server_id, cwd_trimmed);
+        let can_submit = is_online && !cwd_trimmed.is_empty();
         let mut cwd_row = h_flex().gap_2().items_center().child(
             div()
                 .flex_1()
@@ -234,6 +239,18 @@ impl TmateApp {
                     .child(t(loc, TextKey::WorkingDirectory)),
             )
             .child(cwd_row);
+
+        if let Some(ws) = existing_ws {
+            let hint = t(loc, TextKey::NewWorkspaceExistingDirHint)
+                .replace("{name}", &ws.name)
+                .replace("{addr}", &ws.short_label());
+            dir_section = dir_section.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            );
+        }
 
         if !recent_dirs.is_empty() {
             let mut recent_row = h_flex().flex_wrap().gap_1();
@@ -389,8 +406,12 @@ impl TmateApp {
                             .primary()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
-                            .disabled(!is_online)
-                            .label(t(loc, TextKey::ActionStartPane))
+                            .disabled(!can_submit)
+                            .label(if existing_ws.is_some() {
+                                t(loc, TextKey::ActionOpenTab)
+                            } else {
+                                t(loc, TextKey::ActionStartPane)
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_new_pane(window, cx);
                             })),

@@ -287,6 +287,8 @@ pub enum TextKey {
     ActionDelete,
     ActionReprobe,
     ActionStartPane,
+    ActionOpenTab,
+    NewWorkspaceExistingDirHint,
     ActionAddCustomCred,
     ActionLinkPr,
     ActionSyncPrs,
@@ -1324,6 +1326,16 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionStartPane) => "Open workspace",
         (Locale::ZhCn, TextKey::ActionStartPane) => "打开工作区",
+
+        (Locale::En, TextKey::ActionOpenTab) => "Open Tab",
+        (Locale::ZhCn, TextKey::ActionOpenTab) => "打开标签页",
+
+        (Locale::En, TextKey::NewWorkspaceExistingDirHint) => {
+            "This directory is already workspace {name} ({addr}); a new tab will open there."
+        }
+        (Locale::ZhCn, TextKey::NewWorkspaceExistingDirHint) => {
+            "该目录已是工作区 {name}（{addr}），将在其中新建标签页"
+        }
 
         (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
         (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",

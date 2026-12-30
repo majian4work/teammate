@@ -26,6 +26,7 @@ Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ..
 
 ### Creating a Workspace
 - Click **`+`** next to any online Server in the left `Workspaces` sidebar to open a new Workspace immediately in that server's home directory (`~`) — no modal interruption.
+- Or open the **New workspace** dialog from the Quick Switcher (`Ctrl+K` → **New workspace**): the default directory picks the server's `default_workspace_root` (if set) and then `~`, automatically skipping candidates that are already existing Workspaces on that server (leaving the input empty and focused with the submit button disabled when all candidates already exist). Entering or picking a directory that already belongs to an existing Workspace on that server shows an inline hint and switches the submit button to **Open Tab**, opening a new Tab inside that existing Workspace instead of creating a duplicate.
 - Offline servers display a **Reconnect** button with a red status dot; clicking it attempts direct Mesh mTLS reconnection first and falls back to SSH bootstrap if needed.
 - Servers that need an update keep their server header row in the Workspaces sidebar with a warning status dot and a **Needs update** tooltip (or **Newer version — update this machine** when the remote server is newer); their workspaces stay hidden and clicking the header row jumps to **Servers** and highlights that server card.
 
