@@ -106,16 +106,26 @@ fi
 
 # Step 3: Build baseline binaries in an isolated detached git worktree.
 TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/tmate-compat-wt-${SHORT_SHA}-XXXXXX")"
+TMP_TARGET=""
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  TARGET_DIR="$CARGO_TARGET_DIR"
+else
+  # Keep Cargo's build directory strictly outside CACHE_ROOT so CI caches only the 3 binaries.
+  TMP_TARGET="$(mktemp -d "${TMPDIR:-/tmp}/tmate-compat-target-${SHORT_SHA}-XXXXXX")"
+  TARGET_DIR="$TMP_TARGET"
+fi
 cleanup_wt() {
   git -C "$REPO_ROOT" worktree remove --force "$TMP_WT" >/dev/null 2>&1 || true
   rm -rf "$TMP_WT" >/dev/null 2>&1 || true
+  if [ -n "$TMP_TARGET" ]; then
+    rm -rf "$TMP_TARGET" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup_wt EXIT
 
 echo "[compat-fetch] building ${GIT_REF} (${SHORT_SHA}) in isolated worktree ${TMP_WT}..." >&2
 git -C "$REPO_ROOT" worktree add --detach --quiet "$TMP_WT" "$COMMIT_SHA" >&2
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE_ROOT/target}"
 (
   cd "$TMP_WT"
   CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p tmated -p tmate -p tmate-runner >&2

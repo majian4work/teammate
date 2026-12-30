@@ -97,6 +97,6 @@ while IFS=$'\t' read -r BASELINE_ID GIT_REF RELEASE_TAG; do
     TMATE_COMPAT_BASELINE_ID="$BASELINE_ID" \
     TMATE_COMPAT_OLD_BIN_DIR="$OLD_BIN_DIR" \
     TMATE_COMPAT_NEW_BIN_DIR="$NEW_BIN_DIR" \
-      cargo test -p tmated --test compat_matrix -- --ignored --nocapture --test-threads=1 "${EXTRA_ARGS[@]}"
+      cargo test -p tmated --test compat_matrix -- --ignored --nocapture --test-threads=1 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   )
 done <<< "$BASELINES"
