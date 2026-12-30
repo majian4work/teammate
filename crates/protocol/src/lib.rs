@@ -1996,4 +1996,190 @@ mod tests {
                 if workspace_id == "ws-1" && name.is_none()
         ));
     }
+
+    #[tokio::test]
+    async fn mesh_forward_response_workspace_with_tab_layouts_round_trips() {
+        use std::collections::BTreeMap;
+        use tmate_domain::{LayoutNode, SplitDirection, TabLayout};
+
+        let mut tab_layouts = BTreeMap::new();
+        tab_layouts.insert(
+            3,
+            TabLayout {
+                revision: 7,
+                root: LayoutNode::Split {
+                    direction: SplitDirection::Row,
+                    ratio_milli: 500,
+                    first: Box::new(LayoutNode::Leaf {
+                        pane_id: "pane-a".into(),
+                    }),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: "pane-b".into(),
+                    }),
+                },
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        tab_layouts.insert(
+            12,
+            TabLayout {
+                revision: 2,
+                root: LayoutNode::Leaf {
+                    pane_id: "pane-c".into(),
+                },
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        let ws = WorkspaceRecord {
+            id: "ws-win-1".into(),
+            workspace_num: 2,
+            name: "Pinned Win".into(),
+            name_pinned: true,
+            primary_server_id: "win-peer".into(),
+            root_path: r"C:\Users\majian\code".into(),
+            tab_layouts,
+            ..Default::default()
+        };
+
+        // 1. Exact Mesh forward framing path (`MeshFrame::ForwardResponse` -> `ClientResponse::Workspace`),
+        //    which buffers through serde's internal `Content` for both internally & adjacently tagged enums.
+        let frame = MeshFrame::ForwardResponse {
+            response: Box::new(ClientResponse::Workspace(ws.clone())),
+        };
+        let raw_json = serde_json::to_string(&frame).unwrap();
+        assert!(
+            raw_json.contains("\"3\":"),
+            "wire format must stay string keys: {raw_json}"
+        );
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &frame).await.unwrap();
+        let decoded: MeshFrame = read_frame(&mut &wire[..]).await.unwrap();
+        match decoded {
+            MeshFrame::ForwardResponse { response } => match *response {
+                ClientResponse::Workspace(got) => {
+                    assert_eq!(got.id, ws.id);
+                    assert_eq!(got.name, ws.name);
+                    assert!(got.name_pinned);
+                    assert_eq!(got.tab_layouts, ws.tab_layouts);
+                }
+                other => panic!("expected ClientResponse::Workspace, got {other:?}"),
+            },
+            other => panic!("expected MeshFrame::ForwardResponse, got {other:?}"),
+        }
+
+        // 2. `ClientResponse::Workspaces` through `serde_json::Value` round-trip.
+        let list_frame = MeshFrame::ForwardResponse {
+            response: Box::new(ClientResponse::Workspaces(vec![ws.clone()])),
+        };
+        let val = serde_json::to_value(&list_frame).unwrap();
+        let decoded_list: MeshFrame = serde_json::from_value(val).unwrap();
+        match decoded_list {
+            MeshFrame::ForwardResponse { response } => match *response {
+                ClientResponse::Workspaces(list) => {
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0].tab_layouts, ws.tab_layouts);
+                }
+                other => panic!("expected ClientResponse::Workspaces, got {other:?}"),
+            },
+            other => panic!("expected MeshFrame::ForwardResponse, got {other:?}"),
+        }
+
+        // 3. `#[serde(flatten)]` extra wrapper path (used by forward-compatible L3 envelopes).
+        #[derive(Debug, Serialize, Deserialize)]
+        struct FlattenedEnvelope {
+            ws: WorkspaceRecord,
+            #[serde(flatten)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+        let env_json = serde_json::json!({
+            "ws": ws,
+            "future_field": true
+        });
+        let decoded_env: FlattenedEnvelope = serde_json::from_value(env_json).unwrap();
+        assert_eq!(decoded_env.ws.tab_layouts, ws.tab_layouts);
+        assert_eq!(
+            decoded_env.extra.get("future_field"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        // 4. Invalid non-integer key must error cleanly rather than being silently dropped.
+        let bad_json = r#"{
+            "id": "ws-bad",
+            "workspace_num": 1,
+            "name": "bad",
+            "primary_server_id": "node-1",
+            "root_path": "/tmp",
+            "tab_layouts": { "not-a-u32": { "revision": 1, "root": { "type": "leaf", "pane_id": "p1" } } }
+        }"#;
+        assert!(serde_json::from_str::<WorkspaceRecord>(bad_json).is_err());
+    }
+
+    #[test]
+    fn wire_int_key_maps_use_tolerant_serde_helper() {
+        let protocol_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = protocol_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let dirs = [
+            workspace_root.join("crates/domain/src"),
+            workspace_root.join("crates/protocol/src"),
+        ];
+        let int_types = [
+            "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        ];
+
+        let mut violations = Vec::new();
+        for dir in &dirs {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).expect("read rs file");
+                // Stop scanning at `#[cfg(test)]` so test-only structs are excluded.
+                let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                let lines: Vec<&str> = prod_src.lines().collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with("pub ") || !trimmed.contains(':') {
+                        continue;
+                    }
+                    let has_int_map = int_types.iter().any(|ty| {
+                        trimmed.contains(&format!("BTreeMap<{ty},"))
+                            || trimmed.contains(&format!("HashMap<{ty},"))
+                    });
+                    if !has_int_map {
+                        continue;
+                    }
+                    // Look back across contiguous attribute/comment lines above this field.
+                    let mut lookback = idx;
+                    let mut has_helper = false;
+                    while lookback > 0 {
+                        lookback -= 1;
+                        let prev = lines[lookback].trim();
+                        if prev.contains("serde_int_key_map") {
+                            has_helper = true;
+                            break;
+                        }
+                        if prev.is_empty()
+                            || prev.starts_with("pub ")
+                            || prev.ends_with('{')
+                            || prev.ends_with(';')
+                        {
+                            break;
+                        }
+                    }
+                    if !has_helper {
+                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "integer-keyed map fields in wire types must use `serde_int_key_map`:\n{}",
+            violations.join("\n")
+        );
+    }
 }
