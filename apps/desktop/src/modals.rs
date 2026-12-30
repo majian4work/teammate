@@ -131,13 +131,7 @@ impl TmateApp {
             .filter(|s| s.status == ServerStatus::Online)
             .cloned()
             .collect();
-        online_servers.sort_by(|a, b| {
-            let a_local = a.id == "local" || a.is_local_alias;
-            let b_local = b.id == "local" || b.is_local_alias;
-            b_local
-                .cmp(&a_local)
-                .then_with(|| a.display_name.cmp(&b.display_name))
-        });
+        online_servers.sort_by(crate::views::cmp_servers_stable);
 
         let selected_srv = online_servers
             .iter()

@@ -205,39 +205,7 @@ impl TmateApp {
             server_ids.sort_by(|a, b| {
                 let a_rec = self.snapshot.servers.iter().find(|s| &s.id == a);
                 let b_rec = self.snapshot.servers.iter().find(|s| &s.id == b);
-                let a_local = a == "local" || a_rec.map(|s| s.is_local_alias).unwrap_or(false);
-                let b_local = b == "local" || b_rec.map(|s| s.is_local_alias).unwrap_or(false);
-                let a_rank = match a_rec.map(|s| s.status) {
-                    Some(ServerStatus::Online) => 2u8,
-                    Some(
-                        ServerStatus::Offline
-                        | ServerStatus::Upgrading
-                        | ServerStatus::NotInitialized,
-                    ) => 1u8,
-                    Some(ServerStatus::Foreign) => 0u8,
-                    None => u8::from(a == "local") * 2,
-                };
-                let b_rank = match b_rec.map(|s| s.status) {
-                    Some(ServerStatus::Online) => 2u8,
-                    Some(
-                        ServerStatus::Offline
-                        | ServerStatus::Upgrading
-                        | ServerStatus::NotInitialized,
-                    ) => 1u8,
-                    Some(ServerStatus::Foreign) => 0u8,
-                    None => u8::from(b == "local") * 2,
-                };
-                let a_name = a_rec
-                    .map(|s| s.display_name.to_lowercase())
-                    .unwrap_or_else(|| a.to_lowercase());
-                let b_name = b_rec
-                    .map(|s| s.display_name.to_lowercase())
-                    .unwrap_or_else(|| b.to_lowercase());
-                b_local
-                    .cmp(&a_local)
-                    .then_with(|| b_rank.cmp(&a_rank))
-                    .then_with(|| a_name.cmp(&b_name))
-                    .then_with(|| a.cmp(b))
+                super::cmp_server_entries_stable(a, a_rec, b, b_rec)
             });
 
             let active_group_id = self.active_pane_group_id();

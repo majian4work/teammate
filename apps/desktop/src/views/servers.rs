@@ -260,21 +260,7 @@ impl TmateApp {
                     })
                     .collect();
                 node_idx.sort_by(|&a, &b| {
-                    let sa = &self.snapshot.servers[a];
-                    let sb = &self.snapshot.servers[b];
-                    let a_local = sa.id == "local";
-                    let b_local = sb.id == "local";
-                    let a_online = sa.status == ServerStatus::Online;
-                    let b_online = sb.status == ServerStatus::Online;
-                    b_local
-                        .cmp(&a_local)
-                        .then_with(|| b_online.cmp(&a_online))
-                        .then_with(|| {
-                            sa.display_name
-                                .to_ascii_lowercase()
-                                .cmp(&sb.display_name.to_ascii_lowercase())
-                        })
-                        .then_with(|| sa.id.to_ascii_lowercase().cmp(&sb.id.to_ascii_lowercase()))
+                    super::cmp_servers_stable(&self.snapshot.servers[a], &self.snapshot.servers[b])
                 });
 
                 if !node_idx.is_empty() {

@@ -36,6 +36,40 @@ pub(crate) use servers::{
     peer_version_direction_is_newer,
 };
 
+/// Stable display comparator for servers across the sidebar, Servers page, and modals.
+///
+/// Order: local server (`id == "local"` or `is_local_alias`) first, then case-insensitive
+/// `display_name` (falling back to `id`), then case-insensitive `id`. Status (`Online`,
+/// `Offline`, `Upgrading`, `Foreign`, `NotInitialized`) is intentionally excluded so peer
+/// state transitions never cause rows to jump around.
+pub(crate) fn cmp_server_entries_stable(
+    a_id: &str,
+    a_rec: Option<&tmate_domain::ServerRecord>,
+    b_id: &str,
+    b_rec: Option<&tmate_domain::ServerRecord>,
+) -> std::cmp::Ordering {
+    let a_local = a_id == "local" || a_rec.is_some_and(|s| s.is_local_alias);
+    let b_local = b_id == "local" || b_rec.is_some_and(|s| s.is_local_alias);
+    let a_name = a_rec
+        .map(|s| s.display_name.to_lowercase())
+        .unwrap_or_else(|| a_id.to_lowercase());
+    let b_name = b_rec
+        .map(|s| s.display_name.to_lowercase())
+        .unwrap_or_else(|| b_id.to_lowercase());
+    b_local
+        .cmp(&a_local)
+        .then_with(|| a_name.cmp(&b_name))
+        .then_with(|| a_id.to_lowercase().cmp(&b_id.to_lowercase()))
+        .then_with(|| a_id.cmp(b_id))
+}
+
+pub(crate) fn cmp_servers_stable(
+    a: &tmate_domain::ServerRecord,
+    b: &tmate_domain::ServerRecord,
+) -> std::cmp::Ordering {
+    cmp_server_entries_stable(&a.id, Some(a), &b.id, Some(b))
+}
+
 const LOCAL_DATETIME_FMT: &str = "%Y-%m-%d %H:%M";
 
 /// Format a UTC timestamp in the viewer's local timezone (`YYYY-MM-DD HH:MM`).
@@ -249,5 +283,64 @@ impl TmateApp {
             card = card.child(slot.child(row));
         }
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tmate_domain::ServerRecord;
+
+    fn mk_server(id: &str, name: &str, status: ServerStatus) -> ServerRecord {
+        ServerRecord {
+            id: id.into(),
+            display_name: name.into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn stable_server_sort_pins_local_and_ignores_status_flips() {
+        let mut servers = [
+            mk_server("z-host", "zeta", ServerStatus::Online),
+            mk_server("local", "zz-this-machine", ServerStatus::Offline),
+            mk_server("a-host-2", "Alpha", ServerStatus::Foreign),
+            mk_server("a-host-1", "alpha", ServerStatus::Offline),
+            mk_server("m-host", "Mid", ServerStatus::Upgrading),
+        ];
+
+        servers.sort_by(cmp_servers_stable);
+        let initial_order: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(
+            initial_order,
+            vec!["local", "a-host-1", "a-host-2", "m-host", "z-host"]
+        );
+
+        // Flip every server's status across all variants — ordering must remain identical.
+        let flipped_statuses = [
+            ServerStatus::Online,
+            ServerStatus::Foreign,
+            ServerStatus::Online,
+            ServerStatus::NotInitialized,
+            ServerStatus::Offline,
+        ];
+        for (srv, status) in servers.iter_mut().zip(flipped_statuses) {
+            srv.status = status;
+        }
+        servers.reverse();
+        servers.sort_by(cmp_servers_stable);
+        let after_flip: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(after_flip, initial_order);
+
+        // Sidebar bucket sort (`cmp_server_entries_stable`) matches the exact same order.
+        let mut bucket_ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        bucket_ids.reverse();
+        bucket_ids.sort_by(|a, b| {
+            let a_rec = servers.iter().find(|s| &s.id == a);
+            let b_rec = servers.iter().find(|s| &s.id == b);
+            cmp_server_entries_stable(a, a_rec, b, b_rec)
+        });
+        assert_eq!(bucket_ids, initial_order);
     }
 }
