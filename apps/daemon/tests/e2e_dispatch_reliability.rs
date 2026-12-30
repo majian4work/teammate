@@ -529,6 +529,67 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
     assert_eq!(stored_msg.dispatches[0].id, team_dsp_id);
     assert_eq!(stored_msg.dispatches[0].status, DispatchStatus::Done);
 
+    // M-b E2E: Non-owner mirror that missed a DispatchUpdated (stuck in Running locally while
+    // owner already completed it as Done) must converge via `sync_mesh_and_refresh_caches`
+    // reconciliation pull without trusting forged fields.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let missed_id = "dsp-e2e-missed-update".to_string();
+    let caller_stale = tmate_domain::Dispatch {
+        id: missed_id.clone(),
+        origin: DispatchOrigin::Cli,
+        mode: DispatchMode::Pty,
+        resolved_pane_id: "pane-remote-worker".into(),
+        resolved_server_id: owner_node_id.clone(),
+        payload: "original caller payload".into(),
+        status: DispatchStatus::Running,
+        started_at_ms: now_ms - 5_000,
+        ..Default::default()
+    };
+    engine_c
+        .store
+        .upsert_dispatch(&caller_stale, Some("original caller payload"))
+        .unwrap();
+    let owner_done = tmate_domain::Dispatch {
+        id: missed_id.clone(),
+        origin: DispatchOrigin::Mcp {
+            caller_pane_id: "pane-caller-1".into(),
+        },
+        mode: DispatchMode::Pty,
+        resolved_pane_id: "pane-remote-worker".into(),
+        resolved_server_id: "local".into(),
+        payload: "tampered".into(),
+        status: DispatchStatus::Done,
+        output_excerpt: "owner completed while caller offline".into(),
+        started_at_ms: now_ms - 5_000,
+        finished_at_ms: Some(now_ms),
+        ..Default::default()
+    };
+    engine_o
+        .store
+        .upsert_dispatch(&owner_done, Some("tampered"))
+        .unwrap();
+
+    // Trigger Mesh sync on caller -> spawns reconciliation pull for non-terminal remote dispatches.
+    let _ = engine_c.sync_mesh_and_refresh_caches().await;
+    let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(d)) = engine_c.store.get_dispatch(&missed_id)
+            && d.status == DispatchStatus::Done
+        {
+            assert_eq!(d.output_excerpt, "owner completed while caller offline");
+            // Immutable fields must stay preserved from caller's original record (H1 invariant).
+            assert_eq!(d.origin, DispatchOrigin::Cli);
+            assert_eq!(d.payload, "original caller payload");
+            assert_eq!(d.resolved_server_id, owner_node_id);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rec_deadline,
+            "caller mirror did not reconcile missed Done update from owner"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     stop_owner.store(true, Ordering::Relaxed);
     runner_task.abort();
     let _ = client_c.shutdown_daemon().await;

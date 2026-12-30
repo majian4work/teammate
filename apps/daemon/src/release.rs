@@ -242,6 +242,34 @@ pub struct UpgradeResultRecord {
     /// Exact list of binaries swapped during this upgrade.
     #[serde(default)]
     pub swapped_binaries: Vec<String>,
+    /// SHA-256 hex digest of each `<binary>.prev` captured at upgrade time, used by rollback to
+    /// refuse restoring a stale DB backup if an external installer (`install.sh`, manual copy)
+    /// later overwrote `*.prev`.
+    #[serde(default)]
+    pub prev_binary_sha256: std::collections::BTreeMap<String, String>,
+}
+
+/// Compute lowercase hex SHA-256 of a file on disk, returning `None` on I/O error.
+pub(crate) fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(format!("{digest:x}"))
+}
+
+/// Capture SHA-256 hex digests for every `<name>.prev` binary present in `install_dir`.
+pub(crate) fn compute_prev_binary_sha256(
+    install_dir: &Path,
+    swapped_bins: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for name in swapped_bins {
+        let prev = install_dir.join(format!("{name}.prev"));
+        if let Some(hex) = sha256_file_hex(&prev) {
+            map.insert(name.clone(), hex);
+        }
+    }
+    map
 }
 
 /// Parse the stdout of `<binary> --version` into a canonical version string matching

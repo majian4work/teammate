@@ -236,20 +236,31 @@ impl TmatedEngine {
                         bak_path.display()
                     ));
                 }
-                if let Some(rec) = recorded_upgrade.as_ref()
-                    && let Ok(started) = chrono::DateTime::parse_from_rfc3339(&rec.started_at)
-                    && let Ok(meta) = std::fs::metadata(&bak_path)
-                    && let Ok(mtime) = meta.modified()
-                {
-                    let mtime_dt: chrono::DateTime<Utc> = mtime.into();
-                    let boundary = started.with_timezone(&Utc) - chrono::Duration::seconds(120);
-                    if mtime_dt < boundary {
-                        return Err(format!(
-                            "Recorded DB backup '{}' predates the last upgrade boundary ({}); refusing automatic DB rollback",
-                            bak_path.display(),
-                            rec.started_at
-                        ));
+                if let Some(rec) = recorded_upgrade.as_ref() {
+                    if let Ok(started) = chrono::DateTime::parse_from_rfc3339(&rec.started_at)
+                        && let Ok(meta) = std::fs::metadata(&bak_path)
+                        && let Ok(mtime) = meta.modified()
+                    {
+                        let mtime_dt: chrono::DateTime<Utc> = mtime.into();
+                        let boundary = started.with_timezone(&Utc) - chrono::Duration::seconds(120);
+                        if mtime_dt < boundary {
+                            return Err(format!(
+                                "Recorded DB backup '{}' predates the last upgrade boundary ({}); refusing automatic DB rollback",
+                                bak_path.display(),
+                                rec.started_at
+                            ));
+                        }
                     }
+
+                    // Defense-in-depth: ensure the `*.prev` binaries currently on disk still
+                    // match the upgrade that created `recorded_db_backup`. If an external
+                    // installer (e.g., `install.sh`) overwrote `*.prev` afterwards, rolling back
+                    // with this stale DB backup would silently lose data written since then.
+                    validate_prev_binaries_against_recorded_upgrade(
+                        &install_dir,
+                        &prev_files,
+                        rec,
+                    )?;
                 }
                 Some(bak_path)
             }
@@ -293,6 +304,7 @@ impl TmatedEngine {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 swapped_binaries: restored_names.clone(),
+                prev_binary_sha256: Default::default(),
             });
             self.schedule_detached_rollback(
                 tmated_bin,
@@ -346,6 +358,7 @@ impl TmatedEngine {
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
             swapped_binaries: restored_names.clone(),
+            prev_binary_sha256: Default::default(),
         });
         Ok((restored_names, msg))
     }
@@ -773,6 +786,7 @@ impl TmatedEngine {
         let db_backup_str = db_backup_path
             .as_ref()
             .map(|p| p.to_string_lossy().to_string());
+        let prev_binary_sha256 = compute_prev_binary_sha256(&install_dir, &swapped_bins);
         self.write_upgrade_result(&UpgradeResultRecord {
             target: "local".to_string(),
             phase: "scheduled".to_string(),
@@ -786,6 +800,7 @@ impl TmatedEngine {
             completed_at: None,
             db_backup_path: db_backup_str.clone(),
             swapped_binaries: swapped_bins.clone(),
+            prev_binary_sha256: prev_binary_sha256.clone(),
         });
 
         if !is_real_daemon_process() {
@@ -825,6 +840,8 @@ impl TmatedEngine {
             #[cfg(unix)]
             {
                 let sh_escape = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let prev_sha_json =
+                    serde_json::to_string(&prev_binary_sha256).unwrap_or_else(|_| "{}".to_string());
                 let bins_list = swapped_bins
                     .iter()
                     .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
@@ -852,6 +869,7 @@ DOWNGRADE_DB={downgrade_db}
 PREV_VER={prev_ver}
 TGT_VER={tgt_ver}
 STARTED={started}
+PREV_SHA={prev_sha}
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 rm -f "$READY"
@@ -892,7 +910,7 @@ if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
 fi
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ "$HEALTHY" = "1" ]; then
-  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s","prev_binary_sha256":%s}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" "$PREV_SHA" > "$RESULT"
   exit 0
 fi
 if [ -n "$NEW_PID" ]; then
@@ -981,6 +999,7 @@ fi
                     prev_ver = sh_escape(&prev_ver_s),
                     tgt_ver = sh_escape(&target_ver_s),
                     started = sh_escape(&started_at),
+                    prev_sha = sh_escape(&prev_sha_json),
                     bins_list = bins_list,
                 );
                 let mut cmd = std::process::Command::new("sh");
@@ -1000,6 +1019,11 @@ fi
             #[cfg(windows)]
             {
                 let ps_esc = |s: &str| s.replace('\'', "''");
+                let ps_prev_sha_entries = prev_binary_sha256
+                    .iter()
+                    .map(|(k, v)| format!("'{}'='{}'", ps_esc(k), ps_esc(v)))
+                    .collect::<Vec<_>>()
+                    .join("; ");
                 let ps_arg_line = ps_esc(&join_windows_cmdline_args(&orig_args));
                 let ps_bins_array = swapped_bins
                     .iter()
@@ -1028,6 +1052,7 @@ fi
                      $prevVer = '{prev_ver}'\n\
                      $tgtVer = '{tgt_ver}'\n\
                      $started = '{started}'\n\
+                     $prevSha = @{{ {prev_sha} }}\n\
                      $bins = @({bins})\n\
                      function Start-TmatedDetached($exePath, $argsStr) {{\n\
                        $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
@@ -1081,7 +1106,7 @@ fi
                      }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if ($healthy) {{\n\
-                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ', IPC L0 Hello verified)'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ', IPC L0 Hello verified)'); started_at=$started; completed_at=$now; db_backup_path=$dbBak; prev_binary_sha256=$prevSha }}\n\
                        exit 0\n\
                      }}\n\
                      if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
@@ -1155,6 +1180,7 @@ fi
                     prev_ver = ps_esc(&prev_ver_s),
                     tgt_ver = ps_esc(&target_ver_s),
                     started = ps_esc(&started_at),
+                    prev_sha = ps_prev_sha_entries,
                     bins = ps_bins_array,
                 );
                 let helper_ps1 = data_dir.join(format!(".upgrade-helper-{old_pid}.ps1"));
@@ -3310,6 +3336,49 @@ pub(crate) fn check_install_dir_writable(install_dir: &Path) -> Result<(), Strin
     }
 }
 
+fn validate_prev_binaries_against_recorded_upgrade(
+    install_dir: &Path,
+    prev_files: &[(String, PathBuf, PathBuf)],
+    rec: &UpgradeResultRecord,
+) -> Result<(), String> {
+    if !rec.prev_binary_sha256.is_empty() {
+        for (bin_name, expected_sha) in &rec.prev_binary_sha256 {
+            let prev_path = install_dir.join(format!("{bin_name}.prev"));
+            let actual_sha = sha256_file_hex(&prev_path);
+            if actual_sha.as_deref() != Some(expected_sha.as_str()) {
+                return Err(format!(
+                    "'{bin_name}.prev' does not match the recorded upgrade (checksum mismatch); refusing rollback to avoid restoring a stale DB backup"
+                ));
+            }
+        }
+    } else if let Ok(started) = chrono::DateTime::parse_from_rfc3339(&rec.started_at) {
+        let mut upper = started.with_timezone(&Utc);
+        if let Some(comp) = rec.completed_at.as_deref()
+            && let Ok(comp_dt) = chrono::DateTime::parse_from_rfc3339(comp)
+        {
+            let comp_utc = comp_dt.with_timezone(&Utc);
+            if comp_utc > upper {
+                upper = comp_utc;
+            }
+        }
+        let upper_bound = upper + chrono::Duration::seconds(120);
+        for (orig_name, prev_path, _) in prev_files {
+            if let Ok(meta) = std::fs::metadata(prev_path)
+                && let Ok(mtime) = meta.modified()
+            {
+                let mtime_dt: chrono::DateTime<Utc> = mtime.into();
+                if mtime_dt > upper_bound {
+                    return Err(format!(
+                        "'{orig_name}.prev' was modified after the recorded upgrade ({}); refusing rollback to avoid restoring a stale DB backup",
+                        rec.started_at
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fallback_install_bin_dir(
     os: tmate_protocol::ssh_contract::ContractOs,
     home_dir: Option<&Path>,
@@ -3427,5 +3496,80 @@ mod tests {
 
         // Restore write permission so TempDir cleans up cleanly.
         let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn h_rollback_refuses_when_prev_binary_checksum_or_mtime_mismatches() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir");
+        let prev_path = bin_dir.join("tmated.prev");
+        std::fs::write(&prev_path, b"original-v1-binary").expect("write prev");
+
+        let hashes = compute_prev_binary_sha256(&bin_dir, &["tmated".to_string()]);
+        let prev_files = vec![(
+            "tmated".to_string(),
+            prev_path.clone(),
+            bin_dir.join("tmated"),
+        )];
+
+        let rec = UpgradeResultRecord {
+            target: "local".into(),
+            phase: "completed".into(),
+            result: "ok".into(),
+            rolled_back: false,
+            previous_version: Some("0.4.0".into()),
+            target_version: Some("0.4.1".into()),
+            message: "ok".into(),
+            started_at: Utc::now().to_rfc3339(),
+            completed_at: Some(Utc::now().to_rfc3339()),
+            db_backup_path: Some("/tmp/fake.db".into()),
+            swapped_binaries: vec!["tmated".into()],
+            prev_binary_sha256: hashes,
+        };
+        assert!(
+            validate_prev_binaries_against_recorded_upgrade(&bin_dir, &prev_files, &rec).is_ok(),
+            "matching *.prev checksum must allow rollback"
+        );
+
+        // Simulate `install.sh` overwriting `tmated.prev` with a newer binary.
+        std::fs::write(&prev_path, b"overwritten-by-install-sh-v2").expect("overwrite prev");
+        let err = validate_prev_binaries_against_recorded_upgrade(&bin_dir, &prev_files, &rec)
+            .expect_err("overwritten *.prev must be refused");
+        assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+
+        // Legacy upgrade-result.json without prev_binary_sha256: refuse when *.prev mtime
+        // postdates the recorded upgrade window (> +120s).
+        let old_time = (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let legacy_rec = UpgradeResultRecord {
+            started_at: old_time.clone(),
+            completed_at: Some(old_time),
+            prev_binary_sha256: Default::default(),
+            ..rec
+        };
+        let err =
+            validate_prev_binaries_against_recorded_upgrade(&bin_dir, &prev_files, &legacy_rec)
+                .expect_err("postdated *.prev must be refused for legacy upgrade records");
+        assert!(
+            err.contains("modified after the recorded upgrade"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m_e_canonicalize_exe_path_resolves_symlinked_bin_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_bin = tmp.path().join("real-bin");
+        std::fs::create_dir_all(&real_bin).expect("mkdir");
+        std::fs::write(real_bin.join("tmated"), b"bin").expect("write");
+        let link_bin = tmp.path().join("link-bin");
+        std::os::unix::fs::symlink(&real_bin, &link_bin).expect("symlink");
+
+        let from_real =
+            crate::handlers::servers::canonicalize_exe_path_for_display(&real_bin.join("tmated"));
+        let from_link =
+            crate::handlers::servers::canonicalize_exe_path_for_display(&link_bin.join("tmated"));
+        assert_eq!(from_real, from_link);
     }
 }

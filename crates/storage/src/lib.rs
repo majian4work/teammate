@@ -264,6 +264,9 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_dispatches_origin_pane
                 ON dispatches (origin_pane_id, started_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_dispatches_status_started
+                ON dispatches (status, started_at_ms ASC);
             "#,
         )?;
 
@@ -2190,6 +2193,44 @@ impl Store {
                         out.push(d);
                     }
                 }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return all non-terminal dispatches ordered oldest-first (`started_at_ms ASC`) without any
+    /// row limit, so daemon startup recovery and Mesh reconciliation never drop older in-flight
+    /// dispatches behind newer completed history.
+    pub fn list_non_terminal_dispatches(
+        &self,
+    ) -> Result<Vec<tmate_domain::Dispatch>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let done = serde_json::to_string(&tmate_domain::DispatchStatus::Done)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let failed = serde_json::to_string(&tmate_domain::DispatchStatus::Failed)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let cancelled = serde_json::to_string(&tmate_domain::DispatchStatus::Cancelled)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM dispatches
+             WHERE status NOT IN (?1, ?2, ?3)
+             ORDER BY started_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![done, failed, cancelled], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(d) = serde_json::from_str::<tmate_domain::Dispatch>(&r?)
+                && !d.status.is_terminal()
+            {
+                out.push(d);
             }
         }
         Ok(out)

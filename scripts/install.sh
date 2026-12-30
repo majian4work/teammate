@@ -55,7 +55,48 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+SWAP_IN_PROGRESS=0
+STAGED_TMPS=()
+SWAPPED_EXISTING=()
+SWAPPED_ADDED=()
+
+rollback_swapped_binaries() {
+  local name=""
+  for name in "${SWAPPED_EXISTING[@]:-}"; do
+    [ -n "$name" ] || continue
+    local bak="${BIN_DIR}/.${name}.install-bak.$$"
+    if [ -f "$bak" ]; then
+      mv -f "$bak" "${BIN_DIR}/${name}" 2>/dev/null || true
+    fi
+  done
+  for name in "${SWAPPED_ADDED[@]:-}"; do
+    [ -n "$name" ] || continue
+    rm -f "${BIN_DIR}/${name}" 2>/dev/null || true
+  done
+}
+
+cleanup_install_files() {
+  local tmp=""
+  for tmp in "${STAGED_TMPS[@]:-}"; do
+    [ -n "$tmp" ] || continue
+    rm -f "$tmp" 2>/dev/null || true
+  done
+  local name=""
+  for name in "${SWAPPED_EXISTING[@]:-}"; do
+    [ -n "$name" ] || continue
+    rm -f "${BIN_DIR}/.${name}.install-bak.$$" 2>/dev/null || true
+  done
+}
+
+cleanup_on_exit() {
+  if [ "$SWAP_IN_PROGRESS" -eq 1 ]; then
+    echo "Installation interrupted; rolling back partially swapped binaries..." >&2
+    rollback_swapped_binaries
+  fi
+  cleanup_install_files
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_on_exit EXIT
 
 if [ -n "${TMATE_LOCAL_ARCHIVE:-}" ]; then
   if [ ! -f "${TMATE_LOCAL_ARCHIVE}" ]; then
@@ -124,34 +165,90 @@ if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -f "${TMP_DIR}/extract/
   fi
 fi
 
-# Detect whether tmated is already running before replacing binaries so we can safely
-# restart it afterwards (preserving live tmate-runner panes with rollback support).
+# Resolve Teammate data directory and IPC socket without ever auto-spawning tmated.
+if [ "$OS" = "macos" ]; then
+  TMATE_DATA_DIR="${HOME}/Library/Application Support/tmate"
+else
+  TMATE_DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/tmate"
+fi
+TMATE_SOCK="${TMATE_IPC:-${TMATE_DATA_DIR}/tmated.sock}"
+
+# Detect whether tmated is ALREADY running before replacing binaries.
+# Never invoke `tmate status` here because `tmate status` auto-spawns tmated when stopped.
 DAEMON_WAS_RUNNING=0
-if [ -x "${BIN_DIR}/tmate" ] && "${BIN_DIR}/tmate" status >/dev/null 2>&1; then
-  DAEMON_WAS_RUNNING=1
-elif command -v tmate >/dev/null 2>&1 && tmate status >/dev/null 2>&1; then
-  DAEMON_WAS_RUNNING=1
+if [ -S "$TMATE_SOCK" ]; then
+  if command -v pgrep >/dev/null 2>&1; then
+    if pgrep -x tmated >/dev/null 2>&1; then
+      DAEMON_WAS_RUNNING=1
+    fi
+  elif ps -eo comm= 2>/dev/null | grep -qx tmated; then
+    DAEMON_WAS_RUNNING=1
+  fi
 fi
 
+# Phase 1: Stage ALL binaries into BIN_DIR before touching any live binary so a partial
+# download/extract/disk-full error never leaves a half-new, half-old installation.
+BIN_NAMES=()
 for bin in "${TMP_DIR}/extract"/tmate*; do
   if [ -f "$bin" ]; then
     NAME="$(basename "$bin")"
-    DST="${BIN_DIR}/${NAME}"
     TMP_DST="${BIN_DIR}/.${NAME}.install.$$"
     install -m 755 "$bin" "$TMP_DST"
-    if [ -f "$DST" ]; then
-      cp -f "$DST" "${DST}.prev" 2>/dev/null || true
-    fi
-    mv -f "$TMP_DST" "$DST"
+    STAGED_TMPS+=("$TMP_DST")
+    BIN_NAMES+=("$NAME")
   fi
 done
 
+# Phase 2: Snapshot existing binaries to transaction-local backups, then swap all staged binaries
+# into place. Any failure triggers `cleanup_on_exit` to restore the original binaries cleanly.
+SWAP_IN_PROGRESS=1
+for NAME in "${BIN_NAMES[@]:-}"; do
+  [ -n "$NAME" ] || continue
+  DST="${BIN_DIR}/${NAME}"
+  BAK="${BIN_DIR}/.${NAME}.install-bak.$$"
+  if [ -f "$DST" ]; then
+    cp -f "$DST" "$BAK"
+    SWAPPED_EXISTING+=("$NAME")
+  else
+    SWAPPED_ADDED+=("$NAME")
+  fi
+done
+
+for NAME in "${BIN_NAMES[@]:-}"; do
+  [ -n "$NAME" ] || continue
+  TMP_DST="${BIN_DIR}/.${NAME}.install.$$"
+  DST="${BIN_DIR}/${NAME}"
+  mv -f "$TMP_DST" "$DST"
+done
+
+# Phase 3: If tmated was already running, perform a safe restart (preserving live panes).
+# If restart fails, roll back to the previous binaries and attempt to restart the old daemon.
 if [ "$DAEMON_WAS_RUNNING" -eq 1 ] && [ -x "${BIN_DIR}/tmate" ]; then
   echo "Detected running tmated; performing safe restart (preserving active panes)..."
   if ! "${BIN_DIR}/tmate" daemon restart; then
-    echo "Warning: automatic tmated restart failed; run '${BIN_DIR}/tmate daemon restart' manually." >&2
+    echo "Error: tmated restart failed; rolling back to previous binaries..." >&2
+    rollback_swapped_binaries
+    SWAP_IN_PROGRESS=0
+    if [ -x "${BIN_DIR}/tmate" ]; then
+      "${BIN_DIR}/tmate" daemon restart >/dev/null 2>&1 || true
+    fi
+    exit 1
   fi
 fi
+
+# Commit transaction backups to *.prev and clear any stale daemon upgrade metadata so a future
+# rollback never pairs these newly overwritten *.prev binaries with an older SQLite DB backup.
+for NAME in "${SWAPPED_EXISTING[@]:-}"; do
+  [ -n "$NAME" ] || continue
+  BAK="${BIN_DIR}/.${NAME}.install-bak.$$"
+  if [ -f "$BAK" ]; then
+    mv -f "$BAK" "${BIN_DIR}/${NAME}.prev" 2>/dev/null || true
+  fi
+done
+if [ "${#SWAPPED_EXISTING[@]}" -gt 0 ]; then
+  rm -f "${TMATE_DATA_DIR}/upgrade-result.json" "${TMATE_DATA_DIR}/boot-guard.json" 2>/dev/null || true
+fi
+SWAP_IN_PROGRESS=0
 
 if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -d "${TMP_DIR}/extract/share" ]; then
   DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
