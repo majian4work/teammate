@@ -285,13 +285,9 @@ impl TmateApp {
         }
     }
 
-    /// Remove all persisted UI state (custom alias, virtual group membership, unlink flag)
-    /// associated with a closed logical session group.
+    /// Remove all persisted UI state associated with a closed logical session group.
     pub(crate) fn purge_pane_group_prefs(&mut self, group_id: &str) {
-        let mut changed = self.session_group_aliases.remove(group_id).is_some();
-        if self.workspace_root_paths.remove(group_id).is_some() {
-            changed = true;
-        }
+        let mut changed = self.workspace_root_paths.remove(group_id).is_some();
         if self.workspace_lead_sessions.remove(group_id).is_some() {
             changed = true;
         }
@@ -328,14 +324,9 @@ impl TmateApp {
         };
         let next_name = self.rename_session_input.read(cx).value().to_string();
         let trimmed = next_name.trim();
-        if trimmed.is_empty() {
-            self.session_group_aliases.remove(&group_id);
-        } else {
-            self.session_group_aliases
-                .insert(group_id, trimmed.to_string());
-        }
-        self.persist_ui_prefs();
+        let target_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
         self.active_modal = None;
+        self.submit_rename_workspace(group_id, target_name, cx);
         cx.notify();
     }
 
@@ -926,6 +917,7 @@ impl TmateApp {
                         .update(cx, |this, cx| {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
+                            this.migrate_legacy_workspace_aliases(cx);
                             if this.active_view == ActiveView::TeamChat {
                                 this.refresh_active_team_messages(cx);
                             }

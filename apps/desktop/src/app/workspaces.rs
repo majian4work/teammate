@@ -96,18 +96,131 @@ impl TmateApp {
             .unwrap_or_else(|_| ".".to_string())
     }
 
+    pub(crate) fn workspace_record_for_key(&self, group_id: &str) -> Option<&WorkspaceRecord> {
+        self.snapshot.workspaces.iter().find(|w| w.id == group_id)
+    }
+
+    pub(crate) fn server_record_for_id(&self, server_id: &str) -> Option<&ServerRecord> {
+        self.snapshot.servers.iter().find(|s| {
+            s.id == server_id
+                || s.node_id.as_deref() == Some(server_id)
+                || s.server_slug.as_deref() == Some(server_id)
+        })
+    }
+
     pub(crate) fn is_workspace_name_locked(&self, group_id: &str) -> bool {
-        self.session_group_aliases
-            .get(group_id)
-            .is_some_and(|v| !v.trim().is_empty())
+        self.workspace_record_for_key(group_id)
+            .is_some_and(|w| w.name_pinned)
+    }
+
+    pub(crate) fn submit_rename_workspace(
+        &mut self,
+        workspace_id: String,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = Arc::clone(&self.client);
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { client.rename_workspace(workspace_id, name).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(updated) => {
+                        if let Some(existing) = this
+                            .snapshot
+                            .workspaces
+                            .iter_mut()
+                            .find(|w| w.id == updated.id)
+                        {
+                            *existing = updated;
+                        } else {
+                            this.snapshot.workspaces.push(updated);
+                        }
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Rename workspace failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn reset_workspace_auto_name(&mut self, group_id: String, cx: &mut Context<Self>) {
         self.session_context_menu = None;
-        if self.session_group_aliases.remove(&group_id).is_some() {
-            self.persist_ui_prefs();
-        }
+        self.submit_rename_workspace(group_id, None, cx);
         cx.notify();
+    }
+
+    /// One-time idempotent migration of legacy client-local `session_group_aliases` entries into
+    /// owner-authoritative `WorkspaceRecord` names (`name_pinned = true`).
+    ///
+    /// Each local entry is removed from `ui-prefs.conf` ONLY after the owner daemon confirms the
+    /// write; entries whose owner is currently offline are retained and retried automatically on
+    /// subsequent snapshots or restarts.
+    pub(crate) fn migrate_legacy_workspace_aliases(&mut self, cx: &mut Context<Self>) {
+        if self.session_group_aliases.is_empty() {
+            return;
+        }
+        let candidates: Vec<(String, String)> = self
+            .session_group_aliases
+            .iter()
+            .filter_map(|(ws_id, alias)| {
+                let trimmed = alias.trim();
+                if trimmed.is_empty() || self.alias_migration_in_flight.contains(ws_id) {
+                    return None;
+                }
+                let ws = self.workspace_record_for_key(ws_id)?;
+                let owner_online = self.is_local_server_id(&ws.primary_server_id)
+                    || self
+                        .server_record_for_id(&ws.primary_server_id)
+                        .is_some_and(|s| s.status == tmate_domain::ServerStatus::Online);
+                owner_online.then(|| (ws_id.clone(), trimmed.to_string()))
+            })
+            .collect();
+
+        for (ws_id, alias) in candidates {
+            self.alias_migration_in_flight.insert(ws_id.clone());
+            let client = Arc::clone(&self.client);
+            let rt = Arc::clone(&self.runtime);
+            let ws_id_req = ws_id.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(async move {
+                            client.rename_workspace(ws_id_req, Some(alias)).await
+                        })
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.alias_migration_in_flight.remove(&ws_id);
+                    if let Ok(updated) = res {
+                        if let Some(existing) = this
+                            .snapshot
+                            .workspaces
+                            .iter_mut()
+                            .find(|w| w.id == updated.id)
+                        {
+                            *existing = updated;
+                        } else {
+                            this.snapshot.workspaces.push(updated);
+                        }
+                        if this.session_group_aliases.remove(&ws_id).is_some() {
+                            this.persist_ui_prefs();
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub(crate) fn active_server_id(&self) -> Option<String> {
@@ -119,38 +232,11 @@ impl TmateApp {
     }
 
     pub(crate) fn pane_group_display_name(&self, first_tab: &PaneRecord) -> String {
-        if let Some(custom) = self.session_group_aliases.get(first_tab.workspace_key())
-            && !custom.trim().is_empty()
-        {
-            return custom.clone();
-        }
+        let ws = self.workspace_record_for_key(first_tab.workspace_key());
         let cwd = self.workspace_root_dir(first_tab.workspace_key(), first_tab);
-        let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
-        if trimmed.is_empty() || trimmed == "~" {
-            return "~".to_string();
-        }
-        if self.is_local_server_id(&first_tab.server_id)
-            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        {
-            let home_norm = home
-                .to_string_lossy()
-                .trim_end_matches(['/', '\\'])
-                .replace('\\', "/");
-            let cwd_norm = trimmed.replace('\\', "/");
-            if if cfg!(windows) {
-                cwd_norm.eq_ignore_ascii_case(&home_norm)
-            } else {
-                cwd_norm == home_norm
-            } {
-                return "~".to_string();
-            }
-        }
-        std::path::Path::new(trimmed)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| trimmed.to_string())
+        let owner_server = self.server_record_for_id(&first_tab.server_id);
+        let is_local_owner = self.is_local_server_id(&first_tab.server_id);
+        resolve_workspace_display_name(ws, &cwd, owner_server, is_local_owner)
     }
 
     /// On-demand, non-blocking workspace inspector refresh:
@@ -939,5 +1025,116 @@ impl TmateApp {
             }
         }
         cx.notify();
+    }
+}
+
+/// Resolve the sidebar display name for a Workspace.
+///
+/// Primary source of truth is the owner-authoritative `WorkspaceRecord.name`.
+/// Only when `WorkspaceRecord` is absent or its `name` is empty (e.g. an N-1 peer that has not
+/// yet backfilled its auto-name) do we fall back to `compute_workspace_auto_name` using the
+/// **owner's** OS (`ServerRecord.capabilities.os`) — never the viewer's OS or `HOME` for remote
+/// workspaces.
+pub(crate) fn resolve_workspace_display_name(
+    ws: Option<&WorkspaceRecord>,
+    cwd: &str,
+    owner_server: Option<&ServerRecord>,
+    is_local_owner: bool,
+) -> String {
+    if let Some(record) = ws {
+        let name = record.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    let owner_is_windows = owner_server
+        .map(|s| s.capabilities.os.eq_ignore_ascii_case("windows"))
+        .unwrap_or_else(|| {
+            if is_local_owner {
+                cfg!(windows)
+            } else {
+                // Best-effort inference when ServerRecord is absent for an N-1 remote peer.
+                let bytes = cwd.trim().as_bytes();
+                (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+                    || cwd.trim().starts_with(r"\\")
+            }
+        });
+    let home = if is_local_owner {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|v| v.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    tmate_domain::compute_workspace_auto_name(cwd, home.as_deref(), owner_is_windows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_workspace_display_name;
+    use tmate_domain::{ServerCapabilities, ServerRecord, ServerStatus, WorkspaceRecord};
+
+    fn dummy_server(id: &str, os: &str) -> ServerRecord {
+        ServerRecord {
+            id: id.to_string(),
+            server_slug: Some(id.to_string()),
+            display_name: id.to_string(),
+            status: ServerStatus::Online,
+            capabilities: ServerCapabilities {
+                os: os.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn dummy_workspace(id: &str, name: &str, name_pinned: bool) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.to_string(),
+            workspace_num: 1,
+            name: name.to_string(),
+            name_pinned,
+            primary_server_id: "win-peer".to_string(),
+            root_path: r"C:\Users\majian\code".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_workspace_display_name_prefers_owner_authoritative_record_name() {
+        let ws = dummy_workspace("ws-1", "my-pinned-project", true);
+        let win_srv = dummy_server("win-peer", "windows");
+        assert_eq!(
+            resolve_workspace_display_name(
+                Some(&ws),
+                r"C:\Users\majian\other",
+                Some(&win_srv),
+                false
+            ),
+            "my-pinned-project"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_display_name_n_minus_1_fallback_uses_owner_windows_os() {
+        let ws_empty = dummy_workspace("ws-1", "", false);
+        let win_srv = dummy_server("win-peer", "windows");
+        assert_eq!(
+            resolve_workspace_display_name(
+                Some(&ws_empty),
+                r"C:\Users\majian\code",
+                Some(&win_srv),
+                false
+            ),
+            "code"
+        );
+        assert_eq!(
+            resolve_workspace_display_name(None, r"C:\", Some(&win_srv), false),
+            r"C:\"
+        );
+        assert_eq!(
+            resolve_workspace_display_name(None, r"\\filesrv\share", Some(&win_srv), false),
+            "share"
+        );
     }
 }
