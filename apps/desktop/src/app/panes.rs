@@ -340,11 +340,19 @@ impl TmateApp {
     }
 
     pub(crate) fn close_terminal_tab(&mut self, sid: String, cx: &mut Context<Self>) {
+        self.terminal_pane_context_menu = None;
         let removed_idx = self.open_terminal_tabs.iter().position(|id| id == &sid);
         if let Some(idx) = removed_idx {
             self.open_terminal_tabs.remove(idx);
         }
         self.input_txs.remove(&sid);
+
+        let closed_tab_key = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| (s.workspace_id.clone(), s.tab_num));
 
         let closed_group_id = self
             .snapshot
@@ -371,6 +379,26 @@ impl TmateApp {
             sess.status = PaneStatus::Completed;
         }
         self.terminal_buffers.remove(&sid);
+
+        // Clear client-local zoom if the zoomed pane was closed or <= 1 live pane remains in the tab.
+        if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
+            self.zoomed_pane_id = None;
+        } else if let Some((ref ws_id, tab_num)) = closed_tab_key {
+            let remaining_in_tab = self
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.workspace_id == *ws_id
+                        && s.tab_num == tab_num
+                        && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                        && !Self::is_self_evolve_pane(s)
+                })
+                .count();
+            if remaining_in_tab <= 1 {
+                self.zoomed_pane_id = None;
+            }
+        }
 
         // If this was the last live tab in its logical session group, purge persisted prefs;
         // otherwise re-elect the Workspace's Lead tab/pane and sync its root path if it changed.
@@ -571,17 +599,79 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn toggle_zoom_selected_pane(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn active_tab_layout_node(&self, pane_id: &str) -> Option<tmate_domain::LayoutNode> {
+        let active = self.snapshot.sessions.iter().find(|s| s.id == pane_id)?;
+        let ws_id = active.workspace_id.as_str();
+        let tab_num = active.tab_num;
+        if let Some((p_ws, p_tab, root)) = &self.pending_split_root
+            && p_ws == ws_id
+            && *p_tab == tab_num
+        {
+            return Some(root.clone());
+        }
+        self.snapshot
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_id)
+            .and_then(|w| w.tab_layouts.get(&tab_num))
+            .map(|l| l.root.clone())
+    }
+
+    /// Move focus to the geometric neighbor pane in the active Tab.
+    /// Returns `false` when the active Tab has <= 1 live pane so single-pane shells keep
+    /// `Alt+Arrow` word-navigation keys untouched.
+    pub(crate) fn focus_neighbor_pane(
+        &mut self,
+        dir: tmate_domain::PaneNavDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(sid) = self.selected_pane_id.clone() else {
+            return false;
+        };
+        let live_panes = self.tab_live_pane_ids(&sid);
+        if live_panes.len() <= 1 {
+            return false;
+        }
+        let target = self
+            .active_tab_layout_node(&sid)
+            .and_then(|root| root.neighbor_pane(&sid, dir))
+            .filter(|id| live_panes.iter().any(|live| live == id));
+        if let Some(next_id) = target {
+            self.zoomed_pane_id = None;
+            self.select_pane(next_id, cx);
+        }
+        true
+    }
+
+    /// Cycle focus to the next live pane in the active Tab (used by Command Palette).
+    pub(crate) fn focus_next_pane(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.selected_pane_id.clone() else {
             return;
         };
+        let live_panes = self.tab_live_pane_ids(&sid);
+        if live_panes.len() <= 1 {
+            return;
+        }
+        let cur_idx = live_panes.iter().position(|id| id == &sid).unwrap_or(0);
+        let next_id = live_panes[(cur_idx + 1) % live_panes.len()].clone();
+        self.zoomed_pane_id = None;
+        self.select_pane(next_id, cx);
+    }
+
+    pub(crate) fn toggle_zoom_selected_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sid) = self.selected_pane_id.clone() else {
+            return false;
+        };
         if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
             self.zoomed_pane_id = None;
-        } else {
+        } else if self.tab_live_pane_ids(&sid).len() > 1 {
             self.zoomed_pane_id = Some(sid);
+        } else {
+            return false;
         }
         self.sync_visible_panes_if_changed(cx);
         cx.notify();
+        true
     }
 
     /// Start the single long-lived L1 push subscription stream (Epoch 1).
@@ -1627,31 +1717,32 @@ impl TmateApp {
             return;
         }
 
-        // Terminal search: Ctrl+Shift+F or Cmd+F.
-        if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("f") {
-            self.open_terminal_search(window, cx);
-            cx.stop_propagation();
-            window.prevent_default();
-            return;
-        }
-
-        // New terminal tab in active workspace: Ctrl+Shift+T or Cmd+T.
-        if ((m.control && m.shift) || (m.platform && !m.shift))
-            && !m.alt
-            && key.eq_ignore_ascii_case("t")
+        // Registered terminal-scoped shortcuts (search, tab new/close, font zoom).
+        if let Some(action) = self
+            .keymap
+            .match_scope(crate::keymap::ActionScope::Terminal, key, m)
         {
-            self.quick_new_terminal(cx);
-            cx.stop_propagation();
-            window.prevent_default();
-            return;
-        }
-
-        // Close active terminal tab: Ctrl+Shift+W or Cmd+W.
-        if ((m.control && m.shift) || (m.platform && !m.shift))
-            && !m.alt
-            && key.eq_ignore_ascii_case("w")
-        {
-            self.close_terminal_tab(pane_id.to_string(), cx);
+            match action {
+                crate::keymap::ActionId::SearchFind => {
+                    self.open_terminal_search(window, cx);
+                }
+                crate::keymap::ActionId::TabNew => {
+                    self.quick_new_terminal(cx);
+                }
+                crate::keymap::ActionId::TabClose => {
+                    self.close_terminal_tab(pane_id.to_string(), cx);
+                }
+                crate::keymap::ActionId::FontZoomIn => {
+                    self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
+                }
+                crate::keymap::ActionId::FontZoomOut => {
+                    self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
+                }
+                crate::keymap::ActionId::FontZoomReset => {
+                    self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
+                }
+                _ => {}
+            }
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -1694,28 +1785,6 @@ impl TmateApp {
             }
         }
 
-        // Font zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 (or Cmd on macOS).
-        if (m.control || m.platform) && !m.alt {
-            if key == "=" || key == "+" {
-                self.set_terminal_font_size(self.terminal_font_size + 1.0, cx);
-                cx.stop_propagation();
-                window.prevent_default();
-                return;
-            }
-            if key == "-" && !m.shift {
-                self.set_terminal_font_size(self.terminal_font_size - 1.0, cx);
-                cx.stop_propagation();
-                window.prevent_default();
-                return;
-            }
-            if key == "0" && !m.shift {
-                self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
-                cx.stop_propagation();
-                window.prevent_default();
-                return;
-            }
-        }
-
         let app_cursor = self
             .terminal_buffers
             .get(pane_id)
@@ -1742,16 +1811,18 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.term_focus_handle, cx);
+        self.terminal_pane_context_menu = None;
         let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
-        let Some((row, col)) = layout.point_to_cell(ev.position) else {
-            return;
-        };
-
         let mouse_mode = buf.grid.mouse_mode();
+        let cell = layout.point_to_cell(ev.position);
+
         if mouse_mode.is_active() && !ev.modifiers.shift {
+            let Some((row, col)) = cell else {
+                return;
+            };
             let btn = match ev.button {
                 MouseButton::Left => Some(MouseButtonCode::Left),
                 MouseButton::Middle => Some(MouseButtonCode::Middle),
@@ -1775,6 +1846,27 @@ impl TmateApp {
             }
             return;
         }
+
+        // Right-click opens the Terminal Pane context menu (works even in pane padding;
+        // Shift+Right-click bypasses TUI mouse reporting).
+        if ev.button == MouseButton::Right {
+            let target_id = pane_id.to_string();
+            if self.selected_pane_id.as_deref() != Some(pane_id) {
+                self.select_pane(target_id.clone(), cx);
+            }
+            self.session_context_menu = None;
+            self.terminal_pane_context_menu = Some(crate::TerminalPaneContextMenu {
+                pane_id: target_id,
+                position: ev.position,
+            });
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        let Some((row, col)) = cell else {
+            return;
+        };
 
         // Middle-click paste (classic Unix/X11 terminal ergonomics).
         if ev.button == MouseButton::Middle {

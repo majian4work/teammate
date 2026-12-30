@@ -25,6 +25,15 @@ pub enum SplitDirection {
     Column,
 }
 
+/// Cardinal direction for geometric focus movement across a split layout tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneNavDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// Binary split tree node inside a Tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -268,6 +277,152 @@ impl LayoutNode {
         }
         root
     }
+
+    /// Find the closest geometric neighbor pane in `dir` within the normalized
+    /// `[0.0, 1.0] x [0.0, 1.0]` layout projection.
+    pub fn neighbor_pane(&self, current_pane_id: &str, dir: PaneNavDirection) -> Option<PaneId> {
+        #[derive(Clone, Copy)]
+        struct Rect {
+            x0: f64,
+            y0: f64,
+            x1: f64,
+            y1: f64,
+        }
+        fn project(node: &LayoutNode, r: Rect, out: &mut Vec<(PaneId, Rect)>) {
+            match node {
+                LayoutNode::Leaf { pane_id } => out.push((pane_id.clone(), r)),
+                LayoutNode::Split {
+                    direction,
+                    ratio_milli,
+                    first,
+                    second,
+                } => {
+                    let frac = clamp_ratio_milli(*ratio_milli) as f64 / 1000.0;
+                    match direction {
+                        SplitDirection::Row => {
+                            let split_x = r.x0 + (r.x1 - r.x0) * frac;
+                            project(
+                                first,
+                                Rect {
+                                    x0: r.x0,
+                                    y0: r.y0,
+                                    x1: split_x,
+                                    y1: r.y1,
+                                },
+                                out,
+                            );
+                            project(
+                                second,
+                                Rect {
+                                    x0: split_x,
+                                    y0: r.y0,
+                                    x1: r.x1,
+                                    y1: r.y1,
+                                },
+                                out,
+                            );
+                        }
+                        SplitDirection::Column => {
+                            let split_y = r.y0 + (r.y1 - r.y0) * frac;
+                            project(
+                                first,
+                                Rect {
+                                    x0: r.x0,
+                                    y0: r.y0,
+                                    x1: r.x1,
+                                    y1: split_y,
+                                },
+                                out,
+                            );
+                            project(
+                                second,
+                                Rect {
+                                    x0: r.x0,
+                                    y0: split_y,
+                                    x1: r.x1,
+                                    y1: r.y1,
+                                },
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rects = Vec::new();
+        project(
+            self,
+            Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+            },
+            &mut rects,
+        );
+        let cur = rects.iter().find(|(id, _)| id == current_pane_id)?.1;
+        let cur_cx = (cur.x0 + cur.x1) * 0.5;
+        let cur_cy = (cur.y0 + cur.y1) * 0.5;
+        const EPS: f64 = 1e-6;
+
+        let mut best: Option<(f64, f64, f64, &str)> = None;
+        for (id, r) in &rects {
+            if id == current_pane_id {
+                continue;
+            }
+            let (primary_dist, overlap, center_dist) = match dir {
+                PaneNavDirection::Right => {
+                    let overlap_y = cur.y1.min(r.y1) - cur.y0.max(r.y0);
+                    if r.x0 < cur.x1 - EPS || overlap_y <= EPS {
+                        continue;
+                    }
+                    let rc_y = (r.y0 + r.y1) * 0.5;
+                    ((r.x0 - cur.x1).max(0.0), overlap_y, (rc_y - cur_cy).abs())
+                }
+                PaneNavDirection::Left => {
+                    let overlap_y = cur.y1.min(r.y1) - cur.y0.max(r.y0);
+                    if r.x1 > cur.x0 + EPS || overlap_y <= EPS {
+                        continue;
+                    }
+                    let rc_y = (r.y0 + r.y1) * 0.5;
+                    ((cur.x0 - r.x1).max(0.0), overlap_y, (rc_y - cur_cy).abs())
+                }
+                PaneNavDirection::Down => {
+                    let overlap_x = cur.x1.min(r.x1) - cur.x0.max(r.x0);
+                    if r.y0 < cur.y1 - EPS || overlap_x <= EPS {
+                        continue;
+                    }
+                    let rc_x = (r.x0 + r.x1) * 0.5;
+                    ((r.y0 - cur.y1).max(0.0), overlap_x, (rc_x - cur_cx).abs())
+                }
+                PaneNavDirection::Up => {
+                    let overlap_x = cur.x1.min(r.x1) - cur.x0.max(r.x0);
+                    if r.y1 > cur.y0 + EPS || overlap_x <= EPS {
+                        continue;
+                    }
+                    let rc_x = (r.x0 + r.x1) * 0.5;
+                    ((cur.y0 - r.y1).max(0.0), overlap_x, (rc_x - cur_cx).abs())
+                }
+            };
+            let is_better = match best {
+                None => true,
+                Some((bp, bo, bc, _)) => {
+                    if (primary_dist - bp).abs() > EPS {
+                        primary_dist < bp
+                    } else if (overlap - bo).abs() > EPS {
+                        overlap > bo
+                    } else {
+                        center_dist < bc
+                    }
+                }
+            };
+            if is_better {
+                best = Some((primary_dist, overlap, center_dist, id.as_str()));
+            }
+        }
+        best.map(|(_, _, _, id)| id.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +523,47 @@ mod tests {
             LayoutNode::Split { ratio_milli, .. } => assert_eq!(*ratio_milli, 850),
             _ => panic!("expected split"),
         }
+    }
+
+    #[test]
+    fn neighbor_pane_navigates_nested_geometric_layout() {
+        // Layout:
+        // +------+------+
+        // |      |  p2  |
+        // |  p1  +------+
+        // |      |  p3  |
+        // +------+------+
+        let mut root = LayoutNode::Leaf {
+            pane_id: "p1".into(),
+        };
+        assert!(root.split_leaf("p1", "p2".into(), SplitDirection::Row));
+        assert!(root.split_leaf("p2", "p3".into(), SplitDirection::Column));
+
+        assert_eq!(
+            root.neighbor_pane("p1", PaneNavDirection::Right).as_deref(),
+            Some("p2")
+        );
+        assert_eq!(root.neighbor_pane("p1", PaneNavDirection::Left), None);
+        assert_eq!(root.neighbor_pane("p1", PaneNavDirection::Up), None);
+        assert_eq!(root.neighbor_pane("p1", PaneNavDirection::Down), None);
+
+        assert_eq!(
+            root.neighbor_pane("p2", PaneNavDirection::Down).as_deref(),
+            Some("p3")
+        );
+        assert_eq!(
+            root.neighbor_pane("p2", PaneNavDirection::Left).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            root.neighbor_pane("p3", PaneNavDirection::Up).as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            root.neighbor_pane("p3", PaneNavDirection::Left).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(root.neighbor_pane("p3", PaneNavDirection::Right), None);
+        assert_eq!(root.neighbor_pane("p3", PaneNavDirection::Down), None);
     }
 }

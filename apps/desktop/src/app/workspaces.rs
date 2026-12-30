@@ -547,152 +547,188 @@ impl TmateApp {
             return rank_quick_switcher_items(&query, items);
         }
 
-        // Ctrl+Shift+P Command Palette: all Teammate commands with shortcut hints.
-        let mut actions: Vec<(&str, &str, &str, &str, QuickSwitcherAction)> = vec![
+        // Ctrl+Shift+P Command Palette: all Teammate commands with live keymap shortcut hints.
+        let hint = |id: crate::keymap::ActionId| self.keymap.hint_for(id);
+        let mut actions: Vec<(&str, &str, String, &str, QuickSwitcherAction)> = vec![
             (
                 "cmd-new-tab",
                 t(loc, TextKey::QuickSwitcherActionNewTab),
-                "Ctrl+Shift+T",
+                hint(crate::keymap::ActionId::TabNew),
                 "new tab terminal shell",
                 QuickSwitcherAction::NewTerminalTab,
             ),
             (
                 "cmd-close-tab",
                 t(loc, TextKey::QuickSwitcherActionCloseTab),
-                "Ctrl+Shift+W",
+                hint(crate::keymap::ActionId::TabClose),
                 "close tab terminal stop session",
                 QuickSwitcherAction::CloseActiveTab,
             ),
             (
+                "cmd-split-pane-right",
+                t(loc, TextKey::SplitPaneRight),
+                hint(crate::keymap::ActionId::PaneSplitRight),
+                "split pane right horizontal row vertical divider terminal",
+                QuickSwitcherAction::SplitPaneRight,
+            ),
+            (
+                "cmd-split-pane-down",
+                t(loc, TextKey::SplitPaneDown),
+                hint(crate::keymap::ActionId::PaneSplitDown),
+                "split pane down below column stack terminal",
+                QuickSwitcherAction::SplitPaneDown,
+            ),
+            (
+                "cmd-focus-next-pane",
+                t(loc, TextKey::FocusNextPane),
+                String::new(),
+                "focus next pane switch split terminal",
+                QuickSwitcherAction::FocusNextPane,
+            ),
+            (
+                "cmd-toggle-pane-zoom",
+                t(loc, TextKey::PaneZoomToggle),
+                hint(crate::keymap::ActionId::PaneZoom),
+                "zoom unzoom maximize restore pane split terminal",
+                QuickSwitcherAction::TogglePaneZoom,
+            ),
+            (
+                "cmd-close-pane",
+                t(loc, TextKey::ClosePane),
+                hint(crate::keymap::ActionId::TabClose),
+                "close pane split terminal stop",
+                QuickSwitcherAction::CloseActivePane,
+            ),
+            (
                 "cmd-new-session",
                 t(loc, TextKey::NewWorkspace),
-                "",
+                String::new(),
                 "new workspace session create",
                 QuickSwitcherAction::OpenNewSessionModal,
             ),
             (
                 "cmd-rename-ws",
                 t(loc, TextKey::QuickSwitcherActionRenameWorkspace),
-                "",
+                String::new(),
                 "rename workspace session alias",
                 QuickSwitcherAction::RenameActiveWorkspace,
             ),
             (
                 "cmd-next-tab",
                 t(loc, TextKey::QuickSwitcherActionNextTab),
-                "Ctrl+Tab",
+                hint(crate::keymap::ActionId::TabNext),
                 "next tab cycle workspace",
                 QuickSwitcherAction::NextTerminalTab,
             ),
             (
                 "cmd-prev-tab",
                 t(loc, TextKey::QuickSwitcherActionPrevTab),
-                "Ctrl+Shift+Tab",
+                hint(crate::keymap::ActionId::TabPrev),
                 "previous tab cycle workspace",
                 QuickSwitcherAction::PrevTerminalTab,
             ),
             (
                 "cmd-search-term",
                 t(loc, TextKey::QuickSwitcherActionSearchTerminal),
-                "Ctrl+Shift+F",
+                hint(crate::keymap::ActionId::SearchFind),
                 "search find terminal scrollback output",
                 QuickSwitcherAction::SearchTerminal,
             ),
             (
                 "cmd-zoom-in",
                 t(loc, TextKey::QuickSwitcherActionZoomIn),
-                "Ctrl+=",
+                hint(crate::keymap::ActionId::FontZoomIn),
                 "font zoom increase larger terminal",
                 QuickSwitcherAction::ZoomInTerminal,
             ),
             (
                 "cmd-zoom-out",
                 t(loc, TextKey::QuickSwitcherActionZoomOut),
-                "Ctrl+-",
+                hint(crate::keymap::ActionId::FontZoomOut),
                 "font zoom decrease smaller terminal",
                 QuickSwitcherAction::ZoomOutTerminal,
             ),
             (
                 "cmd-zoom-reset",
                 t(loc, TextKey::QuickSwitcherActionZoomReset),
-                "Ctrl+0",
+                hint(crate::keymap::ActionId::FontZoomReset),
                 "font zoom reset default terminal",
                 QuickSwitcherAction::ZoomResetTerminal,
             ),
             (
                 "cmd-toggle-inspector",
                 t(loc, TextKey::QuickSwitcherActionToggleInspector),
-                "",
+                String::new(),
                 "inspector files changes sidebar toggle",
                 QuickSwitcherAction::ToggleRightInspector,
             ),
             (
                 "cmd-open-files",
                 t(loc, TextKey::TabFiles),
-                "",
+                String::new(),
                 "inspector files tree explorer",
                 QuickSwitcherAction::OpenInspectorFiles,
             ),
             (
                 "cmd-open-changes",
                 t(loc, TextKey::TabChanges),
-                "",
+                String::new(),
                 "inspector git diff changes",
                 QuickSwitcherAction::OpenInspectorChanges,
             ),
             (
                 "cmd-open-teams",
                 t(loc, TextKey::NavTeams),
-                "",
+                String::new(),
                 "teams chat mention agents",
                 QuickSwitcherAction::OpenTeamChat,
             ),
             (
                 "cmd-open-servers",
                 t(loc, TextKey::NavServers),
-                "",
+                String::new(),
                 "servers nodes mesh machines",
                 QuickSwitcherAction::OpenServersNodes,
             ),
             (
                 "cmd-open-env",
                 t(loc, TextKey::NavCredentials),
-                "",
+                String::new(),
                 "environment env variables credentials aliases",
                 QuickSwitcherAction::OpenServersEnvironment,
             ),
             (
                 "cmd-add-machine",
                 t(loc, TextKey::AddServer),
-                "",
+                String::new(),
                 "add machine server ssh connect",
                 QuickSwitcherAction::OpenAddMachineModal,
             ),
             (
                 "cmd-pair-mesh",
                 t(loc, TextKey::ActionPairMesh),
-                "",
+                String::new(),
                 "pair mesh token join invite",
                 QuickSwitcherAction::OpenPairMeshModal,
             ),
             (
                 "cmd-check-updates",
                 t(loc, TextKey::UpdatesCheckNowAction),
-                "",
+                String::new(),
                 "check updates release upgrade version",
                 QuickSwitcherAction::CheckUpdates,
             ),
             (
                 "cmd-open-settings",
                 t(loc, TextKey::NavSettings),
-                "",
+                String::new(),
                 "settings preferences language font labs",
                 QuickSwitcherAction::OpenSettings,
             ),
             (
                 "cmd-switch-lang",
                 t(loc, TextKey::QuickSwitcherActionSwitchLanguage),
-                "",
+                String::new(),
                 "language locale english chinese en zh",
                 QuickSwitcherAction::SwitchLanguage,
             ),
@@ -701,7 +737,7 @@ impl TmateApp {
             actions.push((
                 "cmd-open-memory",
                 t(loc, TextKey::NavSync),
-                "",
+                String::new(),
                 "memory hindsight sqlite fts5",
                 QuickSwitcherAction::OpenMemory,
             ));
@@ -718,7 +754,7 @@ impl TmateApp {
                     is_agent: false,
                     title: label.to_string(),
                     meta: String::new(),
-                    right_label: shortcut.to_string(),
+                    right_label: shortcut,
                     search_text: format!("{label} {keywords}"),
                     action,
                 },
@@ -785,10 +821,30 @@ impl TmateApp {
                 self.quick_new_terminal(cx);
                 window.focus(&self.term_focus_handle, cx);
             }
-            QuickSwitcherAction::CloseActiveTab => {
+            QuickSwitcherAction::CloseActiveTab | QuickSwitcherAction::CloseActivePane => {
                 if let Some(sid) = self.selected_pane_id.clone() {
                     self.close_terminal_tab(sid, cx);
                 }
+            }
+            QuickSwitcherAction::SplitPaneRight => {
+                self.active_view = ActiveView::Sessions;
+                self.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::SplitPaneDown => {
+                self.active_view = ActiveView::Sessions;
+                self.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::FocusNextPane => {
+                self.active_view = ActiveView::Sessions;
+                self.focus_next_pane(cx);
+                window.focus(&self.term_focus_handle, cx);
+            }
+            QuickSwitcherAction::TogglePaneZoom => {
+                self.active_view = ActiveView::Sessions;
+                let _ = self.toggle_zoom_selected_pane(cx);
+                window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::SearchTerminal => {
                 self.active_view = ActiveView::Sessions;

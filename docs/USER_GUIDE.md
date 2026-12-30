@@ -87,9 +87,26 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 
 ## 6. Keyboard & Ergonomics
 
-- **`Ctrl+K` / `Cmd+K`**: Opens the global **Quick Switcher** to fuzzy-search and jump to any live local or remote Tab (`<workspace> · <tab>` / `wX/tY`; type `>` to switch into Command Palette mode; `↑`/`↓` to select, `Enter` to confirm, `Esc` to close).
-- **`Ctrl+Shift+P` / `Cmd+Shift+P`**: Opens the global **Command Palette** with all Teammate commands and shortcut hints.
-- **`Esc`**: Dismisses any open modal or autocomplete popover regardless of focus.
-- **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard (sanitized Bracketed Paste), drag-and-drop file paths into the active shell, `Ctrl+Shift+T` (new tab), `Ctrl+Shift+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle workspace tabs), `Shift+PageUp/PageDown/Home/End` (scrollback), `Ctrl+Shift+F` scrollback search, and `Ctrl+`/`Ctrl-`/`Ctrl+0` font scaling.
+All desktop keyboard shortcuts are managed by a **client-local** keymap registry (`keymap.toml` in Teammate's local config directory, never synced across Mesh) and can be viewed, searched, rebound, unbound (`Backspace`/`Delete`), or reset under **Settings → Keyboard Shortcuts**.
+
+| Category | Action | Linux / Windows | macOS |
+|---|---|---|---|
+| Navigation | Quick Switcher | `Ctrl+K` | `Cmd+K` |
+| Navigation | Command Palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
+| Tabs | New terminal tab | `Ctrl+Shift+T` | `Cmd+T` |
+| Tabs | Close terminal tab / pane | `Ctrl+Shift+W` | `Cmd+W` |
+| Tabs | Next tab | `Ctrl+Tab` | `Ctrl+Tab` |
+| Tabs | Previous tab | `Ctrl+Shift+Tab` | `Ctrl+Shift+Tab` |
+| Panes | Split right | `Ctrl+Shift+\|` | `Cmd+Shift+\|` |
+| Panes | Split down | `Ctrl+Shift+-` | `Cmd+Shift+-` |
+| Panes | Focus pane left / right / up / down | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Alt+Down` | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Alt+Down` |
+| Panes | Toggle pane zoom | `Ctrl+Shift+Enter` | `Cmd+Shift+Enter` |
+| Terminal | Search terminal | `Ctrl+Shift+F` | `Cmd+F` |
+| Terminal | Increase / decrease / reset font size | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
+
+- **Pane Navigation & TUI Ergonomics**: `Alt+Left`/`Alt+Right`/`Alt+Up`/`Alt+Down` only intercept when the active Tab has more than one live pane, so single-pane shells keep `Alt+Left`/`Alt+Right` word movement untouched. Note that `Ctrl+Shift+-` (Split down) overrides readline undo (`Ctrl+_`) by default and can be rebound in **Settings → Keyboard Shortcuts**.
+- **Terminal Pane Context Menu**: Right-click inside any terminal pane for **Split right**, **Split down**, **Toggle pane zoom / Unzoom pane**, **Copy**, **Paste**, and **Close pane** (hold `Shift` + right-click to bypass TUI mouse reporting).
+- **`Esc`**: Dismisses any open modal, context menu, or autocomplete popover regardless of focus (while recording a shortcut in **Settings → Keyboard Shortcuts**, `Esc` cancels recording only).
+- **Terminal**: Full native rendering (Powerline, Block/Shade, Box Drawing glyphs), mouse selection & clipboard (`Ctrl+Shift+C`/`V` or `Cmd+C`/`V`, sanitized Bracketed Paste), drag-and-drop file paths into the active shell, and `Shift+PageUp/PageDown/Home/End` scrollback navigation.
 - **Language & About**: Switch between **English** (default) and **简体中文** (`zh-CN`) using the segmented language switcher in **Settings → General** (persisted across restarts), and view app/daemon/protocol versions plus the Releases link under **Settings → About**.
 - **Self-Improve**: Use the header worktree switcher in **Self-Improve & Debug → Self-Improve** to switch between running local Self-Improve worktrees, launch a new isolated worktree, or delete any worktree & `self-evolve/*` branch directly from its row in the switcher (with inline two-step confirmation). When an agent exits (`Ctrl-D`), Teammate automatically switches to another running worktree or returns cleanly to the initial launch screen.

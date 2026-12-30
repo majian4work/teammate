@@ -126,6 +126,301 @@ impl TmateApp {
         )
     }
 
+    pub(crate) fn render_terminal_pane_context_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.terminal_pane_context_menu.clone()?;
+        let loc = self.locale;
+        let pane_id = menu.pane_id.clone();
+        let is_zoomed = self.zoomed_pane_id.as_deref() == Some(pane_id.as_str());
+        let can_zoom = is_zoomed || self.tab_live_pane_ids(&pane_id).len() > 1;
+        let has_selection = self
+            .terminal_buffers
+            .get(&pane_id)
+            .and_then(|b| b.selection.as_ref())
+            .is_some();
+
+        let split_right_hint = self
+            .keymap
+            .hint_for(crate::keymap::ActionId::PaneSplitRight);
+        let split_down_hint = self.keymap.hint_for(crate::keymap::ActionId::PaneSplitDown);
+        let zoom_hint = self.keymap.hint_for(crate::keymap::ActionId::PaneZoom);
+        let close_hint = self.keymap.hint_for(crate::keymap::ActionId::TabClose);
+
+        let copy_pid = pane_id.clone();
+        let paste_pid = pane_id.clone();
+        let close_pid = pane_id.clone();
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let hover_bg = cx.theme().list_hover;
+
+        Some(
+            div()
+                .id("term-pane-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.terminal_pane_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.terminal_pane_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("term-pane-ctx-menu")
+                        .absolute()
+                        .left(menu.position.x)
+                        .top(menu.position.y)
+                        .w(px(236.0))
+                        .p_1()
+                        .gap(px(2.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .id("ctx-term-split-right")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::PanelRight)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::SplitPaneRight)),
+                                )
+                                .when(!split_right_hint.is_empty(), |el| {
+                                    el.child(
+                                        div().text_xs().text_color(muted).child(split_right_hint),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-term-split-down")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    this.split_selected_pane(
+                                        tmate_domain::SplitDirection::Column,
+                                        cx,
+                                    );
+                                    window.focus(&this.term_focus_handle, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::PanelBottom)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::SplitPaneDown)),
+                                )
+                                .when(!split_down_hint.is_empty(), |el| {
+                                    el.child(
+                                        div().text_xs().text_color(muted).child(split_down_hint),
+                                    )
+                                }),
+                        )
+                        .when(can_zoom, |el| {
+                            let label = if is_zoomed {
+                                t(loc, TextKey::PaneZoomRestore)
+                            } else {
+                                t(loc, TextKey::PaneZoomToggle)
+                            };
+                            let icon = if is_zoomed {
+                                IconName::Minimize
+                            } else {
+                                IconName::Maximize
+                            };
+                            el.child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                                .child(
+                                    h_flex()
+                                        .id("ctx-term-zoom")
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .hover(move |h| h.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.terminal_pane_context_menu = None;
+                                            let _ = this.toggle_zoom_selected_pane(cx);
+                                            window.focus(&this.term_focus_handle, cx);
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .size(px(13.0))
+                                                        .text_color(muted),
+                                                )
+                                                .child(label),
+                                        )
+                                        .when(!zoom_hint.is_empty(), |el| {
+                                            el.child(
+                                                div().text_xs().text_color(muted).child(zoom_hint),
+                                            )
+                                        }),
+                                )
+                        })
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-term-copy")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(if has_selection { fg } else { muted })
+                                .when(has_selection, |el| el.hover(move |h| h.bg(hover_bg)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    let _ = this.copy_terminal_selection(&copy_pid, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::ActionCopy)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-term-paste")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    if let Some(buf) = this.terminal_buffers.get_mut(&paste_pid) {
+                                        buf.selection = None;
+                                        buf.grid.scroll_to_bottom();
+                                    }
+                                    this.paste_clipboard_to_terminal(&paste_pid, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::ActionPaste)),
+                                ),
+                        )
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-term-close-pane")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(danger)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_terminal_tab(close_pid.clone(), cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.0))
+                                                .text_color(danger),
+                                        )
+                                        .child(t(loc, TextKey::ClosePane)),
+                                )
+                                .when(!close_hint.is_empty(), |el| {
+                                    el.child(div().text_xs().text_color(muted).child(close_hint))
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_title_bar(
         &self,
         window: &Window,
