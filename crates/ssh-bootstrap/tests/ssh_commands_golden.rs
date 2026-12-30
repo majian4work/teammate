@@ -66,6 +66,7 @@ fn sample_ssh_endpoint(alias: &str, hostname: &str) -> SshEndpoint {
         port: Some(22),
         identity_file: None,
         proxy_jump: None,
+        ..Default::default()
     }
 }
 

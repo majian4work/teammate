@@ -228,6 +228,7 @@ async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
                 is_local_alias: false,
                 superseded: false,
                 name_updated_at_ms: 0,
+                extra: Default::default(),
             })
             .expect("insert sentinel");
         store

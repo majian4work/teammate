@@ -581,6 +581,7 @@ mod tests {
                 installed: true,
                 version: Some("1.0.80".into()),
                 path: Some("/usr/local/bin/copilot".into()),
+                ..Default::default()
             },
             opencode: ToolProbe::default(),
             ..Default::default()
@@ -622,6 +623,7 @@ mod tests {
                 installed: true,
                 version: Some("1.0.80".into()),
                 path: Some("/usr/local/bin/copilot".into()),
+                ..Default::default()
             },
             ..Default::default()
         };

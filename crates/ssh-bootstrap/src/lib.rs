@@ -65,6 +65,7 @@ pub fn parse_ssh_config_file(path: &Path) -> Result<Vec<ServerRecord>, Bootstrap
             last_seen_at: None,
             is_local_alias: false,
             superseded: false,
+            extra: Default::default(),
         })
         .collect())
 }
@@ -234,6 +235,7 @@ impl CustomServerEntry {
                 port: self.port,
                 identity_file: self.identity_file,
                 proxy_jump: None,
+                extra: Default::default(),
             }),
             mesh_addr: None,
             daemon_version: None,
@@ -244,6 +246,7 @@ impl CustomServerEntry {
             last_seen_at: None,
             is_local_alias: false,
             superseded: false,
+            extra: Default::default(),
         }
     }
 }
@@ -355,6 +358,7 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
         gpus,
         probed_at: Some(Utc::now()),
         mesh_capabilities: tmate_domain::default_mesh_capabilities(),
+        extra: Default::default(),
     }
 }
 
@@ -421,6 +425,7 @@ fn probe_tool(binary: &str, version_args: &[&str], extras: &[PathBuf]) -> ToolPr
         installed: true,
         version,
         path: Some(path.to_string_lossy().to_string()),
+        extra: Default::default(),
     }
 }
 
@@ -463,6 +468,7 @@ fn probe_nvidia_gpus() -> Vec<GpuInfo> {
                 memory_total_mb: total,
                 memory_used_mb: used,
                 utilization_pct: util,
+                extra: Default::default(),
             });
         }
     }
@@ -1723,11 +1729,13 @@ Host gpu-02 gpu-03 *.internal
                     local_path: "/data/models".into(),
                     read_only: true,
                     description: "Weights".into(),
+                    ..Default::default()
                 }],
                 local_venvs: vec![LocalVenv {
                     name: "cuda124".into(),
                     local_path: "/opt/venvs/cu124".into(),
                     python_version: Some("3.12".into()),
+                    ..Default::default()
                 }],
             }],
         };
@@ -1793,6 +1801,7 @@ Host gpu-02 gpu-03 *.internal
             port: Some(2222),
             identity_file: Some("~/.ssh/id_ed25519".into()),
             proxy_jump: Some("bastion".into()),
+            ..Default::default()
         };
         let (target, args) = build_ssh_base_args("gpu-03", Some(&ep), 5);
         assert_eq!(target, "mlops@10.0.0.33");
@@ -1813,6 +1822,7 @@ Host gpu-02 gpu-03 *.internal
             port: Some(2224),
             identity_file: None,
             proxy_jump: None,
+            ..Default::default()
         };
         let (t_same, a_same) = build_ssh_base_args("10.238.4.56", Some(&ep_same_alias), 5);
         assert_eq!(t_same, "tmtest@10.238.4.56");
@@ -1831,6 +1841,7 @@ Host gpu-02 gpu-03 *.internal
             port: None,
             identity_file: None,
             proxy_jump: None,
+            ..Default::default()
         };
         let (t_no_user, _) = build_ssh_base_args("bmg-dev", Some(&ep_no_user), 5);
         assert_eq!(t_no_user, "bmg-dev");

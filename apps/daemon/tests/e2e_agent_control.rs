@@ -650,6 +650,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            extra: Default::default(),
         })
         .unwrap();
 
@@ -738,6 +739,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            extra: Default::default(),
         })
         .unwrap();
 

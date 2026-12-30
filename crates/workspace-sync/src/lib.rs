@@ -104,6 +104,7 @@ pub fn scan_workspace(
         auto_checkpoint_enabled: false, // Strictly OFF by default.
         tab_layouts: std::collections::BTreeMap::new(),
         updated_at: Utc::now(),
+        extra: Default::default(),
     })
 }
 
@@ -131,6 +132,7 @@ fn probe_git_repo(repo_dir: &Path, relative_path: &str) -> RepoMember {
         head_commit,
         remote_url,
         dirty_files,
+        extra: Default::default(),
     }
 }
 
@@ -1064,6 +1066,7 @@ mod tests {
             local_path: weights.path().to_string_lossy().to_string(),
             read_only: true,
             description: "Local weights".into(),
+            ..Default::default()
         };
         let proj = project_server_local_environment(root.path(), &[alias], None).unwrap();
         assert!(root.path().join(".tm/models/qwen.safetensors").exists());

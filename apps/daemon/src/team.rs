@@ -198,6 +198,7 @@ impl TmatedEngine {
             require_chain_approval: false,
             created_at_ms: now,
             updated_at_ms: now,
+            extra: Default::default(),
         };
         if let Err(e) = self.store.upsert_team(&team) {
             return err_resp("create_team", e);
@@ -514,6 +515,7 @@ impl TmatedEngine {
                 error_message: None,
                 exit_code: None,
                 no_completion_signal: false,
+                extra: Default::default(),
             };
             to_enqueue.push((dispatch.clone(), prompt_to_send.clone()));
             dispatches.push(dispatch);
@@ -529,6 +531,7 @@ impl TmatedEngine {
             reply_to_message_id,
             hop_depth,
             created_at_ms: now,
+            extra: Default::default(),
         };
 
         if let Err(e) = self.store.upsert_team_message(&msg) {

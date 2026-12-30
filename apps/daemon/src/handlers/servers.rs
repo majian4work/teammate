@@ -435,6 +435,7 @@ impl TmatedEngine {
                 port,
                 identity_file: identity_file.clone(),
                 proxy_jump: None,
+                extra: Default::default(),
             };
             let probe = tokio::task::spawn_blocking(move || {
                 probe_remote_ssh_host(&probe_id, Some(&probe_ssh), 10)
@@ -527,6 +528,7 @@ impl TmatedEngine {
                 port,
                 identity_file,
                 proxy_jump: None,
+                extra: Default::default(),
             }),
             mesh_addr: None,
             daemon_version: None,
@@ -537,6 +539,7 @@ impl TmatedEngine {
             last_seen_at: None,
             is_local_alias: false,
             superseded: false,
+            extra: Default::default(),
         };
         if let Err(e) = self.store.upsert_server(&rec) {
             return err_resp("storage", e);
@@ -699,6 +702,7 @@ impl TmatedEngine {
             let tomb = tmate_domain::ServerTombstone {
                 server_id: sid.to_string(),
                 node_id: Some(nid.to_string()),
+                extra: Default::default(),
             };
             if let Ok(json) = serde_json::to_string(&tomb)
                 && self
@@ -1623,6 +1627,7 @@ impl TmatedEngine {
                 port: target_port,
                 identity_file: None,
                 proxy_jump: None,
+                extra: Default::default(),
             })
         });
         let prev_ver = srv_record.as_ref().and_then(|s| s.daemon_version.clone());

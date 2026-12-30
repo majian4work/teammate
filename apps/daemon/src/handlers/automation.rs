@@ -431,6 +431,7 @@ impl TmatedEngine {
             status: ApprovalStatus::Pending,
             version: 1,
             created_at: Utc::now(),
+            extra: Default::default(),
         };
         let approval_id = item.id.clone();
         self.store

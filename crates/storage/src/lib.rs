@@ -1778,6 +1778,7 @@ impl Store {
             entity_type: entity_type.to_string(),
             entity_id: entity_id.to_string(),
             payload_json: payload_json.to_string(),
+            extra: Default::default(),
         })
     }
 
@@ -1950,6 +1951,7 @@ impl Store {
                 entity_type,
                 entity_id,
                 payload_json,
+                extra: Default::default(),
             })
         })?;
         let mut missing = Vec::new();
@@ -2807,12 +2809,14 @@ mod tests {
                 role_label: "Coder".into(),
                 synced_generation: 0,
                 local_dirty: false,
+                ..Default::default()
             }],
             handoff_generation: 1,
             active_group_id: Some("ws-1".into()),
             require_chain_approval: false,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
+            ..Default::default()
         };
         store.upsert_team(&team).unwrap();
         assert_eq!(store.list_teams().unwrap().len(), 1);
@@ -2850,6 +2854,7 @@ mod tests {
             reply_to_message_id: None,
             hop_depth: 0,
             created_at_ms: 1_010,
+            ..Default::default()
         };
         store.upsert_team_message(&msg).unwrap();
         let msgs = store.list_team_messages("team-01", 20, None).unwrap();

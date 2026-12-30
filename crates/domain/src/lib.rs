@@ -130,6 +130,8 @@ pub struct ToolProbe {
     pub installed: bool,
     pub version: Option<String>,
     pub path: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +142,8 @@ pub struct GpuInfo {
     pub memory_total_mb: u64,
     pub memory_used_mb: u64,
     pub utilization_pct: u8,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// L3 Mesh data-plane capability indicating that a daemon handles `ClientRequest::RenameWorkspace`.
@@ -179,6 +183,8 @@ pub struct ServerCapabilities {
     /// (e.g. `["workspace_rename"]`). Empty on N-1 peers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mesh_capabilities: Vec<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ServerCapabilities {
@@ -211,6 +217,8 @@ pub struct PathAlias {
     pub local_path: String,
     pub read_only: bool,
     pub description: String,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for PathAlias {
@@ -220,6 +228,7 @@ impl Default for PathAlias {
             local_path: String::new(),
             read_only: true,
             description: String::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -248,6 +257,8 @@ pub struct LocalVenv {
     pub name: String,
     pub local_path: String,
     pub python_version: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +270,8 @@ pub struct SshEndpoint {
     pub port: Option<u16>,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,16 +313,20 @@ pub struct ServerRecord {
     /// superseded so users can identify and remove it manually.
     #[serde(default)]
     pub superseded: bool,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Payload for `entity_type = "server_tombstone"` causal events emitted by `servers rm`.
 /// Carries the removed server's key (`server_id` + `node_id`); ordering is governed by the
 /// enclosing `CausalEvent.hlc`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerTombstone {
     pub server_id: ServerId,
     #[serde(default)]
     pub node_id: Option<NodeId>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ServerTombstone {
@@ -353,6 +370,7 @@ impl Default for ServerRecord {
             last_seen_at: None,
             is_local_alias: false,
             superseded: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -367,6 +385,8 @@ pub struct RepoMember {
     pub head_commit: Option<String>,
     pub remote_url: Option<String>,
     pub dirty_files: usize,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -522,6 +542,8 @@ pub struct WorkspaceRecord {
     )]
     pub tab_layouts: BTreeMap<u32, TabLayout>,
     pub updated_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl WorkspaceRecord {
@@ -549,6 +571,7 @@ impl Default for WorkspaceRecord {
             auto_checkpoint_enabled: false,
             tab_layouts: BTreeMap::new(),
             updated_at: Utc::now(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1123,6 +1146,8 @@ pub struct PaneRecord {
     /// True when an agent finished a turn while the pane was unfocused (powers Attention Flow).
     #[serde(default)]
     pub unread_completed: bool,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Match an executable name (e.g. `copilot.exe`, `claude`, `opencode`) against known coding agents.
@@ -1301,6 +1326,7 @@ impl Default for PaneRecord {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1352,6 +1378,8 @@ pub struct PrRecord {
     pub etag: Option<String>,
     pub synced_at: DateTime<Utc>,
     pub stale: bool,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for PrRecord {
@@ -1374,6 +1402,7 @@ impl Default for PrRecord {
             etag: None,
             synced_at: Utc::now(),
             stale: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1436,6 +1465,8 @@ pub struct BotRule {
     pub max_retries: u32,
     pub require_approval_before_push: bool,
     pub updated_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for BotRule {
@@ -1454,6 +1485,7 @@ impl Default for BotRule {
             max_retries: 2,
             require_approval_before_push: true,
             updated_at: Utc::now(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1516,6 +1548,8 @@ pub struct ApprovalItem {
     pub status: ApprovalStatus,
     pub version: u64,
     pub created_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ApprovalItem {
@@ -1530,6 +1564,7 @@ impl Default for ApprovalItem {
             status: ApprovalStatus::Pending,
             version: 1,
             created_at: Utc::now(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1622,6 +1657,8 @@ pub struct CausalEvent {
     pub entity_type: String,
     pub entity_id: String,
     pub payload_json: String,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Global dotenv environment configuration injected into Login Shells with live refresh.
@@ -1926,6 +1963,8 @@ pub struct Team {
     pub require_chain_approval: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1945,6 +1984,8 @@ pub struct TeamMember {
     /// Handoff replica state (only used when linked via Handoff).
     pub synced_generation: u64,
     pub local_dirty: bool,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2083,6 +2124,8 @@ pub struct Dispatch {
     pub error_message: Option<String>,
     pub exit_code: Option<i32>,
     pub no_completion_signal: bool,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Dispatch {
@@ -2110,6 +2153,7 @@ impl Default for Dispatch {
             error_message: None,
             exit_code: None,
             no_completion_signal: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -2137,6 +2181,8 @@ pub struct TeamMessage {
     /// Hop counter for agent-to-agent `@mention` loop prevention.
     pub hop_depth: u32,
     pub created_at_ms: i64,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -2178,6 +2224,7 @@ EMPTY=
             local_path: "/mnt/nvme/models".into(),
             read_only: true,
             description: "Local weights".into(),
+            ..Default::default()
         };
         assert_eq!(alias.env_var_name(), "TM_HF_MODELS_V2");
     }

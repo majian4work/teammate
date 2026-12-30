@@ -365,6 +365,7 @@ mod tests {
             local_path: "/mnt/nvme/models".into(),
             read_only: true,
             description: "Local weights".into(),
+            ..Default::default()
         };
         let cfg = DevContainerConfig {
             name: Some("Rust GPU".into()),
@@ -395,6 +396,7 @@ mod tests {
             local_path: "/home/user/.ssh".into(),
             read_only: true,
             description: "Forbidden".into(),
+            ..Default::default()
         };
         assert!(matches!(
             build_container_run_plan(

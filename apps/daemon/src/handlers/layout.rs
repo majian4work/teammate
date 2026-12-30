@@ -83,6 +83,11 @@ impl TmatedEngine {
                         .get(&tab_num)
                         .map(|l| l.revision.saturating_add(1))
                         .unwrap_or(1);
+                    let existing_extra = ws
+                        .tab_layouts
+                        .get(&tab_num)
+                        .map(|l| l.extra.clone())
+                        .unwrap_or_default();
                     let now = Utc::now();
                     ws.tab_layouts.insert(
                         tab_num,
@@ -90,6 +95,7 @@ impl TmatedEngine {
                             root,
                             revision: next_rev,
                             updated_at: now,
+                            extra: existing_extra,
                         },
                     );
                     ws.updated_at = now;
@@ -149,6 +155,11 @@ impl TmatedEngine {
                 .get(&tab_num)
                 .map(|l| l.revision.saturating_add(1))
                 .unwrap_or(1);
+            let existing_extra = ws
+                .tab_layouts
+                .get(&tab_num)
+                .map(|l| l.extra.clone())
+                .unwrap_or_default();
             let now = Utc::now();
             ws.tab_layouts.insert(
                 tab_num,
@@ -156,6 +167,7 @@ impl TmatedEngine {
                     root: reconciled,
                     revision: next_rev,
                     updated_at: now,
+                    extra: existing_extra,
                 },
             );
             ws.updated_at = now;
@@ -295,12 +307,18 @@ impl TmatedEngine {
                 ws.tab_layouts.remove(&tab_num);
             }
             Some(reconciled) => {
+                let existing_extra = ws
+                    .tab_layouts
+                    .get(&tab_num)
+                    .map(|l| l.extra.clone())
+                    .unwrap_or_default();
                 ws.tab_layouts.insert(
                     tab_num,
                     TabLayout {
                         root: reconciled,
                         revision: current_rev.saturating_add(1),
                         updated_at: now,
+                        extra: existing_extra,
                     },
                 );
             }

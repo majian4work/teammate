@@ -65,6 +65,8 @@ pub struct TabLayout {
     pub root: LayoutNode,
     pub revision: u64,
     pub updated_at: DateTime<Utc>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for TabLayout {
@@ -75,6 +77,7 @@ impl Default for TabLayout {
             },
             revision: 0,
             updated_at: Utc::now(),
+            extra: serde_json::Map::new(),
         }
     }
 }

@@ -5975,6 +5975,7 @@ mod tests {
                 },
                 revision: 1,
                 updated_at: chrono::Utc::now(),
+                ..Default::default()
             },
         );
         let synced_snap = WorkbenchSnapshot {

@@ -1073,6 +1073,7 @@ async fn main() -> anyhow::Result<()> {
                             local_path: v.trim().to_string(),
                             read_only: true,
                             description: "Server-local alias".to_string(),
+                            extra: Default::default(),
                         })
                     })
                     .collect();
@@ -1084,6 +1085,7 @@ async fn main() -> anyhow::Result<()> {
                             name: k.trim().to_string(),
                             local_path: v.trim().to_string(),
                             python_version: None,
+                            extra: Default::default(),
                         })
                     })
                     .collect();

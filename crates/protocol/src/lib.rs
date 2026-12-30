@@ -1970,6 +1970,7 @@ mod tests {
                     }),
                 },
                 updated_at: chrono::Utc::now(),
+                ..Default::default()
             },
         );
         tab_layouts.insert(
@@ -1980,6 +1981,7 @@ mod tests {
                     pane_id: "pane-c".into(),
                 },
                 updated_at: chrono::Utc::now(),
+                ..Default::default()
             },
         );
         let ws = WorkspaceRecord {

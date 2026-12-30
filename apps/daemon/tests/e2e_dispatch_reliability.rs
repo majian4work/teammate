@@ -480,6 +480,7 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
                 role_label: "Worker".into(),
                 synced_generation: 0,
                 local_dirty: false,
+                extra: Default::default(),
             }],
         )
         .await

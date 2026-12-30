@@ -314,6 +314,7 @@ impl TmatedEngine {
                 error_message: None,
                 exit_code: None,
                 no_completion_signal: false,
+                extra: Default::default(),
             };
             let _in_flight_guard = InFlightRemoteCreateGuard::new(
                 Arc::clone(&self.dispatch_runtime),
@@ -441,6 +442,7 @@ impl TmatedEngine {
             error_message: None,
             exit_code: None,
             no_completion_signal: false,
+            extra: Default::default(),
         };
 
         if let Err(e) = self

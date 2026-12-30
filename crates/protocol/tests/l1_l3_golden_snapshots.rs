@@ -183,6 +183,7 @@ fn l1_and_l3_dispatch_golden_snapshots_match() {
                 error_message: None,
                 exit_code: None,
                 no_completion_signal: false,
+                extra: Default::default(),
             }),
         },
     );

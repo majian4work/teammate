@@ -516,6 +516,7 @@ impl TmatedEngine {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            extra: Default::default(),
         };
 
         if let Err(e) = self.persist_local_pane(&session) {

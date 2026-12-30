@@ -863,6 +863,7 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
             entity_type: "workspace".into(),
             entity_id: sample_ws.id.clone(),
             payload_json,
+            extra: Default::default(),
         }],
     };
     let wire = serde_json::to_string(&frame).unwrap();

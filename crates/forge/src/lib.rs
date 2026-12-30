@@ -100,6 +100,7 @@ pub fn make_linked_pr(
         etag: None,
         synced_at: Utc::now(),
         stale: false,
+        extra: Default::default(),
     }
 }
 
@@ -222,6 +223,7 @@ fn convert_gh_pr(repo: &str, raw: GhPrJson) -> PrRecord {
         etag: None,
         synced_at: Utc::now(),
         stale: false,
+        extra: Default::default(),
     }
 }
 

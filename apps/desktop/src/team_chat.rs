@@ -787,6 +787,7 @@ impl TmateApp {
                 role_label: String::new(),
                 synced_generation: 0,
                 local_dirty: false,
+                extra: Default::default(),
             });
         }
         let has_initial_members = !initial_members.is_empty();

@@ -111,6 +111,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
                 local_path: weights_dir.to_string_lossy().to_string(),
                 read_only: true,
                 description: "Local NVMe weights".into(),
+                extra: Default::default(),
             }],
             vec![],
         )
@@ -758,6 +759,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     role_label: "Coder".into(),
                     synced_generation: 0,
                     local_dirty: false,
+                    extra: Default::default(),
                 },
                 tmate_domain::TeamMember {
                     id: String::new(),
@@ -768,6 +770,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     role_label: "Reviewer".into(),
                     synced_generation: 0,
                     local_dirty: false,
+                    extra: Default::default(),
                 },
             ],
         )

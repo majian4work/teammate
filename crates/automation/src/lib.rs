@@ -127,6 +127,7 @@ pub fn build_approval_for_bot_run(rule: &BotRule, run: &BotRun) -> Option<Approv
         status: ApprovalStatus::Pending,
         version: 1,
         created_at: Utc::now(),
+        extra: Default::default(),
     })
 }
 

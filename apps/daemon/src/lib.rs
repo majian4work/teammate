@@ -1268,6 +1268,10 @@ impl TmatedEngine {
             last_seen_at: Some(Utc::now()),
             is_local_alias: false,
             superseded: false,
+            extra: existing_local
+                .as_ref()
+                .map(|s| s.extra.clone())
+                .unwrap_or_default(),
         };
         self.store.upsert_server(&local_server)?;
         if let Ok((ws_migrated, sess_migrated)) = self.store.migrate_local_server_id(&self.node_id)
@@ -4961,6 +4965,7 @@ mod env_sync_tests {
                 entity_type: "pane".into(),
                 entity_id: remote_pane.id.clone(),
                 payload_json: serde_json::to_string(&remote_pane).unwrap(),
+                extra: Default::default(),
             }],
         };
 
@@ -5015,6 +5020,7 @@ mod env_sync_tests {
                 last_seen_at: Some(Utc::now()),
                 is_local_alias: false,
                 superseded: false,
+                extra: Default::default(),
             }],
         };
         let ack3 = engine.handle_mesh_frame(gossip, None).await;
@@ -6320,6 +6326,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             port: Some(2224),
             identity_file: None,
             proxy_jump: None,
+            extra: Default::default(),
         };
         let ep_default_port = tmate_domain::SshEndpoint {
             host_alias: "bmg-dev".to_string(),
@@ -6328,6 +6335,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             port: None,
             identity_file: None,
             proxy_jump: None,
+            extra: Default::default(),
         };
 
         // Different SSH ports on the same IP must NEVER match.
@@ -6387,6 +6395,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             name_updated_at_ms: 0,
             is_local_alias: false,
             superseded: false,
+            extra: Default::default(),
         };
         let mesh_peer = make_srv(
             "majian-desk",
@@ -6464,6 +6473,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             port: Some(2222),
             identity_file: None,
             proxy_jump: None,
+            extra: Default::default(),
         };
         let peer_2222 = make_srv(
             "gpu-box",
@@ -6569,6 +6579,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
                     port: Some(2224),
                     identity_file: None,
                     proxy_jump: None,
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })

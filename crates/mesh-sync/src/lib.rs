@@ -1787,6 +1787,10 @@ impl MeshSyncEngine {
                     .as_ref()
                     .map(|s| s.capabilities.clone())
                     .unwrap_or_default();
+                let existing_extra = prev_peer
+                    .as_ref()
+                    .map(|s| s.extra.clone())
+                    .unwrap_or_default();
                 let peer = ServerRecord {
                     id: final_peer_id,
                     node_id: Some(node_id.clone()),
@@ -1806,6 +1810,7 @@ impl MeshSyncEngine {
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
                     superseded: false,
+                    extra: existing_extra,
                 };
                 // Direct authenticated Hello proves the peer is genuinely back online;
                 // clear any local removal tombstone for this peer.
@@ -3182,6 +3187,7 @@ mod tests {
                     port: Some(22),
                     identity_file: None,
                     proxy_jump: None,
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })
@@ -3508,6 +3514,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "gpu-lab".into(),
             payload_json: serde_json::to_string(&renamed_b).unwrap(),
+            extra: Default::default(),
         };
         engine_b
             .handle_incoming(MeshFrame::SyncBatch { events: vec![ev] })
@@ -3703,6 +3710,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "foreign-024".into(),
             payload_json: serde_json::to_string(&stale_self).unwrap(),
+            extra: Default::default(),
         };
         engine
             .handle_incoming(MeshFrame::SyncBatch { events: vec![ev] })
@@ -3786,6 +3794,7 @@ mod tests {
                     port: Some(2224),
                     identity_file: None,
                     proxy_jump: None,
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })
@@ -4160,6 +4169,7 @@ mod tests {
                 port: Some(2224),
                 identity_file: Some(r"C:\Users\majian\AppData\Local\Temp\tm-scen-c-key".into()),
                 proxy_jump: None,
+                extra: Default::default(),
             }),
             mesh_addr: Some("172.18.0.2:9876".into()),
             ..Default::default()
@@ -4171,6 +4181,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "foreign-024".into(),
             payload_json: serde_json::to_string(&stale_self).unwrap(),
+            extra: Default::default(),
         };
 
         // 2. Remote Custom event for a distinct peer must become MeshPeer with ssh stripped.
@@ -4189,6 +4200,7 @@ mod tests {
                 port: Some(2222),
                 identity_file: Some(r"C:\Users\majian\.ssh\id_ed25519".into()),
                 proxy_jump: None,
+                extra: Default::default(),
             }),
             mesh_addr: Some("10.0.0.9:9876".into()),
             ..Default::default()
@@ -4200,6 +4212,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "other-box".into(),
             payload_json: serde_json::to_string(&other_peer).unwrap(),
+            extra: Default::default(),
         };
 
         engine.apply_causal_batch(&[ev_self, ev_other]).unwrap();
@@ -4235,11 +4248,13 @@ mod tests {
                     local_path: "/data/models".into(),
                     read_only: true,
                     description: String::new(),
+                    extra: Default::default(),
                 }],
                 local_venvs: vec![tmate_domain::LocalVenv {
                     name: "pt24".into(),
                     local_path: "/opt/venvs/pt24".into(),
                     python_version: None,
+                    extra: Default::default(),
                 }],
                 ..Default::default()
             })
@@ -4262,11 +4277,13 @@ mod tests {
                     local_path: "/overlay/models".into(),
                     read_only: true,
                     description: String::new(),
+                    extra: Default::default(),
                 }],
                 local_venvs: vec![tmate_domain::LocalVenv {
                     name: "overlay-venv".into(),
                     local_path: "/overlay/venv".into(),
                     python_version: None,
+                    extra: Default::default(),
                 }],
                 ssh: Some(tmate_domain::SshEndpoint {
                     host_alias: "corp-secret-alias".into(),
@@ -4275,6 +4292,7 @@ mod tests {
                     port: Some(2222),
                     identity_file: Some("/home/alice/.ssh/corp_ed25519".into()),
                     proxy_jump: Some("bastion.corp.internal".into()),
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })
@@ -4298,6 +4316,7 @@ mod tests {
                     port: Some(2224),
                     identity_file: Some(r"C:\Users\bob\secret-key".into()),
                     proxy_jump: Some("jump.local".into()),
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })
@@ -4438,6 +4457,7 @@ mod tests {
                 port: Some(2229),
                 identity_file: Some("/home/alice/.ssh/corp_ed25519".into()),
                 proxy_jump: Some("bastion.corp.internal".into()),
+                extra: Default::default(),
             }),
             ..Default::default()
         };
@@ -4448,6 +4468,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "legacy-box".into(),
             payload_json: serde_json::to_string(&dirty_foreign).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[dirty_ev]).unwrap();
 
@@ -4587,6 +4608,7 @@ mod tests {
             entity_type: "workspace_deleted".into(),
             entity_id: "ws-peer-a".into(),
             payload_json: "{}".into(),
+            extra: Default::default(),
         };
         let forged_pane = CausalEvent {
             origin_node_id: impostor_node.into(),
@@ -4595,6 +4617,7 @@ mod tests {
             entity_type: "pane_deleted".into(),
             entity_id: "pane-standalone".into(),
             payload_json: "{}".into(),
+            extra: Default::default(),
         };
         // Unknown future entity_type (N-1 forward-compat) MUST succeed cleanly as a no-op.
         let unknown_future = CausalEvent {
@@ -4604,6 +4627,7 @@ mod tests {
             entity_type: "future_tombstone_v99".into(),
             entity_id: "id-1".into(),
             payload_json: "{}".into(),
+            extra: Default::default(),
         };
         engine
             .apply_causal_batch(&[forged_ws, forged_pane, unknown_future])
@@ -4620,6 +4644,7 @@ mod tests {
             entity_type: "workspace_deleted".into(),
             entity_id: "ws-peer-a".into(),
             payload_json: "{}".into(),
+            extra: Default::default(),
         };
         let owner_pane_del = CausalEvent {
             origin_node_id: owner_node.into(),
@@ -4628,6 +4653,7 @@ mod tests {
             entity_type: "pane_deleted".into(),
             entity_id: "pane-standalone".into(),
             payload_json: "{}".into(),
+            extra: Default::default(),
         };
         engine
             .apply_causal_batch(&[owner_ws_del, owner_pane_del])
@@ -4804,6 +4830,7 @@ mod tests {
                     port: Some(2224),
                     identity_file: None,
                     proxy_jump: None,
+                    extra: Default::default(),
                 }),
                 mesh_addr: Some("10.238.4.56:19876".into()),
                 daemon_version: Some("0.2.4".into()),
@@ -6116,6 +6143,7 @@ mod tests {
         let tomb = tmate_domain::ServerTombstone {
             server_id: "foreign-024".into(),
             node_id: Some(id_peer.node_id.clone()),
+            extra: Default::default(),
         };
         let tomb_ev = CausalEvent {
             origin_node_id: id_local.node_id.clone(),
@@ -6128,6 +6156,7 @@ mod tests {
             entity_type: "server_tombstone".into(),
             entity_id: "foreign-024".into(),
             payload_json: serde_json::to_string(&tomb).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[tomb_ev]).unwrap();
         assert!(store.get_server("foreign-024").unwrap().is_none());
@@ -6144,6 +6173,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "foreign-024".into(),
             payload_json: serde_json::to_string(&victim).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[relay_ev]).unwrap();
         assert!(
@@ -6196,6 +6226,7 @@ mod tests {
         let tomb = tmate_domain::ServerTombstone {
             server_id: "worker-1".into(),
             node_id: Some(id_peer.node_id.clone()),
+            extra: Default::default(),
         };
         let tomb_ev = CausalEvent {
             origin_node_id: id_local.node_id.clone(),
@@ -6208,6 +6239,7 @@ mod tests {
             entity_type: "server_tombstone".into(),
             entity_id: "worker-1".into(),
             payload_json: serde_json::to_string(&tomb).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[tomb_ev]).unwrap();
         assert!(store.get_server("worker-1").unwrap().is_none());
@@ -6224,6 +6256,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "local".into(),
             payload_json: serde_json::to_string(&peer_rec).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[old_self_ev]).unwrap();
         assert!(store.get_server("worker-1").unwrap().is_none());
@@ -6240,6 +6273,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "local".into(),
             payload_json: serde_json::to_string(&peer_rec).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[fresh_self_ev]).unwrap();
         let restored = store.get_server("worker-1").unwrap();
@@ -6287,6 +6321,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "bmg-dev".into(),
             payload_json: serde_json::to_string(&stale_relay_rec).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[relay_ev]).unwrap();
 
@@ -6370,6 +6405,7 @@ mod tests {
                     user: Some("majian".into()),
                     identity_file: None,
                     proxy_jump: None,
+                    extra: Default::default(),
                 }),
                 ..Default::default()
             })
@@ -6433,6 +6469,7 @@ mod tests {
         let nameless_tomb = tmate_domain::ServerTombstone {
             server_id: "devbox".into(),
             node_id: None,
+            extra: Default::default(),
         };
         assert!(
             !nameless_tomb.matches("devbox", Some(&id_peer.node_id)),
@@ -6449,6 +6486,7 @@ mod tests {
             entity_type: "server_tombstone".into(),
             entity_id: "devbox".into(),
             payload_json: serde_json::to_string(&nameless_tomb).unwrap(),
+            extra: Default::default(),
         };
         engine.apply_causal_batch(&[tomb_ev]).unwrap();
 
@@ -6513,6 +6551,7 @@ mod tests {
             entity_type: "server".into(),
             entity_id: "x-old".into(),
             payload_json: serde_json::to_string(&a_rename_payload).unwrap(),
+            extra: Default::default(),
         };
 
         // 1. Node B applies A's rename event: slug/display_name/name_updated_at_ms update,
