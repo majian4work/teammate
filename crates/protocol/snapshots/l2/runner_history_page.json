@@ -1,0 +1,16 @@
+{
+  "kind": "history_page",
+  "data": {
+    "lines": [
+      {
+        "seq": 199,
+        "ansi": "\u001b[32mPASS\u001b[0m",
+        "wrapped": false
+      }
+    ],
+    "total_history_lines": 250,
+    "oldest_seq": 10,
+    "history_generation": 3,
+    "has_more": true
+  }
+}

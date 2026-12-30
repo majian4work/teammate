@@ -1,0 +1,4 @@
+{
+  "type": "set_scrollback_lines",
+  "lines": 20000
+}

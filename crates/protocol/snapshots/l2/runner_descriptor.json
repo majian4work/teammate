@@ -1,0 +1,10 @@
+{
+  "runner_id": "runner-1",
+  "pane_id": "pane-1",
+  "endpoint": "/tmp/runner-1.sock",
+  "pid": 4242,
+  "command": "/bin/bash",
+  "working_dir": "/home/dev/repo",
+  "agent_http_addr": "127.0.0.1:41001",
+  "agent_token": "tok-redacted"
+}

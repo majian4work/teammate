@@ -1,0 +1,17 @@
+{
+  "type": "hook_event",
+  "seq": 12,
+  "query": "event=PreToolUse",
+  "headers": [
+    [
+      "content-type",
+      "application/json"
+    ]
+  ],
+  "body": [
+    123,
+    125
+  ],
+  "queued_at_ms": 1760000000000,
+  "expects_response": true
+}

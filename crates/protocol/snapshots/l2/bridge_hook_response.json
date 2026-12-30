@@ -1,0 +1,15 @@
+{
+  "type": "hook_response",
+  "seq": 12,
+  "status": 200,
+  "headers": [
+    [
+      "content-type",
+      "application/json"
+    ]
+  ],
+  "body": [
+    123,
+    125
+  ]
+}

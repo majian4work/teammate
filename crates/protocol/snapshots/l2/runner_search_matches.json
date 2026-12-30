@@ -1,0 +1,16 @@
+{
+  "kind": "search_matches",
+  "data": {
+    "matches": [
+      {
+        "seq": 199,
+        "col_start": 0,
+        "col_end": 4
+      }
+    ],
+    "total_history_lines": 250,
+    "oldest_seq": 10,
+    "history_generation": 3,
+    "truncated": false
+  }
+}

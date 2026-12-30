@@ -1,0 +1,13 @@
+{
+  "type": "http_response_head",
+  "stream_id": 7,
+  "status": 200,
+  "reason": "OK",
+  "headers": [
+    [
+      "content-type",
+      "text/event-stream"
+    ]
+  ],
+  "end_of_stream": false
+}

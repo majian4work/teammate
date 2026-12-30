@@ -1,0 +1,9 @@
+{
+  "type": "http_request_body",
+  "stream_id": 7,
+  "chunk": [
+    123,
+    125
+  ],
+  "end_of_stream": true
+}

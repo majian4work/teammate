@@ -1,0 +1,14 @@
+{
+  "type": "start_pty",
+  "program": "/bin/bash",
+  "args": [
+    "-l"
+  ],
+  "working_dir": "/home/dev/repo",
+  "env": {
+    "TERM": "xterm-256color"
+  },
+  "cols": 120,
+  "rows": 40,
+  "scrollback_lines": 10000
+}

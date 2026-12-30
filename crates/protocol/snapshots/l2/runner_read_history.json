@@ -1,0 +1,6 @@
+{
+  "type": "read_history",
+  "before_seq": 200,
+  "limit": 50,
+  "generation": 3
+}

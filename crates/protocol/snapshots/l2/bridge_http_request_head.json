@@ -1,0 +1,14 @@
+{
+  "type": "http_request_head",
+  "stream_id": 7,
+  "method": "POST",
+  "path": "/mcp",
+  "query": "pane=pane-1",
+  "headers": [
+    [
+      "content-type",
+      "application/json"
+    ]
+  ],
+  "end_of_stream": false
+}
