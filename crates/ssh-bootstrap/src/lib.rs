@@ -673,6 +673,21 @@ pub struct RemoteBootstrapExecution {
     pub plan: ReleaseBootstrapPlan,
 }
 
+fn format_ssh_target(ep: &SshEndpoint) -> String {
+    let host = if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
+        ep.host_alias.as_str()
+    } else if !ep.hostname.is_empty() {
+        ep.hostname.as_str()
+    } else {
+        ep.host_alias.as_str()
+    };
+    if let Some(u) = ep.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        format!("{u}@{host}")
+    } else {
+        host.to_string()
+    }
+}
+
 /// Build safe non-interactive `ssh` arguments honoring either an `~/.ssh/config` host alias
 /// or an explicit custom server endpoint from Teammate's `servers.toml`.
 pub fn build_ssh_base_args(
@@ -709,17 +724,7 @@ pub fn build_ssh_base_args(
                 args.push("-J".to_string());
                 args.push(jump.to_string());
             }
-            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
-                ep.host_alias.clone()
-            } else if let Some(u) = ep.user.as_deref()
-                && !u.trim().is_empty()
-            {
-                format!("{u}@{}", ep.hostname)
-            } else if !ep.hostname.is_empty() {
-                ep.hostname.clone()
-            } else {
-                ep.host_alias.clone()
-            }
+            format_ssh_target(ep)
         }
         None => server_id.to_string(),
     };
@@ -1240,17 +1245,7 @@ fn build_scp_base_args(
                 args.push("-J".to_string());
                 args.push(jump.to_string());
             }
-            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
-                ep.host_alias.clone()
-            } else if let Some(u) = ep.user.as_deref()
-                && !u.trim().is_empty()
-            {
-                format!("{u}@{}", ep.hostname)
-            } else if !ep.hostname.is_empty() {
-                ep.hostname.clone()
-            } else {
-                ep.host_alias.clone()
-            }
+            format_ssh_target(ep)
         }
         None => server_id.to_string(),
     };
@@ -1768,6 +1763,39 @@ Host gpu-02 gpu-03 *.internal
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"-J".to_string()));
+        let (scp_target, scp_args) = build_scp_base_args("gpu-03", Some(&ep), 5);
+        assert_eq!(scp_target, "mlops@10.0.0.33");
+        assert!(scp_args.contains(&"-P".to_string()));
+
+        // Regression: when host_alias == hostname (e.g. `ssh -p 2224 tmtest@10.238.4.56`),
+        // ep.user MUST still be emitted in both ssh and scp targets.
+        let ep_same_alias = SshEndpoint {
+            host_alias: "10.238.4.56".into(),
+            hostname: "10.238.4.56".into(),
+            user: Some("tmtest".into()),
+            port: Some(2224),
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let (t_same, a_same) = build_ssh_base_args("10.238.4.56", Some(&ep_same_alias), 5);
+        assert_eq!(t_same, "tmtest@10.238.4.56");
+        assert_eq!(a_same.last().map(String::as_str), Some("tmtest@10.238.4.56"));
+        let (scp_same, _) = build_scp_base_args("10.238.4.56", Some(&ep_same_alias), 5);
+        assert_eq!(scp_same, "tmtest@10.238.4.56");
+
+        // No user: bare host/alias is emitted without `@`.
+        let ep_no_user = SshEndpoint {
+            host_alias: "bmg-dev".into(),
+            hostname: "bmg-dev".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let (t_no_user, _) = build_ssh_base_args("bmg-dev", Some(&ep_no_user), 5);
+        assert_eq!(t_no_user, "bmg-dev");
+        let (scp_no_user, _) = build_scp_base_args("bmg-dev", Some(&ep_no_user), 5);
+        assert_eq!(scp_no_user, "bmg-dev");
     }
 
     /// R5 L0 contract: release artifact names, SHA256SUMS.txt format, and archive layout
