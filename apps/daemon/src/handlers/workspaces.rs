@@ -1106,11 +1106,21 @@ impl TmatedEngine {
         if num == 0 {
             return None;
         }
-        self.store
-            .list_workspaces()
-            .ok()?
-            .into_iter()
-            .find(|w| w.primary_server_id == server_id && w.workspace_num == num)
+        let target_server = self.resolve_server(server_id);
+        let target_node_id = target_server
+            .as_ref()
+            .and_then(|s| s.node_id.clone())
+            .or_else(|| {
+                self.is_local_server_id(server_id)
+                    .then(|| self.node_id.clone())
+            });
+        let target_srv_id = target_server.map(|s| s.id);
+        self.store.list_workspaces().ok()?.into_iter().find(|w| {
+            w.workspace_num == num
+                && (w.primary_server_id == server_id
+                    || target_node_id.as_deref() == Some(w.primary_server_id.as_str())
+                    || target_srv_id.as_deref() == Some(w.primary_server_id.as_str()))
+        })
     }
 
     /// Pick a single existing Workspace on `server_id` matching `path` for the default CLI/MCP
@@ -1183,10 +1193,8 @@ impl TmatedEngine {
         let next_lead_id = elected_lead.as_ref().map(|p| p.id.clone());
         let next_root_path = elected_lead
             .as_ref()
-            .map(|p| p.working_dir.trim())
+            .map(|p| canonicalize_workspace_root_path(&p.working_dir))
             .filter(|d| !d.is_empty())
-            .map(|d| d.trim_end_matches(['/', '\\']).to_string())
-            .map(|d| if d.is_empty() { "/".to_string() } else { d })
             .unwrap_or_else(|| ws.root_path.clone());
         let next_name = if ws.name_pinned {
             ws.name.clone()
@@ -1340,6 +1348,29 @@ impl TmatedEngine {
             }),
         );
         ClientResponse::Workspace(ws)
+    }
+}
+
+/// Normalize a Lead pane's live working directory into a Workspace `root_path` without
+/// corrupting root paths: preserves Unix `/` and Windows drive roots `X:\` (never trimming
+/// `C:\` down to drive-relative `C:`), while stripping trailing slashes from non-root paths.
+pub(crate) fn canonicalize_workspace_root_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &trimmed[2..];
+        if rest.is_empty() || rest.chars().all(|c| c == '\\' || c == '/') {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_string()
     }
 }
 
@@ -1940,6 +1971,108 @@ mod tests {
             accepted.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "daemon must not forward RenameWorkspace to an N-1 peer lacking workspace_rename"
+        );
+        accept_task.abort();
+    }
+
+    #[test]
+    fn canonicalize_workspace_root_path_preserves_windows_drive_and_unix_roots() {
+        assert_eq!(canonicalize_workspace_root_path(r"C:\"), r"C:\");
+        assert_eq!(canonicalize_workspace_root_path("c:/"), r"C:\");
+        assert_eq!(canonicalize_workspace_root_path(r"D:\\\"), r"D:\");
+        assert_eq!(canonicalize_workspace_root_path("E:"), r"E:\");
+        assert_eq!(canonicalize_workspace_root_path("/"), "/");
+        assert_eq!(canonicalize_workspace_root_path("///"), "/");
+        assert_eq!(canonicalize_workspace_root_path(r"C:\foo\"), r"C:\foo");
+        assert_eq!(canonicalize_workspace_root_path("/tmp/bar/"), "/tmp/bar");
+        assert_eq!(canonicalize_workspace_root_path("   "), "");
+    }
+
+    #[tokio::test]
+    async fn remote_create_pane_resolves_wn_locally_and_rejects_unresolved_without_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("remote-wn-resolve-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "bmg-dev".into(),
+                node_id: Some("node-bmg-dev".into()),
+                server_slug: Some("bmg-dev".into()),
+                display_name: "bmg-dev".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(peer_addr),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-bmg-1".into(),
+                workspace_num: 1,
+                name: "teammate".into(),
+                primary_server_id: "node-bmg-dev".into(),
+                root_path: "/home/dev/teammate".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Resolving `w1` by peer slug must find the mirrored workspace keyed by peer `node_id`.
+        let resolved = engine
+            .resolve_workspace_selector("bmg-dev", "w1")
+            .expect("w1 on bmg-dev should resolve to ws-bmg-1");
+        assert_eq!(resolved.id, "ws-bmg-1");
+
+        // Unresolved `w99` must return `not_found` locally without forwarding to the peer.
+        let resp = engine
+            .handle_create_pane(
+                "bmg-dev".into(),
+                "/home/dev/teammate".into(),
+                None,
+                None,
+                tmate_domain::RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+                Some("w99".into()),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(resp, ClientResponse::Error { ref code, .. } if code == "not_found"),
+            "expected not_found for unresolved remote w99, got {resp:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unresolved remote wN must not be forwarded to the peer"
         );
         accept_task.abort();
     }

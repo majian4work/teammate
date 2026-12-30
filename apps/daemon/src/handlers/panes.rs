@@ -283,7 +283,24 @@ impl TmatedEngine {
         }
 
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
-            let req_workspace_id = req_ws_id.clone();
+            // Resolve `wN` (or `ws-*`) locally against mirrored workspace records before forwarding
+            // so the remote owner always receives a stable `ws-*` ID (avoiding stale `wN` reuse).
+            let forwarded_ws_id = match req_ws_id.as_deref() {
+                Some(selector) => match self.resolve_workspace_selector(&server_id, selector) {
+                    Some(ws) => Some(ws.id),
+                    None => {
+                        let display_server = self.display_server_slug(&server_id);
+                        return ClientResponse::Error {
+                            code: "not_found".into(),
+                            message: format!(
+                                "workspace '{selector}' not found on {display_server}"
+                            ),
+                        };
+                    }
+                },
+                None => None,
+            };
+            let req_workspace_id = forwarded_ws_id.clone();
             let req_working_dir = working_dir.clone();
             let req_workspace_name = workspace_name.clone();
             let req_tab_num = tab_num;
@@ -300,7 +317,7 @@ impl TmatedEngine {
                         aliases,
                         venv,
                         extra_args,
-                        workspace_id: req_ws_id,
+                        workspace_id: forwarded_ws_id,
                         tab_num,
                         cols,
                         rows,

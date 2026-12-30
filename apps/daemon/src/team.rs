@@ -1696,18 +1696,21 @@ fn find_members_by_head<'a>(
         }
     }
 
-    // 3. Workspace display name match (only when unique among Team members)
+    // 3. Workspace display name match (only when unique among Team members).
+    // Authoritative `WorkspaceRecord.name` is used whenever the workspace record exists;
+    // fall back to `PaneRecord.workspace_name` only if no `WorkspaceRecord` is present.
     let name_hits: Vec<&TeamMember> = team
         .members
         .iter()
         .filter(|m| {
-            workspaces
-                .iter()
-                .any(|w| w.id == m.workspace_id && w.name.eq_ignore_ascii_case(tok))
-                || sessions.iter().any(|s| {
+            if let Some(ws) = workspaces.iter().find(|w| w.id == m.workspace_id) {
+                ws.name.eq_ignore_ascii_case(tok)
+            } else {
+                sessions.iter().any(|s| {
                     s.workspace_key() == m.workspace_id
                         && s.workspace_name.eq_ignore_ascii_case(tok)
                 })
+            }
         })
         .collect();
     if name_hits.len() == 1 {
@@ -2178,5 +2181,92 @@ mod tests {
         let resolved_shell = resolve_mention_targets(&[MentionTarget::All], &shell_team, &sessions);
         assert_eq!(resolved_shell.len(), 1);
         assert_eq!(resolved_shell[0].1.id, "pane-agent-exited");
+    }
+
+    #[test]
+    fn workspace_name_mention_uses_authoritative_workspace_record_not_stale_pane_cache() {
+        let workspaces = vec![
+            tmate_domain::WorkspaceRecord {
+                id: "ws-1".into(),
+                workspace_num: 1,
+                name: "bar".into(), // renamed from "foo" -> "bar"
+                ..Default::default()
+            },
+            tmate_domain::WorkspaceRecord {
+                id: "ws-2".into(),
+                workspace_num: 2,
+                name: "foo".into(),
+                ..Default::default()
+            },
+        ];
+        // Pane in ws-1 still carries stale `workspace_name == "foo"`.
+        let sessions = vec![
+            PaneRecord {
+                id: "pane-1".into(),
+                server_id: "local".into(),
+                workspace_id: "ws-1".into(),
+                workspace_name: "foo".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: PaneStatus::Running,
+                ..Default::default()
+            },
+            PaneRecord {
+                id: "pane-2".into(),
+                server_id: "local".into(),
+                workspace_id: "ws-2".into(),
+                workspace_name: "foo".into(),
+                workspace_num: 2,
+                tab_num: 1,
+                pane_num: 1,
+                status: PaneStatus::Running,
+                ..Default::default()
+            },
+        ];
+
+        // With both w1 (renamed to bar) and w2 (named foo) in the team, @foo must uniquely
+        // resolve to ws-2 rather than becoming ambiguous with ws-1's stale PaneRecord cache.
+        let team_both = Team {
+            id: "team-rename".into(),
+            name: "Rename".into(),
+            members: vec![
+                TeamMember {
+                    id: "m1".into(),
+                    server_id: "local".into(),
+                    workspace_id: "ws-1".into(),
+                    alias: "alpha".into(),
+                    ..Default::default()
+                },
+                TeamMember {
+                    id: "m2".into(),
+                    server_id: "local".into(),
+                    workspace_id: "ws-2".into(),
+                    alias: "beta".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let m_both = parse_mentions_from_body("@foo ping", &team_both, &sessions, &workspaces);
+        assert!(
+            matches!(
+                m_both.as_slice(),
+                [MentionTarget::Workspace { workspace_id, .. }] if workspace_id == "ws-2"
+            ),
+            "expected @foo to uniquely resolve to ws-2, got {m_both:?}"
+        );
+
+        // When only ws-1 (renamed to bar) is in the team, @foo must NOT match stale ws-1.
+        let team_only_w1 = Team {
+            members: vec![team_both.members[0].clone()],
+            ..team_both
+        };
+        let m_only_w1 =
+            parse_mentions_from_body("@foo ping", &team_only_w1, &sessions, &workspaces);
+        assert!(
+            m_only_w1.is_empty(),
+            "expected @foo not to match renamed ws-1 via stale PaneRecord.workspace_name, got {m_only_w1:?}"
+        );
     }
 }

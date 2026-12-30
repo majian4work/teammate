@@ -2411,8 +2411,7 @@ impl TmateApp {
                     match snap_res {
                         Ok(snap) => {
                             this.local_protocol_mismatch = None;
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             this.migrate_legacy_workspace_aliases(cx);
                         }
                         Err(tmate_client::ClientError::ProtocolMismatch {
@@ -5924,5 +5923,48 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
+    }
+
+    #[test]
+    fn snapshot_apply_detects_active_workspace_root_or_lead_changes() {
+        let ws_a = tmate_domain::WorkspaceRecord {
+            id: "ws-1".into(),
+            root_path: "/tmp/alpha".into(),
+            lead_pane_id: Some("pane-1".into()),
+            ..Default::default()
+        };
+        assert!(!TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_a),
+        ));
+        let mut ws_cd = ws_a.clone();
+        ws_cd.root_path = "/tmp/beta".into();
+        assert!(TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_cd),
+        ));
+        let mut ws_handover = ws_a.clone();
+        ws_handover.lead_pane_id = Some("pane-2".into());
+        assert!(TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_handover),
+        ));
+        assert!(!TmateApp::workspace_root_or_lead_changed(None, Some(&ws_a)));
+
+        // Static guard: Files/Changes refresh must be driven by authoritative snapshot apply,
+        // never prematurely inside `apply_terminal_chunks` on raw OSC 7 before snapshot updates.
+        let panes_src = include_str!("app/panes.rs");
+        let chunks_start = panes_src
+            .find("pub(crate) fn apply_terminal_chunks(")
+            .expect("apply_terminal_chunks must exist");
+        let chunks_end = panes_src[chunks_start..]
+            .find("pub(crate) fn schedule_sync_update_flush(")
+            .map(|rel| chunks_start + rel)
+            .expect("schedule_sync_update_flush must follow apply_terminal_chunks");
+        let chunks_body = &panes_src[chunks_start..chunks_end];
+        assert!(
+            !chunks_body.contains("refresh_workspace_inspector"),
+            "apply_terminal_chunks must not prematurely call refresh_workspace_inspector"
+        );
     }
 }

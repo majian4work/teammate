@@ -187,8 +187,7 @@ impl TmateApp {
                 match res {
                     Ok(snap) => {
                         this.local_protocol_mismatch = None;
-                        this.sync_tabs_with_snapshot(&snap);
-                        this.snapshot = snap;
+                        this.apply_snapshot(snap, cx);
                     }
                     Err(tmate_client::ClientError::ProtocolMismatch {
                         daemon_version,
@@ -463,11 +462,6 @@ impl TmateApp {
             }
         }
 
-        // If this was the last live tab in its logical session group, purge persisted prefs;
-        // otherwise re-elect the Workspace's Lead tab/pane and sync its root path if it changed.
-        let lead_root_changed = false;
-        let _ = closed_group_id.as_deref();
-
         if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
             let same_group_next = closed_group_id.as_deref().and_then(|gid| {
                 self.open_terminal_tabs
@@ -504,11 +498,6 @@ impl TmateApp {
                 }
             });
             self.selected_pane_id = next_sid;
-        }
-
-        if lead_root_changed && self.right_panel_open {
-            self.current_files_dir.clear();
-            self.refresh_workspace_inspector(cx);
         }
 
         cx.notify();
@@ -1095,8 +1084,7 @@ impl TmateApp {
                         .take();
                     if weak
                         .update(cx, |this, cx| {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             this.migrate_legacy_workspace_aliases(cx);
                             if this.active_view == ActiveView::TeamChat {
                                 this.refresh_active_team_messages(cx);
@@ -1359,6 +1347,36 @@ impl TmateApp {
         });
     }
 
+    /// Apply a freshly fetched `WorkbenchSnapshot` and react to authoritative Lead/root changes
+    /// on the currently active workspace (keeping Files/Changes inspector & file watcher in sync).
+    pub(crate) fn apply_snapshot(&mut self, snap: WorkbenchSnapshot, cx: &mut Context<Self>) {
+        let active_gid = self.active_pane_group_id();
+        let root_or_lead_changed = active_gid.as_deref().is_some_and(|gid| {
+            let prev = self.snapshot.workspaces.iter().find(|w| w.id == gid);
+            let next = snap.workspaces.iter().find(|w| w.id == gid);
+            Self::workspace_root_or_lead_changed(prev, next)
+        });
+        self.sync_tabs_with_snapshot(&snap);
+        self.snapshot = snap;
+        if root_or_lead_changed {
+            self.current_files_dir.clear();
+            self.sync_workspace_file_watch_if_changed(cx);
+            if self.right_panel_open {
+                self.refresh_workspace_inspector(cx);
+            }
+        }
+    }
+
+    pub(crate) fn workspace_root_or_lead_changed(
+        prev: Option<&tmate_domain::WorkspaceRecord>,
+        next: Option<&tmate_domain::WorkspaceRecord>,
+    ) -> bool {
+        match (prev, next) {
+            (Some(a), Some(b)) => a.root_path != b.root_path || a.lead_pane_id != b.lead_pane_id,
+            _ => false,
+        }
+    }
+
     pub(crate) fn apply_terminal_chunks(
         &mut self,
         chunks: &[tmate_protocol::TerminalChunk],
@@ -1367,7 +1385,6 @@ impl TmateApp {
     ) -> Vec<(String, Vec<u8>)> {
         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
         let viewport_size = self.last_viewport_size;
-        let mut cwd_updates: Vec<(String, String)> = Vec::new();
         let mut gap_panes: Vec<String> = Vec::new();
         let mut sync_panes: Vec<String> = Vec::new();
 
@@ -1427,19 +1444,12 @@ impl TmateApp {
                     &chunk.data
                 };
                 if !slice.is_empty() {
-                    let prev_cwd = buf.grid.cwd().map(str::to_string);
                     let generated = buf.grid.feed(slice);
                     buf.scrollbar.sync_alt_screen(buf.grid.is_alt_screen());
                     if !is_initial_replay {
                         for bytes in generated {
                             all_answerbacks.push((chunk.pane_id.clone(), bytes));
                         }
-                    }
-                    let next_cwd = buf.grid.cwd().map(str::to_string);
-                    if next_cwd != prev_cwd
-                        && let Some(cwd) = next_cwd
-                    {
-                        cwd_updates.push((chunk.pane_id.clone(), cwd));
                     }
                 }
                 buf.next_offset = chunk.next_offset;
@@ -1468,31 +1478,6 @@ impl TmateApp {
         }
         for pid in sync_panes {
             self.schedule_sync_update_flush(pid, cx);
-        }
-
-        let mut refresh_inspector = false;
-        let active_gid = self.active_pane_group_id();
-        for (sid, cwd) in cwd_updates {
-            if let Some(gid) = self
-                .snapshot
-                .sessions
-                .iter()
-                .find(|s| s.id == sid)
-                .map(|s| s.workspace_key().to_string())
-                && self.is_workspace_lead_pane(&gid, &sid)
-                && self
-                    .workspace_record_for_key(&gid)
-                    .map(|w| w.root_path.as_str())
-                    != Some(cwd.as_str())
-                && active_gid.as_deref() == Some(gid.as_str())
-                && self.right_panel_open
-            {
-                self.current_files_dir.clear();
-                refresh_inspector = true;
-            }
-        }
-        if refresh_inspector {
-            self.refresh_workspace_inspector(cx);
         }
         all_answerbacks
     }
@@ -3328,8 +3313,7 @@ impl TmateApp {
                 match res {
                     Ok((sess, maybe_snap)) => {
                         let applied_snap = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             true
                         } else {
                             false
@@ -3416,8 +3400,7 @@ impl TmateApp {
                     Ok((sess, maybe_snap)) => {
                         this.banner_message = None;
                         let applied_snap = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             true
                         } else {
                             false
