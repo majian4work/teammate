@@ -468,6 +468,7 @@ pub enum TextKey {
     ErrorServerAlreadyExists,
     ErrorServerNotPaired,
     ErrorSshAuthFailed,
+    ErrorRemoteInstallPermission,
     ErrorHostNotFound,
     ErrorConnectionRefused,
     ErrorConnectionTimeout,
@@ -1835,6 +1836,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "SSH 认证失败，请配置 SSH 密钥或启用 ssh-agent（不支持交互式密码输入）。"
         }
 
+        (Locale::En, TextKey::ErrorRemoteInstallPermission) => {
+            "Could not write installation files on the remote server (permission denied). Check directory permissions on the server."
+        }
+        (Locale::ZhCn, TextKey::ErrorRemoteInstallPermission) => {
+            "无法在远端服务器写入安装文件（权限不足），请检查服务器目录权限。"
+        }
+
         (Locale::En, TextKey::ErrorHostNotFound) => {
             "Could not resolve the server hostname. Check the host address."
         }
@@ -1926,7 +1934,19 @@ pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
         || lc.contains("installed but")
     {
         TextKey::ErrorRemoteStartFailed
-    } else if lc.contains("permission denied")
+    } else if lc.contains("ssh mkdir failed:")
+        || lc.contains("scp failed:")
+        || ((lc.contains("mkdir:")
+            || lc.contains("cannot create directory")
+            || lc.contains("read-only file system"))
+            && lc.contains("permission denied"))
+    {
+        TextKey::ErrorRemoteInstallPermission
+    } else if lc.contains("permission denied (publickey")
+        || lc.contains("permission denied (password")
+        || lc.contains("permission denied (keyboard-interactive")
+        || lc.contains("permission denied (gssapi")
+        || lc.contains("permission denied, please try again")
         || lc.contains("publickey")
         || lc.contains("authentication failed")
         || lc.contains("host key verification failed")
@@ -2099,6 +2119,29 @@ mod tests {
         assert_eq!(
             format_user_facing_error(Locale::En, "Permission denied (publickey)."),
             "SSH authentication failed. Add an SSH key or enable ssh-agent (password prompts are not supported)."
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "Permission denied, please try again."),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: mkdir: cannot create directory '/opt/tmate': Permission denied"
+            ),
+            t(Locale::En, TextKey::ErrorRemoteInstallPermission)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::ZhCn,
+                "scp failed: /usr/local/bin/tmated: Permission denied"
+            ),
+            t(Locale::ZhCn, TextKey::ErrorRemoteInstallPermission)
+        );
+        // Generic non-auth permission denied without mkdir/scp must NOT be misclassified as SSH auth.
+        assert_ne!(
+            format_user_facing_error(Locale::En, "open /var/run/foo: permission denied"),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
         );
     }
 }
