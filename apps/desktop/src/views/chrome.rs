@@ -892,40 +892,18 @@ impl TmateApp {
                 crate::keymap::ActionId::PaneZoom,
             );
 
-            let header_actions = h_flex()
+            let mut header_actions = h_flex()
                 .flex_shrink_0()
                 .pr(px(TitlebarHeaderActions::RIGHT_PAD))
                 .gap(px(TitlebarHeaderActions::BUTTON_GAP))
                 .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
-                })
-                .when(header_action_spec.show_split_buttons, |el| {
-                    el.child(
-                        Button::new("btn-split-row")
-                            .ghost()
-                            .xsmall()
-                            .icon(gpui_kit::assets::IconName::SquareSplitHorizontal)
-                            .tooltip(split_right_tooltip)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
-                                window.focus(&this.term_focus_handle, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-split-col")
-                            .ghost()
-                            .xsmall()
-                            .icon(gpui_kit::assets::IconName::SquareSplitVertical)
-                            .tooltip(split_down_tooltip)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
-                                window.focus(&this.term_focus_handle, cx);
-                            })),
-                    )
-                })
-                .when(header_action_spec.show_zoom_button, |el| {
-                    el.child(
+                });
+
+            for slot in header_action_spec.ordered_slots() {
+                header_actions = match slot {
+                    TitlebarHeaderSlot::Zoom => header_actions.child(
                         Button::new("btn-pane-zoom")
                             .ghost()
                             .xsmall()
@@ -935,30 +913,53 @@ impl TmateApp {
                             } else {
                                 IconName::Maximize
                             })
-                            .tooltip(zoom_tooltip)
+                            .tooltip(zoom_tooltip.clone())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_zoom_selected_pane(cx);
                                 window.focus(&this.term_focus_handle, cx);
                             })),
-                    )
-                })
-                .child(
-                    Button::new("btn-toggle-inspector")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.right_panel_open)
-                        .icon(IconName::PanelRight)
-                        .tooltip(t(loc, TextKey::ToggleInspector))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.right_panel_open = !this.right_panel_open;
-                            if this.right_panel_open {
-                                this.refresh_workspace_inspector(cx);
-                            } else {
-                                this.preview = None;
-                            }
-                            cx.notify();
-                        })),
-                );
+                    ),
+                    TitlebarHeaderSlot::SplitRow => header_actions.child(
+                        Button::new("btn-split-row")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::SquareSplitHorizontal)
+                            .tooltip(split_right_tooltip.clone())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
+                    ),
+                    TitlebarHeaderSlot::SplitCol => header_actions.child(
+                        Button::new("btn-split-col")
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::SquareSplitVertical)
+                            .tooltip(split_down_tooltip.clone())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
+                    ),
+                    TitlebarHeaderSlot::Inspector => header_actions.child(
+                        Button::new("btn-toggle-inspector")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.right_panel_open)
+                            .icon(IconName::PanelRight)
+                            .tooltip(t(loc, TextKey::ToggleInspector))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.right_panel_open = !this.right_panel_open;
+                                if this.right_panel_open {
+                                    this.refresh_workspace_inspector(cx);
+                                } else {
+                                    this.preview = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                };
+            }
 
             bar = bar.child(tabs_area).child(header_actions);
         } else {
@@ -1578,6 +1579,14 @@ pub(crate) const TITLEBAR_DRAG_BREATHING_W: f32 = 16.0;
 /// Width of the 3 OS window controls (3 * 34px = 102px + 6px buffer) on Linux/Windows.
 pub(crate) const OS_WINDOW_CONTROLS_W: f32 = 108.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitlebarHeaderSlot {
+    Zoom,
+    SplitRow,
+    SplitCol,
+    Inspector,
+}
+
 /// Exact set of right-side header buttons rendered in the Sessions titlebar.
 /// Shared by both the width budget (`compute_sessions_tabs_width`) and the
 /// element renderer so the two cannot drift and push OS window controls off-screen.
@@ -1600,9 +1609,25 @@ impl TitlebarHeaderActions {
         }
     }
 
+    /// Left-to-right button order: conditional zoom sits on the outer (left) edge
+    /// while always-present controls (`SplitRow`, `SplitCol`, `Inspector`) stay
+    /// contiguous and anchored to the right so split buttons never shift when a
+    /// tab transitions between 1 pane and >1 panes.
+    pub(crate) fn ordered_slots(self) -> Vec<TitlebarHeaderSlot> {
+        let mut slots = Vec::with_capacity(4);
+        if self.show_zoom_button {
+            slots.push(TitlebarHeaderSlot::Zoom);
+        }
+        if self.show_split_buttons {
+            slots.push(TitlebarHeaderSlot::SplitRow);
+            slots.push(TitlebarHeaderSlot::SplitCol);
+        }
+        slots.push(TitlebarHeaderSlot::Inspector);
+        slots
+    }
+
     pub(crate) fn button_count(self) -> usize {
-        // Inspector toggle is always rendered.
-        1 + if self.show_split_buttons { 2 } else { 0 } + usize::from(self.show_zoom_button)
+        self.ordered_slots().len()
     }
 
     pub(crate) fn reserved_width(self) -> f32 {
@@ -1628,9 +1653,41 @@ pub(crate) fn compute_sessions_tabs_width(
 #[cfg(test)]
 mod tests {
     use super::{
-        OS_WINDOW_CONTROLS_W, SESSIONS_BRAND_TOTAL_W, TitlebarHeaderActions,
+        OS_WINDOW_CONTROLS_W, SESSIONS_BRAND_TOTAL_W, TitlebarHeaderActions, TitlebarHeaderSlot,
         compute_sessions_tabs_width,
     };
+
+    #[test]
+    fn titlebar_header_action_order_anchors_stable_buttons_and_places_zoom_outside() {
+        let none = TitlebarHeaderActions::for_sessions(false, 0).ordered_slots();
+        let one_pane = TitlebarHeaderActions::for_sessions(true, 1).ordered_slots();
+        let two_panes = TitlebarHeaderActions::for_sessions(true, 2).ordered_slots();
+
+        assert_eq!(none, vec![TitlebarHeaderSlot::Inspector]);
+        assert_eq!(
+            one_pane,
+            vec![
+                TitlebarHeaderSlot::SplitRow,
+                TitlebarHeaderSlot::SplitCol,
+                TitlebarHeaderSlot::Inspector,
+            ]
+        );
+        assert_eq!(
+            two_panes,
+            vec![
+                TitlebarHeaderSlot::Zoom,
+                TitlebarHeaderSlot::SplitRow,
+                TitlebarHeaderSlot::SplitCol,
+                TitlebarHeaderSlot::Inspector,
+            ]
+        );
+        // Right-anchored suffix must remain identical across 1 -> 2 pane transitions
+        // so consecutive clicks at the split button coordinates never hit Zoom.
+        assert_eq!(
+            &two_panes[two_panes.len() - one_pane.len()..],
+            one_pane.as_slice()
+        );
+    }
 
     #[test]
     fn titlebar_width_budget_keeps_os_controls_visible_for_all_button_combos() {
