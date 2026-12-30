@@ -865,7 +865,7 @@ pub fn build_ssh_probe_remote_cmd() -> String {
   "$(uname -m 2>/dev/null || echo unknown)" \
   "$(hostname 2>/dev/null || echo unknown)" \
   "$(command -v tmated 2>/dev/null || { [ -x "$HOME/.local/bin/tmated" ] && echo "$HOME/.local/bin/tmated"; } || true)" \
-  "$(command -v tmate 2>/dev/null || { [ -x "$HOME/.local/bin/tmate" ] && echo "$HOME/.local/bin/tmate"; } || command -v tmate-ctl 2>/dev/null || { [ -x "$HOME/.local/bin/tmate-ctl" ] && echo "$HOME/.local/bin/tmate-ctl"; } || true)""#,
+  "$(command -v tmate 2>/dev/null || { [ -x "$HOME/.local/bin/tmate" ] && echo "$HOME/.local/bin/tmate"; } || true)""#,
     )
 }
 
@@ -925,7 +925,9 @@ pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
         String::new()
     };
     let script = format!(
-        "set -eu; mkdir -p \"$HOME/.local/bin\" \"$HOME/.local/share/tmate\"; \
+        "set -eu; \
+         TM_DATA_DIR=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/tmate\"; \
+         mkdir -p \"$HOME/.local/bin\" \"$TM_DATA_DIR\"; \
          tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; \
          curl -fsSL --connect-timeout 10 --max-time 60 '{}' -o \"$tmp/{}\"; \
          curl -fsSL --connect-timeout 10 --max-time 30 '{}' -o \"$tmp/SHA256SUMS.txt\"; \
@@ -935,18 +937,18 @@ pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
          find \"$tmp/bin\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
          pkill -x tmated 2>/dev/null || true; \
          sleep 0.3; \
-         rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+         rm -f \"$TM_DATA_DIR/tmated.sock\"; \
          if command -v setsid >/dev/null 2>&1; then \
-           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+             </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1; \
          else \
-           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+             </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1 & \
          fi; \
-         for i in $(seq 1 75); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
-         if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+         for i in $(seq 1 75); do [ -S \"$TM_DATA_DIR/tmated.sock\" ] && break; sleep 0.2; done; \
+         if [ ! -S \"$TM_DATA_DIR/tmated.sock\" ]; then \
            echo 'tmated socket did not become ready within 15s:' >&2; \
-           tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
+           tail -n 20 \"$TM_DATA_DIR/tmated.log\" >&2 || true; \
            exit 1; \
          fi{}; \
          echo 'BOOTSTRAP_INSTALLED_OK'",
@@ -960,13 +962,42 @@ pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
 }
 
 /// Build the Windows PowerShell remote command used by `execute_remote_github_bootstrap`.
+///
+/// Enforces `$ErrorActionPreference='Stop'`, downloads `SHA256SUMS.txt`, verifies the archive's
+/// SHA-256 digest via `Get-FileHash -Algorithm SHA256` before `Expand-Archive` (`exit 1` on
+/// missing entry or mismatch), optionally runs `tmate.exe join`, and emits `BOOTSTRAP_INSTALLED_OK`.
 pub fn build_ssh_bootstrap_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
-    plan.manual_direct_commands
-        .iter()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ")
+    let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+        format!(
+            "; & (Join-Path $bin 'tmate.exe') join '{}' --token '{}'",
+            plan.join_peer_addr, plan.join_token
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
+         $bin = Join-Path $env:LOCALAPPDATA 'tmate\\bin'; \
+         New-Item -ItemType Directory -Force $bin | Out-Null; \
+         $archive = Join-Path $env:TEMP '{}'; \
+         $sums = Join-Path $env:TEMP 'SHA256SUMS.txt'; \
+         Invoke-WebRequest '{}' -OutFile $archive; \
+         Invoke-WebRequest '{}' -OutFile $sums; \
+         $line = Select-String -Path $sums -Pattern ('(^|\\s|\\*)' + [regex]::Escape('{}') + '$') | Select-Object -First 1; \
+         if (-not $line) {{ Write-Error 'SHA256 entry missing for {}'; exit 1 }}; \
+         $expected = ($line.Line.Trim() -split '\\s+')[0].ToLowerInvariant(); \
+         $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant(); \
+         if ($actual -ne $expected) {{ Write-Error ('SHA256 mismatch for {}: expected ' + $expected + ', got ' + $actual); exit 1 }}; \
+         Expand-Archive -Force $archive $bin{}; \
+         Write-Output 'BOOTSTRAP_INSTALLED_OK'\"",
+        plan.archive_filename,
+        plan.archive_url,
+        plan.checksums_url,
+        plan.archive_filename,
+        plan.archive_filename,
+        plan.archive_filename,
+        join_step
+    )
 }
 
 /// Attempt automatic GitHub Releases download, SHA-256 verification, install, and `tmate join` over SSH.
@@ -988,8 +1019,15 @@ pub fn execute_remote_github_bootstrap(
     match hidden_command("ssh").args(&args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let ok = out.status.success();
+            let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let marker_ok = stdout.contains("BOOTSTRAP_INSTALLED_OK");
+            let ok = out.status.success() && marker_ok;
+            if out.status.success() && !marker_ok {
+                if !stderr.is_empty() {
+                    stderr.push_str("; ");
+                }
+                stderr.push_str("remote bootstrap exited 0 without BOOTSTRAP_INSTALLED_OK marker");
+            }
             RemoteBootstrapExecution {
                 succeeded: ok,
                 fallback_required: !ok,
@@ -1012,7 +1050,7 @@ pub fn execute_remote_github_bootstrap(
 pub fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
-            "; \"$ctl\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join --peer '{}' --token '{}'",
+            "; \"$ctl\" --ipc \"$TM_DATA_DIR/tmated.sock\" join '{}' --token '{}'",
             plan.join_peer_addr, plan.join_token
         )
     } else {
@@ -1020,21 +1058,22 @@ pub fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String
     };
     let script = format!(
         "set -eu; \
-         mkdir -p \"$HOME/.local/share/tmate\"; \
+         TM_DATA_DIR=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/tmate\"; \
+         mkdir -p \"$TM_DATA_DIR\"; \
          tmated=$(command -v tmated 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmated\" ] && echo \"$HOME/.local/bin/tmated\"; }} || true); \
-         ctl=$(command -v tmate 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmate\" ] && echo \"$HOME/.local/bin/tmate\"; }} || command -v tmate-ctl 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmate-ctl\" ] && echo \"$HOME/.local/bin/tmate-ctl\"; }} || true); \
+         ctl=$(command -v tmate 2>/dev/null || {{ [ -x \"$HOME/.local/bin/tmate\" ] && echo \"$HOME/.local/bin/tmate\"; }} || true); \
          if [ -z \"$tmated\" ] || [ -z \"$ctl\" ]; then echo 'existing binaries not found' >&2; exit 1; fi; \
-         if ! \"$ctl\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" status >/dev/null 2>&1; then \
-           rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+         if ! \"$ctl\" --ipc \"$TM_DATA_DIR/tmated.sock\" status >/dev/null 2>&1; then \
+           rm -f \"$TM_DATA_DIR/tmated.sock\"; \
            if command -v setsid >/dev/null 2>&1; then \
-             setsid -f \"$tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-               </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+             setsid -f \"$tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+               </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1; \
            else \
-             nohup \"$tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-               </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+             nohup \"$tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+               </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1 & \
            fi; \
-           for i in $(seq 1 50); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
-           if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+           for i in $(seq 1 50); do [ -S \"$TM_DATA_DIR/tmated.sock\" ] && break; sleep 0.2; done; \
+           if [ ! -S \"$TM_DATA_DIR/tmated.sock\" ]; then \
              echo 'existing tmated socket did not become ready' >&2; exit 1; \
            fi; \
          fi{}; \
@@ -1048,7 +1087,7 @@ pub fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String
 pub fn build_ssh_existing_join_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
-            "; & $ctl join --peer '{}' --token '{}'",
+            "; & $ctl join '{}' --token '{}'",
             plan.join_peer_addr, plan.join_token
         )
     } else {
@@ -1061,8 +1100,6 @@ pub fn build_ssh_existing_join_windows_cmd(plan: &ReleaseBootstrapPlan) -> Strin
          if (-not $tmated) {{ $tmated = Join-Path $bin 'tmated.exe' }}; \
          $ctl = (Get-Command tmate -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
          if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate.exe' }}; \
-         if (-not (Test-Path $ctl)) {{ $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source) }}; \
-         if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate-ctl.exe' }}; \
          if (-not (Test-Path $tmated) -or -not (Test-Path $ctl)) {{ throw 'existing binaries not found' }}; \
          $running = Get-Process -Name tmated -ErrorAction SilentlyContinue; \
          if (-not $running) {{ Start-Process -WindowStyle Hidden -FilePath $tmated; Start-Sleep -Seconds 2 }}{}; \
@@ -1329,8 +1366,9 @@ pub fn execute_remote_local_binary_bootstrap_with_options(
 pub fn build_ssh_scp_prep_remote_cmd() -> String {
     wrap_posix_sh(
         r#"set -eu
+TM_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tmate"
 rm -rf "$HOME/.local/bin/.tmate-scp-stage"
-mkdir -p "$HOME/.local/bin/.tmate-scp-stage" "$HOME/.local/share/tmate""#,
+mkdir -p "$HOME/.local/bin/.tmate-scp-stage" "$TM_DATA_DIR""#,
     )
 }
 
@@ -1346,33 +1384,34 @@ pub fn build_ssh_scp_install_remote_cmd_with_extra(
 ) -> String {
     let extra_cmd = match extra_join {
         Some((addr, tok)) if !addr.trim().is_empty() && !tok.trim().is_empty() => format!(
-            "; \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}' || true",
+            "; \"$HOME/.local/bin/tmate\" --ipc \"$TM_DATA_DIR/tmated.sock\" join '{}' --token '{}' || true",
             addr, tok
         ),
         _ => String::new(),
     };
     let script = format!(
         "set -eu; \
+         TM_DATA_DIR=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/tmate\"; \
          find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
          rmdir \"$HOME/.local/bin/.tmate-scp-stage\" 2>/dev/null || true; \
          pkill -x tmated 2>/dev/null || true; \
          for i in $(seq 1 15); do pgrep -x tmated >/dev/null 2>&1 || break; sleep 0.2; done; \
          if pgrep -x tmated >/dev/null 2>&1; then pkill -9 -x tmated 2>/dev/null || true; sleep 0.2; fi; \
-         rm -f \"$HOME/.local/share/tmate/tmated.sock\"; \
+         rm -f \"$TM_DATA_DIR/tmated.sock\"; \
          if command -v setsid >/dev/null 2>&1; then \
-           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1; \
+           setsid -f \"$HOME/.local/bin/tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+             </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1; \
          else \
-           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$HOME/.local/share/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" \
-             </dev/null >> \"$HOME/.local/share/tmate/tmated.log\" 2>&1 & \
+           nohup \"$HOME/.local/bin/tmated\" --data-dir \"$TM_DATA_DIR\" --ipc \"$TM_DATA_DIR/tmated.sock\" \
+             </dev/null >> \"$TM_DATA_DIR/tmated.log\" 2>&1 & \
          fi; \
-         for i in $(seq 1 75); do [ -S \"$HOME/.local/share/tmate/tmated.sock\" ] && break; sleep 0.2; done; \
-         if [ ! -S \"$HOME/.local/share/tmate/tmated.sock\" ]; then \
+         for i in $(seq 1 75); do [ -S \"$TM_DATA_DIR/tmated.sock\" ] && break; sleep 0.2; done; \
+         if [ ! -S \"$TM_DATA_DIR/tmated.sock\" ]; then \
            echo 'tmated socket did not become ready within 15s:' >&2; \
-           tail -n 20 \"$HOME/.local/share/tmate/tmated.log\" >&2 || true; \
+           tail -n 20 \"$TM_DATA_DIR/tmated.log\" >&2 || true; \
            exit 1; \
          fi; \
-         \"$HOME/.local/bin/tmate\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join '{}' --token '{}'{}",
+         \"$HOME/.local/bin/tmate\" --ipc \"$TM_DATA_DIR/tmated.sock\" join '{}' --token '{}'{}",
         peer_mesh_addr, join_token, extra_cmd
     );
     wrap_posix_sh(&script)
@@ -1475,34 +1514,18 @@ pub fn restart_remote_daemon_via_ssh(
 
 pub fn build_ssh_teardown_remote_cmd() -> String {
     wrap_posix_sh(
-        r#"systemctl --user stop tmated.service 2>/dev/null || true
-systemctl --user stop teammated.service 2>/dev/null || true
+        r#"TM_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tmate"
+systemctl --user stop tmated.service 2>/dev/null || true
 pkill -x tmated 2>/dev/null || true
-pkill -x teammated 2>/dev/null || true
 pkill -x tmate-runner 2>/dev/null || true
-pkill -x teammate-runner 2>/dev/null || true
 sleep 0.3
 pkill -9 -x tmated 2>/dev/null || true
-pkill -9 -x teammated 2>/dev/null || true
 pkill -9 -x tmate-runner 2>/dev/null || true
-pkill -9 -x teammate-runner 2>/dev/null || true
-rm -rf "$HOME/.local/share/tmate/runners" \
-       "$HOME/.local/share/tmate/tmated.db" \
-       "$HOME/.local/share/tmate/tmated.db-wal" \
-       "$HOME/.local/share/tmate/tmated.db-shm" \
-       "$HOME/.local/share/tmate/tmate.db" \
-       "$HOME/.local/share/tmate/tmate.db-wal" \
-       "$HOME/.local/share/tmate/tmate.db-shm" \
-       "$HOME/.local/share/tmate/tmated.sock" \
-       "$HOME/.local/share/teammate/runners" \
-       "$HOME/.local/share/teammate/tmated.db" \
-       "$HOME/.local/share/teammate/tmated.db-wal" \
-       "$HOME/.local/share/teammate/tmated.db-shm" \
-       "$HOME/.local/share/teammate/teammated.db" \
-       "$HOME/.local/share/teammate/teammated.db-wal" \
-       "$HOME/.local/share/teammate/teammated.db-shm" \
-       "$HOME/.local/share/teammate/tmated.sock" \
-       "$HOME/.local/share/teammate/teammated.sock" 2>/dev/null || true
+rm -rf "$TM_DATA_DIR/runners" \
+       "$TM_DATA_DIR/tmated.db" \
+       "$TM_DATA_DIR/tmated.db-wal" \
+       "$TM_DATA_DIR/tmated.db-shm" \
+       "$TM_DATA_DIR/tmated.sock" 2>/dev/null || true
 echo TM_TEARDOWN_OK"#,
     )
 }
