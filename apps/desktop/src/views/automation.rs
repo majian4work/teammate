@@ -11,16 +11,7 @@ impl TmateApp {
             grouped.entry(pr.repo.as_str()).or_default().push(pr);
         }
 
-        let mut header_actions = vec![
-            header_action_button("pr-sync-gh")
-                .outline()
-                .icon(IconName::RefreshCw)
-                .label(t(loc, TextKey::ActionSyncPrs))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sync_github_prs(cx);
-                }))
-                .into_any_element(),
-        ];
+        let mut header_actions = Vec::with_capacity(2);
         if !grouped.is_empty() {
             header_actions.push(
                 header_action_button("pr-open-link-modal")
@@ -33,6 +24,16 @@ impl TmateApp {
                     .into_any_element(),
             );
         }
+        header_actions.push(
+            header_action_button("pr-sync-gh")
+                .outline()
+                .icon(IconName::RefreshCw)
+                .label(t(loc, TextKey::ActionSyncPrs))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sync_github_prs(cx);
+                }))
+                .into_any_element(),
+        );
         let header = self.render_page_header(
             PageHeaderLeft::Title(t(loc, TextKey::NavPullRequests).into()),
             header_actions,

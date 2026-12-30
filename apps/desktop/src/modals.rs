@@ -116,8 +116,7 @@ impl TmateApp {
                     .xsmall()
                     .icon(IconName::Close)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_modal = None;
-                        cx.notify();
+                        this.close_active_modal(cx);
                     })),
             )
     }
@@ -604,6 +603,25 @@ impl TmateApp {
                 .into_any_element()
         };
 
+        let is_verifying = matches!(
+            self.add_srv_verify_state,
+            crate::AddServerVerifyState::Verifying
+        );
+        let verify_error = match &self.add_srv_verify_state {
+            crate::AddServerVerifyState::Failed {
+                friendly_error,
+                raw_detail,
+                details_expanded,
+                copied,
+            } => Some((
+                friendly_error.clone(),
+                raw_detail.clone(),
+                *details_expanded,
+                *copied,
+            )),
+            _ => None,
+        };
+
         v_flex()
             .w_full()
             .overflow_hidden()
@@ -611,7 +629,7 @@ impl TmateApp {
             .child(
                 v_flex()
                     .p_4()
-                    .gap_1p5()
+                    .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -621,17 +639,24 @@ impl TmateApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.add_srv_ssh_cmd_input).small()),
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.add_srv_ssh_cmd_input)
+                                        .small()
+                                        .disabled(is_verifying),
+                                ),
                             )
                             .child(
                                 Button::new("add-srv-setup")
                                     .primary()
                                     .small()
                                     .min_w(px(MODAL_ACTION_MIN_W))
-                                    .label(t(loc, TextKey::SetupServer))
+                                    .loading(is_verifying)
+                                    .disabled(is_verifying)
+                                    .label(if is_verifying {
+                                        t(loc, TextKey::ConnectingStatus)
+                                    } else {
+                                        t(loc, TextKey::SetupServer)
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_add_custom_server(true, window, cx);
                                     })),
@@ -642,7 +667,96 @@ impl TmateApp {
                             .text_xs()
                             .text_color(cx.theme().primary)
                             .child(preview)
-                    })),
+                    }))
+                    .children(verify_error.map(
+                        |(friendly_error, raw_detail, details_expanded, copied)| {
+                            let has_raw = !raw_detail.trim().is_empty();
+                            let raw_for_copy = raw_detail.clone();
+                            let mut err_row = h_flex()
+                                .w_full()
+                                .pr(px(23.0))
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().red)
+                                        .child(friendly_error),
+                                );
+                            if has_raw {
+                                let mut btns = h_flex().gap_1().items_center().flex_shrink_0();
+                                btns = btns.child(
+                                    Button::new("add-srv-err-toggle")
+                                        .outline()
+                                        .xsmall()
+                                        .label(if details_expanded {
+                                            t(loc, TextKey::HideDetails)
+                                        } else {
+                                            t(loc, TextKey::ShowDetails)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let crate::AddServerVerifyState::Failed {
+                                                details_expanded,
+                                                ..
+                                            } = &mut this.add_srv_verify_state
+                                            {
+                                                *details_expanded = !*details_expanded;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                                if details_expanded {
+                                    btns = btns.child(
+                                        Button::new("add-srv-err-copy")
+                                            .outline()
+                                            .xsmall()
+                                            .label(if copied {
+                                                t(loc, TextKey::CopiedDetails)
+                                            } else {
+                                                t(loc, TextKey::CopyDetails)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        raw_for_copy.clone(),
+                                                    ),
+                                                );
+                                                if let crate::AddServerVerifyState::Failed {
+                                                    copied,
+                                                    ..
+                                                } = &mut this.add_srv_verify_state
+                                                {
+                                                    *copied = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    );
+                                }
+                                err_row = err_row.child(btns);
+                            }
+                            let mut box_el = v_flex().w_full().gap_1p5().pt_1().child(err_row);
+                            if has_raw && details_expanded {
+                                box_el = box_el.child(
+                                    div()
+                                        .mr(px(23.0))
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(cx.theme().radius)
+                                        .bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(raw_detail),
+                                );
+                            }
+                            box_el
+                        },
+                    )),
             )
             .when(total_offline > 0, |el| {
                 let count_label = if search_trimmed.is_empty() {

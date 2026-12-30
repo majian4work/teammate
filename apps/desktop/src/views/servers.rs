@@ -328,8 +328,10 @@ impl TmateApp {
                     .filter_map(|(i, s)| {
                         (s.id == "local"
                             || s.status != ServerStatus::NotInitialized
-                            || s.source == tmate_domain::ServerSource::MeshPeer)
-                            .then_some(i)
+                            || s.source == tmate_domain::ServerSource::MeshPeer
+                            || s.source == tmate_domain::ServerSource::Custom
+                            || self.pending_connect_servers.contains_key(&s.id))
+                        .then_some(i)
                     })
                     .collect();
                 node_idx.sort_by(|&a, &b| {
@@ -340,12 +342,28 @@ impl TmateApp {
                     const NODE_ACTION_MIN_W: f32 = 88.0;
                     for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
-                        let dot_color = match srv.status {
-                            ServerStatus::Online => cx.theme().green,
-                            ServerStatus::NotInitialized => cx.theme().yellow,
-                            ServerStatus::Offline => cx.theme().red,
-                            ServerStatus::Upgrading => cx.theme().accent_foreground,
-                            ServerStatus::Foreign => cx.theme().warning,
+                        let pending_card = self.pending_connect_servers.get(&srv.id).cloned();
+                        let pending_failed = srv.status != ServerStatus::Online
+                            && matches!(
+                                pending_card.as_ref().map(|c| &c.state),
+                                Some(crate::PendingConnectState::Failed { .. })
+                            );
+                        let pending_connecting = matches!(
+                            pending_card.as_ref().map(|c| &c.state),
+                            Some(crate::PendingConnectState::Connecting)
+                        );
+                        let dot_color = if pending_failed {
+                            cx.theme().red
+                        } else if pending_connecting {
+                            cx.theme().accent_foreground
+                        } else {
+                            match srv.status {
+                                ServerStatus::Online => cx.theme().green,
+                                ServerStatus::NotInitialized => cx.theme().yellow,
+                                ServerStatus::Offline => cx.theme().red,
+                                ServerStatus::Upgrading => cx.theme().accent_foreground,
+                                ServerStatus::Foreign => cx.theme().warning,
+                            }
                         };
                         let foreign_ver = if srv.status == ServerStatus::Foreign {
                             srv.daemon_version
@@ -421,8 +439,13 @@ impl TmateApp {
                         } else if srv.status == ServerStatus::Upgrading {
                             format!("{}…", t(loc, TextKey::StatusUpgrading))
                         } else if let Some(ssh) = &srv.ssh {
+                            let status_lbl = if srv.status == ServerStatus::NotInitialized {
+                                t(loc, TextKey::StatusNotInstalled)
+                            } else {
+                                t(loc, TextKey::StatusOffline)
+                            };
                             format!(
-                                "ssh {}{}",
+                                "{status_lbl} · ssh {}{}",
                                 ssh.user
                                     .as_deref()
                                     .map(|u| format!("{u}@"))
@@ -430,7 +453,7 @@ impl TmateApp {
                                 ssh.hostname
                             )
                         } else {
-                            t(loc, TextKey::StatusNotInitialized).to_string()
+                            t(loc, TextKey::StatusNotInstalled).to_string()
                         };
                         if let Some(alias) = super::secondary_local_alias(srv, &srv_label) {
                             detail.push_str(&format!(
@@ -487,11 +510,12 @@ impl TmateApp {
                         let update_shown_on_button = (needs_rel_update && is_rel_updating)
                             || (needs_dev_sync && is_dev_updating);
 
-                        let is_connecting = matches!(
-                            &self.connect_notice,
-                            Some(crate::ServerConnectNotice::Connecting { server_id, .. })
-                                if server_id == &srv.id
-                        );
+                        let is_connecting = pending_connecting
+                            || matches!(
+                                &self.connect_notice,
+                                Some(crate::ServerConnectNotice::Connecting { server_id, .. })
+                                    if server_id == &srv.id
+                            );
                         let active_bootstrap_stage = if is_connecting || node_is_updating {
                             self.bootstrap_progress
                                 .get(&srv.id)
@@ -566,19 +590,7 @@ impl TmateApp {
                                             )),
                                     );
                                 }
-                                Some(crate::NodeUpdateUiStatus::Failed(err)) => {
-                                    right = right.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().danger)
-                                            .max_w(px(240.))
-                                            .truncate()
-                                            .child(format!(
-                                                "{}: {err}",
-                                                t(loc, TextKey::UpdateStatusFailed)
-                                            )),
-                                    );
-                                }
+                                Some(crate::NodeUpdateUiStatus::Failed { .. }) => {}
                                 None => {}
                             }
                         }
@@ -635,7 +647,36 @@ impl TmateApp {
                             );
                         }
 
-                        if srv.status != ServerStatus::Online && !foreign_peer_is_newer {
+                        if pending_failed {
+                            let sid_retry = sid.clone();
+                            let sid_dismiss = sid.clone();
+                            let retry_label = if srv.status == ServerStatus::NotInitialized {
+                                t(loc, TextKey::ActionRetryInstall)
+                            } else {
+                                t(loc, TextKey::RetryAction)
+                            };
+                            right = right
+                                .child(
+                                    row_action_button(("srv-pending-retry", idx))
+                                        .primary()
+                                        .min_w(px(NODE_ACTION_MIN_W))
+                                        .label(retry_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.connect_server(sid_retry.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    row_action_button(("srv-pending-remove", idx))
+                                        .outline()
+                                        .label(t(loc, TextKey::ActionDismiss))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dismiss_pending_connect_server(
+                                                sid_dismiss.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                );
+                        } else if srv.status != ServerStatus::Online && !foreign_peer_is_newer {
                             right = right.child(
                                 row_action_button(("srv-setup", idx))
                                     .primary()
@@ -653,7 +694,7 @@ impl TmateApp {
                                     } else if srv.status == ServerStatus::Offline {
                                         t(loc, TextKey::ActionReconnectServer)
                                     } else {
-                                        t(loc, TextKey::SetupServer)
+                                        t(loc, TextKey::ActionRetryInstall)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.connect_server(sid.clone(), cx);
@@ -721,18 +762,21 @@ impl TmateApp {
                         if is_highlighted && highlighted_child_idx.is_none() {
                             highlighted_child_idx = Some(child_idx);
                         }
-                        let row = h_flex()
+                        let card_outer = v_flex()
                             .px_3()
                             .py_2()
-                            .justify_between()
-                            .items_center()
+                            .gap_2()
                             .border_1()
-                            .border_color(if is_highlighted {
+                            .border_color(if pending_failed {
+                                cx.theme().red
+                            } else if is_highlighted {
                                 cx.theme().warning
                             } else {
                                 cx.theme().border
                             })
-                            .when(is_highlighted, |s| s.bg(cx.theme().warning.opacity(0.08)))
+                            .when(is_highlighted && !pending_failed, |s| {
+                                s.bg(cx.theme().warning.opacity(0.08))
+                            })
                             .rounded(cx.theme().radius)
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -755,42 +799,247 @@ impl TmateApp {
                                 }),
                             );
 
-                        col = col.child(
-                            row.gap_3()
+                        let top_row = h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div().size_2().flex_shrink_0().rounded_full().bg(dot_color),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .truncate()
+                                                    .child(srv_label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .child(right);
+
+                        let mut card_el = card_outer.child(top_row);
+                        if let Some(crate::PendingConnectCard {
+                            state:
+                                crate::PendingConnectState::Failed {
+                                    friendly_error,
+                                    raw_detail,
+                                    details_expanded,
+                                    copied,
+                                },
+                            ..
+                        }) = pending_card
+                        {
+                            let has_raw = !raw_detail.trim().is_empty();
+                            let sid_toggle = srv.id.clone();
+                            let sid_copy = srv.id.clone();
+                            let raw_for_copy = raw_detail.clone();
+                            let mut err_bar = h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
                                 .child(
-                                    h_flex()
+                                    div()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .size_2()
-                                                .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(dot_color),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .child(srv_label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(detail),
-                                                ),
-                                        ),
-                                )
-                                .child(right),
-                        );
+                                        .text_xs()
+                                        .text_color(cx.theme().red)
+                                        .child(friendly_error),
+                                );
+                            if has_raw {
+                                let mut detail_btns =
+                                    h_flex().items_center().gap_1p5().flex_shrink_0();
+                                detail_btns = detail_btns.child(
+                                    row_action_button(("srv-err-toggle", idx))
+                                        .outline()
+                                        .label(if details_expanded {
+                                            t(loc, TextKey::HideDetails)
+                                        } else {
+                                            t(loc, TextKey::ShowDetails)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(card) =
+                                                this.pending_connect_servers.get_mut(&sid_toggle)
+                                                && let crate::PendingConnectState::Failed {
+                                                    details_expanded,
+                                                    ..
+                                                } = &mut card.state
+                                            {
+                                                *details_expanded = !*details_expanded;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                                if details_expanded {
+                                    detail_btns = detail_btns.child(
+                                        row_action_button(("srv-err-copy", idx))
+                                            .outline()
+                                            .label(if copied {
+                                                t(loc, TextKey::CopiedDetails)
+                                            } else {
+                                                t(loc, TextKey::CopyDetails)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        raw_for_copy.clone(),
+                                                    ),
+                                                );
+                                                if let Some(card) =
+                                                    this.pending_connect_servers.get_mut(&sid_copy)
+                                                    && let crate::PendingConnectState::Failed {
+                                                        copied,
+                                                        ..
+                                                    } = &mut card.state
+                                                {
+                                                    *copied = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    );
+                                }
+                                err_bar = err_bar.child(detail_btns);
+                            }
+                            card_el = card_el.child(err_bar);
+                            if has_raw && details_expanded {
+                                card_el = card_el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(cx.theme().radius)
+                                        .bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(raw_detail),
+                                );
+                            }
+                        } else if let Some(crate::NodeUpdateUiStatus::Failed {
+                            raw_error,
+                            details_expanded,
+                            copied,
+                        }) = self.node_update_status.get(&srv.id).cloned()
+                        {
+                            let raw_detail = raw_error;
+                            let friendly_error =
+                                tmate_i18n::format_user_facing_update_error(loc, &raw_detail);
+                            let has_raw = !raw_detail.trim().is_empty();
+                            let sid_toggle = srv.id.clone();
+                            let sid_copy = srv.id.clone();
+                            let sid_dismiss = srv.id.clone();
+                            let raw_for_copy = raw_detail.clone();
+                            let mut err_bar = h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().red)
+                                        .child(friendly_error),
+                                );
+                            let mut detail_btns = h_flex().items_center().gap_1p5().flex_shrink_0();
+                            if has_raw {
+                                detail_btns = detail_btns.child(
+                                    row_action_button(("srv-upd-err-toggle", idx))
+                                        .outline()
+                                        .label(if details_expanded {
+                                            t(loc, TextKey::HideDetails)
+                                        } else {
+                                            t(loc, TextKey::ShowDetails)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(crate::NodeUpdateUiStatus::Failed {
+                                                details_expanded,
+                                                ..
+                                            }) = this.node_update_status.get_mut(&sid_toggle)
+                                            {
+                                                *details_expanded = !*details_expanded;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                                if details_expanded {
+                                    detail_btns = detail_btns.child(
+                                        row_action_button(("srv-upd-err-copy", idx))
+                                            .outline()
+                                            .label(if copied {
+                                                t(loc, TextKey::CopiedDetails)
+                                            } else {
+                                                t(loc, TextKey::CopyDetails)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        raw_for_copy.clone(),
+                                                    ),
+                                                );
+                                                if let Some(crate::NodeUpdateUiStatus::Failed {
+                                                    copied,
+                                                    ..
+                                                }) = this.node_update_status.get_mut(&sid_copy)
+                                                {
+                                                    *copied = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    );
+                                }
+                            }
+                            detail_btns = detail_btns.child(
+                                row_action_button(("srv-upd-err-dismiss", idx))
+                                    .outline()
+                                    .label(t(loc, TextKey::ActionDismiss))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.node_update_status.remove(&sid_dismiss);
+                                        cx.notify();
+                                    })),
+                            );
+                            err_bar = err_bar.child(detail_btns);
+                            card_el = card_el.child(err_bar);
+                            if has_raw && details_expanded {
+                                card_el = card_el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(cx.theme().radius)
+                                        .bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(raw_detail),
+                                );
+                            }
+                        }
+
+                        col = col.child(card_el);
                         child_idx += 1;
                     }
                 }

@@ -7126,6 +7126,7 @@ dependencies = [
  "tempfile",
  "tmate-client",
  "tmate-domain",
+ "tmate-i18n",
  "tmate-protocol",
  "tokio",
 ]

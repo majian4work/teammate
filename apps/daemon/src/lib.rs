@@ -2484,15 +2484,20 @@ impl TmatedEngine {
                     port,
                     identity_file,
                     default_workspace_root,
-                } => self.handle_add_custom_server(
-                    id,
-                    display_name,
-                    hostname,
-                    user,
-                    port,
-                    identity_file,
-                    default_workspace_root,
-                ),
+                    verify_ssh,
+                } => {
+                    self.handle_add_custom_server(
+                        id,
+                        display_name,
+                        hostname,
+                        user,
+                        port,
+                        identity_file,
+                        default_workspace_root,
+                        verify_ssh,
+                    )
+                    .await
+                }
                 ClientRequest::SetServerAliases {
                     server_id,
                     path_aliases,
