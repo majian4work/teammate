@@ -27,7 +27,6 @@ impl TmateApp {
         let check_report = self.update_check.as_ref();
         let latest_release_ver = check_report.and_then(|r| r.latest_release_version.as_deref());
         let latest_release_tag = check_report.and_then(|r| r.latest_release_tag.clone());
-        let check_error = check_report.and_then(|r| r.error.as_deref());
         let local_dev_ver = check_report
             .and_then(|r| r.local_dev_build_version.clone())
             .unwrap_or_else(|| desktop_ver.clone());
@@ -42,7 +41,7 @@ impl TmateApp {
         let release_summary = format_release_summary(
             self.checking_updates,
             latest_release_tag.as_deref(),
-            check_error,
+            None,
             loc,
         );
         let latest_release_compatible =
@@ -148,24 +147,13 @@ impl TmateApp {
                 {
                     match slot {
                         ServersHeaderActionSlot::ReleaseSummary => {
-                            let full_err = check_error.map(str::to_string);
                             actions = actions.child(
                                 div()
                                     .id("srv-release-summary")
                                     .text_xs()
                                     .max_w(px(280.))
                                     .truncate()
-                                    .text_color(if check_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .when_some(full_err, |d, tip| {
-                                        d.tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                                .build(window, cx)
-                                        })
-                                    })
+                                    .text_color(cx.theme().muted_foreground)
                                     .child(release_summary.clone()),
                             );
                         }
@@ -1686,22 +1674,89 @@ pub(crate) fn format_no_compatible_release_tooltip(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateCheckFailureKind {
+    RateLimited,
+    Network,
+    Other,
+}
+
+pub(crate) fn classify_update_check_failure(err: &str) -> UpdateCheckFailureKind {
+    if is_update_check_rate_limited(err) {
+        return UpdateCheckFailureKind::RateLimited;
+    }
+    let lower = err.to_ascii_lowercase();
+    if [
+        "timed out",
+        "timeout",
+        "dns",
+        "lookup",
+        "connect",
+        "network",
+        "unreachable",
+        "reset by peer",
+        "broken pipe",
+        "tls",
+        "ssl",
+        "certificate",
+        "proxy",
+        "name resolution",
+        "failed to resolve",
+        "no such host",
+        "eof",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        UpdateCheckFailureKind::Network
+    } else {
+        UpdateCheckFailureKind::Other
+    }
+}
+
+pub(crate) fn format_update_check_failure_notice(err: &str, loc: tmate_i18n::Locale) -> String {
+    match classify_update_check_failure(err) {
+        UpdateCheckFailureKind::RateLimited => {
+            t(loc, TextKey::UpdatesCheckFailedRateLimitNotice).to_string()
+        }
+        UpdateCheckFailureKind::Network => {
+            t(loc, TextKey::UpdatesCheckFailedNetworkNotice).to_string()
+        }
+        UpdateCheckFailureKind::Other => t(loc, TextKey::UpdatesCheckFailedOtherNotice).to_string(),
+    }
+}
+
+/// Decides whether an update-check outcome should emit a bottom-right notification:
+/// - Success (`kind = None`): resets session failure tracking and stays silent.
+/// - Manual check (`manual = true`): notifies on every failure.
+/// - Background/automatic check (`manual = false`): stays silent.
+pub(crate) fn should_notify_update_check_failure(
+    manual: bool,
+    kind: Option<UpdateCheckFailureKind>,
+    last_notified_kind: &mut Option<UpdateCheckFailureKind>,
+) -> bool {
+    let Some(k) = kind else {
+        *last_notified_kind = None;
+        return false;
+    };
+    if manual {
+        *last_notified_kind = Some(k);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn format_release_summary(
     checking_updates: bool,
     latest_release_tag: Option<&str>,
-    check_error: Option<&str>,
+    _check_error: Option<&str>,
     loc: tmate_i18n::Locale,
 ) -> String {
     if checking_updates {
         String::new()
     } else if let Some(tag) = latest_release_tag {
         format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
-    } else if let Some(err) = check_error {
-        if is_update_check_rate_limited(err) {
-            t(loc, TextKey::UpdatesRateLimitedStatus).to_string()
-        } else {
-            t(loc, TextKey::UpdatesCheckFailedStatus).to_string()
-        }
     } else {
         String::new()
     }

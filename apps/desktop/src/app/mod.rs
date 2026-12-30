@@ -2,5 +2,5 @@ mod automation;
 mod panes;
 mod prefs;
 pub(crate) mod servers;
-mod shell;
+pub(crate) mod shell;
 mod workspaces;

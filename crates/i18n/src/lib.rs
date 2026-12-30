@@ -229,6 +229,9 @@ pub enum TextKey {
     UpdatesCheckingStatus,
     UpdatesCheckFailedStatus,
     UpdatesRateLimitedStatus,
+    UpdatesCheckFailedNetworkNotice,
+    UpdatesCheckFailedRateLimitNotice,
+    UpdatesCheckFailedOtherNotice,
     UpdatesNoCompatibleRelease,
     UpdatesNoCompatibleReleaseWithTag,
     UpdatesDevSyncSectionTitle,
@@ -1125,6 +1128,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Update check rate limited — try again later"
         }
         (Locale::ZhCn, TextKey::UpdatesRateLimitedStatus) => "检查更新触发限流，请稍后再试",
+        (Locale::En, TextKey::UpdatesCheckFailedNetworkNotice) => {
+            "Couldn't check for updates (network error)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedNetworkNotice) => "检查更新失败（网络错误）",
+        (Locale::En, TextKey::UpdatesCheckFailedRateLimitNotice) => {
+            "Couldn't check for updates (GitHub rate limit)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedRateLimitNotice) => "检查更新失败（GitHub 限流）",
+        (Locale::En, TextKey::UpdatesCheckFailedOtherNotice) => {
+            "Couldn't check for updates (unexpected error)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedOtherNotice) => "检查更新失败（其他错误）",
         (Locale::En, TextKey::UpdatesNoCompatibleRelease) => "No compatible release available yet",
         (Locale::ZhCn, TextKey::UpdatesNoCompatibleRelease) => "暂无兼容的发布版本",
         (Locale::En, TextKey::UpdatesNoCompatibleReleaseWithTag) => {

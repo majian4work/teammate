@@ -302,22 +302,46 @@ impl TmateApp {
                 this.checking_updates = false;
                 match res {
                     Ok((check_res, upgrade_status)) => {
-                        match check_res {
+                        let check_err: Option<String> = match check_res {
                             Ok(Ok(report)) => {
+                                let err = report.error.clone();
                                 this.update_check = Some(report);
+                                err
                             }
                             Ok(Err(e)) => {
+                                let msg = e.to_string();
                                 this.update_check = Some(tmate_protocol::UpdateCheckReport {
-                                    error: Some(e.to_string()),
+                                    error: Some(msg.clone()),
                                     ..Default::default()
                                 });
+                                Some(msg)
                             }
                             Err(_) => {
+                                let msg = "Timed out checking GitHub Releases".to_string();
                                 this.update_check = Some(tmate_protocol::UpdateCheckReport {
-                                    error: Some("Timed out checking GitHub Releases".to_string()),
+                                    error: Some(msg.clone()),
                                     ..Default::default()
                                 });
+                                Some(msg)
                             }
+                        };
+                        let failure_kind = check_err
+                            .as_deref()
+                            .map(crate::views::servers::classify_update_check_failure);
+                        if crate::views::servers::should_notify_update_check_failure(
+                            force_refresh,
+                            failure_kind,
+                            &mut this.last_update_check_failure_kind,
+                        ) && let Some(err) = check_err.as_deref()
+                        {
+                            let notice = crate::views::servers::format_update_check_failure_notice(
+                                err,
+                                this.locale,
+                            );
+                            this.banner_message = Some(notice);
+                            this.last_recorded_banner = None;
+                            this.status_notice_last = None;
+                            this.sync_status_notice_timer(cx);
                         }
                         if let Some(tmate_protocol::L0Response::UpgradeStatus {
                             rolled_back,

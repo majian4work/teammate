@@ -1316,6 +1316,7 @@ pub struct TmateApp {
     pub(crate) upgrade_rollback_notice: Option<UpgradeRollbackNotice>,
     pub(crate) upgrade_rollback_dismissed: bool,
     pub(crate) checking_updates: bool,
+    pub(crate) last_update_check_failure_kind: Option<views::servers::UpdateCheckFailureKind>,
 
     // Interactive inputs
     pub(crate) diff_comment_input: Entity<InputState>,
@@ -2165,6 +2166,7 @@ impl TmateApp {
             upgrade_rollback_notice: None,
             upgrade_rollback_dismissed: false,
             checking_updates: false,
+            last_update_check_failure_kind: None,
             diff_comment_input,
             ns_server_id: "local".to_string(),
             ns_cwd_input,
@@ -4039,36 +4041,128 @@ mod tests {
                 t(Locale::En, TextKey::UpdatesLatestReleaseLabel)
             )
         );
-        assert_eq!(
+        // FU62: update-check errors & rate limits route to bottom-right notifications,
+        // never permanently occupying the Servers header summary slot.
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("DNS lookup failed"),
                 Locale::En
-            ),
-            t(Locale::En, TextKey::UpdatesCheckFailedStatus)
+            )
+            .is_empty()
         );
-        assert_eq!(
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("Failed to check GitHub Releases: Invoke-RestMethod : (403) Forbidden"),
                 Locale::En
-            ),
-            t(Locale::En, TextKey::UpdatesRateLimitedStatus)
+            )
+            .is_empty()
         );
-        assert_eq!(
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("HTTP 429 Too Many Requests"),
                 Locale::ZhCn
-            ),
-            t(Locale::ZhCn, TextKey::UpdatesRateLimitedStatus)
+            )
+            .is_empty()
         );
         assert!(
             super::views::servers::format_release_summary(false, None, None, Locale::En).is_empty()
         );
+    }
+
+    #[test]
+    fn update_check_failure_notice_classifies_and_gates_manual_vs_background() {
+        use super::views::servers::{
+            UpdateCheckFailureKind, classify_update_check_failure,
+            format_update_check_failure_notice, should_notify_update_check_failure,
+        };
+
+        assert_eq!(
+            classify_update_check_failure("HTTP 429 Too Many Requests"),
+            UpdateCheckFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_update_check_failure("Timed out checking GitHub Releases"),
+            UpdateCheckFailureKind::Network
+        );
+        assert_eq!(
+            classify_update_check_failure("invalid release JSON payload"),
+            UpdateCheckFailureKind::Other
+        );
+
+        assert_eq!(
+            format_update_check_failure_notice("HTTP 429 Too Many Requests", Locale::En),
+            t(Locale::En, TextKey::UpdatesCheckFailedRateLimitNotice)
+        );
+        assert_eq!(
+            format_update_check_failure_notice("DNS lookup failed", Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::UpdatesCheckFailedNetworkNotice)
+        );
+        assert_eq!(
+            format_update_check_failure_notice("parse error", Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::UpdatesCheckFailedOtherNotice)
+        );
+
+        let mut last_kind = None;
+        // Background check failures stay silent.
+        assert!(!should_notify_update_check_failure(
+            false,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        // Manual check failures notify every time.
+        assert!(should_notify_update_check_failure(
+            true,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        assert!(should_notify_update_check_failure(
+            true,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        // Subsequent background failure still stays silent.
+        assert!(!should_notify_update_check_failure(
+            false,
+            Some(UpdateCheckFailureKind::RateLimited),
+            &mut last_kind
+        ));
+        // Success resets tracked failure state and stays silent.
+        assert!(!should_notify_update_check_failure(
+            true,
+            None,
+            &mut last_kind
+        ));
+        assert_eq!(last_kind, None);
+    }
+
+    #[test]
+    fn notification_history_deduplicates_non_adjacent_messages() {
+        let mut history = Vec::new();
+        let mut next_id = 1u64;
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Couldn't check for updates (network error)".to_string(),
+        );
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Workspace renamed".to_string(),
+        );
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Couldn't check for updates (network error)".to_string(),
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].1, "Couldn't check for updates (network error)");
+        assert_eq!(history[1].1, "Workspace renamed");
     }
 
     #[test]
