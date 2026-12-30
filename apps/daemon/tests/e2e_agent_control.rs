@@ -1447,3 +1447,275 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
         .unwrap();
     assert!(!no_env.contains("--plugin-dir"));
 }
+
+#[tokio::test]
+async fn mcp_dispatch_await_list_cancel_and_feedback_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cfg = DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: dir.path().join("config"),
+        ipc_endpoint: dir
+            .path()
+            .join("tmated.sock")
+            .to_string_lossy()
+            .into_owned(),
+        mesh_listen_addr: "127.0.0.1:0".to_string(),
+        node_name: Some("mcp-dispatch-test".to_string()),
+        runner_binary: None,
+        sandbox_mode: true,
+        repo_root_hint: None,
+    };
+    let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+    seed_session(&engine, "pane-worker", RuntimeKind::ClaudeCode);
+    seed_session(&engine, "pane-boss", RuntimeKind::CopilotCli);
+    let r_worker = TestRunner::start(&data_dir, "pane-worker").await;
+    let r_boss = TestRunner::start(&data_dir, "pane-boss").await;
+    r_worker.attach_to(&engine).await;
+    r_boss.attach_to(&engine).await;
+
+    // 1. tools/list exposes all 4 dispatch MCP tools.
+    let (status, list_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "tmate_dispatch_pane",
+        "tmate_await_dispatch",
+        "tmate_list_dispatches",
+        "tmate_cancel_dispatch",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    // 2. tmate_dispatch_pane creates a tracked Dispatch and returns dispatch_id + pane_id + addr.
+    let (status, disp_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_dispatch_pane",
+                "arguments": {
+                    "target": "pane-worker",
+                    "prompt": "Audit dispatch reliability",
+                    "mode": "context"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(disp_resp["result"]["isError"], false);
+    let disp_json: serde_json::Value =
+        serde_json::from_str(disp_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let dispatch_id = disp_json["dispatch_id"].as_str().unwrap().to_string();
+    assert!(!dispatch_id.is_empty());
+    assert_eq!(disp_json["pane_id"], "pane-worker");
+    assert!(
+        disp_json["addr"].as_str().unwrap().contains("/w1/t1/p1"),
+        "expected hierarchical addr, got {:?}",
+        disp_json["addr"]
+    );
+
+    // 3. tmate_list_dispatches { origin: "me" } returns the dispatch created by pane-boss.
+    let (status, list_d_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_list_dispatches",
+                "arguments": { "origin": "me" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list_d_resp["result"]["isError"], false);
+    let list_d_text = list_d_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(list_d_text.contains(&dispatch_id));
+
+    // 4. tmate_await_dispatch with timeout_s=1 returns timed_out=true while still non-terminal.
+    let (status, timeout_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_await_dispatch",
+                "arguments": { "dispatch_id": dispatch_id, "timeout_s": 1 }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let timeout_json: serde_json::Value = serde_json::from_str(
+        timeout_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(timeout_json["timed_out"], true);
+
+    // 5. Event-driven tmate_await_dispatch wakes immediately when worker fires TurnStarted -> Stop.
+    let boss_addr = r_boss.addr;
+    let boss_token = r_boss.token.clone();
+    let await_id = dispatch_id.clone();
+    let await_task = tokio::spawn(async move {
+        http_post_json(
+            boss_addr,
+            "/mcp",
+            Some(&boss_token),
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "tmate_await_dispatch",
+                    "arguments": { "dispatch_id": await_id, "timeout_s": 10 }
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Worker starts turn (consumes context -> Running) then finishes turn (Stop -> Done).
+    let (status, hook_start) = http_post_json(
+        r_worker.addr,
+        "/hook?agent=claude",
+        Some(&r_worker.token),
+        None,
+        &json!({ "hook_event_name": "UserPromptSubmit" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        hook_start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Audit dispatch reliability")
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (status, _) = http_post_json(
+        r_worker.addr,
+        "/hook?agent=claude",
+        Some(&r_worker.token),
+        None,
+        &json!({ "hook_event_name": "Stop" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, done_resp) = tokio::time::timeout(Duration::from_secs(3), await_task)
+        .await
+        .expect("event-driven await_dispatch should wake promptly")
+        .unwrap();
+    assert_eq!(status, 200);
+    let done_json: serde_json::Value =
+        serde_json::from_str(done_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(done_json["timed_out"], false);
+    assert_eq!(done_json["dispatches"][0]["status"], "done");
+
+    // 6. Automatic result feedback context must be injected into pane-boss's next hook turn!
+    let (status, boss_hook) = http_post_json(
+        r_boss.addr,
+        "/hook?agent=copilot",
+        Some(&r_boss.token),
+        None,
+        &json!({ "hook_event_name": "userPromptSubmitted", "prompt": "check progress" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let feedback_ctx = boss_hook["additionalContext"].as_str().unwrap_or("");
+    assert!(
+        feedback_ctx.contains(&dispatch_id) && feedback_ctx.contains("Done"),
+        "expected automatic terminal dispatch feedback in boss pane, got: {feedback_ctx}"
+    );
+
+    // 7. Create a second dispatch and cancel it via tmate_cancel_dispatch.
+    let (_, disp2_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_dispatch_pane",
+                "arguments": {
+                    "target": "pane-worker",
+                    "prompt": "Second task to cancel",
+                    "mode": "context"
+                }
+            }
+        }),
+    )
+    .await;
+    let disp2_json: serde_json::Value =
+        serde_json::from_str(disp2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let d2_id = disp2_json["dispatch_id"].as_str().unwrap();
+
+    let (status, cancel_resp) = http_post_json(
+        r_boss.addr,
+        "/mcp",
+        Some(&r_boss.token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_cancel_dispatch",
+                "arguments": { "dispatch_id": d2_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(cancel_resp["result"]["isError"], false);
+    let cancel_json: serde_json::Value = serde_json::from_str(
+        cancel_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancel_json["ok"], true);
+    assert_eq!(
+        engine.store.get_dispatch(d2_id).unwrap().unwrap().status,
+        tmate_domain::DispatchStatus::Cancelled
+    );
+
+    r_worker.shutdown();
+    r_boss.shutdown();
+}

@@ -38,6 +38,8 @@ pub(crate) struct QueuedDispatch {
     pub is_shell_target: bool,
     pub deadline_s: Option<u32>,
     pub started_at_ms: i64,
+    pub context_source: Option<String>,
+    pub context_enqueued: bool,
 }
 
 pub(crate) struct DispatchRuntime {
@@ -219,7 +221,7 @@ impl TmatedEngine {
 
         // Live pre-send check before accepting the dispatch if the pane is already dead or
         // clearly not running an agent when an agent is required.
-        if let Err((code, message)) = self.verify_live_target(&pane, require_agent).await {
+        if let Err((code, message)) = self.verify_live_target(&pane, require_agent, mode).await {
             return ClientResponse::Error { code, message };
         }
 
@@ -266,6 +268,32 @@ impl TmatedEngine {
         }
         self.broadcast_owner_dispatch_update(&dispatch);
 
+        let context_source = match &dispatch.origin {
+            DispatchOrigin::Mcp { caller_pane_id } if !caller_pane_id.is_empty() => {
+                Some(format!("mcp:{caller_pane_id}"))
+            }
+            _ => Some(format!("dispatch:{}", dispatch.id)),
+        };
+        let mut context_enqueued = false;
+        if mode == DispatchMode::Context && !self.agent_control.is_in_turn(&pane.id) {
+            let pane_idle = {
+                let rt = self
+                    .dispatch_runtime
+                    .lock()
+                    .expect("dispatch runtime mutex poisoned");
+                !rt.active.contains_key(&pane.id)
+                    && rt.queues.get(&pane.id).is_none_or(VecDeque::is_empty)
+            };
+            if pane_idle {
+                self.agent_control.enqueue_context(
+                    &pane.id,
+                    payload_trimmed.clone(),
+                    context_source.clone(),
+                );
+                context_enqueued = true;
+            }
+        }
+
         self.enqueue_dispatch_job(QueuedDispatch {
             dispatch_id: dispatch.id.clone(),
             pane_id: pane.id.clone(),
@@ -275,6 +303,8 @@ impl TmatedEngine {
             is_shell_target,
             deadline_s,
             started_at_ms: now,
+            context_source,
+            context_enqueued,
         });
 
         ClientResponse::Dispatch(Box::new(dispatch.wire_sanitized()))
@@ -374,6 +404,8 @@ impl TmatedEngine {
             is_shell_target,
             deadline_s: dispatch.deadline_s,
             started_at_ms: dispatch.started_at_ms,
+            context_source: Some(format!("dispatch:{}", dispatch.id)),
+            context_enqueued: false,
         });
     }
 
@@ -673,6 +705,7 @@ impl TmatedEngine {
         &self,
         pane: &PaneRecord,
         require_agent: bool,
+        mode: DispatchMode,
     ) -> Result<(), (String, String)> {
         if matches!(
             pane.status,
@@ -688,6 +721,9 @@ impl TmatedEngine {
         }
 
         let Some(endpoint) = pane.runner_socket.as_deref() else {
+            if mode == DispatchMode::Context && pane.is_agent_pane() {
+                return Ok(());
+            }
             return Err((
                 "runner_offline".into(),
                 format!("Target pane '{}' has no live runner", pane.id),
@@ -880,7 +916,10 @@ impl TmatedEngine {
             );
             return;
         };
-        if let Err((code, message)) = self.verify_live_target(&pane, job.require_agent).await {
+        if let Err((code, message)) = self
+            .verify_live_target(&pane, job.require_agent, job.mode)
+            .await
+        {
             if code == "runner_offline" || code == "pane_not_running" {
                 let mut dead_sess = pane;
                 dead_sess.status = PaneStatus::Completed;
@@ -899,6 +938,8 @@ impl TmatedEngine {
             );
             return;
         }
+
+        let has_runner_socket = pane.runner_socket.is_some();
 
         // Subscribe to agent hooks BEFORE writing/enqueueing so we never miss fast TurnStarted/TurnCompleted.
         let mut turn_started_rx = self.agent_control.subscribe_turn_started();
@@ -943,9 +984,14 @@ impl TmatedEngine {
                 }
             }
             DispatchMode::Context => {
-                let src = Some(format!("dispatch:{dispatch_id}"));
-                self.agent_control
-                    .enqueue_context(&pane_id, job.full_payload.clone(), src);
+                if !job.context_enqueued {
+                    let src = job
+                        .context_source
+                        .clone()
+                        .or_else(|| Some(format!("dispatch:{dispatch_id}")));
+                    self.agent_control
+                        .enqueue_context(&pane_id, job.full_payload.clone(), src);
+                }
             }
         }
 
@@ -1033,7 +1079,14 @@ impl TmatedEngine {
                 }
             };
 
-            let read_fut = self.handle_read_terminal(pane_id.clone(), cursor, Some(350), false);
+            let read_fut = async {
+                if has_runner_socket {
+                    self.handle_read_terminal(pane_id.clone(), cursor, Some(350), false)
+                        .await
+                } else {
+                    std::future::pending::<ClientResponse>().await
+                }
+            };
 
             tokio::select! {
                 _ = cancel_rx.changed() => {
