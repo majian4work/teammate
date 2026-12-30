@@ -15,8 +15,10 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 ## 1. Architecture & Strict Dependency Boundaries
 
 - **Core Domain Hierarchy & Addressing (`Server -> Workspace -> Tab -> Pane` + `Team`)**:
+  - **Owner-Authoritative Synced State**: Every state that must stay consistent across clients or Mesh peers is decided, persisted, and replicated exclusively by the owning `tmated`. Desktop and CLI are pure presenters — never run local election logic or store synced state in machine-local prefs.
+  - **ID-Only Identity, Display-Only Name**: A Workspace is identified solely by its stable ID `ws-*` (and ephemeral short address `server/wN`, resolved right before use). Its `name` is a pure UI display attribute that may duplicate and change on `cd`; no protocol key, storage key, lookup, grouping, or filesystem path may depend on `name`.
   - **Server** (`server_id`, slug-safe `[a-zA-Z0-9._-]`, never contains `/`): a machine running `tmated` (`local` or a remote Mesh peer).
-  - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, its Tabs, and an automatically elected **Lead Tab/Pane** whose live `cd` (OSC 7 / Windows OSC 9;9 / Linux `/proc/<pid>/cwd`) tracks the Workspace's `root_path` and sidebar name.
+  - **Workspace** (`w1`, `w2`, …): a container of Tabs/Panes on a Server, keyed solely by `ws-*` (multiple Workspaces may share the same directory; see `docs/design/WORKSPACE.md`). Its owner `tmated` maintains a sticky **Lead Pane** (`WorkspaceRecord.lead_pane_id`) whose live `cd` (OSC 7 / Windows OSC 9;9 / Linux `/proc/<pid>/cwd`) updates `WorkspaceRecord.root_path` and (unless `name_pinned`) its sidebar display `name`.
   - **Tab** (`t1`, `t2`, …): an interactive view inside a Workspace.
   - **Pane** (`p1`, `p2`, …): a single PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab (an unsplit Tab has one Pane `p1`).
   - **Team**: a daemon-managed, Mesh-synced group linking Panes across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch). Cross-machine work is coordinated by agents themselves (git, `tmate_dispatch_pane`); Teammate provides no handoff/remote-verify primitive.

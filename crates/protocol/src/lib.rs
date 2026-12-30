@@ -392,6 +392,10 @@ pub enum ClientRequest {
         cols: Option<u16>,
         #[serde(default)]
         rows: Option<u16>,
+        /// When `true`, always allocate a brand-new Workspace (`ws-*`, smallest-free `wN`)
+        /// even if another Workspace on `server_id` currently has the same `root_path`.
+        #[serde(default)]
+        new_workspace: bool,
     },
     StopPane {
         pane_id: PaneId,

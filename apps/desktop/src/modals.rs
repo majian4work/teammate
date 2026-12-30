@@ -33,7 +33,9 @@ impl TmateApp {
             ActiveModal::CreateTeam | ActiveModal::AddTeamMember | ActiveModal::AddBotRule => {
                 px(440.0)
             }
-            ActiveModal::RenamePane { .. } | ActiveModal::RenameServer { .. } => px(420.0),
+            ActiveModal::RenamePane { .. }
+            | ActiveModal::RenameServer { .. }
+            | ActiveModal::RenameTeamMemberAlias { .. } => px(420.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::QuickSwitcher { .. } => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
@@ -51,6 +53,9 @@ impl TmateApp {
             ActiveModal::RenamePane { .. } => self.render_rename_pane_modal(cx).into_any_element(),
             ActiveModal::RenameServer { server_id } => self
                 .render_rename_server_modal(&server_id, cx)
+                .into_any_element(),
+            ActiveModal::RenameTeamMemberAlias { .. } => self
+                .render_rename_team_member_alias_modal(cx)
                 .into_any_element(),
             ActiveModal::ServerEnv {
                 server_id,
@@ -162,6 +167,7 @@ impl TmateApp {
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| self.ns_server_id.clone());
+        let picker_server_id = current_server_id.clone();
 
         let server_picker =
             Button::new("ns-srv-picker")
@@ -177,7 +183,7 @@ impl TmateApp {
                         let weak = weak.clone();
                         menu = menu.item(
                             PopupMenuItem::new(format!("● {}", server_short_name(loc, srv)))
-                                .checked(sid == current_server_id)
+                                .checked(sid == picker_server_id)
                                 .on_click(move |_, window, cx| {
                                     let sid = sid.clone();
                                     _ = weak.update(cx, |this, cx| {
@@ -202,6 +208,9 @@ impl TmateApp {
             .map(|s| s.id == "local" || s.is_local_alias)
             .unwrap_or(self.ns_server_id == "local");
         let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
+        let raw_cwd = self.ns_cwd_input.read(cx).value().to_string();
+        let cwd_trimmed = raw_cwd.trim();
+        let can_submit = is_online && !cwd_trimmed.is_empty();
         let mut cwd_row = h_flex().gap_2().items_center().child(
             div()
                 .flex_1()
@@ -386,7 +395,7 @@ impl TmateApp {
                             .primary()
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
-                            .disabled(!is_online)
+                            .disabled(!can_submit)
                             .label(t(loc, TextKey::ActionStartPane))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_new_pane(window, cx);

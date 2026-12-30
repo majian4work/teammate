@@ -1,88 +1,22 @@
 use crate::*;
 
 impl TmateApp {
-    /// Returns true if `pane_id` is currently the Lead tab/pane for `group_id`.
+    /// Returns true if `pane_id` is currently the owner-elected Lead pane for `group_id`.
+    /// Desktop never performs local Lead election; `WorkspaceRecord.lead_pane_id` is the single
+    /// source of truth.
     pub(crate) fn is_workspace_lead_pane(&self, group_id: &str, pane_id: &str) -> bool {
-        if let Some(lead) = self.workspace_lead_sessions.get(group_id) {
-            return lead == pane_id;
-        }
-        elect_workspace_lead_pane(&self.snapshot.sessions, group_id, None).as_deref()
+        self.workspace_record_for_key(group_id)
+            .and_then(|w| w.lead_pane_id.as_deref())
             == Some(pane_id)
     }
 
-    /// Re-elects Lead tab/pane for every live workspace and syncs `workspace_root_paths` whenever
-    /// leadership transfers (e.g. previous Lead pane/tab closed). Returns `true` if the active
-    /// workspace's root path changed so callers can refresh the Files/Git inspector.
-    pub(crate) fn sync_workspace_leads(&mut self, sessions: &[PaneRecord]) -> bool {
-        let active_gid = self.active_pane_group_id();
-        let mut live_gids = std::collections::BTreeSet::new();
-        for s in sessions {
-            if !Self::is_self_evolve_pane(s)
-                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-            {
-                live_gids.insert(s.workspace_key().to_string());
-            }
-        }
-
-        let mut prefs_changed = false;
-        let mut active_root_changed = false;
-
-        let stale_gids: Vec<String> = self
-            .workspace_lead_sessions
-            .keys()
-            .filter(|gid| !live_gids.contains(*gid))
-            .cloned()
-            .collect();
-        for gid in stale_gids {
-            self.workspace_lead_sessions.remove(&gid);
-            prefs_changed = true;
-        }
-
-        for gid in live_gids {
-            let prev = self.workspace_lead_sessions.get(&gid).cloned();
-            let elected = elect_workspace_lead_pane(sessions, &gid, prev.as_deref());
-            if let Some(new_sid) = elected {
-                if prev.as_deref() != Some(new_sid.as_str()) {
-                    self.workspace_lead_sessions
-                        .insert(gid.clone(), new_sid.clone());
-                    prefs_changed = true;
-                }
-
-                // Always keep the workspace root aligned with the Lead's live CWD
-                // (covers both lead-tab transfer and runner `/proc/<pid>/cwd` updates).
-                if let Some(lead_sess) = sessions.iter().find(|s| s.id == new_sid) {
-                    let new_cwd = self.pane_display_cwd(lead_sess);
-                    if !new_cwd.trim().is_empty()
-                        && self.workspace_root_paths.get(&gid).map(String::as_str)
-                            != Some(new_cwd.as_str())
-                    {
-                        self.workspace_root_paths.insert(gid.clone(), new_cwd);
-                        prefs_changed = true;
-                        if active_gid.as_deref() == Some(gid.as_str()) {
-                            active_root_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if prefs_changed {
-            self.persist_ui_prefs();
-        }
-        active_root_changed
-    }
-
-    /// Resolve a Workspace's canonical root directory: follows its Lead tab/pane's live CWD.
+    /// Resolve a Workspace's canonical root directory from the owner-authoritative
+    /// `WorkspaceRecord.root_path` (falling back to the pane's CWD only if the record is missing).
     pub(crate) fn workspace_root_dir(&self, group_id: &str, fallback_sess: &PaneRecord) -> String {
-        if let Some(root) = self.workspace_root_paths.get(group_id)
-            && !root.trim().is_empty()
+        if let Some(ws) = self.workspace_record_for_key(group_id)
+            && !ws.root_path.trim().is_empty()
         {
-            return root.clone();
-        }
-        if let Some(lead_id) = self.workspace_lead_sessions.get(group_id)
-            && let Some(lead_sess) = self.snapshot.sessions.iter().find(|s| &s.id == lead_id)
-        {
-            return self.pane_display_cwd(lead_sess);
+            return ws.root_path.clone();
         }
         self.pane_display_cwd(fallback_sess)
     }

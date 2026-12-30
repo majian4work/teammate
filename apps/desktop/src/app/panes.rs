@@ -187,8 +187,7 @@ impl TmateApp {
                 match res {
                     Ok(snap) => {
                         this.local_protocol_mismatch = None;
-                        this.sync_tabs_with_snapshot(&snap);
-                        this.snapshot = snap;
+                        this.apply_snapshot(snap, cx);
                     }
                     Err(tmate_client::ClientError::ProtocolMismatch {
                         daemon_version,
@@ -269,7 +268,6 @@ impl TmateApp {
             }
         }
 
-        self.sync_workspace_leads(&snap.sessions);
         Self::reconcile_pending_split_with_snapshot(
             &mut self.pending_split_root,
             &mut self.pending_split_wait_pane_id,
@@ -319,8 +317,6 @@ impl TmateApp {
             }
         }
 
-        self.purge_pane_group_prefs(&group_id);
-
         if closed_selected {
             let same_server_next = closed_server_id.as_deref().and_then(|srv_id| {
                 self.open_terminal_tabs
@@ -368,17 +364,6 @@ impl TmateApp {
                 });
             })
             .detach();
-        }
-    }
-
-    /// Remove all persisted UI state associated with a closed logical session group.
-    pub(crate) fn purge_pane_group_prefs(&mut self, group_id: &str) {
-        let mut changed = self.workspace_root_paths.remove(group_id).is_some();
-        if self.workspace_lead_sessions.remove(group_id).is_some() {
-            changed = true;
-        }
-        if changed {
-            self.persist_ui_prefs();
         }
     }
 
@@ -477,23 +462,6 @@ impl TmateApp {
             }
         }
 
-        // If this was the last live tab in its logical session group, purge persisted prefs;
-        // otherwise re-elect the Workspace's Lead tab/pane and sync its root path if it changed.
-        let mut lead_root_changed = false;
-        if let Some(ref gid) = closed_group_id {
-            let group_still_live = self.snapshot.sessions.iter().any(|s| {
-                !Self::is_self_evolve_pane(s)
-                    && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-                    && s.workspace_key() == gid
-            });
-            if !group_still_live {
-                self.purge_pane_group_prefs(gid);
-            } else {
-                let sessions_clone = self.snapshot.sessions.clone();
-                lead_root_changed = self.sync_workspace_leads(&sessions_clone);
-            }
-        }
-
         if self.selected_pane_id.as_deref() == Some(sid.as_str()) {
             let same_group_next = closed_group_id.as_deref().and_then(|gid| {
                 self.open_terminal_tabs
@@ -530,11 +498,6 @@ impl TmateApp {
                 }
             });
             self.selected_pane_id = next_sid;
-        }
-
-        if lead_root_changed && self.right_panel_open {
-            self.current_files_dir.clear();
-            self.refresh_workspace_inspector(cx);
         }
 
         cx.notify();
@@ -1121,8 +1084,7 @@ impl TmateApp {
                         .take();
                     if weak
                         .update(cx, |this, cx| {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             this.migrate_legacy_workspace_aliases(cx);
                             if this.active_view == ActiveView::TeamChat {
                                 this.refresh_active_team_messages(cx);
@@ -1385,6 +1347,36 @@ impl TmateApp {
         });
     }
 
+    /// Apply a freshly fetched `WorkbenchSnapshot` and react to authoritative Lead/root changes
+    /// on the currently active workspace (keeping Files/Changes inspector & file watcher in sync).
+    pub(crate) fn apply_snapshot(&mut self, snap: WorkbenchSnapshot, cx: &mut Context<Self>) {
+        let active_gid = self.active_pane_group_id();
+        let root_or_lead_changed = active_gid.as_deref().is_some_and(|gid| {
+            let prev = self.snapshot.workspaces.iter().find(|w| w.id == gid);
+            let next = snap.workspaces.iter().find(|w| w.id == gid);
+            Self::workspace_root_or_lead_changed(prev, next)
+        });
+        self.sync_tabs_with_snapshot(&snap);
+        self.snapshot = snap;
+        if root_or_lead_changed {
+            self.current_files_dir.clear();
+            self.sync_workspace_file_watch_if_changed(cx);
+            if self.right_panel_open {
+                self.refresh_workspace_inspector(cx);
+            }
+        }
+    }
+
+    pub(crate) fn workspace_root_or_lead_changed(
+        prev: Option<&tmate_domain::WorkspaceRecord>,
+        next: Option<&tmate_domain::WorkspaceRecord>,
+    ) -> bool {
+        match (prev, next) {
+            (Some(a), Some(b)) => a.root_path != b.root_path || a.lead_pane_id != b.lead_pane_id,
+            _ => false,
+        }
+    }
+
     pub(crate) fn apply_terminal_chunks(
         &mut self,
         chunks: &[tmate_protocol::TerminalChunk],
@@ -1393,7 +1385,6 @@ impl TmateApp {
     ) -> Vec<(String, Vec<u8>)> {
         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
         let viewport_size = self.last_viewport_size;
-        let mut cwd_updates: Vec<(String, String)> = Vec::new();
         let mut gap_panes: Vec<String> = Vec::new();
         let mut sync_panes: Vec<String> = Vec::new();
 
@@ -1453,19 +1444,12 @@ impl TmateApp {
                     &chunk.data
                 };
                 if !slice.is_empty() {
-                    let prev_cwd = buf.grid.cwd().map(str::to_string);
                     let generated = buf.grid.feed(slice);
                     buf.scrollbar.sync_alt_screen(buf.grid.is_alt_screen());
                     if !is_initial_replay {
                         for bytes in generated {
                             all_answerbacks.push((chunk.pane_id.clone(), bytes));
                         }
-                    }
-                    let next_cwd = buf.grid.cwd().map(str::to_string);
-                    if next_cwd != prev_cwd
-                        && let Some(cwd) = next_cwd
-                    {
-                        cwd_updates.push((chunk.pane_id.clone(), cwd));
                     }
                 }
                 buf.next_offset = chunk.next_offset;
@@ -1494,34 +1478,6 @@ impl TmateApp {
         }
         for pid in sync_panes {
             self.schedule_sync_update_flush(pid, cx);
-        }
-
-        let mut prefs_changed = false;
-        let mut refresh_inspector = false;
-        let active_gid = self.active_pane_group_id();
-        for (sid, cwd) in cwd_updates {
-            if let Some(gid) = self
-                .snapshot
-                .sessions
-                .iter()
-                .find(|s| s.id == sid)
-                .map(|s| s.workspace_key().to_string())
-                && self.is_workspace_lead_pane(&gid, &sid)
-                && self.workspace_root_paths.get(&gid).map(String::as_str) != Some(cwd.as_str())
-            {
-                self.workspace_root_paths.insert(gid.clone(), cwd);
-                prefs_changed = true;
-                if active_gid.as_deref() == Some(gid.as_str()) && self.right_panel_open {
-                    self.current_files_dir.clear();
-                    refresh_inspector = true;
-                }
-            }
-        }
-        if prefs_changed {
-            self.persist_ui_prefs();
-        }
-        if refresh_inspector {
-            self.refresh_workspace_inspector(cx);
         }
         all_answerbacks
     }
@@ -3134,35 +3090,27 @@ impl TmateApp {
         self.ns_selected_aliases.clear();
         self.ns_advanced_expanded = false;
         let cwd = self.default_cwd_for_server(&self.ns_server_id);
-        self.ns_cwd_input
-            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        let focus_cwd = cwd.is_empty();
+        self.ns_cwd_input.update(cx, |s, cx| {
+            s.set_value(cwd, window, cx);
+            if focus_cwd {
+                s.focus(window, cx);
+            }
+        });
         self.active_modal = Some(ActiveModal::NewSession);
         cx.notify();
     }
 
     pub(crate) fn default_cwd_for_server(&self, server_id: &str) -> String {
-        if let Some(active) = self.active_pane()
-            && active.server_id == server_id
-            && !active.working_dir.is_empty()
-        {
-            return active.working_dir.clone();
-        }
         if let Some(srv) = self.snapshot.servers.iter().find(|s| s.id == server_id)
-            && let Some(root) = srv.default_workspace_root.clone()
-            && !root.is_empty()
+            && let Some(root) = srv.default_workspace_root.as_deref()
         {
-            return root;
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
-        if let Some(sess) = self.snapshot.sessions.iter().find(|s| {
-            s.server_id == server_id && !s.working_dir.is_empty() && !Self::is_self_evolve_pane(s)
-        }) {
-            return sess.working_dir.clone();
-        }
-        if server_id == "local" {
-            self.active_working_dir()
-        } else {
-            "~".to_string()
-        }
+        "~".to_string()
     }
 
     pub(crate) fn recent_dirs_for_server(&self, server_id: &str) -> Vec<String> {
@@ -3285,14 +3233,30 @@ impl TmateApp {
         self.ns_use_devcontainer = false;
         self.ns_selected_aliases.clear();
         let cwd = self.default_cwd_for_server(&server_id);
-        self.ns_cwd_input
-            .update(cx, |s, cx| s.set_value(cwd, window, cx));
+        let focus_cwd = cwd.is_empty();
+        self.ns_cwd_input.update(cx, |s, cx| {
+            s.set_value(cwd, window, cx);
+            if focus_cwd {
+                s.focus(window, cx);
+            }
+        });
         cx.notify();
     }
 
     pub(crate) fn submit_new_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let server_id = self.ns_server_id.clone();
         let cwd = self.ns_cwd_input.read(cx).value().trim().to_string();
+        if cwd.is_empty() {
+            return;
+        }
+        let server_online = self
+            .snapshot
+            .servers
+            .iter()
+            .any(|s| s.id == server_id && s.status == tmate_domain::ServerStatus::Online);
+        if !server_online {
+            return;
+        }
         let title_raw = self.ns_title_input.read(cx).value().trim().to_string();
         let title = if title_raw.is_empty() {
             None
@@ -3322,7 +3286,7 @@ impl TmateApp {
                 .spawn(async move {
                     rt.block_on(async move {
                         let sess = client
-                            .create_pane_with_size(
+                            .create_pane_with_options(
                                 server_id,
                                 if cwd.is_empty() { ".".into() } else { cwd },
                                 None,
@@ -3336,6 +3300,7 @@ impl TmateApp {
                                 None,
                                 cols,
                                 rows,
+                                true,
                             )
                             .await
                             .map_err(|e| e.to_string())?;
@@ -3348,8 +3313,7 @@ impl TmateApp {
                 match res {
                     Ok((sess, maybe_snap)) => {
                         let applied_snap = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             true
                         } else {
                             false
@@ -3406,8 +3370,9 @@ impl TmateApp {
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
+                        let new_workspace = workspace_id.is_none();
                         let sess = client
-                            .create_pane_with_size(
+                            .create_pane_with_options(
                                 server_id,
                                 working_dir,
                                 None,
@@ -3421,6 +3386,7 @@ impl TmateApp {
                                 None,
                                 cols,
                                 rows,
+                                new_workspace,
                             )
                             .await
                             .map_err(|e| e.to_string())?;
@@ -3434,8 +3400,7 @@ impl TmateApp {
                     Ok((sess, maybe_snap)) => {
                         this.banner_message = None;
                         let applied_snap = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             true
                         } else {
                             false

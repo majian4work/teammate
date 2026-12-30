@@ -1,0 +1,13 @@
+{
+  "id": "ws-alpha",
+  "workspace_num": 1,
+  "name": "teammate",
+  "primary_server_id": "node-owner",
+  "root_path": "/home/dev/teammate",
+  "lead_pane_id": "pane-lead-1",
+  "ownership": "active",
+  "repos": [],
+  "root_files": [],
+  "auto_checkpoint_enabled": false,
+  "updated_at": "1970-01-01T00:00:00Z"
+}

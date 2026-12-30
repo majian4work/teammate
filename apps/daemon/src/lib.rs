@@ -1271,6 +1271,7 @@ impl TmatedEngine {
             );
         }
         self.backfill_local_workspace_auto_names();
+        self.backfill_team_member_aliases_on_owner();
 
         // Read-only discovery from ~/.ssh/config (never overwrites online Mesh peers).
         self.sync_ssh_config_servers()?;
@@ -2701,6 +2702,7 @@ impl TmatedEngine {
                     tab_num,
                     cols,
                     rows,
+                    new_workspace,
                 } => {
                     self.handle_create_pane(
                         server_id,
@@ -2716,6 +2718,7 @@ impl TmatedEngine {
                         tab_num,
                         cols,
                         rows,
+                        new_workspace,
                         is_forwarded,
                     )
                     .await
@@ -5099,7 +5102,7 @@ mod env_sync_tests {
         }
         let stored_ws = engine.store.get_workspace(&ws.id).unwrap().unwrap();
         assert_eq!(stored_ws.name, "sub");
-        assert_eq!(stored_ws.root_path, ws.root_path);
+        assert_eq!(stored_ws.root_path, next_dir_str);
 
         // 2. Runner reports detected_agent cleared (checked=true, agent=None).
         engine.apply_runner_output_metadata("pane-r3", None, None, true, false, None);

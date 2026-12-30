@@ -226,6 +226,7 @@ impl TmatedEngine {
         tab_num: Option<u32>,
         cols: Option<u16>,
         rows: Option<u16>,
+        new_workspace: bool,
         is_forwarded: bool,
     ) -> ClientResponse {
         self.handle_create_pane_with_placement(
@@ -242,6 +243,7 @@ impl TmatedEngine {
             tab_num,
             cols,
             rows,
+            new_workspace,
             is_forwarded,
             None,
         )
@@ -264,11 +266,41 @@ impl TmatedEngine {
         tab_num: Option<u32>,
         cols: Option<u16>,
         rows: Option<u16>,
+        new_workspace: bool,
         is_forwarded: bool,
         split_placement: Option<crate::handlers::layout::SplitPlacement>,
     ) -> ClientResponse {
+        let req_ws_id = workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if new_workspace && req_ws_id.is_some() {
+            return ClientResponse::Error {
+                code: "invalid_request".into(),
+                message: "cannot specify both workspace_id and new_workspace".into(),
+            };
+        }
+
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
-            let req_workspace_id = workspace_id.clone();
+            // Resolve `wN` (or `ws-*`) locally against mirrored workspace records before forwarding
+            // so the remote owner always receives a stable `ws-*` ID (avoiding stale `wN` reuse).
+            let forwarded_ws_id = match req_ws_id.as_deref() {
+                Some(selector) => match self.resolve_workspace_selector(&server_id, selector) {
+                    Some(ws) => Some(ws.id),
+                    None => {
+                        let display_server = self.display_server_slug(&server_id);
+                        return ClientResponse::Error {
+                            code: "not_found".into(),
+                            message: format!(
+                                "workspace '{selector}' not found on {display_server}"
+                            ),
+                        };
+                    }
+                },
+                None => None,
+            };
+            let req_workspace_id = forwarded_ws_id.clone();
             let req_working_dir = working_dir.clone();
             let req_workspace_name = workspace_name.clone();
             let req_tab_num = tab_num;
@@ -285,10 +317,11 @@ impl TmatedEngine {
                         aliases,
                         venv,
                         extra_args,
-                        workspace_id,
+                        workspace_id: forwarded_ws_id,
                         tab_num,
                         cols,
                         rows,
+                        new_workspace,
                     },
                 )
                 .await;
@@ -308,7 +341,7 @@ impl TmatedEngine {
                     let ws = req_workspace_id
                         .as_deref()
                         .filter(|id| !id.trim().is_empty())
-                        .and_then(|id| self.store.get_workspace(id).ok().flatten())
+                        .and_then(|id| self.resolve_workspace_selector(&server_id, id))
                         .or_else(|| {
                             let sid = sess.workspace_id.trim();
                             if sid.is_empty() {
@@ -323,9 +356,17 @@ impl TmatedEngine {
                             } else {
                                 req_working_dir.as_str()
                             };
-                            self.store
-                                .ensure_workspace(&server_id, dir, req_workspace_name)
-                                .ok()
+                            if new_workspace {
+                                self.store
+                                    .create_workspace(&server_id, dir, req_workspace_name)
+                                    .ok()
+                            } else {
+                                self.pick_workspace_for_path(&server_id, dir).or_else(|| {
+                                    self.store
+                                        .create_workspace(&server_id, dir, req_workspace_name)
+                                        .ok()
+                                })
+                            }
                         });
                     if let Some(ws) = ws {
                         sess.workspace_id = ws.id.clone();
@@ -410,34 +451,43 @@ impl TmatedEngine {
 
         let pane_id = new_id("pane");
 
-        // Resolve the existing Workspace when `workspace_id` is explicitly provided (new Tab/Pane
-        // inside an existing Workspace) or when an existing Workspace already owns
-        // `(server_id, normalized root_path)` so reopening a directory preserves its `ws-*` ID
-        // and `wX` number instead of churning identity.
-        let req_ws_id = workspace_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string);
-        let workspace = match req_ws_id
-            .as_deref()
-            .and_then(|id| self.store.get_workspace(id).ok().flatten())
-            .or_else(|| {
-                self.store
-                    .find_workspace_by_server_and_path(&server_id, &resolved_working_dir)
-                    .ok()
-                    .flatten()
-            }) {
-            Some(existing) => existing,
-            None => match self.store.create_workspace_with_id(
-                req_ws_id,
+        // Workspace resolution precedence (docs/design/WORKSPACE.md §4.2):
+        // 1. Explicit `workspace_id` (`ws-*` or `wN`) -> join that existing Workspace (or 404).
+        // 2. `new_workspace == true` -> always allocate a brand-new Workspace (`ws-*`, smallest-free `wN`).
+        // 3. Default (neither specified) -> join matching-`root_path` Workspace (preferring most
+        //    recently active Lead if >1), otherwise create a new Workspace.
+        let workspace = if let Some(ref selector) = req_ws_id {
+            match self.resolve_workspace_selector(&server_id, selector) {
+                Some(existing) => existing,
+                None => {
+                    let display_server = self.display_server_slug(&server_id);
+                    return ClientResponse::Error {
+                        code: "not_found".into(),
+                        message: format!("workspace '{selector}' not found on {display_server}"),
+                    };
+                }
+            }
+        } else if new_workspace {
+            match self.store.create_workspace(
                 &server_id,
                 &resolved_working_dir,
                 workspace_name.clone(),
             ) {
                 Ok(ws) => ws,
                 Err(e) => return err_resp("storage", e),
-            },
+            }
+        } else {
+            match self.pick_workspace_for_path(&server_id, &resolved_working_dir) {
+                Some(existing) => existing,
+                None => match self.store.create_workspace(
+                    &server_id,
+                    &resolved_working_dir,
+                    workspace_name.clone(),
+                ) {
+                    Ok(ws) => ws,
+                    Err(e) => return err_resp("storage", e),
+                },
+            }
         };
         let resolved_tab_num = match tab_num.filter(|&n| n > 0) {
             Some(n) => n,

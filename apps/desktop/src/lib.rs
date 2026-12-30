@@ -108,6 +108,12 @@ pub enum ActiveModal {
     RenamePane {
         group_id: String,
     },
+    RenameTeamMemberAlias {
+        team_id: String,
+        workspace_id: String,
+        pane_id: Option<String>,
+        server_id: String,
+    },
     RenameServer {
         server_id: String,
     },
@@ -538,8 +544,6 @@ pub(crate) struct UiPrefs {
     locale: Locale,
     terminal_font_size: f32,
     session_group_aliases: BTreeMap<String, String>,
-    workspace_root_paths: BTreeMap<String, String>,
-    workspace_lead_sessions: BTreeMap<String, String>,
     labs_bots_enabled: bool,
 }
 
@@ -549,8 +553,6 @@ impl Default for UiPrefs {
             locale: Locale::En,
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             session_group_aliases: BTreeMap::new(),
-            workspace_root_paths: BTreeMap::new(),
-            workspace_lead_sessions: BTreeMap::new(),
             labs_bots_enabled: false,
         }
     }
@@ -592,26 +594,6 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
                     .session_group_aliases
                     .insert(gid.to_string(), name.to_string());
             }
-        } else if let Some(rest) = line.strip_prefix("workspace_root.")
-            && let Some((gid, root)) = rest.split_once('=')
-        {
-            let gid = gid.trim();
-            let root = root.trim();
-            if !gid.is_empty() && !root.is_empty() {
-                prefs
-                    .workspace_root_paths
-                    .insert(gid.to_string(), root.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("workspace_lead.")
-            && let Some((gid, sid)) = rest.split_once('=')
-        {
-            let gid = gid.trim();
-            let sid = sid.trim();
-            if !gid.is_empty() && !sid.is_empty() {
-                prefs
-                    .workspace_lead_sessions
-                    .insert(gid.to_string(), sid.to_string());
-            }
         }
     }
     prefs
@@ -629,19 +611,6 @@ pub(crate) fn serialize_ui_prefs(prefs: &UiPrefs) -> String {
         let trimmed = clean.trim();
         if !gid.is_empty() && !trimmed.is_empty() {
             out.push_str(&format!("session_name.{gid}={trimmed}\n"));
-        }
-    }
-    for (gid, root) in &prefs.workspace_root_paths {
-        let clean = root.replace(['\r', '\n'], " ");
-        let trimmed = clean.trim();
-        if !gid.is_empty() && !trimmed.is_empty() {
-            out.push_str(&format!("workspace_root.{gid}={trimmed}\n"));
-        }
-    }
-    for (gid, sid) in &prefs.workspace_lead_sessions {
-        let trimmed = sid.trim();
-        if !gid.is_empty() && !trimmed.is_empty() {
-            out.push_str(&format!("workspace_lead.{gid}={trimmed}\n"));
         }
     }
     out
@@ -1302,15 +1271,13 @@ pub struct TmateApp {
     /// Owners known to reject `ClientRequest::RenameWorkspace` at a specific `daemon_version`
     /// signature (N-1 peers). Cleared/retried automatically once the owner's version changes.
     pub(crate) rename_workspace_unsupported_owners: std::collections::HashMap<String, String>,
-    pub(crate) workspace_root_paths: BTreeMap<String, String>,
-    /// Per-workspace Lead session (Pane or single-pane Tab) whose `cd` updates the workspace root
-    /// and default display name.
-    pub(crate) workspace_lead_sessions: BTreeMap<String, String>,
+    pub(crate) team_chat_error: Option<String>,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) rename_server_input: Entity<InputState>,
+    pub(crate) rename_team_member_alias_input: Entity<InputState>,
     pub(crate) daemon_reconnecting: bool,
     pub(crate) dirty_output_panes: std::collections::HashSet<String>,
     pub(crate) catchup_in_flight: std::collections::HashSet<String>,
@@ -1472,6 +1439,20 @@ impl TmateApp {
                 .placeholder("/path/to/workspace")
                 .default_value(default_cwd)
         });
+        let ns_cwd_sub = cx.subscribe_in(
+            &ns_cwd_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| {
+                if this.active_modal != Some(ActiveModal::NewSession) {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit_new_pane(window, cx),
+                    _ => {}
+                }
+            },
+        );
         let ns_title_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, TextKey::WorkspaceTitlePlaceholder))
@@ -1560,6 +1541,11 @@ impl TmateApp {
                 .placeholder(t(initial_locale, TextKey::RenameServerPlaceholder))
         });
 
+        let rename_team_member_alias_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::TeamRenameMemberAliasPlaceholder))
+        });
+
         let team_chat_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
@@ -1582,6 +1568,7 @@ impl TmateApp {
                 InputEvent::Change => {
                     this.team_ac_dismissed = false;
                     this.team_ac_selected = 0;
+                    this.team_chat_error = None;
                     cx.notify();
                 }
                 _ => {}
@@ -1713,6 +1700,20 @@ impl TmateApp {
             |this, _entity, event: &InputEvent, _window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     this.confirm_rename_server(cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+
+        let rename_team_member_alias_sub = cx.subscribe_in(
+            &rename_team_member_alias_input,
+            window,
+            |this, _entity, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_rename_team_member_alias(cx);
                 }
                 InputEvent::Change => {
                     cx.notify();
@@ -2144,13 +2145,13 @@ impl TmateApp {
             alias_migration_in_flight: std::collections::HashSet::new(),
             alias_migration_retry_after: std::collections::HashMap::new(),
             rename_workspace_unsupported_owners: std::collections::HashMap::new(),
-            workspace_root_paths: ui_prefs.workspace_root_paths,
-            workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
+            team_chat_error: None,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             agent_diagnostics: None,
             dynamic_creds_probing: false,
             rename_session_input,
             rename_server_input,
+            rename_team_member_alias_input,
             daemon_reconnecting: false,
             dirty_output_panes: std::collections::HashSet::new(),
             catchup_in_flight: std::collections::HashSet::new(),
@@ -2260,8 +2261,10 @@ impl TmateApp {
             last_saved_window_state: window_state::capture_window_state(window, cx),
             _subscriptions: vec![
                 search_sub,
+                ns_cwd_sub,
                 rename_sub,
                 rename_server_sub,
+                rename_team_member_alias_sub,
                 add_srv_search_sub,
                 team_chat_sub,
                 team_new_name_sub,
@@ -2343,8 +2346,7 @@ impl TmateApp {
                     match snap_res {
                         Ok(snap) => {
                             this.local_protocol_mismatch = None;
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
+                            this.apply_snapshot(snap, cx);
                             this.migrate_legacy_workspace_aliases(cx);
                         }
                         Err(tmate_client::ClientError::ProtocolMismatch {
@@ -2784,66 +2786,6 @@ pub(crate) fn clean_terminal_tab_title(raw: &str) -> String {
 
 /// Computes `(local_needs_update, outdated_online_remote_ids)` matching the
 /// per-node `Up to date` badges in `render_servers_updates_tab`.
-/// Elects the Lead tab/pane for a Workspace:
-/// 1. Keeps `current_lead_id` if it is still live in `group_id`.
-/// 2. If the previous Lead closed/exited and other live panes remain in the same `tab_num`,
-///    promotes the next pane (`pane_num > prev.pane_num`, else lowest remaining `pane_num`).
-/// 3. If that tab has no live panes left, promotes the first pane of the next live tab
-///    (`tab_num > prev.tab_num`, else lowest remaining `(tab_num, pane_num)`).
-/// 4. On initial election (no previous Lead), picks the lowest live `(tab_num, pane_num)`.
-pub(crate) fn elect_workspace_lead_pane(
-    sessions: &[PaneRecord],
-    group_id: &str,
-    current_lead_id: Option<&str>,
-) -> Option<String> {
-    let mut live: Vec<&PaneRecord> = sessions
-        .iter()
-        .filter(|s| {
-            !TmateApp::is_self_evolve_pane(s)
-                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-                && s.workspace_key() == group_id
-        })
-        .collect();
-    if live.is_empty() {
-        return None;
-    }
-
-    if let Some(cur) = current_lead_id
-        && live.iter().any(|s| s.id == cur)
-    {
-        return Some(cur.to_string());
-    }
-
-    live.sort_by(|a, b| {
-        a.tab_num
-            .cmp(&b.tab_num)
-            .then(a.pane_num.cmp(&b.pane_num))
-            .then(a.created_at.cmp(&b.created_at))
-            .then(a.id.cmp(&b.id))
-    });
-
-    if let Some(prev_id) = current_lead_id
-        && let Some(prev) = sessions.iter().find(|s| s.id == prev_id)
-    {
-        // Rule 1: Next pane within the same tab.
-        let same_tab: Vec<&&PaneRecord> =
-            live.iter().filter(|s| s.tab_num == prev.tab_num).collect();
-        if !same_tab.is_empty() {
-            if let Some(next_pane) = same_tab.iter().find(|s| s.pane_num > prev.pane_num) {
-                return Some(next_pane.id.clone());
-            }
-            return Some(same_tab[0].id.clone());
-        }
-
-        // Rule 2: First pane of the next tab in this workspace.
-        if let Some(next_tab) = live.iter().find(|s| s.tab_num > prev.tab_num) {
-            return Some(next_tab.id.clone());
-        }
-    }
-
-    live.first().map(|s| s.id.clone())
-}
-
 pub(crate) fn compute_outdated_release_targets(
     latest_release_ver: &str,
     local_daemon_ver: &str,
@@ -3734,57 +3676,48 @@ mod tests {
         assert_eq!(parse_ssh_command("ssh"), None);
     }
 
+    /// Static regression guard (FU98): Desktop must NEVER perform local workspace Lead election
+    /// or persist `workspace_lead_sessions` / `workspace_root_paths` in local UI prefs.
+    /// `WorkspaceRecord.lead_pane_id` and `WorkspaceRecord.root_path` from the owner daemon are
+    /// the single source of truth.
     #[test]
-    fn workspace_lead_election_follows_pane_then_next_tab_then_wraps() {
-        use crate::elect_workspace_lead_pane;
-
-        let mk = |id: &str, tab: u32, pane: u32, status: PaneStatus| PaneRecord {
-            id: id.into(),
-            workspace_id: "ws-1".into(),
-            tab_num: tab,
-            pane_num: pane,
-            status,
-            ..Default::default()
-        };
-
-        // Initial election picks t1/p1.
-        let mut sessions = vec![
-            mk("s-t1-p1", 1, 1, PaneStatus::Running),
-            mk("s-t1-p2", 1, 2, PaneStatus::Running),
-            mk("s-t2-p1", 2, 1, PaneStatus::Running),
-            mk("s-t3-p1", 3, 1, PaneStatus::Running),
+    fn desktop_never_locally_elects_workspace_lead() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = manifest_dir.join("src");
+        let forbidden = [
+            "fn elect_workspace_lead_pane",
+            "workspace_lead_sessions",
+            "workspace_root_paths",
+            "\"workspace_lead.\"",
+            "\"workspace_root.\"",
         ];
-        assert_eq!(
-            elect_workspace_lead_pane(&sessions, "ws-1", None).as_deref(),
-            Some("s-t1-p1")
-        );
-
-        // Current lead stays lead while live.
-        assert_eq!(
-            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
-            Some("s-t1-p1")
-        );
-
-        // Closing Lead pane t1/p1 promotes next pane in same tab (t1/p2).
-        sessions[0].status = PaneStatus::Completed;
-        assert_eq!(
-            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p1")).as_deref(),
-            Some("s-t1-p2")
-        );
-
-        // Closing last pane of t1 (t1/p2) promotes first pane of next tab (t2/p1).
-        sessions[1].status = PaneStatus::Completed;
-        assert_eq!(
-            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t1-p2")).as_deref(),
-            Some("s-t2-p1")
-        );
-
-        // Closing t3/p1 when t2/p1 is the only earlier remaining tab wraps cleanly to t2/p1.
-        sessions[3].status = PaneStatus::Completed;
-        assert_eq!(
-            elect_workspace_lead_pane(&sessions, "ws-1", Some("s-t3-p1")).as_deref(),
-            Some("s-t2-p1")
-        );
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&src_dir, &mut files);
+        for file in files {
+            let content = std::fs::read_to_string(&file).unwrap();
+            let code_only = content
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(content.as_str());
+            for pat in forbidden {
+                assert!(
+                    !code_only.contains(pat),
+                    "Desktop file {} must not contain forbidden local-lead pattern `{}`",
+                    file.display(),
+                    pat
+                );
+            }
+        }
     }
 
     #[test]
@@ -5763,5 +5696,48 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
+    }
+
+    #[test]
+    fn snapshot_apply_detects_active_workspace_root_or_lead_changes() {
+        let ws_a = tmate_domain::WorkspaceRecord {
+            id: "ws-1".into(),
+            root_path: "/tmp/alpha".into(),
+            lead_pane_id: Some("pane-1".into()),
+            ..Default::default()
+        };
+        assert!(!TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_a),
+        ));
+        let mut ws_cd = ws_a.clone();
+        ws_cd.root_path = "/tmp/beta".into();
+        assert!(TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_cd),
+        ));
+        let mut ws_handover = ws_a.clone();
+        ws_handover.lead_pane_id = Some("pane-2".into());
+        assert!(TmateApp::workspace_root_or_lead_changed(
+            Some(&ws_a),
+            Some(&ws_handover),
+        ));
+        assert!(!TmateApp::workspace_root_or_lead_changed(None, Some(&ws_a)));
+
+        // Static guard: Files/Changes refresh must be driven by authoritative snapshot apply,
+        // never prematurely inside `apply_terminal_chunks` on raw OSC 7 before snapshot updates.
+        let panes_src = include_str!("app/panes.rs");
+        let chunks_start = panes_src
+            .find("pub(crate) fn apply_terminal_chunks(")
+            .expect("apply_terminal_chunks must exist");
+        let chunks_end = panes_src[chunks_start..]
+            .find("pub(crate) fn schedule_sync_update_flush(")
+            .map(|rel| chunks_start + rel)
+            .expect("schedule_sync_update_flush must follow apply_terminal_chunks");
+        let chunks_body = &panes_src[chunks_start..chunks_end];
+        assert!(
+            !chunks_body.contains("refresh_workspace_inspector"),
+            "apply_terminal_chunks must not prematurely call refresh_workspace_inspector"
+        );
     }
 }

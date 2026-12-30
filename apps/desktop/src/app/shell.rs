@@ -659,8 +659,7 @@ impl TmateApp {
                                     match res {
                                         Ok(snap) => {
                                             this.local_protocol_mismatch = None;
-                                            this.sync_tabs_with_snapshot(&snap);
-                                            this.snapshot = snap;
+                                            this.apply_snapshot(snap, cx);
                                             this.start_l1_subscription(cx);
                                         }
                                         Err(e) => {

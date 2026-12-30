@@ -1328,6 +1328,49 @@ impl TmateApp {
             _ => None,
         };
 
+        let rename_team_member_item = match &target {
+            crate::RowOverflowTarget::RemoveTeamMember {
+                workspace_id,
+                pane_id,
+            } => {
+                let ws_id = workspace_id.clone();
+                let pid = pane_id.clone();
+                Some(
+                    h_flex()
+                        .id("row-overflow-rename-team-member-alias")
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .hover(|h| h.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.row_overflow_menu = None;
+                            this.open_rename_team_member_alias_modal(
+                                ws_id.clone(),
+                                pid.clone(),
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(t(loc, TextKey::TeamRenameMemberAlias)),
+                )
+            }
+            _ => None,
+        };
+
         let rename_server_item = match &target {
             crate::RowOverflowTarget::ServerActions {
                 server_id,
@@ -1559,6 +1602,7 @@ impl TmateApp {
                             cx.stop_propagation();
                         })
                         .children(env_server_item)
+                        .children(rename_team_member_item)
                         .children(rename_server_item)
                         .children(restart_server_item)
                         .children(destructive_item),

@@ -366,12 +366,10 @@ impl TmatedEngine {
             .is_some();
         match scan_workspace(&server_id, &root_path, name) {
             Ok(mut ws) => {
-                if let Ok(Some(existing)) = self
-                    .store
-                    .find_workspace_by_server_and_path(&server_id, &ws.root_path)
-                {
+                if let Some(existing) = self.pick_workspace_for_path(&server_id, &ws.root_path) {
                     ws.id = existing.id;
                     ws.workspace_num = existing.workspace_num;
+                    ws.lead_pane_id = existing.lead_pane_id;
                     ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
                     ws.tab_layouts = existing.tab_layouts;
                     if explicit_name {
@@ -581,6 +579,7 @@ impl TmatedEngine {
                 None,
                 None,
                 None,
+                true,
                 false,
             )
             .await;
@@ -732,37 +731,160 @@ impl TmatedEngine {
         }
     }
 
-    /// Resolve the live Lead pane's `working_dir` for `workspace_id` (lowest `(tab_num, pane_num, id)`
-    /// among all live non-terminal panes, including `Idle`, `NeedsApproval`, and `WaitingCredential`
-    /// agent panes).
-    fn lead_pane_cwd_for_workspace(&self, workspace_id: &str) -> Option<String> {
-        let mut live: Vec<_> = self
-            .store
-            .list_panes()
-            .unwrap_or_default()
-            .into_iter()
+    /// Sticky owner-side Lead pane election (single source of truth for all clients and Mesh peers).
+    ///
+    /// Rules:
+    /// 1. Keep `prev_lead_id` if it is still a live non-self-evolve pane in `workspace_id`.
+    /// 2. If `prev_lead_id` exited, promote the next live pane in the same `tab_num`
+    ///    (`pane_num > prev.pane_num`, wrapping to lowest in `prev.tab_num`).
+    /// 3. If `prev.tab_num` has no live panes left, promote the first live pane in the next
+    ///    `tab_num > prev.tab_num` (wrapping to lowest `(tab_num, pane_num, created_at, id)`).
+    /// 4. Otherwise pick the lowest live pane by `(tab_num, pane_num, created_at, id)`.
+    pub(crate) fn elect_lead_pane_for_workspace(
+        prev_lead_id: Option<&str>,
+        all_panes: &[PaneRecord],
+        workspace_id: &str,
+    ) -> Option<PaneRecord> {
+        let mut live: Vec<&PaneRecord> = all_panes
+            .iter()
             .filter(|p| {
                 p.workspace_id == workspace_id
                     && !matches!(p.status, PaneStatus::Completed | PaneStatus::Failed)
-                    && !p.working_dir.trim().is_empty()
+                    && !p.workspace_name.starts_with("self-evolve-")
             })
             .collect();
+        if live.is_empty() {
+            return None;
+        }
         live.sort_by(|a, b| {
             a.tab_num
                 .cmp(&b.tab_num)
                 .then_with(|| a.pane_num.cmp(&b.pane_num))
+                .then_with(|| a.created_at.cmp(&b.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        live.into_iter().next().map(|p| p.working_dir)
+
+        if let Some(prev_id) = prev_lead_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(cur) = live.iter().find(|p| p.id == prev_id) {
+                return Some((*cur).clone());
+            }
+            if let Some(prev) = all_panes
+                .iter()
+                .find(|p| p.id == prev_id && p.workspace_id == workspace_id)
+            {
+                let same_tab: Vec<&PaneRecord> = live
+                    .iter()
+                    .copied()
+                    .filter(|p| p.tab_num == prev.tab_num)
+                    .collect();
+                if !same_tab.is_empty() {
+                    let chosen = same_tab
+                        .iter()
+                        .copied()
+                        .find(|p| p.pane_num > prev.pane_num)
+                        .unwrap_or(same_tab[0]);
+                    return Some(chosen.clone());
+                }
+                let chosen = live
+                    .iter()
+                    .copied()
+                    .find(|p| p.tab_num > prev.tab_num)
+                    .unwrap_or(live[0]);
+                return Some(chosen.clone());
+            }
+        }
+
+        Some(live[0].clone())
     }
 
-    /// Recompute the auto display `name` on the Workspace's owner daemon from the Lead pane's
-    /// live CWD (falling back to `ws.root_path`).
+    /// Resolve a workspace selector (`ws-*` stable ID or `wN` short number on `server_id`).
+    pub(crate) fn resolve_workspace_selector(
+        &self,
+        server_id: &str,
+        selector: &str,
+    ) -> Option<tmate_domain::WorkspaceRecord> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(Some(ws)) = self.store.get_workspace(trimmed) {
+            return Some(ws);
+        }
+        let rest = trimmed
+            .strip_prefix('w')
+            .or_else(|| trimmed.strip_prefix('W'))?;
+        let num: u32 = rest.parse().ok()?;
+        if num == 0 {
+            return None;
+        }
+        let target_server = self.resolve_server(server_id);
+        let target_node_id = target_server
+            .as_ref()
+            .and_then(|s| s.node_id.clone())
+            .or_else(|| {
+                self.is_local_server_id(server_id)
+                    .then(|| self.node_id.clone())
+            });
+        let target_srv_id = target_server.map(|s| s.id);
+        self.store.list_workspaces().ok()?.into_iter().find(|w| {
+            w.workspace_num == num
+                && (w.primary_server_id == server_id
+                    || target_node_id.as_deref() == Some(w.primary_server_id.as_str())
+                    || target_srv_id.as_deref() == Some(w.primary_server_id.as_str()))
+        })
+    }
+
+    /// Pick a single existing Workspace on `server_id` matching `path` for the default CLI/MCP
+    /// join convenience rule: prefers the workspace whose Lead pane was most recently active
+    /// (`lead.updated_at` desc), tie-breaking by `ws.updated_at` desc, then lowest `workspace_num`.
+    pub(crate) fn pick_workspace_for_path(
+        &self,
+        server_id: &str,
+        path: &str,
+    ) -> Option<tmate_domain::WorkspaceRecord> {
+        let mut candidates = self
+            .store
+            .find_workspaces_by_server_and_path(server_id, path)
+            .ok()?;
+        if candidates.len() <= 1 {
+            return candidates.pop();
+        }
+        let live_panes: std::collections::HashMap<String, chrono::DateTime<Utc>> = self
+            .store
+            .list_panes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !matches!(p.status, PaneStatus::Completed | PaneStatus::Failed))
+            .map(|p| (p.id, p.updated_at))
+            .collect();
+        candidates.sort_by(|a, b| {
+            let a_lead_ts = a
+                .lead_pane_id
+                .as_deref()
+                .and_then(|id| live_panes.get(id))
+                .copied();
+            let b_lead_ts = b
+                .lead_pane_id
+                .as_deref()
+                .and_then(|id| live_panes.get(id))
+                .copied();
+            b_lead_ts
+                .cmp(&a_lead_ts)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.workspace_num.cmp(&b.workspace_num))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        candidates.into_iter().next()
+    }
+
+    /// Re-elect the sticky Lead pane, update live `root_path` to the Lead pane's `working_dir`,
+    /// and recompute the auto display `name` (unless `name_pinned`) on the Workspace's owner daemon.
     ///
     /// - Strictly a no-op on non-owner nodes (owner-only write invariant).
-    /// - Never alters `ws.root_path` (`upsert_workspace` deduplicates by `(server, root_path)`,
-    ///   so moving `root_path` on `cd` would delete another Workspace rooted at the target path).
-    /// - Never alters `ws.name` while `ws.name_pinned` is `true`.
+    /// - Multiple Workspaces may freely share the same `root_path`; updating `root_path` on `cd`
+    ///   never deletes or collides with another Workspace.
+    /// - When `ws.name_pinned` is `true`, `lead_pane_id` and `root_path` still update normally
+    ///   while `ws.name` remains locked.
     pub(crate) fn sync_workspace_auto_name_on_owner(&self, workspace_id: &str, reason: &str) {
         if workspace_id.trim().is_empty() {
             return;
@@ -770,19 +892,37 @@ impl TmatedEngine {
         let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
             return;
         };
-        if !self.is_local_server_id(&ws.primary_server_id) || ws.name_pinned {
+        if !self.is_local_server_id(&ws.primary_server_id) {
             return;
         }
-        let lead_cwd = self.lead_pane_cwd_for_workspace(workspace_id);
-        let effective_dir = lead_cwd.as_deref().unwrap_or(ws.root_path.as_str());
-        let auto_name = tmate_domain::compute_local_workspace_auto_name(effective_dir);
-        if ws.name == auto_name {
+        let all_panes = self.store.list_panes().unwrap_or_default();
+        let elected_lead = Self::elect_lead_pane_for_workspace(
+            ws.lead_pane_id.as_deref(),
+            &all_panes,
+            workspace_id,
+        );
+        let next_lead_id = elected_lead.as_ref().map(|p| p.id.clone());
+        let next_root_path = elected_lead
+            .as_ref()
+            .map(|p| canonicalize_workspace_root_path(&p.working_dir))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| ws.root_path.clone());
+        let next_name = if ws.name_pinned {
+            ws.name.clone()
+        } else {
+            tmate_domain::compute_local_workspace_auto_name(&next_root_path)
+        };
+
+        if ws.lead_pane_id == next_lead_id && ws.root_path == next_root_path && ws.name == next_name
+        {
             return;
         }
-        ws.name = auto_name;
+        ws.lead_pane_id = next_lead_id;
+        ws.root_path = next_root_path;
+        ws.name = next_name;
         ws.updated_at = Utc::now();
         if let Err(e) = self.persist_local_workspace(&ws) {
-            tracing::warn!(workspace_id = %ws.id, "failed to persist workspace auto-name: {e}");
+            tracing::warn!(workspace_id = %ws.id, "failed to persist workspace lead/root/name: {e}");
             return;
         }
         self.emit_event(
@@ -794,19 +934,20 @@ impl TmatedEngine {
                 "name": ws.name,
                 "name_pinned": ws.name_pinned,
                 "root_path": ws.root_path,
+                "lead_pane_id": ws.lead_pane_id,
                 "reason": reason,
             }),
         );
     }
 
-    /// Re-derive auto names for all locally owned, unpinned workspaces on daemon startup so
-    /// legacy persisted names (e.g. username instead of `~`) converge immediately across Mesh.
+    /// Re-elect Lead panes and re-derive live `root_path` / auto names for all locally owned
+    /// workspaces on daemon startup so persisted records converge immediately across Mesh.
     pub(crate) fn backfill_local_workspace_auto_names(&self) {
         let Ok(workspaces) = self.store.list_workspaces() else {
             return;
         };
         for ws in workspaces {
-            if self.is_local_server_id(&ws.primary_server_id) && !ws.name_pinned {
+            if self.is_local_server_id(&ws.primary_server_id) {
                 self.sync_workspace_auto_name_on_owner(&ws.id, "startup_backfill");
             }
         }
@@ -882,9 +1023,21 @@ impl TmatedEngine {
             }
             None => {
                 ws.name_pinned = false;
-                let lead_cwd = self.lead_pane_cwd_for_workspace(&ws.id);
-                let effective_dir = lead_cwd.as_deref().unwrap_or(ws.root_path.as_str());
-                ws.name = tmate_domain::compute_local_workspace_auto_name(effective_dir);
+                let all_panes = self.store.list_panes().unwrap_or_default();
+                let lead = Self::elect_lead_pane_for_workspace(
+                    ws.lead_pane_id.as_deref(),
+                    &all_panes,
+                    &ws.id,
+                );
+                ws.lead_pane_id = lead.as_ref().map(|p| p.id.clone());
+                let effective_dir = lead
+                    .as_ref()
+                    .map(|p| p.working_dir.trim())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(ws.root_path.as_str())
+                    .to_string();
+                ws.root_path = effective_dir.clone();
+                ws.name = tmate_domain::compute_local_workspace_auto_name(&effective_dir);
             }
         }
         ws.updated_at = Utc::now();
@@ -906,6 +1059,29 @@ impl TmatedEngine {
             }),
         );
         ClientResponse::Workspace(ws)
+    }
+}
+
+/// Normalize a Lead pane's live working directory into a Workspace `root_path` without
+/// corrupting root paths: preserves Unix `/` and Windows drive roots `X:\` (never trimming
+/// `C:\` down to drive-relative `C:`), while stripping trailing slashes from non-root paths.
+pub(crate) fn canonicalize_workspace_root_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &trimmed[2..];
+        if rest.is_empty() || rest.chars().all(|c| c == '\\' || c == '/') {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        "/".to_string()
+    } else {
+        stripped.to_string()
     }
 }
 
@@ -972,7 +1148,7 @@ mod tests {
         let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
         assert_eq!(ws.name, "beta");
         assert!(!ws.name_pinned);
-        assert_eq!(ws.root_path, "/tmp/alpha");
+        assert_eq!(ws.root_path, "/tmp/beta");
 
         // 1b. Idle Lead agent pane retains leadership over a secondary Running pane.
         let mut lead_idle = engine.store.get_pane("pane-lead").unwrap().unwrap();
@@ -997,9 +1173,10 @@ mod tests {
         engine.sync_workspace_auto_name_on_owner("ws-name-1", "test_idle_lead");
         let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
         assert_eq!(ws.name, "beta");
-        assert_eq!(ws.root_path, "/tmp/alpha");
+        assert_eq!(ws.root_path, "/tmp/beta");
 
-        // 2. Pinning via RenameWorkspace locks the name across Lead CWD changes.
+        // 2. Pinning via RenameWorkspace locks the name across Lead CWD changes,
+        // while live `root_path` continues following the Lead pane.
         let resp = engine
             .handle_rename_workspace("ws-name-1".into(), Some("code1".into()), false)
             .await;
@@ -1022,7 +1199,7 @@ mod tests {
         let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
         assert_eq!(ws.name, "code1");
         assert!(ws.name_pinned);
-        assert_eq!(ws.root_path, "/tmp/alpha");
+        assert_eq!(ws.root_path, "/tmp/gamma");
 
         // 3. Resetting to auto name (`name: None`) unpins and re-derives from Lead CWD.
         let reset_resp = engine
@@ -1115,8 +1292,8 @@ mod tests {
             })
             .unwrap();
 
-        // Lead pane of ws-a cd's into ws-b's root_path: ws-b MUST survive, ws-a's name updates
-        // to "proj-b", and neither workspace's root_path is mutated.
+        // Lead pane of ws-a cd's into ws-b's root_path: ws-b MUST survive, and ws-a's
+        // live `root_path` + auto `name` both follow its Lead pane without deleting ws-b.
         engine.apply_runner_output_metadata(
             "pane-a",
             Some("/tmp/proj-b".into()),
@@ -1136,7 +1313,7 @@ mod tests {
             .unwrap()
             .expect("ws-b must NOT be deleted when ws-a Lead cd's into ws-b root_path");
         assert_eq!(ws_a.name, "proj-b");
-        assert_eq!(ws_a.root_path, "/tmp/proj-a");
+        assert_eq!(ws_a.root_path, "/tmp/proj-b");
         assert_eq!(ws_b.name, "proj-b");
         assert_eq!(ws_b.root_path, "/tmp/proj-b");
 
@@ -1156,8 +1333,187 @@ mod tests {
             .get_workspace("ws-b")
             .unwrap()
             .expect("ws-b must survive reset auto name");
-        assert_eq!(ws_a2.root_path, "/tmp/proj-a");
+        assert_eq!(ws_a2.root_path, "/tmp/proj-b");
         assert_eq!(ws_b2.root_path, "/tmp/proj-b");
+    }
+
+    #[tokio::test]
+    async fn lead_stickiness_close_t1_moves_to_t2_and_new_t1_does_not_steal_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("lead-sticky-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-sticky".into(),
+                workspace_num: 1,
+                name: "alpha".into(),
+                name_pinned: false,
+                primary_server_id: node_id.clone(),
+                root_path: "/tmp/alpha".into(),
+                lead_pane_id: Some("pane-t1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-t1".into(),
+                title: "shell".into(),
+                workspace_id: "ws-sticky".into(),
+                workspace_name: "alpha".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/alpha".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-t2".into(),
+                title: "shell".into(),
+                workspace_id: "ws-sticky".into(),
+                workspace_name: "alpha".into(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/beta".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Close t1 -> Lead must move to t2 and sync root_path + auto name to /tmp/beta.
+        let mut p1 = engine.store.get_pane("pane-t1").unwrap().unwrap();
+        p1.status = PaneStatus::Completed;
+        engine.store.upsert_pane(&p1).unwrap();
+        engine.sync_workspace_auto_name_on_owner("ws-sticky", "pane_closed");
+        let ws = engine.store.get_workspace("ws-sticky").unwrap().unwrap();
+        assert_eq!(ws.lead_pane_id.as_deref(), Some("pane-t2"));
+        assert_eq!(ws.root_path, "/tmp/beta");
+        assert_eq!(ws.name, "beta");
+
+        // Opening a new Tab reuses t1, but MUST NOT steal Lead from t2.
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-t1-new".into(),
+                title: "shell".into(),
+                workspace_id: "ws-sticky".into(),
+                workspace_name: "beta".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/gamma".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.sync_workspace_auto_name_on_owner("ws-sticky", "pane_created");
+        let ws2 = engine.store.get_workspace("ws-sticky").unwrap().unwrap();
+        assert_eq!(ws2.lead_pane_id.as_deref(), Some("pane-t2"));
+        assert_eq!(ws2.root_path, "/tmp/beta");
+        assert_eq!(ws2.name, "beta");
+
+        // cd in new t1 (non-Lead) changes neither root_path nor name.
+        engine.apply_runner_output_metadata(
+            "pane-t1-new",
+            Some("/tmp/non-lead-dir".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws3 = engine.store.get_workspace("ws-sticky").unwrap().unwrap();
+        assert_eq!(ws3.lead_pane_id.as_deref(), Some("pane-t2"));
+        assert_eq!(ws3.root_path, "/tmp/beta");
+        assert_eq!(ws3.name, "beta");
+
+        // cd in t2 (Lead) updates both root_path and auto name.
+        engine.apply_runner_output_metadata(
+            "pane-t2",
+            Some("/tmp/delta".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws4 = engine.store.get_workspace("ws-sticky").unwrap().unwrap();
+        assert_eq!(ws4.root_path, "/tmp/delta");
+        assert_eq!(ws4.name, "delta");
+
+        // Pin name, then cd in t2 (Lead): root_path still updates while pinned name stays locked.
+        let _ = engine
+            .handle_rename_workspace("ws-sticky".into(), Some("Pinned Name".into()), false)
+            .await;
+        engine.apply_runner_output_metadata(
+            "pane-t2",
+            Some("/tmp/epsilon".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws5 = engine.store.get_workspace("ws-sticky").unwrap().unwrap();
+        assert_eq!(ws5.root_path, "/tmp/epsilon");
+        assert_eq!(ws5.name, "Pinned Name");
+        assert!(ws5.name_pinned);
+    }
+
+    #[tokio::test]
+    async fn create_pane_rejects_new_workspace_with_workspace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("create-pane-conflict-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let resp = engine
+            .handle_create_pane(
+                "local".into(),
+                dir.path().to_string_lossy().into_owned(),
+                None,
+                None,
+                tmate_domain::RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+                Some("ws-1".into()),
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(resp, ClientResponse::Error { ref code, .. } if code == "invalid_request"),
+            "expected invalid_request when new_workspace=true and workspace_id is set, got {resp:?}"
+        );
     }
 
     #[tokio::test]
@@ -1326,6 +1682,108 @@ mod tests {
             accepted.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "daemon must not forward RenameWorkspace to an N-1 peer lacking workspace_rename"
+        );
+        accept_task.abort();
+    }
+
+    #[test]
+    fn canonicalize_workspace_root_path_preserves_windows_drive_and_unix_roots() {
+        assert_eq!(canonicalize_workspace_root_path(r"C:\"), r"C:\");
+        assert_eq!(canonicalize_workspace_root_path("c:/"), r"C:\");
+        assert_eq!(canonicalize_workspace_root_path(r"D:\\\"), r"D:\");
+        assert_eq!(canonicalize_workspace_root_path("E:"), r"E:\");
+        assert_eq!(canonicalize_workspace_root_path("/"), "/");
+        assert_eq!(canonicalize_workspace_root_path("///"), "/");
+        assert_eq!(canonicalize_workspace_root_path(r"C:\foo\"), r"C:\foo");
+        assert_eq!(canonicalize_workspace_root_path("/tmp/bar/"), "/tmp/bar");
+        assert_eq!(canonicalize_workspace_root_path("   "), "");
+    }
+
+    #[tokio::test]
+    async fn remote_create_pane_resolves_wn_locally_and_rejects_unresolved_without_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("remote-wn-resolve-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "bmg-dev".into(),
+                node_id: Some("node-bmg-dev".into()),
+                server_slug: Some("bmg-dev".into()),
+                display_name: "bmg-dev".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(peer_addr),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-bmg-1".into(),
+                workspace_num: 1,
+                name: "teammate".into(),
+                primary_server_id: "node-bmg-dev".into(),
+                root_path: "/home/dev/teammate".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Resolving `w1` by peer slug must find the mirrored workspace keyed by peer `node_id`.
+        let resolved = engine
+            .resolve_workspace_selector("bmg-dev", "w1")
+            .expect("w1 on bmg-dev should resolve to ws-bmg-1");
+        assert_eq!(resolved.id, "ws-bmg-1");
+
+        // Unresolved `w99` must return `not_found` locally without forwarding to the peer.
+        let resp = engine
+            .handle_create_pane(
+                "bmg-dev".into(),
+                "/home/dev/teammate".into(),
+                None,
+                None,
+                tmate_domain::RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+                Some("w99".into()),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(resp, ClientResponse::Error { ref code, .. } if code == "not_found"),
+            "expected not_found for unresolved remote w99, got {resp:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unresolved remote wN must not be forwarded to the peer"
         );
         accept_task.abort();
     }
