@@ -1116,17 +1116,59 @@ impl TmatedEngine {
                 .forward_request_to_peer(
                     &peer_addr,
                     ClientRequest::AwaitDispatch {
-                        dispatch_ids,
+                        dispatch_ids: dispatch_ids.clone(),
                         timeout_s: Some(1),
                     },
                 )
                 .await;
-            if let ClientResponse::AwaitDispatchResult { dispatches, .. } = resp {
+            self.apply_remote_reconcile_response(&owner, &dispatch_ids, resp);
+        }
+    }
+
+    pub(crate) fn apply_remote_reconcile_response(
+        &self,
+        owner: &str,
+        requested_ids: &[String],
+        resp: ClientResponse,
+    ) {
+        match resp {
+            ClientResponse::AwaitDispatchResult { dispatches, .. } => {
+                let mut returned_ids = std::collections::HashSet::with_capacity(dispatches.len());
                 for remote_d in dispatches {
-                    self.handle_incoming_dispatch_updated(remote_d, Some(&owner));
+                    returned_ids.insert(remote_d.id.clone());
+                    self.handle_incoming_dispatch_updated(remote_d, Some(owner));
+                }
+                for missing_id in requested_ids {
+                    if !returned_ids.contains(missing_id) {
+                        self.settle_lost_remote_dispatch(missing_id, owner);
+                    }
                 }
             }
+            ClientResponse::Error { code, .. } if code == "dispatch_not_found" => {
+                for missing_id in requested_ids {
+                    self.settle_lost_remote_dispatch(missing_id, owner);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn settle_lost_remote_dispatch(&self, dispatch_id: &str, owner: &str) {
+        let Ok(Some(mut local)) = self.store.get_dispatch(dispatch_id) else {
+            return;
+        };
+        if local.status.is_terminal() {
+            return;
+        }
+        let expected_owner = canonicalize_server_id(&local.resolved_server_id, &self.node_id);
+        if expected_owner != owner {
+            return;
+        }
+        local.status = DispatchStatus::Failed;
+        local.error_code = Some("owner_lost_dispatch".into());
+        local.error_message = Some("Owning peer no longer has a record of this dispatch".into());
+        local.finished_at_ms = Some(Utc::now().timestamp_millis());
+        self.handle_incoming_dispatch_updated(local, Some(owner));
     }
 
     fn start_next_dispatch_for_pane(&self, pane_id: String) {
@@ -2897,6 +2939,106 @@ mod tests {
             drained.iter().any(|c| c.contains("OLD INFLIGHT PAYLOAD")),
             "expected old inflight dispatch beyond 200 rows to be recovered, got {drained:?}"
         );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fu68_reconcile_settles_lost_remote_dispatches_on_not_found_or_omission() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-caller", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        let owner = "node-remote-owner";
+        let now = Utc::now().timestamp_millis();
+        let mk_mirror = |id: &str| Dispatch {
+            id: id.into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-remote-1".into(),
+            resolved_server_id: owner.into(),
+            payload: "check".into(),
+            status: DispatchStatus::Sent,
+            started_at_ms: now,
+            ..Dispatch::default()
+        };
+
+        engine
+            .store
+            .upsert_dispatch(&mk_mirror("dsp-not-found"), None)
+            .unwrap();
+        engine
+            .store
+            .upsert_dispatch(&mk_mirror("dsp-omitted"), None)
+            .unwrap();
+        engine
+            .store
+            .upsert_dispatch(&mk_mirror("dsp-present"), None)
+            .unwrap();
+        engine
+            .store
+            .upsert_dispatch(&mk_mirror("dsp-net-err"), None)
+            .unwrap();
+
+        // 1. Transport error must NOT falsely settle local mirror.
+        engine.apply_remote_reconcile_response(
+            owner,
+            &["dsp-net-err".into()],
+            ClientResponse::Error {
+                code: "mesh_forward".into(),
+                message: "connection refused".into(),
+            },
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_dispatch("dsp-net-err")
+                .unwrap()
+                .unwrap()
+                .status,
+            DispatchStatus::Sent
+        );
+
+        // 2. `dispatch_not_found` from owner settles all requested IDs as Failed(owner_lost_dispatch).
+        engine.apply_remote_reconcile_response(
+            owner,
+            &["dsp-not-found".into()],
+            ClientResponse::Error {
+                code: "dispatch_not_found".into(),
+                message: "no matching dispatch".into(),
+            },
+        );
+        let nf = engine.store.get_dispatch("dsp-not-found").unwrap().unwrap();
+        assert_eq!(nf.status, DispatchStatus::Failed);
+        assert_eq!(nf.error_code.as_deref(), Some("owner_lost_dispatch"));
+        assert!(nf.finished_at_ms.is_some());
+
+        // 3. Partial `AwaitDispatchResult` updates returned IDs and settles omitted IDs as Failed(owner_lost_dispatch).
+        let mut present_done = mk_mirror("dsp-present");
+        present_done.status = DispatchStatus::Done;
+        present_done.finished_at_ms = Some(now + 100);
+        engine.apply_remote_reconcile_response(
+            owner,
+            &["dsp-present".into(), "dsp-omitted".into()],
+            ClientResponse::AwaitDispatchResult {
+                dispatches: vec![present_done],
+                timed_out: false,
+            },
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_dispatch("dsp-present")
+                .unwrap()
+                .unwrap()
+                .status,
+            DispatchStatus::Done
+        );
+        let om = engine.store.get_dispatch("dsp-omitted").unwrap().unwrap();
+        assert_eq!(om.status, DispatchStatus::Failed);
+        assert_eq!(om.error_code.as_deref(), Some("owner_lost_dispatch"));
+        assert!(om.finished_at_ms.is_some());
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();
