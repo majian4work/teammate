@@ -138,10 +138,17 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
-                        if let Some(snap) = maybe_snap {
+                        let pane_id = launched.pane.id.clone();
+                        let should_select = if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
+                            this.snapshot.sessions.iter().any(|s| s.id == pane_id)
+                        } else {
+                            this.insert_pane_if_absent_in_snapshot(launched.pane);
+                            true
+                        };
+                        if should_select {
+                            this.self_evolve_pane_id = Some(pane_id);
                         }
                         if this.active_view == ActiveView::SelfImproveDebug
                             && this.self_improve_tab == SelfImproveSubTab::SelfImprove
@@ -284,17 +291,24 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
-                        this.terminal_buffers
-                            .entry(launched.pane.id.clone())
-                            .or_insert_with(PaneTerminalBuffer::new);
+                        let pane_id = launched.pane.id.clone();
+                        let should_select = if let Some(snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&snap);
+                            this.snapshot = snap;
+                            this.snapshot.sessions.iter().any(|s| s.id == pane_id)
+                        } else {
+                            this.insert_pane_if_absent_in_snapshot(launched.pane);
+                            true
+                        };
+                        if should_select {
+                            this.self_evolve_pane_id = Some(pane_id.clone());
+                            this.terminal_buffers
+                                .entry(pane_id)
+                                .or_insert_with(PaneTerminalBuffer::new);
+                        }
                         this.active_view = ActiveView::SelfImproveDebug;
                         this.self_improve_tab = SelfImproveSubTab::SelfImprove;
                         this.active_modal = None;
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
-                        }
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Self-Evolve launch failed: {e}"));

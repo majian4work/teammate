@@ -246,6 +246,8 @@ pub enum ClientRequest {
         port: Option<u16>,
         identity_file: Option<String>,
         default_workspace_root: Option<String>,
+        #[serde(default)]
+        verify_ssh: bool,
     },
     RemoveServer {
         server_id: ServerId,
@@ -1942,6 +1944,56 @@ mod tests {
         let decoded: ClientEnvelope = read_frame(&mut cursor).await.unwrap();
         assert_eq!(decoded.request_id, "req-1");
         assert!(matches!(decoded.request, ClientRequest::GetStatus));
+    }
+
+    #[test]
+    fn add_custom_server_verify_ssh_defaults_false_for_n_minus_1_clients() {
+        let legacy_json = r#"{
+            "type": "add_custom_server",
+            "id": "gpu-box",
+            "display_name": "gpu-box",
+            "hostname": "10.0.0.5",
+            "user": "dev",
+            "port": 2222,
+            "identity_file": null,
+            "default_workspace_root": null
+        }"#;
+        let parsed: ClientRequest = serde_json::from_str(legacy_json).unwrap();
+        match parsed {
+            ClientRequest::AddCustomServer {
+                id,
+                hostname,
+                port,
+                verify_ssh,
+                ..
+            } => {
+                assert_eq!(id, "gpu-box");
+                assert_eq!(hostname, "10.0.0.5");
+                assert_eq!(port, Some(2222));
+                assert!(!verify_ssh);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let with_verify = ClientRequest::AddCustomServer {
+            id: "gpu-box".into(),
+            display_name: "gpu-box".into(),
+            hostname: "10.0.0.5".into(),
+            user: Some("dev".into()),
+            port: Some(2222),
+            identity_file: None,
+            default_workspace_root: None,
+            verify_ssh: true,
+        };
+        let encoded = serde_json::to_string(&with_verify).unwrap();
+        let roundtrip: ClientRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            roundtrip,
+            ClientRequest::AddCustomServer {
+                verify_ssh: true,
+                ..
+            }
+        ));
     }
 
     #[test]

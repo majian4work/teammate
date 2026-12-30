@@ -484,6 +484,30 @@ pub enum TextKey {
     DebugRunnerVersionUnknown,
     DebugRemoteUnknown,
     ConfirmStopAction,
+    ShowDetails,
+    HideDetails,
+    CopyDetails,
+    CopiedDetails,
+    ActionDismiss,
+    ActionRetryInstall,
+    StatusNotInstalled,
+    ServerConnectStatusVerifyingSsh,
+    ServerConnectStatusConnecting,
+    ServerConnectStatusFailed,
+    ErrorServerAlreadyExists,
+    ErrorServerNotPaired,
+    ErrorSshAuthFailed,
+    ErrorRemoteInstallPermission,
+    ErrorHostNotFound,
+    ErrorConnectionRefused,
+    ErrorConnectionTimeout,
+    ErrorRemoteDbIncompatible,
+    ErrorRemoteStartFailed,
+    ErrorRemoteOutdated,
+    ErrorReleaseNotFound,
+    ErrorDaemonUnavailable,
+    ErrorConnectGeneric,
+    ErrorUpdateGeneric,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1884,6 +1908,234 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ConfirmStopAction) => "Confirm stop?",
         (Locale::ZhCn, TextKey::ConfirmStopAction) => "确认停止？",
+
+        (Locale::En, TextKey::ShowDetails) => "Details",
+        (Locale::ZhCn, TextKey::ShowDetails) => "查看详情",
+
+        (Locale::En, TextKey::HideDetails) => "Hide details",
+        (Locale::ZhCn, TextKey::HideDetails) => "收起详情",
+
+        (Locale::En, TextKey::CopyDetails) => "Copy details",
+        (Locale::ZhCn, TextKey::CopyDetails) => "复制详情",
+
+        (Locale::En, TextKey::CopiedDetails) => "Copied",
+        (Locale::ZhCn, TextKey::CopiedDetails) => "已复制",
+
+        (Locale::En, TextKey::ActionDismiss) => "Dismiss",
+        (Locale::ZhCn, TextKey::ActionDismiss) => "关闭",
+
+        (Locale::En, TextKey::ActionRetryInstall) => "Retry Install",
+        (Locale::ZhCn, TextKey::ActionRetryInstall) => "重试安装",
+
+        (Locale::En, TextKey::StatusNotInstalled) => "Not installed",
+        (Locale::ZhCn, TextKey::StatusNotInstalled) => "未安装",
+
+        (Locale::En, TextKey::ServerConnectStatusVerifyingSsh) => "Verifying SSH…",
+        (Locale::ZhCn, TextKey::ServerConnectStatusVerifyingSsh) => "正在验证 SSH…",
+
+        (Locale::En, TextKey::ServerConnectStatusConnecting) => "Connecting…",
+        (Locale::ZhCn, TextKey::ServerConnectStatusConnecting) => "连接中…",
+
+        (Locale::En, TextKey::ServerConnectStatusFailed) => "Connection failed",
+        (Locale::ZhCn, TextKey::ServerConnectStatusFailed) => "连接失败",
+
+        (Locale::En, TextKey::ErrorServerAlreadyExists) => "This server is already in your list.",
+        (Locale::ZhCn, TextKey::ErrorServerAlreadyExists) => "该服务器已在列表中，无需重复添加。",
+
+        (Locale::En, TextKey::ErrorServerNotPaired) => {
+            "This server is not paired with this device. Please reconnect."
+        }
+        (Locale::ZhCn, TextKey::ErrorServerNotPaired) => "该服务器未与本机配对，请重新连接。",
+
+        (Locale::En, TextKey::ErrorSshAuthFailed) => {
+            "SSH authentication failed. Add an SSH key or enable ssh-agent (password prompts are not supported)."
+        }
+        (Locale::ZhCn, TextKey::ErrorSshAuthFailed) => {
+            "SSH 认证失败，请配置 SSH 密钥或启用 ssh-agent（不支持交互式密码输入）。"
+        }
+
+        (Locale::En, TextKey::ErrorRemoteInstallPermission) => {
+            "Could not write installation files on the remote server (permission denied). Check directory permissions on the server."
+        }
+        (Locale::ZhCn, TextKey::ErrorRemoteInstallPermission) => {
+            "无法在远端服务器写入安装文件（权限不足），请检查服务器目录权限。"
+        }
+
+        (Locale::En, TextKey::ErrorHostNotFound) => {
+            "Could not resolve the server hostname. Check the host address."
+        }
+        (Locale::ZhCn, TextKey::ErrorHostNotFound) => "无法解析服务器主机名，请检查地址是否正确。",
+
+        (Locale::En, TextKey::ErrorConnectionRefused) => {
+            "Could not reach the server. Check that SSH is running and the port is open."
+        }
+        (Locale::ZhCn, TextKey::ErrorConnectionRefused) => {
+            "无法连接到服务器，请检查网络、SSH 服务及端口是否开放。"
+        }
+
+        (Locale::En, TextKey::ErrorConnectionTimeout) => {
+            "Connection timed out. Check network connectivity and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorConnectionTimeout) => "连接超时，请检查网络后重试。",
+
+        (Locale::En, TextKey::ErrorRemoteDbIncompatible) => {
+            "The remote server has an older incompatible state database. Reset or reinstall it to continue."
+        }
+        (Locale::ZhCn, TextKey::ErrorRemoteDbIncompatible) => {
+            "远端服务器的本地数据版本不兼容，请清理旧数据或重新安装后再试。"
+        }
+
+        (Locale::En, TextKey::ErrorRemoteStartFailed) => {
+            "Teammate was installed on the remote server, but failed to start."
+        }
+        (Locale::ZhCn, TextKey::ErrorRemoteStartFailed) => {
+            "远端服务器已安装 Teammate，但启动失败。"
+        }
+
+        (Locale::En, TextKey::ErrorRemoteOutdated) => {
+            "The remote server is running an incompatible older version. Update it over SSH."
+        }
+        (Locale::ZhCn, TextKey::ErrorRemoteOutdated) => {
+            "远端服务器版本过旧或不兼容，请通过 SSH 更新。"
+        }
+
+        (Locale::En, TextKey::ErrorReleaseNotFound) => {
+            "No matching installation package was found for this server's OS or architecture."
+        }
+        (Locale::ZhCn, TextKey::ErrorReleaseNotFound) => "未找到适用于该服务器系统或架构的安装包。",
+
+        (Locale::En, TextKey::ErrorDaemonUnavailable) => {
+            "The local Teammate service is unavailable. Please restart Teammate and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorDaemonUnavailable) => {
+            "本机 Teammate 服务暂不可用，请重启后重试。"
+        }
+
+        (Locale::En, TextKey::ErrorConnectGeneric) => {
+            "Could not connect to the server. Open details for diagnostic info."
+        }
+        (Locale::ZhCn, TextKey::ErrorConnectGeneric) => "连接服务器失败，可展开详情查看诊断信息。",
+
+        (Locale::En, TextKey::ErrorUpdateGeneric) => {
+            "Could not update the server. Open details for diagnostic info."
+        }
+        (Locale::ZhCn, TextKey::ErrorUpdateGeneric) => "更新服务器失败，可展开详情查看诊断信息。",
+    }
+}
+
+/// Classify a raw RPC / SSH / daemon error into a localized, user-facing message that never
+/// exposes internal protocol or implementation terminology (`node-*`, `mTLS`, `tmated`,
+/// `mesh_join`, raw Rust/serde errors). Raw details belong in logs or an expandable detail drawer.
+pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
+    t(
+        locale,
+        classify_user_facing_error(raw, TextKey::ErrorConnectGeneric),
+    )
+    .to_string()
+}
+
+/// Same error classification as [`format_user_facing_error`], but falls back to an
+/// update-specific generic message when the raw error does not match a known category.
+pub fn format_user_facing_update_error(locale: Locale, raw: &str) -> String {
+    t(
+        locale,
+        classify_user_facing_error(raw, TextKey::ErrorUpdateGeneric),
+    )
+    .to_string()
+}
+
+fn classify_user_facing_error(raw: &str, fallback: TextKey) -> TextKey {
+    let lc = raw.to_ascii_lowercase();
+    if lc.contains("already_exists") || lc.contains("server already exists") {
+        TextKey::ErrorServerAlreadyExists
+    } else if lc.contains("peer rejected join")
+        || lc.contains("rejected join")
+        || lc.contains("mesh_join")
+        || lc.contains("unknown peer")
+        || lc.contains("unknown_peer")
+        || lc.contains("not paired")
+        || lc.contains("mtls")
+        || lc.contains("tls handshake")
+        || lc.contains("certificate")
+        || lc.contains("invalid_token")
+        || lc.contains("join token")
+        || lc.contains("unauthorized")
+    {
+        TextKey::ErrorServerNotPaired
+    } else if lc.contains("incompatible database schema")
+        || lc.contains("database schema")
+        || lc.contains("schema version")
+    {
+        TextKey::ErrorRemoteDbIncompatible
+    } else if lc.contains("failed to start")
+        || lc.contains("did not become ready")
+        || lc.contains("tmated.log")
+        || lc.contains("tm_daemon_start_failed")
+        || lc.contains("ipc socket")
+        || lc.contains("installed but")
+    {
+        TextKey::ErrorRemoteStartFailed
+    } else if lc.contains("permission denied (publickey")
+        || lc.contains("permission denied (password")
+        || lc.contains("permission denied (keyboard-interactive")
+        || lc.contains("permission denied (gssapi")
+        || lc.contains("permission denied, please try again")
+        || lc.contains("publickey")
+        || lc.contains("authentication failed")
+        || lc.contains("host key verification failed")
+        || lc.contains("too many authentication failures")
+    {
+        TextKey::ErrorSshAuthFailed
+    } else if ((lc.contains("ssh mkdir failed:")
+        || lc.contains("scp failed:")
+        || lc.contains("mkdir:")
+        || lc.contains("cannot create directory"))
+        && (lc.contains("permission denied") || lc.contains("read-only file system")))
+        || lc.contains("read-only file system")
+    {
+        TextKey::ErrorRemoteInstallPermission
+    } else if lc.contains("could not resolve hostname")
+        || lc.contains("name or service not known")
+        || lc.contains("nodename nor servname")
+        || lc.contains("temporary failure in name resolution")
+        || lc.contains("no such host")
+        || raw.contains("不知道这样的主机")
+    {
+        TextKey::ErrorHostNotFound
+    } else if lc.contains("timed out") || lc.contains("timeout") {
+        TextKey::ErrorConnectionTimeout
+    } else if lc.contains("connection refused")
+        || lc.contains("no route to host")
+        || lc.contains("network is unreachable")
+        || lc.contains("connection reset")
+        || lc.contains("connection closed by")
+        || lc.contains("banner exchange")
+    {
+        TextKey::ErrorConnectionRefused
+    } else if lc.contains("unknown variant")
+        || lc.contains("protocol mismatch")
+        || lc.contains("incompatible version")
+        || lc.contains("hello_ack")
+        || lc.contains("unsupported protocol")
+        || lc.contains("foreign")
+    {
+        TextKey::ErrorRemoteOutdated
+    } else if lc.contains("404")
+        || lc.contains("no release")
+        || lc.contains("no matching artifact")
+        || lc.contains("no local binaries")
+        || lc.contains("github release")
+    {
+        TextKey::ErrorReleaseNotFound
+    } else if lc.contains("local daemon")
+        || lc.contains("connect to tmated")
+        || lc.contains("named pipe")
+        || lc.contains("tmated.sock")
+        || lc.contains("daemon not running")
+    {
+        TextKey::ErrorDaemonUnavailable
+    } else {
+        fallback
     }
 }
 
@@ -1954,6 +2206,122 @@ mod tests {
             violations.is_empty(),
             "English i18n strings must use canonical Server glossary (no Node/Machine/Peer):\n{}",
             violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn user_facing_errors_never_expose_internal_protocol_terms() {
+        const FORBIDDEN: &[&str] = &["node-", "mtls", "tmated", "mesh_join"];
+        let samples = [
+            "already_exists: server already exists: bmg-dev (10.238.4.56:22)",
+            "tmated mesh_join failed: peer rejected join from node-9b6db7077555 (mTLS unknown peer)",
+            "ssh: Could not resolve hostname foreign-024: 不知道这样的主机。",
+            "Permission denied (publickey,password).",
+            "ssh: connect to host 10.238.4.56 port 2224: Connection refused",
+            "ssh: connect to host 10.238.4.56 port 2224: Connection timed out",
+            "remote tmated failed to start: incompatible database schema version 12",
+            "tmated installed but did not become ready; tmated.log: panic at line 42",
+            "protocol mismatch: unknown variant `hello_ack` from node-1234",
+            "GitHub release returned 404 for linux-x86_64",
+            "failed to connect to tmated named pipe",
+            "unrecognized internal RPC failure on node-deadbeef over mTLS mesh_join in tmated",
+        ];
+
+        for locale in [Locale::En, Locale::ZhCn] {
+            for raw in samples {
+                let msg = format_user_facing_error(locale, raw);
+                let lc = msg.to_ascii_lowercase();
+                assert!(!msg.trim().is_empty(), "empty friendly error for {raw:?}");
+                for term in FORBIDDEN {
+                    assert!(
+                        !lc.contains(term),
+                        "user-facing error ({locale:?}) leaked internal term {term:?}: {msg:?} (raw={raw:?})"
+                    );
+                }
+            }
+        }
+
+        // Spot-check specific classifications.
+        assert_eq!(
+            format_user_facing_error(
+                Locale::ZhCn,
+                "peer rejected join: node-9b6db7077555 mTLS mesh_join"
+            ),
+            "该服务器未与本机配对，请重新连接。"
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::ZhCn,
+                "ssh: Could not resolve hostname foreign-024: 不知道这样的主机。"
+            ),
+            "无法解析服务器主机名，请检查地址是否正确。"
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "Permission denied (publickey)."),
+            "SSH authentication failed. Add an SSH key or enable ssh-agent (password prompts are not supported)."
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "Permission denied, please try again."),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: mkdir: cannot create directory '/opt/tmate': Permission denied"
+            ),
+            t(Locale::En, TextKey::ErrorRemoteInstallPermission)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::ZhCn,
+                "scp failed: /usr/local/bin/tmated: Permission denied"
+            ),
+            t(Locale::ZhCn, TextKey::ErrorRemoteInstallPermission)
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "scp failed: /opt/tmate: Read-only file system"),
+            t(Locale::En, TextKey::ErrorRemoteInstallPermission)
+        );
+        // Prefixes `ssh mkdir failed:` / `scp failed:` must NOT swallow auth, timeout,
+        // connection-closed, or ENOSPC errors.
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: Permission denied (publickey)."
+            ),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: ssh: connect to host 10.0.0.1 port 22: Connection timed out"
+            ),
+            t(Locale::En, TextKey::ErrorConnectionTimeout)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "scp failed: Connection closed by 10.0.0.1 port 22"
+            ),
+            t(Locale::En, TextKey::ErrorConnectionRefused)
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "scp failed: No space left on device"),
+            t(Locale::En, TextKey::ErrorConnectGeneric)
+        );
+        // Generic non-auth permission denied without mkdir/scp must NOT be misclassified as SSH auth.
+        assert_ne!(
+            format_user_facing_error(Locale::En, "open /var/run/foo: permission denied"),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        // Update failures fall back to an update-specific generic message rather than connect copy.
+        assert_eq!(
+            format_user_facing_update_error(Locale::En, "unexpected checksum mismatch on node-1"),
+            t(Locale::En, TextKey::ErrorUpdateGeneric)
+        );
+        assert_eq!(
+            format_user_facing_update_error(Locale::ZhCn, "unexpected checksum mismatch on node-1"),
+            t(Locale::ZhCn, TextKey::ErrorUpdateGeneric)
         );
     }
 }

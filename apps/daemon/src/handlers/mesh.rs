@@ -53,6 +53,39 @@ impl TmatedEngine {
         )
     }
 
+    /// Returns `true` iff `authenticated_peer_node_id` is the verified owner node of
+    /// `workspace_id` (matching `WorkspaceRecord.primary_server_id` directly or via its
+    /// `ServerRecord.node_id` / `id` / `server_slug`, and never allowing a remote peer to
+    /// claim ownership of `"local"` or an unknown workspace).
+    pub(crate) fn is_workspace_owner_peer(
+        &self,
+        workspace_id: &str,
+        authenticated_peer_node_id: &str,
+    ) -> bool {
+        let Ok(Some(ws)) = self.store.get_workspace(workspace_id) else {
+            return false;
+        };
+        if ws.primary_server_id == "local" || ws.primary_server_id.is_empty() {
+            return false;
+        }
+        if ws.primary_server_id == authenticated_peer_node_id {
+            return true;
+        }
+        self.store
+            .list_servers()
+            .map(|servers| {
+                servers.iter().any(|s| {
+                    let matches_ws = s.id == ws.primary_server_id
+                        || s.node_id.as_deref() == Some(ws.primary_server_id.as_str())
+                        || s.server_slug.as_deref() == Some(ws.primary_server_id.as_str());
+                    let matches_peer = s.id == authenticated_peer_node_id
+                        || s.node_id.as_deref() == Some(authenticated_peer_node_id);
+                    matches_ws && matches_peer
+                })
+            })
+            .unwrap_or(false)
+    }
+
     fn deny_to_mesh_frame(reason: tmate_domain::authz::DenyReason) -> MeshFrame {
         match reason {
             tmate_domain::authz::DenyReason::ControlOnly { .. } => MeshFrame::Unsupported {
@@ -136,6 +169,20 @@ impl TmatedEngine {
                     &resource,
                 ) {
                     return Self::deny_to_mesh_frame(reason);
+                }
+                let is_owner = authenticated_peer_node_id
+                    .is_some_and(|auth_id| self.is_workspace_owner_peer(&workspace_id, auth_id));
+                if !is_owner {
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        peer = ?authenticated_peer_node_id,
+                        "dropping WorkspaceFilesChanged from non-owner peer"
+                    );
+                    return MeshFrame::Unsupported {
+                        message: format!(
+                            "workspace '{workspace_id}' is not owned by authenticated peer"
+                        ),
+                    };
                 }
                 self.emit_event(
                     "workspace.files_changed",

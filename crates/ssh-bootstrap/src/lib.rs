@@ -675,6 +675,21 @@ pub struct RemoteBootstrapExecution {
     pub plan: ReleaseBootstrapPlan,
 }
 
+fn format_ssh_target(ep: &SshEndpoint) -> String {
+    let host = if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
+        ep.host_alias.as_str()
+    } else if !ep.hostname.is_empty() {
+        ep.hostname.as_str()
+    } else {
+        ep.host_alias.as_str()
+    };
+    if let Some(u) = ep.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        format!("{u}@{host}")
+    } else {
+        host.to_string()
+    }
+}
+
 /// Build safe non-interactive `ssh` arguments honoring either an `~/.ssh/config` host alias
 /// or an explicit custom server endpoint from Teammate's `servers.toml`.
 pub fn build_ssh_base_args(
@@ -711,17 +726,7 @@ pub fn build_ssh_base_args(
                 args.push("-J".to_string());
                 args.push(jump.to_string());
             }
-            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
-                ep.host_alias.clone()
-            } else if let Some(u) = ep.user.as_deref()
-                && !u.trim().is_empty()
-            {
-                format!("{u}@{}", ep.hostname)
-            } else if !ep.hostname.is_empty() {
-                ep.hostname.clone()
-            } else {
-                ep.host_alias.clone()
-            }
+            format_ssh_target(ep)
         }
         None => server_id.to_string(),
     };
@@ -869,6 +874,115 @@ pub fn build_ssh_probe_remote_cmd() -> String {
     )
 }
 
+/// Unescape byte sequences emitted by OpenSSH's `vis()`/`strnvis(VIS_SAFE|VIS_OCTAL)`
+/// when formatting stderr messages. Scans left-to-right: doubled `\\` produces a single
+/// literal `\`, and a fresh `\` followed by a high-bit octal sequence (`\200`..`\377`)
+/// decodes to that raw byte. Low-bit numeric components (`< 0o200`) and escaped Windows
+/// paths like `C:\\keys\\2024\\300_x\\id` are preserved intact.
+pub(crate) fn unescape_openssh_octal(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == b'\\' {
+            out.push(b'\\');
+            i += 2;
+        } else if raw[i] == b'\\'
+            && i + 3 < raw.len()
+            && matches!(raw[i + 1], b'2' | b'3')
+            && (b'0'..=b'7').contains(&raw[i + 2])
+            && (b'0'..=b'7').contains(&raw[i + 3])
+        {
+            let b = ((raw[i + 1] - b'0') << 6) | ((raw[i + 2] - b'0') << 3) | (raw[i + 3] - b'0');
+            out.push(b);
+            i += 4;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn decode_bytes_with_win_codepage(
+    bytes: &[u8],
+    code_page: u32,
+    strict: bool,
+) -> Option<String> {
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let flags = if strict { 0x0000_0008 } else { 0 }; // MB_ERR_INVALID_CHARS
+    // SAFETY: `bytes` is a valid non-empty slice and `len` matches its byte length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has capacity `needed` UTF-16 code units as returned by the first call.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
+/// Decode `ssh`/`scp` output bytes into UTF-8 text.
+///
+/// Windows OpenSSH formats localized Win32 error messages in the system ANSI/OEM code page
+/// (e.g. CP936/GBK on Simplified Chinese Windows) and escapes non-ASCII bytes as octal
+/// sequences (`\262\273...`). This unescapes high-bit octal escapes and decodes UTF-8 first,
+/// falling back on Windows to `CP_ACP` and `CP_OEMCP` via `MultiByteToWideChar`.
+pub fn decode_ssh_output(raw: &[u8]) -> String {
+    let unescaped = unescape_openssh_octal(raw);
+    if let Ok(text) = std::str::from_utf8(&unescaped) {
+        return text.trim().to_string();
+    }
+    #[cfg(windows)]
+    {
+        const CP_ACP: u32 = 0;
+        const CP_OEMCP: u32 = 1;
+        if let Some(s) = decode_bytes_with_win_codepage(&unescaped, CP_ACP, true)
+            .or_else(|| decode_bytes_with_win_codepage(&unescaped, CP_OEMCP, true))
+            .or_else(|| decode_bytes_with_win_codepage(&unescaped, CP_ACP, false))
+        {
+            return s.trim().to_string();
+        }
+    }
+    String::from_utf8_lossy(&unescaped).trim().to_string()
+}
+
 /// Probe a remote host's OS, CPU architecture, and existing Teammate binaries read-only over SSH.
 pub fn probe_remote_ssh_host(
     server_id: &str,
@@ -884,7 +998,7 @@ pub fn probe_remote_ssh_host(
             parse_remote_probe_output(server_id, &target, &stdout)
         }
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = decode_ssh_output(&out.stderr);
             RemoteSshProbe {
                 server_id: server_id.to_string(),
                 ssh_target: target,
@@ -1019,7 +1133,7 @@ pub fn execute_remote_github_bootstrap(
     match hidden_command("ssh").args(&args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let mut stderr = decode_ssh_output(&out.stderr);
             let marker_ok = stdout.contains("BOOTSTRAP_INSTALLED_OK");
             let ok = out.status.success() && marker_ok;
             if out.status.success() && !marker_ok {
@@ -1126,7 +1240,7 @@ pub fn execute_remote_existing_join(
     match hidden_command("ssh").args(&args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = decode_ssh_output(&out.stderr);
             let ok = out.status.success();
             RemoteBootstrapExecution {
                 succeeded: ok,
@@ -1180,17 +1294,7 @@ fn build_scp_base_args(
                 args.push("-J".to_string());
                 args.push(jump.to_string());
             }
-            if !ep.host_alias.is_empty() && ep.hostname == ep.host_alias {
-                ep.host_alias.clone()
-            } else if let Some(u) = ep.user.as_deref()
-                && !u.trim().is_empty()
-            {
-                format!("{u}@{}", ep.hostname)
-            } else if !ep.hostname.is_empty() {
-                ep.hostname.clone()
-            } else {
-                ep.host_alias.clone()
-            }
+            format_ssh_target(ep)
         }
         None => server_id.to_string(),
     };
@@ -1279,10 +1383,7 @@ pub fn execute_remote_local_binary_bootstrap_with_options(
                 succeeded: false,
                 fallback_required: true,
                 stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                stderr: format!(
-                    "ssh mkdir failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
+                stderr: format!("ssh mkdir failed: {}", decode_ssh_output(&out.stderr)),
                 plan,
             };
         }
@@ -1311,10 +1412,7 @@ pub fn execute_remote_local_binary_bootstrap_with_options(
                 succeeded: false,
                 fallback_required: true,
                 stdout: String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                stderr: format!(
-                    "scp failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
+                stderr: format!("scp failed: {}", decode_ssh_output(&out.stderr)),
                 plan,
             };
         }
@@ -1343,7 +1441,7 @@ pub fn execute_remote_local_binary_bootstrap_with_options(
     match hidden_command("ssh").args(&start_args).output() {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = decode_ssh_output(&out.stderr);
             let ok = out.status.success();
             RemoteBootstrapExecution {
                 succeeded: ok,
@@ -1503,7 +1601,7 @@ pub fn restart_remote_daemon_via_ssh(
             Ok((pid, stdout))
         }
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = decode_ssh_output(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             Err(format!("ssh restart exited {}: {}", out.status, detail))
@@ -1557,7 +1655,7 @@ pub fn teardown_remote_server(
         Ok(out) => Err(format!(
             "ssh teardown exited {}: {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            decode_ssh_output(&out.stderr)
         )),
         Err(e) => Err(format!("failed to invoke ssh teardown: {e}")),
     }
@@ -1700,6 +1798,42 @@ Host gpu-02 gpu-03 *.internal
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"2222".to_string()));
         assert!(args.contains(&"-J".to_string()));
+        let (scp_target, scp_args) = build_scp_base_args("gpu-03", Some(&ep), 5);
+        assert_eq!(scp_target, "mlops@10.0.0.33");
+        assert!(scp_args.contains(&"-P".to_string()));
+
+        // Regression: when host_alias == hostname (e.g. `ssh -p 2224 tmtest@10.238.4.56`),
+        // ep.user MUST still be emitted in both ssh and scp targets.
+        let ep_same_alias = SshEndpoint {
+            host_alias: "10.238.4.56".into(),
+            hostname: "10.238.4.56".into(),
+            user: Some("tmtest".into()),
+            port: Some(2224),
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let (t_same, a_same) = build_ssh_base_args("10.238.4.56", Some(&ep_same_alias), 5);
+        assert_eq!(t_same, "tmtest@10.238.4.56");
+        assert_eq!(
+            a_same.last().map(String::as_str),
+            Some("tmtest@10.238.4.56")
+        );
+        let (scp_same, _) = build_scp_base_args("10.238.4.56", Some(&ep_same_alias), 5);
+        assert_eq!(scp_same, "tmtest@10.238.4.56");
+
+        // No user: bare host/alias is emitted without `@`.
+        let ep_no_user = SshEndpoint {
+            host_alias: "bmg-dev".into(),
+            hostname: "bmg-dev".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+        };
+        let (t_no_user, _) = build_ssh_base_args("bmg-dev", Some(&ep_no_user), 5);
+        assert_eq!(t_no_user, "bmg-dev");
+        let (scp_no_user, _) = build_scp_base_args("bmg-dev", Some(&ep_no_user), 5);
+        assert_eq!(scp_no_user, "bmg-dev");
     }
 
     /// R5 L0 contract: release artifact names, SHA256SUMS.txt format, and archive layout
@@ -1883,6 +2017,52 @@ Host gpu-02 gpu-03 *.internal
                 && !plan.auto_ssh_command.contains('\r'),
             "auto_ssh_command must be single-line POSIX-safe without bare globs: {}",
             plan.auto_ssh_command
+        );
+    }
+
+    #[test]
+    fn unescape_openssh_octal_decodes_high_bytes_and_preserves_windows_paths() {
+        let raw = br"ssh: Could not resolve hostname foreign-024: \262\273\326\252\265\300\325\342\321\371\265\304\326\367\273\372\241\243";
+        let bytes = unescape_openssh_octal(raw);
+        let prefix = b"ssh: Could not resolve hostname foreign-024: ";
+        assert!(bytes.starts_with(prefix));
+        // CP936/GBK bytes for "不知道这样的主机。"
+        assert_eq!(
+            &bytes[prefix.len()..],
+            &[
+                0xB2, 0xBB, 0xD6, 0xAA, 0xB5, 0xC0, 0xD5, 0xE2, 0xD1, 0xF9, 0xB5, 0xC4, 0xD6, 0xF7,
+                0xBB, 0xFA, 0xA1, 0xA3
+            ]
+        );
+
+        // OpenSSH strnvis doubles literal backslashes (`\\`); numeric directory components
+        // starting with 2xx/3xx (e.g. `2024`, `300_x`) must NOT be misdecoded as octal escapes.
+        let win_path = br"Load key C:\\keys\\2024\\300_x\\123\\id_ed25519: Permission denied";
+        assert_eq!(
+            decode_ssh_output(win_path),
+            r"Load key C:\keys\2024\300_x\123\id_ed25519: Permission denied"
+        );
+
+        // A literal backslash (`\\`) immediately followed by a fresh octal escape (`\346...`)
+        // decodes both cleanly.
+        let slash_then_octal = br"path C:\\dir\\\346\234\252\347\237\245";
+        assert_eq!(decode_ssh_output(slash_then_octal), r"path C:\dir\未知");
+
+        // UTF-8 octal escapes decode cleanly on all platforms.
+        let utf8_octal = br"ssh: \346\234\252\347\237\245\344\270\273\346\234\272";
+        assert_eq!(decode_ssh_output(utf8_octal), "ssh: 未知主机");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_windows_cp936_octal_ssh_stderr_produces_chinese_text() {
+        let raw = br"ssh: Could not resolve hostname foreign-024: \262\273\326\252\265\300\325\342\321\371\265\304\326\367\273\372\241\243";
+        let bytes = unescape_openssh_octal(raw);
+        let decoded = decode_bytes_with_win_codepage(&bytes, 936, true)
+            .expect("CP936 should decode GBK bytes on Windows");
+        assert_eq!(
+            decoded,
+            "ssh: Could not resolve hostname foreign-024: 不知道这样的主机。"
         );
     }
 }

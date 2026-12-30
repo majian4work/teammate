@@ -448,8 +448,47 @@ pub(crate) enum ServerConnectNotice {
     Failed {
         server_id: String,
         detail: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
         is_update: bool,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum AddServerVerifyState {
+    #[default]
+    Idle,
+    Verifying,
+    Failed {
+        friendly_error: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingConnectState {
+    Connecting,
+    Failed {
+        friendly_error: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingConnectCard {
+    pub(crate) server_id: String,
+    pub(crate) display_label: String,
+    pub(crate) ssh_summary: Option<String>,
+    pub(crate) is_update: bool,
+    /// Server status observed when a failure was recorded so snapshot reconciliation
+    /// can drop stale failure cards once the server recovers or transitions state.
+    pub(crate) recorded_status: Option<tmate_domain::ServerStatus>,
+    pub(crate) state: PendingConnectState,
 }
 
 #[derive(Debug, Clone)]
@@ -788,7 +827,21 @@ pub(crate) enum NodeUpdateUiStatus {
     Updating(UpdateSource),
     Restarting,
     Done(String),
-    Failed(String),
+    Failed {
+        raw_error: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
+impl NodeUpdateUiStatus {
+    pub(crate) fn failed(raw_error: impl Into<String>) -> Self {
+        Self::Failed {
+            raw_error: raw_error.into(),
+            details_expanded: false,
+            copied: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1027,6 +1080,8 @@ pub struct TmateApp {
     pub(crate) add_srv_ssh_cmd_input: Entity<InputState>,
     pub(crate) add_srv_search_input: Entity<InputState>,
     pub(crate) add_srv_scroll_handle: ScrollHandle,
+    pub(crate) add_srv_verify_state: AddServerVerifyState,
+    pub(crate) add_srv_verify_gen: u64,
 
     // Setup Server (GitHub Releases + manual fallback) modal state
     pub(crate) bootstrap_os: String,
@@ -1037,6 +1092,7 @@ pub struct TmateApp {
     pub(crate) bootstrap_busy: Option<String>,
     pub(crate) bootstrap_commands_expanded: bool,
     pub(crate) connect_notice: Option<ServerConnectNotice>,
+    pub(crate) pending_connect_servers: BTreeMap<String, PendingConnectCard>,
 
     // Self-Improve & Debug panel state
     pub(crate) self_improve_tab: SelfImproveSubTab,
@@ -1709,8 +1765,7 @@ impl TmateApp {
                         if matches!(this.active_modal, Some(ActiveModal::IncompatibleEntities)) {
                             this.ignore_incompatible_and_continue(cx);
                         } else {
-                            this.active_modal = None;
-                            cx.notify();
+                            this.close_active_modal(cx);
                         }
                         true
                     } else if this.term_search_open {
@@ -1861,6 +1916,8 @@ impl TmateApp {
             add_srv_ssh_cmd_input,
             add_srv_search_input,
             add_srv_scroll_handle: ScrollHandle::new(),
+            add_srv_verify_state: AddServerVerifyState::Idle,
+            add_srv_verify_gen: 0,
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
             bootstrap_plan: None,
@@ -1869,6 +1926,7 @@ impl TmateApp {
             bootstrap_busy: None,
             bootstrap_commands_expanded: false,
             connect_notice: None,
+            pending_connect_servers: BTreeMap::new(),
             hindsight_url_input,
             hindsight_prefix_input,
             self_improve_tab: SelfImproveSubTab::SelfImprove,
@@ -3196,6 +3254,87 @@ mod tests {
             super::format_bootstrap_progress(Locale::ZhCn, &starting),
             "等待启动…"
         );
+    }
+
+    #[test]
+    fn reconcile_pending_connect_servers_drops_stale_failures_on_recovery() {
+        use super::{PendingConnectCard, PendingConnectState, ServerConnectNotice, TmateApp};
+        use std::collections::BTreeMap;
+        use tmate_domain::{ServerRecord, ServerStatus};
+
+        let make_srv = |id: &str, status: ServerStatus| ServerRecord {
+            id: id.into(),
+            display_name: id.into(),
+            status,
+            ..Default::default()
+        };
+        let make_failed = |id: &str, recorded: Option<ServerStatus>| PendingConnectCard {
+            server_id: id.into(),
+            display_label: id.into(),
+            ssh_summary: None,
+            is_update: false,
+            recorded_status: recorded,
+            state: PendingConnectState::Failed {
+                friendly_error: "err".into(),
+                raw_detail: "raw".into(),
+                details_expanded: false,
+                copied: false,
+            },
+        };
+
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            "srv-online".into(),
+            make_failed("srv-online", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-changed".into(),
+            make_failed("srv-changed", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-removed".into(),
+            make_failed("srv-removed", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-still-offline".into(),
+            make_failed("srv-still-offline", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-connecting".into(),
+            PendingConnectCard {
+                server_id: "srv-connecting".into(),
+                display_label: "srv-connecting".into(),
+                ssh_summary: None,
+                is_update: false,
+                recorded_status: None,
+                state: PendingConnectState::Connecting,
+            },
+        );
+
+        let mut notice = Some(ServerConnectNotice::Failed {
+            server_id: "srv-online".into(),
+            detail: "err".into(),
+            raw_detail: "raw".into(),
+            details_expanded: false,
+            copied: false,
+            is_update: false,
+        });
+
+        let servers = vec![
+            make_srv("srv-online", ServerStatus::Online),
+            make_srv("srv-changed", ServerStatus::Upgrading),
+            make_srv("srv-still-offline", ServerStatus::Offline),
+            make_srv("srv-connecting", ServerStatus::Offline),
+        ];
+
+        TmateApp::reconcile_pending_connect_servers(&mut pending, &mut notice, &servers);
+
+        assert!(!pending.contains_key("srv-online"));
+        assert!(!pending.contains_key("srv-changed"));
+        assert!(!pending.contains_key("srv-removed"));
+        assert!(pending.contains_key("srv-still-offline"));
+        assert!(pending.contains_key("srv-connecting"));
+        assert!(notice.is_none());
     }
 
     #[test]
@@ -4808,6 +4947,300 @@ mod tests {
             violations.join("\n")
         );
     }
+    #[test]
+    fn workspace_file_watch_desired_state_switches_with_dir_tab_panel_and_view() {
+        use crate::{ActiveFileWatch, ActiveView, RightInspectorTab};
+        let p1 = PaneRecord {
+            id: "pane-1".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "demo".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "majian-mobl".into(),
+            working_dir: "C:/src/demo".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+
+        // Hidden right panel -> never subscribed.
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Sessions,
+                false,
+                RightInspectorTab::Files,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Changes tab -> never subscribed (FU54: Changes refreshes on tab switch / focus regain).
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Sessions,
+                true,
+                RightInspectorTab::Changes,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Non-workspace view -> never subscribed.
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Servers,
+                true,
+                RightInspectorTab::Files,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Visible Files tab -> subscribed with normalized rel_dir.
+        let desired = TmateApp::compute_desired_file_watch(
+            ActiveView::Sessions,
+            true,
+            RightInspectorTab::Files,
+            Some(&p1),
+            "C:/src/demo".into(),
+            "/src/ui/",
+        )
+        .expect("visible Files tab must subscribe");
+        assert_eq!(
+            desired,
+            ActiveFileWatch {
+                workspace_id: "ws-1".into(),
+                working_dir: "C:/src/demo".into(),
+                server_id: Some("majian-mobl".into()),
+                rel_dir: "src/ui".into(),
+            }
+        );
+
+        // Switching dir produces a new ActiveFileWatch target.
+        let next = TmateApp::compute_desired_file_watch(
+            ActiveView::Sessions,
+            true,
+            RightInspectorTab::Files,
+            Some(&p1),
+            "C:/src/demo".into(),
+            "crates",
+        )
+        .expect("dir switch must update watch");
+        assert_ne!(desired, next);
+        assert_eq!(next.rel_dir, "crates");
+
+        // Invalidation matching checks workspace_id and normalized rel_dir.
+        assert!(TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "src/ui",
+        ));
+        assert!(TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "/src/ui/",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "crates",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-other",
+            "src/ui",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            None, "ws-1", "src/ui",
+        ));
+    }
+
+    #[test]
+    fn split_pane_upserts_before_select_preserving_group_and_inspector_state() {
+        let p1 = PaneRecord {
+            id: "pane-1".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let p2 = PaneRecord {
+            id: "pane-2".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 2,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+
+        let mut sessions = vec![p1];
+        let mut open_tabs = vec!["pane-1".to_string()];
+        let mut buffers = std::collections::BTreeMap::new();
+        let mut selected = Some("pane-1".to_string());
+        let mut inspector_dir = "apps/desktop/src".to_string();
+        let mut inspector_files = vec!["lib.rs".to_string()];
+        let mut inspector_diffs = vec!["apps/desktop/src/app/panes.rs".to_string()];
+
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-1".to_string())
+        );
+
+        let group_changed = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p2.clone(),
+            None,
+            false,
+        );
+        assert_eq!(group_changed, Some(false));
+        if group_changed == Some(true) {
+            inspector_dir.clear();
+            inspector_files.clear();
+            inspector_diffs.clear();
+        }
+
+        assert_eq!(selected.as_deref(), Some("pane-2"));
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-1".to_string()),
+            "active_pane_group_id must stay unchanged immediately after split"
+        );
+        assert_eq!(inspector_dir, "apps/desktop/src");
+        assert_eq!(inspector_files, vec!["lib.rs".to_string()]);
+        assert_eq!(
+            inspector_diffs,
+            vec!["apps/desktop/src/app/panes.rs".to_string()]
+        );
+        assert!(buffers.contains_key("pane-2"));
+        assert_eq!(sessions.len(), 2);
+
+        // Insert-only invariant: a fresher record already in sessions (Running + updated cwd)
+        // must NOT be overwritten by an older creation-time record.
+        if let Some(existing) = sessions.iter_mut().find(|s| s.id == "pane-2") {
+            existing.status = PaneStatus::Running;
+            existing.working_dir = "/srv/project".into();
+        }
+        TmateApp::insert_pane_if_absent_in_sessions(&mut sessions, p2);
+        assert_eq!(sessions.len(), 2);
+        let kept = sessions.iter().find(|s| s.id == "pane-2").unwrap();
+        assert_eq!(kept.status, PaneStatus::Running);
+        assert_eq!(kept.working_dir, "/srv/project");
+
+        // Exited-pane case after fresh snapshot: if the newly created pane is absent from the
+        // applied snapshot (already exited), skip both insert and select so no ghost tab appears.
+        let p_exited = PaneRecord {
+            id: "pane-exited".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+        let exited_result = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p_exited,
+            None,
+            true,
+        );
+        assert_eq!(
+            exited_result, None,
+            "absent pane in fresh snapshot must be skipped"
+        );
+        assert_eq!(selected.as_deref(), Some("pane-2"));
+        assert!(!sessions.iter().any(|s| s.id == "pane-exited"));
+        assert!(!open_tabs.iter().any(|id| id == "pane-exited"));
+        assert!(!buffers.contains_key("pane-exited"));
+
+        // Immediate-failure case after fresh snapshot: if the newly created pane IS present in
+        // the snapshot with Completed/Failed status, still select it so the user sees the error
+        // output, without overwriting the snapshot's Failed status.
+        let p_failed_creation = PaneRecord {
+            id: "pane-failed".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 3,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+        let mut p_failed_snap = p_failed_creation.clone();
+        p_failed_snap.status = PaneStatus::Failed;
+        sessions.push(p_failed_snap);
+        let failed_result = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p_failed_creation,
+            None,
+            true,
+        );
+        assert_eq!(
+            failed_result,
+            Some(false),
+            "Failed pane present in fresh snapshot must still be selected"
+        );
+        assert_eq!(selected.as_deref(), Some("pane-failed"));
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.id == "pane-failed")
+                .unwrap()
+                .status,
+            PaneStatus::Failed
+        );
+
+        // Selecting a pane in a different workspace still reports Some(true).
+        let p3_other_ws = PaneRecord {
+            id: "pane-3".into(),
+            workspace_id: "ws-2".into(),
+            workspace_name: "other".into(),
+            workspace_num: 2,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let cross_ws_changed = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p3_other_ws,
+            None,
+            false,
+        );
+        assert_eq!(cross_ws_changed, Some(true));
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-2".to_string())
+        );
+    }
 
     #[test]
     fn optimistic_pending_split_renders_column_before_layout_arrives_and_clears_on_sync() {
@@ -4924,119 +5357,5 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
-    }
-
-    #[test]
-    fn workspace_file_watch_desired_state_switches_with_dir_tab_panel_and_view() {
-        use crate::{ActiveFileWatch, ActiveView, RightInspectorTab};
-        let p1 = PaneRecord {
-            id: "pane-1".into(),
-            workspace_id: "ws-1".into(),
-            workspace_name: "demo".into(),
-            workspace_num: 1,
-            tab_num: 1,
-            pane_num: 1,
-            server_id: "majian-mobl".into(),
-            working_dir: "C:/src/demo".into(),
-            status: PaneStatus::Running,
-            ..Default::default()
-        };
-
-        // Hidden right panel -> never subscribed.
-        assert!(
-            TmateApp::compute_desired_file_watch(
-                ActiveView::Sessions,
-                false,
-                RightInspectorTab::Files,
-                Some(&p1),
-                "C:/src/demo".into(),
-                "src",
-            )
-            .is_none()
-        );
-
-        // Changes tab -> never subscribed (FU54: Changes refreshes on tab switch / focus regain).
-        assert!(
-            TmateApp::compute_desired_file_watch(
-                ActiveView::Sessions,
-                true,
-                RightInspectorTab::Changes,
-                Some(&p1),
-                "C:/src/demo".into(),
-                "src",
-            )
-            .is_none()
-        );
-
-        // Non-workspace view -> never subscribed.
-        assert!(
-            TmateApp::compute_desired_file_watch(
-                ActiveView::Servers,
-                true,
-                RightInspectorTab::Files,
-                Some(&p1),
-                "C:/src/demo".into(),
-                "src",
-            )
-            .is_none()
-        );
-
-        // Visible Files tab -> subscribed with normalized rel_dir.
-        let desired = TmateApp::compute_desired_file_watch(
-            ActiveView::Sessions,
-            true,
-            RightInspectorTab::Files,
-            Some(&p1),
-            "C:/src/demo".into(),
-            "/src/ui/",
-        )
-        .expect("visible Files tab must subscribe");
-        assert_eq!(
-            desired,
-            ActiveFileWatch {
-                workspace_id: "ws-1".into(),
-                working_dir: "C:/src/demo".into(),
-                server_id: Some("majian-mobl".into()),
-                rel_dir: "src/ui".into(),
-            }
-        );
-
-        // Switching dir produces a new ActiveFileWatch target.
-        let next = TmateApp::compute_desired_file_watch(
-            ActiveView::Sessions,
-            true,
-            RightInspectorTab::Files,
-            Some(&p1),
-            "C:/src/demo".into(),
-            "crates",
-        )
-        .expect("dir switch must update watch");
-        assert_ne!(desired, next);
-        assert_eq!(next.rel_dir, "crates");
-
-        // Invalidation matching checks workspace_id and normalized rel_dir.
-        assert!(TmateApp::matches_files_changed_invalidation(
-            Some(&desired),
-            "ws-1",
-            "src/ui",
-        ));
-        assert!(TmateApp::matches_files_changed_invalidation(
-            Some(&desired),
-            "ws-1",
-            "/src/ui/",
-        ));
-        assert!(!TmateApp::matches_files_changed_invalidation(
-            Some(&desired),
-            "ws-1",
-            "crates",
-        ));
-        assert!(!TmateApp::matches_files_changed_invalidation(
-            Some(&desired),
-            "ws-other",
-            "src/ui",
-        ));
-        assert!(!TmateApp::matches_files_changed_invalidation(
-            None, "ws-1", "src/ui",
-        ));
     }
 }

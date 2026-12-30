@@ -507,6 +507,31 @@ impl TmateClient {
         identity_file: Option<String>,
         default_workspace_root: Option<String>,
     ) -> Result<ServerRecord, ClientError> {
+        self.add_custom_server_with_verify(
+            id,
+            display_name,
+            hostname,
+            user,
+            port,
+            identity_file,
+            default_workspace_root,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_custom_server_with_verify(
+        &self,
+        id: String,
+        display_name: String,
+        hostname: String,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+        default_workspace_root: Option<String>,
+        verify_ssh: bool,
+    ) -> Result<ServerRecord, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::AddCustomServer {
@@ -517,6 +542,7 @@ impl TmateClient {
                 port,
                 identity_file,
                 default_workspace_root,
+                verify_ssh,
             })
             .await?
         {
