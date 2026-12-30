@@ -1706,7 +1706,7 @@ impl TmateApp {
     }
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
-        self.clear_all_scrollbar_hovers(None, cx);
+        self.clear_all_scrollbar_hovers(None, true, cx);
         // Clear unread completed-turn attention dot on focus.
         if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
             && sess.unread_completed
@@ -1937,7 +1937,7 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         if hovered {
-            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
+            self.clear_all_scrollbar_hovers(Some(pane_id), false, cx);
         }
         let now = std::time::Instant::now();
         let reduced = tmate_term::prefers_reduced_motion();
@@ -1963,6 +1963,7 @@ impl TmateApp {
     pub(crate) fn clear_all_scrollbar_hovers(
         &mut self,
         except_pane: Option<&str>,
+        cancel_drag: bool,
         cx: &mut Context<Self>,
     ) {
         let now = std::time::Instant::now();
@@ -1973,7 +1974,7 @@ impl TmateApp {
             if except_pane.is_some_and(|ex| ex == pid.as_str()) {
                 continue;
             }
-            if except_pane.is_none() && buf.scrollbar.dragging {
+            if cancel_drag && buf.scrollbar.dragging {
                 buf.scrollbar.hovered = false;
                 let needs_timer = buf.scrollbar.end_drag(buf.grid.is_alt_screen(), now);
                 any_changed = true;
@@ -1982,7 +1983,7 @@ impl TmateApp {
                 }
                 continue;
             }
-            if !buf.scrollbar.hovered {
+            if buf.scrollbar.dragging || !buf.scrollbar.hovered {
                 continue;
             }
             let (changed, needs_timer) =
@@ -2169,7 +2170,7 @@ impl TmateApp {
             }
         }
         if entered_hover {
-            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
+            self.clear_all_scrollbar_hovers(Some(pane_id), false, cx);
         }
         if dragged_offset {
             self.schedule_drag_history_fetch(pane_id, cx);
@@ -2836,7 +2837,7 @@ impl TmateApp {
             }
         }
         if entered_hover {
-            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
+            self.clear_all_scrollbar_hovers(Some(pane_id), false, cx);
         }
         if let Some(gen_id) = hover_spawn_gen {
             self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);

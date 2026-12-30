@@ -2143,7 +2143,7 @@ impl TmateApp {
 
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.clear_all_scrollbar_hovers(None, cx);
+                this.clear_all_scrollbar_hovers(None, true, cx);
             } else if this.active_view == ActiveView::Sessions && this.right_panel_open {
                 this.refresh_workspace_inspector(cx);
             }
@@ -2460,6 +2460,19 @@ impl Render for TmateApp {
         }
         self.sync_visible_panes_if_changed(cx);
         self.sync_workspace_file_watch_if_changed(cx);
+        if !window.is_window_hovered()
+            && self
+                .terminal_buffers
+                .values()
+                .any(|buf| buf.scrollbar.hovered && !buf.scrollbar.dragging)
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.clear_all_scrollbar_hovers(None, false, cx);
+                });
+            });
+        }
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
@@ -4193,6 +4206,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn render_clears_scrollbar_hover_when_window_loses_pointer_hover() {
+        let content = include_str!("lib.rs");
+        let prod = strip_cfg_test_mod(content);
+        assert!(
+            prod.contains("window.is_window_hovered()"),
+            "TmateApp::render must check `window.is_window_hovered()` so WM_MOUSELEAVE clears scrollbar hover when the pointer exits directly from the scrollbar hit zone."
+        );
+        assert!(
+            prod.contains("this.clear_all_scrollbar_hovers(None, false, cx)"),
+            "TmateApp::render must defer `clear_all_scrollbar_hovers(None, false, cx)` when `!window.is_window_hovered()`."
+        );
     }
 
     #[test]
