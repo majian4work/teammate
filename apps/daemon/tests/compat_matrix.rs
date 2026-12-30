@@ -928,14 +928,28 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
     new_store
         .upsert_workspace(&ws_with_extra)
         .expect("persist workspace with unknown fields on new node");
-    new_store
-        .append_local_causal_event(
-            &new_node_id,
-            "workspace",
-            &new_ws.id,
-            &serde_json::to_string(&ws_val).unwrap(),
-        )
-        .expect("append workspace causal event with unknown fields");
+    let vv_before_ws = new_store.version_vector().unwrap();
+    let ws_seq = vv_before_ws.get(&new_node_id).copied().unwrap_or(0) + 1;
+    let ws_event_with_envelope_extra: tmate_domain::CausalEvent =
+        serde_json::from_value(serde_json::json!({
+            "origin_node_id": new_node_id,
+            "origin_seq": ws_seq,
+            "hlc": {
+                "wall_ms": chrono::Utc::now().timestamp_millis() + 10,
+                "logical": 0,
+                "node_id": new_node_id
+            },
+            "entity_type": "workspace",
+            "entity_id": new_ws.id,
+            "payload_json": serde_json::to_string(&ws_val).unwrap(),
+            "future_envelope_v2": "relay-envelope-ok"
+        }))
+        .unwrap();
+    assert!(
+        new_store
+            .apply_remote_causal_event(&ws_event_with_envelope_extra)
+            .expect("append workspace causal event with payload + envelope unknown fields")
+    );
 
     let mut pane_val = serde_json::to_value(&new_pane_rec).unwrap();
     pane_val
@@ -986,7 +1000,17 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
             .ok()
             .flatten()
             .is_some_and(|p| p.extra.get("future_pane_v2") == Some(&serde_json::json!(2026)));
-        if srv_ok && ws_ok && pane_ok {
+        let env_ok = old_store
+            .events_missing_for(&tmate_domain::VersionVector::new())
+            .ok()
+            .is_some_and(|evs| {
+                evs.iter().any(|e| {
+                    e.entity_id == new_ws.id
+                        && e.extra.get("future_envelope_v2")
+                            == Some(&serde_json::json!("relay-envelope-ok"))
+                })
+            });
+        if srv_ok && ws_ok && pane_ok && env_ok {
             old_has_extras = true;
             break;
         }
@@ -1045,7 +1069,17 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
             .ok()
             .flatten()
             .is_some_and(|p| p.extra.get("future_pane_v2") == Some(&serde_json::json!(2026)));
-        if srv_ok && ws_ok && pane_ok {
+        let env_ok = third_store
+            .events_missing_for(&tmate_domain::VersionVector::new())
+            .ok()
+            .is_some_and(|evs| {
+                evs.iter().any(|e| {
+                    e.entity_id == new_ws.id
+                        && e.extra.get("future_envelope_v2")
+                            == Some(&serde_json::json!("relay-envelope-ok"))
+                })
+            });
+        if srv_ok && ws_ok && pane_ok && env_ok {
             third_has_extras = true;
             break;
         }
