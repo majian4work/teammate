@@ -2379,6 +2379,30 @@ async fn send_l0_ipc_frame(endpoint: &str, env: &L0Envelope) -> Result<L0Respons
     }
 }
 
+fn open_daemon_log_stdio_for_options(options: &ClientOptions) -> (Stdio, Stdio) {
+    let data_dir = options.data_dir.clone().unwrap_or_else(|| {
+        let base = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmate");
+        if options.sandbox_mode {
+            base.join("sandbox")
+        } else {
+            base
+        }
+    });
+    let _ = std::fs::create_dir_all(&data_dir);
+    let log_path = data_dir.join(tmate_protocol::ssh_contract::LOG_FILENAME);
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        && let Ok(dup) = file.try_clone()
+    {
+        return (Stdio::from(file), Stdio::from(dup));
+    }
+    (Stdio::inherit(), Stdio::inherit())
+}
+
 fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new(bin);
     if let Some(dir) = &options.data_dir {
@@ -2388,9 +2412,8 @@ fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result
     if options.sandbox_mode {
         cmd.arg("--sandbox");
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let (log_out, log_err) = open_daemon_log_stdio_for_options(options);
+    cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
 
     #[cfg(unix)]
     {

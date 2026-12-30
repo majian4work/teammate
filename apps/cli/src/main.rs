@@ -65,6 +65,18 @@ impl From<RuntimeArg> for RuntimeKind {
 enum Commands {
     /// Show local `tmated` and Mesh status (auto-spawns local `tmated` if stopped).
     Status,
+    /// View or follow the local `tmated` rotating log (`<data_dir>/tmated.log`).
+    Logs {
+        /// Number of trailing lines to print.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Follow new log output as it is written (handles log rotation).
+        #[arg(short = 'f', long, default_value_t = false)]
+        follow: bool,
+        /// Print the resolved `tmated.log` path and exit.
+        #[arg(long, default_value_t = false)]
+        path: bool,
+    },
     /// Manage servers (auto-discovered read-only from ~/.ssh/config + Teammate custom servers.toml).
     Servers {
         #[command(subcommand)]
@@ -577,6 +589,113 @@ fn build_client(cli: &Cli) -> TmateClient {
     TmateClient::new(build_client_options(cli))
 }
 
+async fn run_logs_command(
+    log_path: &std::path::Path,
+    lines: usize,
+    follow: bool,
+    print_path_only: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    if print_path_only {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": log_path,
+                    "exists": log_path.is_file(),
+                }))?
+            );
+        } else {
+            println!("{}", log_path.display());
+        }
+        return Ok(());
+    }
+
+    if !log_path.is_file() {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": log_path,
+                    "exists": false,
+                    "lines": Vec::<String>::new(),
+                }))?
+            );
+            return Ok(());
+        }
+        if !follow {
+            anyhow::bail!("daemon log file not found: {}", log_path.display());
+        }
+    }
+
+    let mut pos: u64 = 0;
+    if log_path.is_file() {
+        let raw = std::fs::read(log_path)?;
+        pos = raw.len() as u64;
+        let text = String::from_utf8_lossy(&raw);
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        let slice = &all[start..];
+        if json && !follow {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": log_path,
+                    "exists": true,
+                    "lines": slice,
+                }))?
+            );
+            return Ok(());
+        }
+        let mut out = std::io::stdout().lock();
+        for line in slice {
+            writeln!(out, "{line}")?;
+        }
+        out.flush()?;
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+        }
+        let Ok(meta) = std::fs::metadata(log_path) else {
+            continue;
+        };
+        let len = meta.len();
+        if len < pos {
+            // Log rotated or truncated; reopen from the beginning.
+            pos = 0;
+        }
+        if len == pos {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(log_path) else {
+            continue;
+        };
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            continue;
+        }
+        buf.clear();
+        if let Ok(n) = f.read_to_end(&mut buf)
+            && n > 0
+        {
+            pos = pos.saturating_add(n as u64);
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(&buf);
+            let _ = out.flush();
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -584,6 +703,16 @@ async fn main() -> anyhow::Result<()> {
     let client = build_client(&cli);
 
     match cli.cmd {
+        Commands::Logs {
+            lines,
+            follow,
+            path,
+        } => {
+            let opts = build_client_options(&cli);
+            let data_dir = opts.data_dir.unwrap_or_else(|| PathBuf::from("."));
+            let log_path = data_dir.join(tmate_protocol::ssh_contract::LOG_FILENAME);
+            run_logs_command(&log_path, lines, follow, path, cli.json).await?;
+        }
         Commands::Diagnostics => {
             let snap = client.get_agent_diagnostics().await?;
             if cli.json {

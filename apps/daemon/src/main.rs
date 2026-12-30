@@ -1,7 +1,6 @@
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,10 +105,11 @@ async fn run_health_probe(
         .map_err(|_| anyhow::anyhow!("IPC L0 ControlHello health probe timed out"))?
 }
 
-fn reexec_restored_daemon(restored_bin: &Path) -> anyhow::Result<()> {
+fn reexec_restored_daemon(restored_bin: &Path, data_dir: &Path) -> anyhow::Result<()> {
     let forward_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
+        let _ = data_dir;
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(restored_bin)
             .args(&forward_args)
@@ -122,11 +122,12 @@ fn reexec_restored_daemon(restored_bin: &Path) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use std::process::Stdio;
+        let (log_out, log_err) = tmated::logging::open_daemon_log_stdio(data_dir);
         std::process::Command::new(restored_bin)
             .args(&forward_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log_out)
+            .stderr(log_err)
             .spawn()
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -178,11 +179,7 @@ async fn main() -> anyhow::Result<()> {
         return run_health_probe(&cfg.ipc_endpoint, args.sandbox, args.expect_pid).await;
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let _log_path = tmated::logging::init_daemon_logging(&cfg.data_dir);
 
     let prod_data_dir = DaemonConfig::default_paths(false).data_dir;
     if cfg.data_dir == prod_data_dir
@@ -232,7 +229,7 @@ async fn main() -> anyhow::Result<()> {
                 };
                 let restored_bin = pending.install_dir.join(daemon_name);
                 drop(lock_file);
-                reexec_restored_daemon(&restored_bin)?;
+                reexec_restored_daemon(&restored_bin, &cfg.data_dir)?;
                 return Ok(());
             }
             Err(e) => {

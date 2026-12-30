@@ -710,9 +710,11 @@ impl TmatedEngine {
         }
         let shutdown_tx = self.shutdown_tx.clone();
         let orig_args = self.build_self_restart_args();
+        let data_dir = self.config.data_dir.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             let bin_str = new_tmated_bin.to_string_lossy().to_string();
+            let (log_out, log_err) = crate::logging::open_daemon_log_stdio(&data_dir);
             #[cfg(unix)]
             {
                 let old_pid = std::process::id();
@@ -725,9 +727,7 @@ impl TmatedEngine {
                 for a in &orig_args {
                     cmd.arg(a);
                 }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached tmated restart: {e}");
                     return;
@@ -756,8 +756,8 @@ impl TmatedEngine {
                 let mut cmd = hidden_command("powershell");
                 cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stdout(log_out)
+                    .stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached tmated restart: {e}");
                     return;
@@ -855,10 +855,14 @@ impl TmatedEngine {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let log_path_s = crate::logging::daemon_log_path(&data_dir)
+                    .to_string_lossy()
+                    .to_string();
                 let script = format!(
                     r#"
 OLD_PID={old_pid}
 BIN={bin}
+LOG={log}
 IPC={ipc}
 READY={ready}
 BOOT_GUARD={boot_guard}
@@ -891,7 +895,7 @@ if [ -n "$DOWNGRADE_DB" ]; then
   fi
 fi
 if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
-  "$BIN" "$@" >/dev/null 2>&1 </dev/null &
+  "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
   NEW_PID=$!
   j=0
   while [ $j -lt 75 ]; do
@@ -980,7 +984,7 @@ else
   done
 fi
 rm -f "$READY" "$BOOT_GUARD"
-"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+"$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
 if [ -z "$ROLLBACK_ERR" ]; then
   printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
 else
@@ -989,6 +993,7 @@ fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
+                    log = sh_escape(&log_path_s),
                     ipc = sh_escape(&ipc_endpoint),
                     ready = sh_escape(&ready_path.to_string_lossy()),
                     boot_guard = sh_escape(&boot_guard_path.to_string_lossy()),
@@ -1002,14 +1007,13 @@ fi
                     prev_sha = sh_escape(&prev_sha_json),
                     bins_list = bins_list,
                 );
+                let (log_out, log_err) = crate::logging::open_daemon_log_stdio(&data_dir);
                 let mut cmd = std::process::Command::new("sh");
                 cmd.arg("-c").arg(&script).arg("tmated-upgrade-helper");
                 for a in &orig_args {
                     cmd.arg(a);
                 }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached upgrade helper: {e}");
                     return;
@@ -1188,6 +1192,7 @@ fi
                     tracing::error!("failed to write upgrade helper script: {e}");
                     return;
                 }
+                let (log_out, log_err) = crate::logging::open_daemon_log_stdio(&data_dir);
                 let mut cmd = hidden_command("powershell");
                 cmd.args([
                     "-NoProfile",
@@ -1199,8 +1204,8 @@ fi
                 ])
                 .arg(&helper_ps1)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(log_out)
+                .stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached upgrade helper: {e}");
                     return;
@@ -1248,10 +1253,14 @@ fi
                     .map(|b| sh_escape(&install_dir.join(b).to_string_lossy()))
                     .collect::<Vec<_>>()
                     .join(" ");
+                let log_path_s = crate::logging::daemon_log_path(&data_dir)
+                    .to_string_lossy()
+                    .to_string();
                 let script = format!(
                     r#"
 OLD_PID={old_pid}
 BIN={bin}
+LOG={log}
 READY={ready}
 RESULT={result}
 DB={db}
@@ -1315,7 +1324,7 @@ else
   done
 fi
 rm -f "$READY"
-"$BIN" "$@" >/dev/null 2>&1 </dev/null &
+"$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ -z "$ERR" ]; then
   printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Rolled back binaries and recorded DB backup after clean shutdown","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
@@ -1325,6 +1334,7 @@ fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
+                    log = sh_escape(&log_path_s),
                     ready = sh_escape(&ready_path.to_string_lossy()),
                     result = sh_escape(&result_path.to_string_lossy()),
                     db = sh_escape(&db_path.to_string_lossy()),
@@ -1334,14 +1344,13 @@ fi
                     started = sh_escape(&started_at),
                     bins_list = bins_list,
                 );
+                let (log_out, log_err) = crate::logging::open_daemon_log_stdio(&data_dir);
                 let mut cmd = std::process::Command::new("sh");
                 cmd.arg("-c").arg(&script).arg("tmated-rollback-helper");
                 for a in &orig_args {
                     cmd.arg(a);
                 }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached rollback helper: {e}");
                     return;
@@ -1443,6 +1452,7 @@ fi
                     tracing::error!("failed to write rollback helper script: {e}");
                     return;
                 }
+                let (log_out, log_err) = crate::logging::open_daemon_log_stdio(&data_dir);
                 let mut cmd = hidden_command("powershell");
                 cmd.args([
                     "-NoProfile",
@@ -1454,8 +1464,8 @@ fi
                 ])
                 .arg(&helper_ps1)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(log_out)
+                .stderr(log_err);
                 if let Err(e) = cmd.spawn() {
                     tracing::error!("failed to spawn detached rollback helper: {e}");
                     return;
@@ -3571,5 +3581,84 @@ mod tests {
         let from_link =
             crate::handlers::servers::canonicalize_exe_path_for_display(&link_bin.join("tmated"));
         assert_eq!(from_real, from_link);
+    }
+
+    /// FU90 regression guard: detached `tmated` spawn paths (auto-spawn in `crates/client`,
+    /// `reexec_restored_daemon` in `apps/daemon/src/main.rs`, and detached self-restart /
+    /// upgrade / rollback helpers in `apps/daemon/src/handlers/updates.rs`) must never discard
+    /// `stderr` to `Stdio::null()` or `>/dev/null 2>&1`.
+    #[test]
+    fn detached_daemon_spawns_never_discard_stderr_to_null() {
+        fn extract_fn_body<'a>(src: &'a str, fn_marker: &str) -> &'a str {
+            let start = src
+                .find(fn_marker)
+                .unwrap_or_else(|| panic!("missing function marker `{fn_marker}`"));
+            let tail = &src[start..];
+            let open = tail
+                .find('{')
+                .unwrap_or_else(|| panic!("missing `{{` for `{fn_marker}`"));
+            let mut depth = 0usize;
+            for (i, b) in tail[open..].bytes().enumerate() {
+                match b {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &tail[open..=open + i];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unclosed brace for `{fn_marker}`");
+        }
+
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+
+        let checks = [
+            (
+                repo_root.join("crates/client/src/lib.rs"),
+                "fn spawn_detached_daemon(",
+            ),
+            (
+                repo_root.join("apps/daemon/src/main.rs"),
+                "fn reexec_restored_daemon(",
+            ),
+            (
+                repo_root.join("apps/daemon/src/handlers/updates.rs"),
+                "fn schedule_detached_self_restart(",
+            ),
+            (
+                repo_root.join("apps/daemon/src/handlers/updates.rs"),
+                "fn schedule_detached_upgrade_restart(",
+            ),
+            (
+                repo_root.join("apps/daemon/src/handlers/updates.rs"),
+                "fn schedule_detached_rollback(",
+            ),
+        ];
+
+        for (path, marker) in checks {
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let body = extract_fn_body(&src, marker);
+            assert!(
+                !body.contains(".stderr(Stdio::null())")
+                    && !body.contains(".stderr(std::process::Stdio::null())"),
+                "{} `{}` must redirect stderr to tmated.log, not Stdio::null()",
+                path.display(),
+                marker
+            );
+            assert!(
+                !body.contains("\"$BIN\" \"$@\" >/dev/null"),
+                "{} `{}` shell helper must redirect tmated output to $LOG, not /dev/null",
+                path.display(),
+                marker
+            );
+        }
     }
 }

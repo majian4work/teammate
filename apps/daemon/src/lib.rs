@@ -12,6 +12,7 @@ pub mod boot_guard;
 pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
 mod handlers;
+pub mod logging;
 mod platform;
 mod release;
 pub(crate) use artifacts::*;
