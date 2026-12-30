@@ -105,6 +105,32 @@ impl TmatedEngine {
                     read_only_slot,
                 )
             }
+            MeshFrame::SyncUserSettings { doc } => {
+                let merged = self.handle_incoming_sync_user_settings(*doc);
+                MeshFrame::SyncUserSettings {
+                    doc: Box::new(merged),
+                }
+            }
+            MeshFrame::SyncDynamicVars {
+                kind,
+                source_node_id,
+                vars,
+                generation,
+            } => {
+                match self.handle_incoming_sync_dynamic_vars(
+                    authenticated_peer_node_id,
+                    kind,
+                    &source_node_id,
+                    vars,
+                    generation,
+                ) {
+                    Ok(_) => MeshFrame::Heartbeat {
+                        node_id: self.node_id.clone(),
+                        timestamp: Utc::now(),
+                    },
+                    Err(reason) => MeshFrame::Reject { reason },
+                }
+            }
             MeshFrame::ControlUpgrade {
                 target_version,
                 artifact_url,

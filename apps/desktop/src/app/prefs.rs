@@ -289,6 +289,75 @@ impl TmateApp {
         self.apply_dotenv_config(config, cx);
     }
 
+    pub(crate) fn import_local_settings_backup(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.import_local_settings_backup()) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(view) => {
+                    this.snapshot.shared_user_settings = Some(view);
+                    this.refresh_async(cx);
+                }
+                Err(e) => {
+                    this.snapshot.last_error = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn switch_dynamic_cred_source_to_local(
+        &mut self,
+        kind: tmate_domain::DynamicCredentialKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(local_node_id) = self.snapshot.status.as_ref().map(|s| s.node_id.clone()) else {
+            return;
+        };
+        let local_label = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == "local")
+            .map(|s| crate::views::canonical_server_name(s, &local_node_id).to_string())
+            .unwrap_or_else(|| local_node_id.clone());
+        let patch = tmate_domain::SharedUserSettingsPatch {
+            dynamic_creds: std::collections::BTreeMap::from([(
+                kind,
+                tmate_domain::DynamicCredSetting {
+                    enabled: true,
+                    source_node_id: Some(local_node_id),
+                    source_label: Some(local_label),
+                },
+            )]),
+            ..Default::default()
+        };
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.update_shared_user_settings(patch)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(view) => {
+                    this.snapshot.shared_user_settings = Some(view);
+                    this.refresh_async(cx);
+                }
+                Err(e) => {
+                    this.snapshot.last_error = Some(e.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn remove_global_env_var(&mut self, key: String, cx: &mut Context<Self>) {
         let mut config = self.snapshot.dotenv_config.clone();
         let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);

@@ -1,5 +1,5 @@
 mod automation;
-mod env;
+pub(crate) mod env;
 mod mesh;
 mod panes;
 pub(crate) mod servers;

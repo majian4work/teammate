@@ -488,9 +488,7 @@ impl TmatedEngine {
         }
         let (dotenv_gen, dotenv_token) = {
             let guard = self.cred_proxy_state.read().expect("cred proxy state lock");
-            if guard.dotenv_enabled {
-                env_vars.extend(guard.dotenv_vars.clone());
-            }
+            env_vars.extend(guard.effective_vars());
             (guard.dotenv_generation, guard.dotenv_token.clone())
         };
         // Attach Teammate's pane-scoped Login Shell integration (per-launch agent wrappers for

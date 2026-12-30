@@ -279,8 +279,11 @@ pub struct CredentialProxyStore {
     /// Live in-memory dotenv variables active for Login Shells on this daemon.
     pub dotenv_enabled: bool,
     pub dotenv_vars: BTreeMap<String, String>,
-    /// Union of all keys ever managed by dotenv during this daemon's lifetime so removed keys
-    /// or toggled-off config cleanly `unset` in already-running shells.
+    /// Separate in-memory slot for ephemeral dynamic credential variables (e.g. `GH_TOKEN`)
+    /// pushed exclusively by the designated `source_node_id`. Never clobbered by `.env` updates.
+    pub dynamic_vars: BTreeMap<String, String>,
+    /// Union of all keys ever managed by dotenv or dynamic vars during this daemon's lifetime so
+    /// removed keys or toggled-off config cleanly `unset` in already-running shells.
     pub dotenv_known_keys: BTreeSet<String>,
     pub dotenv_generation: u64,
     /// Per-daemon ephemeral bearer token guarding `GET /_tmate/env.sh` on loopback.
@@ -292,6 +295,7 @@ impl Default for CredentialProxyStore {
         Self {
             dotenv_enabled: true,
             dotenv_vars: BTreeMap::new(),
+            dynamic_vars: BTreeMap::new(),
             dotenv_known_keys: BTreeSet::new(),
             dotenv_generation: 0,
             dotenv_token: tmate_domain::new_id("tmenv"),
@@ -313,18 +317,44 @@ impl CredentialProxyStore {
         self.dotenv_generation = generation;
     }
 
+    /// Update the dedicated in-memory dynamic credential variable slot (e.g. `GH_TOKEN`) without
+    /// modifying `dotenv_vars`.
+    pub fn set_dynamic_vars(&mut self, vars: BTreeMap<String, String>, generation: u64) {
+        for k in self.dynamic_vars.keys() {
+            self.dotenv_known_keys.insert(k.clone());
+        }
+        for k in vars.keys() {
+            self.dotenv_known_keys.insert(k.clone());
+        }
+        self.dynamic_vars = vars;
+        self.dotenv_generation = generation;
+    }
+
+    /// Effective variables injected into Login Shells: `.env` vars (when enabled) plus ephemeral
+    /// dynamic credential vars (explicit `.env` keys win over dynamic vars).
+    pub fn effective_vars(&self) -> BTreeMap<String, String> {
+        let mut merged = self.dynamic_vars.clone();
+        if self.dotenv_enabled {
+            for (k, v) in &self.dotenv_vars {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
+
     /// Render a POSIX `sh`/`bash`/`zsh`-compatible script that applies current dotenv variables
     /// and unsets any previously managed keys that were removed or disabled.
     pub fn render_dotenv_shell_script(&self) -> String {
+        let active = self.effective_vars();
         let mut out = String::new();
         for key in &self.dotenv_known_keys {
-            if !self.dotenv_vars.contains_key(key) && tmate_domain::is_valid_env_key(key) {
+            if !active.contains_key(key) && tmate_domain::is_valid_env_key(key) {
                 out.push_str("unset ");
                 out.push_str(key);
                 out.push('\n');
             }
         }
-        for (key, val) in &self.dotenv_vars {
+        for (key, val) in &active {
             if tmate_domain::is_valid_env_key(key) {
                 out.push_str("export ");
                 out.push_str(key);
@@ -339,15 +369,16 @@ impl CredentialProxyStore {
     /// Render a PowerShell (`pwsh` / Windows PowerShell) script that applies current dotenv
     /// variables and removes any previously managed keys that were removed or disabled.
     pub fn render_dotenv_pwsh_script(&self) -> String {
+        let active = self.effective_vars();
         let mut out = String::new();
         for key in &self.dotenv_known_keys {
-            if !self.dotenv_vars.contains_key(key) && tmate_domain::is_valid_env_key(key) {
+            if !active.contains_key(key) && tmate_domain::is_valid_env_key(key) {
                 out.push_str("Remove-Item -Path 'Env:");
                 out.push_str(key);
                 out.push_str("' -ErrorAction SilentlyContinue\n");
             }
         }
-        for (key, val) in &self.dotenv_vars {
+        for (key, val) in &active {
             if tmate_domain::is_valid_env_key(key) {
                 let escaped = val.replace('\'', "''");
                 out.push_str("$env:");

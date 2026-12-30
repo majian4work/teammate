@@ -1389,6 +1389,40 @@ impl TmateClient {
         }
     }
 
+    pub async fn get_shared_user_settings(
+        &self,
+    ) -> Result<tmate_domain::SharedUserSettingsView, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::GetSharedUserSettings).await? {
+            ClientResponse::SharedUserSettings(view) => Ok(*view),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn update_shared_user_settings(
+        &self,
+        patch: tmate_domain::SharedUserSettingsPatch,
+    ) -> Result<tmate_domain::SharedUserSettingsView, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::UpdateSharedUserSettings { patch })
+            .await?
+        {
+            ClientResponse::SharedUserSettings(view) => Ok(*view),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn import_local_settings_backup(
+        &self,
+    ) -> Result<tmate_domain::SharedUserSettingsView, ClientError> {
+        self.ensure_connected().await?;
+        match self.send(ClientRequest::ImportLocalSettingsBackup).await? {
+            ClientResponse::SharedUserSettings(view) => Ok(*view),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn create_join_token(&self) -> Result<(String, String), ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::CreateJoinToken).await? {

@@ -249,6 +249,12 @@ pub enum TextKey {
     ProtocolMismatchManualReinstall,
     ServerLocalAliasSuffix,
     ServerSshAliasPrefix,
+    UserSettingsWaitingForClient,
+    UserSettingsImportBackup,
+    UserSettingsEditedBy,
+    DynamicCredSourceLabel,
+    DynamicCredSourceOffline,
+    DynamicCredUseThisMachine,
     ActionRemoveServer,
     ServerGroupOnline,
     ServerGroupOther,
@@ -1122,6 +1128,28 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ServerSshAliasPrefix) => "SSH alias",
         (Locale::ZhCn, TextKey::ServerSshAliasPrefix) => "SSH 别名",
+
+        (Locale::En, TextKey::UserSettingsWaitingForClient) => {
+            "Shared settings unavailable — waiting for an online client"
+        }
+        (Locale::ZhCn, TextKey::UserSettingsWaitingForClient) => {
+            "共享设置暂不可用 — 等待任一在线客户端同步"
+        }
+
+        (Locale::En, TextKey::UserSettingsImportBackup) => "Import local backup",
+        (Locale::ZhCn, TextKey::UserSettingsImportBackup) => "导入本地备份",
+
+        (Locale::En, TextKey::UserSettingsEditedBy) => "Edited by",
+        (Locale::ZhCn, TextKey::UserSettingsEditedBy) => "最近编辑",
+
+        (Locale::En, TextKey::DynamicCredSourceLabel) => "Source",
+        (Locale::ZhCn, TextKey::DynamicCredSourceLabel) => "来源节点",
+
+        (Locale::En, TextKey::DynamicCredSourceOffline) => "offline",
+        (Locale::ZhCn, TextKey::DynamicCredSourceOffline) => "离线",
+
+        (Locale::En, TextKey::DynamicCredUseThisMachine) => "Use this server",
+        (Locale::ZhCn, TextKey::DynamicCredUseThisMachine) => "切到本机",
 
         (Locale::En, TextKey::ActionRemoveServer) => "Remove",
         (Locale::ZhCn, TextKey::ActionRemoveServer) => "移除",

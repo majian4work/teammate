@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod user_settings;
+pub use user_settings::*;
+
 pub type NodeId = String;
 pub type ServerId = String;
 pub type WorkspaceId = String;
@@ -41,7 +44,7 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 /// Hybrid Logical Clock timestamp for causal event ordering across nodes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct HlcTimestamp {
     pub wall_ms: i64,
     pub logical: u32,
@@ -1122,7 +1125,7 @@ impl Default for PrRecord {
 }
 
 /// Dynamic / external credentials managed strictly as On/Off toggles (never reading key/token contents).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DynamicCredentialKind {
     SshAgent,

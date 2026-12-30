@@ -9,6 +9,17 @@ impl TmateApp {
         self.sync_global_env_row_inputs(window, cx);
         let loc = self.locale;
         let dotenv_enabled = self.snapshot.dotenv_config.enabled;
+        let shared_view = self.snapshot.shared_user_settings.clone();
+        let local_node_id = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|s| s.node_id.clone())
+            .unwrap_or_default();
+        let waiting_for_client = shared_view.as_ref().is_some_and(|v| {
+            v.availability == tmate_domain::UserSettingsAvailability::WaitingForClient
+        });
+        let has_local_backup = shared_view.as_ref().is_some_and(|v| v.has_local_backup);
 
         let mut env_body = v_flex().gap_2().child(
             h_flex()
@@ -41,6 +52,18 @@ impl TmateApp {
             for (idx, row) in self.env_row_inputs.iter().enumerate() {
                 let rm_key = row.original_key.clone();
                 let rm_key_ctx = row.original_key.clone();
+                let editor_hint = shared_view
+                    .as_ref()
+                    .and_then(|v| v.doc.global_vars.get(&row.original_key))
+                    .filter(|e| !e.deleted && !e.stamp.editor_label.is_empty())
+                    .filter(|e| e.stamp.node_id != local_node_id)
+                    .map(|e| {
+                        format!(
+                            "{} {}",
+                            t(loc, TextKey::UserSettingsEditedBy),
+                            e.stamp.editor_label
+                        )
+                    });
                 list = list.child(
                     h_flex()
                         .gap_2()
@@ -67,6 +90,15 @@ impl TmateApp {
                                 .min_w_0()
                                 .child(Input::new(&row.val_input).small()),
                         )
+                        .when_some(editor_hint, |el, hint| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child(hint),
+                            )
+                        })
                         .child(
                             Button::new(("global-env-overflow", idx))
                                 .ghost()
@@ -113,19 +145,45 @@ impl TmateApp {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
+            .when(waiting_for_client, |el| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::UserSettingsWaitingForClient)),
+                )
+            })
             .child(
-                h_flex().justify_end().items_center().child(
-                    Switch::new("dotenv-global-toggle")
-                        .checked(dotenv_enabled)
-                        .label(if dotenv_enabled {
-                            t(loc, TextKey::DotenvEnabledAll)
-                        } else {
-                            t(loc, TextKey::DotenvDisabledAll)
-                        })
-                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                            this.toggle_dotenv_global(*checked, cx);
-                        })),
-                ),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().when(has_local_backup, |el| {
+                        el.child(
+                            row_action_button("dotenv-import-backup")
+                                .outline()
+                                .label(t(loc, TextKey::UserSettingsImportBackup))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_local_settings_backup(cx);
+                                })),
+                        )
+                    }))
+                    .child(
+                        Switch::new("dotenv-global-toggle")
+                            .checked(dotenv_enabled)
+                            .label(if dotenv_enabled {
+                                t(loc, TextKey::DotenvEnabledAll)
+                            } else {
+                                t(loc, TextKey::DotenvDisabledAll)
+                            })
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                this.toggle_dotenv_global(*checked, cx);
+                            })),
+                    ),
             )
             .child(env_body_wrapped);
 
@@ -170,14 +228,54 @@ impl TmateApp {
             for (idx, dyn_cred) in catalog.dynamic.iter().enumerate() {
                 let kind = dyn_cred.kind;
                 let detected = dyn_cred.detected_locally;
-                let checked = detected && dyn_cred.enabled;
+                let shared_setting = shared_view
+                    .as_ref()
+                    .and_then(|v| v.doc.dynamic_cred(kind))
+                    .cloned();
+                let source_online = shared_view
+                    .as_ref()
+                    .and_then(|v| v.source_online.get(&kind).copied())
+                    .unwrap_or(true);
+                let checked = shared_setting
+                    .as_ref()
+                    .map(|s| s.enabled)
+                    .unwrap_or(detected && dyn_cred.enabled);
+                let source_is_remote = shared_setting
+                    .as_ref()
+                    .and_then(|s| s.source_node_id.as_deref())
+                    .is_some_and(|src| !local_node_id.is_empty() && src != local_node_id);
+
                 let mut left = v_flex().gap_0p5().child(
                     div()
                         .text_sm()
                         .font_semibold()
                         .child(dyn_cred.display_name.clone()),
                 );
-                if !detected {
+                if let Some(setting) = &shared_setting
+                    && let Some(src_label) = setting
+                        .source_label
+                        .as_deref()
+                        .or(setting.source_node_id.as_deref())
+                {
+                    let status_suffix = if source_online {
+                        String::new()
+                    } else {
+                        format!(" ({})", t(loc, TextKey::DynamicCredSourceOffline))
+                    };
+                    left = left.child(
+                        div()
+                            .text_xs()
+                            .text_color(if source_online {
+                                cx.theme().muted_foreground
+                            } else {
+                                cx.theme().warning
+                            })
+                            .child(format!(
+                                "{}: {src_label}{status_suffix}",
+                                t(loc, TextKey::DynamicCredSourceLabel)
+                            )),
+                    );
+                } else if !detected {
                     left = left.child(
                         div()
                             .text_xs()
@@ -185,22 +283,39 @@ impl TmateApp {
                             .child(t(loc, TextKey::CredentialNotDetected)),
                     );
                 }
+                let can_switch_here = detected && source_is_remote;
                 dyn_rows.push(
                     h_flex()
                         .p_3()
                         .justify_between()
                         .items_center()
-                        .when(!detected, |this| this.opacity(0.55))
+                        .gap_2()
+                        .when(!detected && !checked, |this| this.opacity(0.55))
                         .child(left)
                         .child(
-                            Switch::new(("dyn-cred-sw", idx))
-                                .checked(checked)
-                                .disabled(!detected)
-                                .on_click(cx.listener(move |this, next: &bool, _, cx| {
-                                    if detected {
-                                        this.toggle_dynamic_cred(kind, *next, cx);
-                                    }
-                                })),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .when(can_switch_here, |el| {
+                                    el.child(
+                                        row_action_button(("dyn-cred-use-local", idx))
+                                            .outline()
+                                            .label(t(loc, TextKey::DynamicCredUseThisMachine))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.switch_dynamic_cred_source_to_local(kind, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Switch::new(("dyn-cred-sw", idx))
+                                        .checked(checked)
+                                        .disabled(!detected && !checked)
+                                        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                                            if detected || !*next {
+                                                this.toggle_dynamic_cred(kind, *next, cx);
+                                            }
+                                        })),
+                                ),
                         )
                         .into_any_element(),
                 );

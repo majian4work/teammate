@@ -475,7 +475,16 @@ pub enum ClientRequest {
     SaveDotenvConfig {
         config: tmate_domain::DotenvConfig,
     },
+    /// Fetch the Mesh-wide shared user settings document (`.env` + dynamic credential sources).
+    GetSharedUserSettings,
+    /// Apply a targeted per-key LWW patch to the Mesh-wide shared user settings document.
+    UpdateSharedUserSettings {
+        patch: tmate_domain::SharedUserSettingsPatch,
+    },
+    /// Merge the archived local `.env` backup into the Mesh-wide shared user settings document.
+    ImportLocalSettingsBackup,
     /// Mesh-forwarded in-memory dotenv sync (never persisted to remote disk).
+    // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 rolling upgrade fallback for peers without SyncUserSettings)
     SyncRemoteDotenv {
         enabled: bool,
         #[serde(default)]
@@ -1049,6 +1058,7 @@ pub enum ClientResponse {
     MemoryEntries(Vec<MemoryEntry>),
     MemoryConfig(MemoryConfigView),
     DotenvConfig(tmate_domain::DotenvConfig),
+    SharedUserSettings(Box<tmate_domain::SharedUserSettingsView>),
     AuditLog(Vec<AuditEntry>),
     JoinToken {
         token: String,
@@ -1204,6 +1214,22 @@ pub enum MeshFrame {
         target_path: String,
         patches_applied: usize,
         workspace: Option<WorkspaceRecord>,
+    },
+    /// Bidirectional in-memory replication of Mesh-wide shared user settings (`.env` + dynamic
+    /// credential toggles) over paired mTLS. Never persisted into `causal_events` SQLite.
+    SyncUserSettings {
+        #[serde(default)]
+        doc: Box<tmate_domain::SharedUserSettingsDoc>,
+    },
+    /// Ephemeral in-memory dynamic credential variables (e.g. `GH_TOKEN`) pushed exclusively by
+    /// the designated `source_node_id` over paired mTLS.
+    SyncDynamicVars {
+        kind: tmate_domain::DynamicCredentialKind,
+        source_node_id: NodeId,
+        #[serde(default)]
+        vars: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        generation: u64,
     },
     /// Stream a binary chunk over mTLS Mesh for OTA node upgrade.
     StageBinaryChunk {

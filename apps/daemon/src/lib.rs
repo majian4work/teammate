@@ -40,7 +40,7 @@ pub(crate) use tmate_automation::{
 };
 pub(crate) use tmate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, detect_default_dynamic_credentials,
-    merge_peer_env_vars, read_ephemeral_gh_token,
+    read_ephemeral_gh_token,
 };
 pub(crate) use tmate_devcontainer::inspect_workspace_devcontainer;
 pub(crate) use tmate_domain::{
@@ -446,6 +446,8 @@ pub struct TmatedEngine {
     pub mesh: MeshSyncEngine,
     pub cred_proxy_state: Arc<RwLock<CredentialProxyStore>>,
     pub cred_proxy: Option<CredentialForwardingProxy>,
+    /// Mesh-wide shared user settings runtime state (memory-only on non-editing nodes).
+    pub user_settings: Arc<RwLock<crate::handlers::env::SharedUserSettingsState>>,
     /// Ephemeral dynamic credential vars (e.g. `GH_TOKEN` from `gh auth token`) forwarded
     /// strictly in memory to remote Mesh peers. Never written to SQLite/disk or logged.
     forwarded_dynamic_vars: Arc<RwLock<BTreeMap<String, String>>>,
@@ -544,23 +546,23 @@ impl TmatedEngine {
         }
 
         // Loopback HTTP server for live Login Shell `.env` hook refresh (`GET /_tmate/env.sh`).
-        let initial_dotenv: tmate_domain::DotenvConfig = store
-            .get_meta("dotenv_config")
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let initial_user_settings = crate::handlers::env::SharedUserSettingsState::load_initial(
+            &store,
+            &identity.node_id,
+            &mesh.local_server_slug(),
+        );
+        let (initial_local_enabled, initial_local_vars) = initial_user_settings
+            .doc
+            .materialize_env_for_node(&identity.node_id);
+        let initial_gen = initial_user_settings.doc.revision;
         let mut initial_proxy_store = CredentialProxyStore {
-            dotenv_enabled: initial_dotenv.is_enabled_for_server("local"),
+            dotenv_enabled: initial_local_enabled,
             ..CredentialProxyStore::default()
         };
         if initial_proxy_store.dotenv_enabled {
-            initial_proxy_store.set_dotenv_vars(
-                initial_dotenv.effective_vars_for("local"),
-                initial_dotenv.generation,
-            );
+            initial_proxy_store.set_dotenv_vars(initial_local_vars, initial_gen);
         }
-        let _ = write_dotenv_gen_file(&config.data_dir, initial_dotenv.generation);
+        let _ = write_dotenv_gen_file(&config.data_dir, initial_gen);
         let _ = ensure_shell_env_hooks(&config.data_dir);
         let cred_proxy_state = Arc::new(RwLock::new(initial_proxy_store));
         let cred_proxy = match CredentialForwardingProxy::start(Arc::clone(&cred_proxy_state)).await
@@ -589,9 +591,10 @@ impl TmatedEngine {
             mesh,
             cred_proxy_state,
             cred_proxy,
+            user_settings: Arc::new(RwLock::new(initial_user_settings)),
             forwarded_dynamic_vars: Arc::new(RwLock::new(BTreeMap::new())),
             peer_env_sync_gen: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            remote_env_generation: AtomicU64::new(initial_dotenv.generation.max(1)),
+            remote_env_generation: AtomicU64::new(initial_gen.max(1)),
             started_at: Utc::now(),
             instance_id: new_id("inst"),
             events_tx,
@@ -2777,6 +2780,13 @@ impl TmatedEngine {
                 ClientRequest::GetDotenvConfig => self.handle_get_dotenv_config(),
                 ClientRequest::SaveDotenvConfig { config } => {
                     self.handle_save_dotenv_config(config).await
+                }
+                ClientRequest::GetSharedUserSettings => self.handle_get_shared_user_settings(),
+                ClientRequest::UpdateSharedUserSettings { patch } => {
+                    self.handle_update_shared_user_settings(patch).await
+                }
+                ClientRequest::ImportLocalSettingsBackup => {
+                    self.handle_import_local_settings_backup().await
                 }
                 ClientRequest::SyncRemoteDotenv {
                     enabled,

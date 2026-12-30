@@ -737,6 +737,7 @@ pub struct WorkbenchSnapshot {
     pub prs: Vec<PrRecord>,
     pub credentials: Option<CredentialCatalogView>,
     pub dotenv_config: tmate_domain::DotenvConfig,
+    pub shared_user_settings: Option<tmate_domain::SharedUserSettingsView>,
     pub bot_rules: Vec<BotRule>,
     pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
@@ -1882,6 +1883,7 @@ async fn fetch_snapshot(
     let prs = client.list_prs().await.unwrap_or_default();
     let credentials = client.list_credentials().await.ok();
     let dotenv_config = client.get_dotenv_config().await.unwrap_or_default();
+    let shared_user_settings = client.get_shared_user_settings().await.ok();
     let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
     let approvals = client.list_approvals().await.unwrap_or_default();
     let audit_log = client.list_audit_log(60).await.unwrap_or_default();
@@ -1903,6 +1905,7 @@ async fn fetch_snapshot(
         prs,
         credentials,
         dotenv_config,
+        shared_user_settings,
         bot_rules,
         bot_runs,
         approvals,
@@ -2706,6 +2709,7 @@ mod tests {
                 ..Default::default()
             }],
             dotenv_config: Default::default(),
+            shared_user_settings: None,
             credentials: Some(CredentialCatalogView {
                 dynamic: vec![DynamicCredentialState {
                     id: "dyn-ssh-agent".into(),

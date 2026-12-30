@@ -353,6 +353,44 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_dynamic_credential(cred) {
             return err_resp("storage", e);
         }
+        // Mirror toggle into the Mesh-wide `SharedUserSettingsDoc`, recording this node as the
+        // default `source_node_id` when enabling so only one explicit source pushes tokens.
+        {
+            let editor_label = self.local_editor_label();
+            let mut guard = self.user_settings.write().expect("user_settings lock");
+            let existing_source = guard
+                .doc
+                .dynamic_cred(kind)
+                .and_then(|s| s.source_node_id.clone());
+            let existing_label = guard
+                .doc
+                .dynamic_cred(kind)
+                .and_then(|s| s.source_label.clone());
+            let (source_node_id, source_label) = if enabled {
+                (Some(self.node_id.clone()), Some(editor_label.clone()))
+            } else {
+                (existing_source, existing_label)
+            };
+            let stamp = guard.next_stamp(&self.node_id, &editor_label);
+            guard.doc.apply_patch(
+                tmate_domain::SharedUserSettingsPatch {
+                    dynamic_creds: BTreeMap::from([(
+                        kind,
+                        tmate_domain::DynamicCredSetting {
+                            enabled,
+                            source_node_id,
+                            source_label,
+                        },
+                    )]),
+                    ..Default::default()
+                },
+                stamp,
+            );
+            guard.hydrated = true;
+            guard.is_holder = true;
+            let _ = self.store.set_meta("user_settings_mesh_synced", "1");
+            self.persist_user_settings_if_holder(&guard);
+        }
         self.record_audit(
             "client",
             "credential.toggle_dynamic",
