@@ -34,18 +34,37 @@ jobs:
         run: cargo test --workspace --exclude tmate-desktop --exclude tmate-term
 
   l0-cross-version:
-    name: L0 Control Plane Golden Snapshots & Cross-Version Compat
-    runs-on: ubuntu-latest
+    name: Cross-Version Compat (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            matrix_args: ""
+          - os: windows-latest
+            matrix_args: "-- l0_ l2_"
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Verify L0 isolation from L1/L2 business types
-        run: cargo test -p tmate-protocol l0_module_never_references_l1_or_l2_business_types
-      - name: Verify L0 golden JSON snapshots & forward-compat
-        run: cargo test -p tmate-protocol --test l0_golden_snapshots
+      - name: Cache Epoch 1 compat baseline binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tmate-compat-cache
+          key: compat-baselines-${{ runner.os }}-${{ hashFiles('ci/compat-baselines.toml') }}
+      - name: Verify L0 & L2 static isolation from other protocol layers
+        run: |
+          cargo test -p tmate-protocol l0_module_never_references_l1_or_l2_business_types
+          cargo test -p tmate-protocol l2_module_never_references_l1_or_l3_types
+      - name: Verify L0 & L2 golden JSON snapshots & forward-compat
+        run: |
+          cargo test -p tmate-protocol --test l0_golden_snapshots
+          cargo test -p tmate-protocol --test l2_golden_snapshots
       - name: Verify fast Client ProtocolMismatch & Mesh auth-first security
         run: |
           cargo test -p tmate-client ensure_connected_returns_protocol_mismatch_immediately_without_spawn_loop
@@ -54,6 +73,12 @@ jobs:
         run: |
           cargo test -p tmated --test l0_cross_version
           cargo test -p tmate-runner runner_hello_reattaches_across_future_business_protocol_within_l0_window
+      - name: Run real-binary Epoch 1 cross-version compat matrix
+        shell: bash
+        env:
+          TMATE_COMPAT_CACHE_DIR: ${{ runner.temp }}/tmate-compat-cache
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/run-compat-matrix.sh ${{ matrix.matrix_args }}
 
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)

@@ -48,7 +48,13 @@ else
 fi
 
 # Parse [[baseline]] entries from ci/compat-baselines.toml without requiring Python 3.11+.
-BASELINES="$(python3 - "$MANIFEST" "$FILTER_BASELINE" <<'PY'
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+else
+  PYTHON_BIN="python"
+fi
+
+BASELINES="$("$PYTHON_BIN" - "$MANIFEST" "$FILTER_BASELINE" <<'PY'
 import re, sys
 from pathlib import Path
 
