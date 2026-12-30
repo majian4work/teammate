@@ -80,6 +80,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Wire Rules**:
   - Always use `#[serde(default)]` on newly added wire fields in `crates/protocol`.
   - Never rename or remove an existing released Epoch 1 wire variant or SQLite column needed by `N-1` before its sunset version.
+  - **Stable-ID Rule**: Every new L1/L3 wire type MUST key cross-machine references strictly by stable IDs (`NodeId`, `ws-*`, `pane-*`, `team-*`), never by the mutable `server_id` slug or ephemeral `wN`/`tN`/`pN` indexes. `server_id` slugs are display/local aliases that may later be namespaced per user.
 
 ## 3. UI & Localization Rules (`docs/DESIGN.md` & `ui-craft` Skill)
 

@@ -1400,27 +1400,43 @@ impl MeshSyncEngine {
         Ok((reply, applied))
     }
 
+    fn peer_identity(
+        &self,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> tmate_domain::authz::PeerIdentity {
+        let (paired, business_allowed) = match authenticated_peer_node_id {
+            Some(auth_id) => (
+                self.is_paired_peer_node(auth_id),
+                self.is_peer_business_allowed(auth_id),
+            ),
+            None => (false, false),
+        };
+        tmate_domain::authz::PeerIdentity::from_mtls(
+            authenticated_peer_node_id,
+            paired,
+            business_allowed,
+        )
+    }
+
+    fn deny_to_mesh_frame(reason: tmate_domain::authz::DenyReason) -> MeshFrame {
+        match reason {
+            tmate_domain::authz::DenyReason::ControlOnly { .. } => MeshFrame::Unsupported {
+                message: reason.to_string(),
+            },
+            other => MeshFrame::Reject {
+                reason: other.to_string(),
+            },
+        }
+    }
+
     fn handle_incoming_authenticated_inner(
         &self,
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
         applied: &mut usize,
     ) -> Result<MeshFrame, MeshSyncError> {
-        // F7: Enforce pairing & per-identity `control_only` across ALL connections (new or pooled).
-        if let Some(auth_id) = authenticated_peer_node_id
-            && !frame.is_l0_control_frame()
-        {
-            if !self.is_paired_peer_node(auth_id) {
-                return Ok(MeshFrame::Reject {
-                    reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
-                });
-            }
-            if !self.is_peer_business_allowed(auth_id) {
-                return Ok(MeshFrame::Unsupported {
-                    message: "peer is in L0 control-only mode or has not completed a compatible Hello handshake; upgrade or reconnect required".into(),
-                });
-            }
-        }
+        use tmate_domain::authz::{Action, Decision, ResourceRef, authorize};
+        let peer = self.peer_identity(authenticated_peer_node_id);
         match frame {
             MeshFrame::Hello {
                 epoch,
@@ -1435,23 +1451,23 @@ impl MeshSyncEngine {
                 control_capabilities: _,
                 join_token,
             } => {
-                // 1. Security order: ALWAYS verify mTLS identity FIRST before any state mutation
-                //    or incompatibility recording.
+                // 1. Verify mTLS identity binding BEFORE touching join tokens or mutating state.
                 if let Some(auth_id) = authenticated_peer_node_id
                     && auth_id != node_id
+                    && let Decision::Deny(reason) = authorize(
+                        &peer,
+                        Action::HandshakeHello {
+                            claimed_node_id: node_id.clone(),
+                            has_valid_join_token: false,
+                        },
+                        &ResourceRef::local_node(),
+                    )
                 {
-                    return Ok(MeshFrame::Reject {
-                        reason: format!(
-                            "mTLS client certificate identity '{auth_id}' does not match claimed node_id '{node_id}'"
-                        ),
-                    });
+                    return Ok(Self::deny_to_mesh_frame(reason));
                 }
 
-                // 2. Verify pairing / join token BEFORE classifying compatibility or mutating
-                //    any state so unauthenticated or unpaired peers can NEVER self-pair, appear
-                //    in the incompatible list, or gain access to privileged Mesh handlers.
-                let is_already_paired = self.is_paired_peer_node(&node_id);
-
+                // 2. Validate one-time join token (if provided) and authorize via single chokepoint
+                //    BEFORE classifying compatibility or mutating any state.
                 let (accepted_join_token, token_desired_slug) = if let Some(tok) = join_token {
                     let mut tokens = self.valid_tokens.lock().expect("tokens lock");
                     let Some(desired) = tokens.remove(&tok) else {
@@ -1464,13 +1480,15 @@ impl MeshSyncEngine {
                     (false, None)
                 };
 
-                let is_authenticated_and_paired = authenticated_peer_node_id.is_some()
-                    && (accepted_join_token || is_already_paired);
-                if !is_authenticated_and_paired {
-                    return Ok(MeshFrame::Reject {
-                        reason: "unpaired peer: a valid join token is required to join this mesh"
-                            .to_string(),
-                    });
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::HandshakeHello {
+                        claimed_node_id: node_id.clone(),
+                        has_valid_join_token: accepted_join_token,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
                 }
                 let peer_label = server_slug.clone().unwrap_or_else(|| node_id.clone());
 
@@ -1705,22 +1723,17 @@ impl MeshSyncEngine {
                 capabilities,
                 ..
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id {
-                    if auth_id != node_id {
-                        return Ok(MeshFrame::Reject {
-                            reason: format!(
-                                "mTLS client certificate identity '{auth_id}' does not match ExchangeState node_id '{node_id}'"
-                            ),
-                        });
-                    }
-                    // F7: Gate ExchangeState on pairing so unpaired mTLS peers cannot pull mesh topology.
-                    if !self.is_paired_peer_node(auth_id) {
-                        return Ok(MeshFrame::Reject {
-                            reason: format!(
-                                "unpaired mTLS peer '{auth_id}' rejected for ExchangeState"
-                            ),
-                        });
-                    }
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPull {
+                        kind: "ExchangeState",
+                        claimed_node_id: Some(node_id.clone()),
+                    },
+                    &ResourceRef::Server {
+                        node_id: node_id.clone(),
+                    },
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
                 }
                 if let Ok(list) = self.store.list_servers()
                     && let Some(mut existing) = list
@@ -1744,6 +1757,13 @@ impl MeshSyncEngine {
                 })
             }
             MeshFrame::GossipPeers { peers } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPush("GossipPeers"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
+                }
                 for mut peer in peers {
                     if peer.node_id.as_deref() == Some(self.local_node_id.as_str()) {
                         if peer.server_slug_claimed
@@ -1808,6 +1828,16 @@ impl MeshSyncEngine {
                 })
             }
             MeshFrame::SyncRequest { version_vector } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPull {
+                        kind: "SyncRequest",
+                        claimed_node_id: None,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
+                }
                 let events = self
                     .store
                     .events_missing_for(&version_vector)?
@@ -1817,6 +1847,13 @@ impl MeshSyncEngine {
                 Ok(MeshFrame::SyncBatch { events })
             }
             MeshFrame::SyncBatch { events } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPush("SyncBatch"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
+                }
                 *applied += self.apply_causal_batch(&events)?;
                 Ok(MeshFrame::Heartbeat {
                     node_id: self.local_node_id.clone(),
@@ -1824,12 +1861,14 @@ impl MeshSyncEngine {
                 })
             }
             MeshFrame::Heartbeat { .. } => {
-                if let Some(auth_id) = authenticated_peer_node_id
-                    && !self.is_paired_peer_node(auth_id)
-                {
-                    return Ok(MeshFrame::Reject {
-                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for Heartbeat"),
-                    });
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::Heartbeat {
+                        claimed_node_id: None,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Ok(Self::deny_to_mesh_frame(reason));
                 }
                 Ok(MeshFrame::Heartbeat {
                     node_id: self.local_node_id.clone(),

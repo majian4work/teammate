@@ -92,3 +92,19 @@
 - **Wire Addition (`crates/protocol/src/lib.rs`)**:
   - L1 `ClientRequest::RenameWorkspace { workspace_id: WorkspaceId, #[serde(default)] name: Option<String> }` -> `ClientResponse::Workspace(WorkspaceRecord)` (owner-forwarded via `MeshFrame::ForwardRequest`). `Some(non_empty)` trims, sets `name`, and pins (`name_pinned = true`); `None`/empty unpins (`name_pinned = false`) and immediately re-derives `name` from the Lead pane's live CWD (or `root_path`).
 - **Desktop Rendering & Migration**: Desktop renders `WorkspaceRecord.name` directly and drives both the sidebar lock icon and context-menu **Reset to auto name** strictly from `WorkspaceRecord.name_pinned` on every Mesh client. For N-1 peers with empty `name`, Desktop falls back to `compute_workspace_auto_name` using the owner's `ServerRecord.capabilities.os` (never viewer OS/HOME). Legacy local `session_group_aliases` entries in `ui-prefs.conf` are migrated once asynchronously via `RenameWorkspace`, removing each local entry only after the owner confirms the write.
+
+---
+
+## Stable-ID Wire Rule & Multi-User Readiness
+
+### 1. Stable-ID Rule (L1 / L3 Wire Types)
+
+- Every **new** L1/L3 wire type MUST key cross-machine references strictly by stable identifiers (`NodeId`, `ws-*`, `pane-*`, `team-*`), never by the `server_id` slug or ephemeral `wN`/`tN`/`pN` indexes.
+- `server_id` slugs are display / local aliases and may later be namespaced per user. Existing Epoch 1 slug-keyed fields remain unchanged for `N`/`N-1` wire compatibility until an explicit future migration.
+
+### 2. Future: Multi-User / Sharing / Scoped Sync
+
+- **Implicit Single Default User**: In Epoch 1 (`v0.4.0`), all paired nodes operate under an implicit single default user (`PeerIdentity.user_id == None`). All inbound Mesh entry points already route through the single `tmate_domain::authz::authorize(peer, action, resource)` chokepoint (enforced by static guard tests), and `Action::CredentialRelay` is documented and tested to **never cross a user boundary**.
+- **Per-Scope Sync**: Future multi-user sharing will partition Mesh state replication (`GossipPeers`, `SyncRequest`/`SyncBatch`, `SharedUserSettingsDoc`, Team Chat) by explicit authorization scopes rather than flat mesh-wide replication.
+- **Capability-Gated**: Multi-user identity attestations and scoped sync will be negotiated post-handshake via L3 capabilities (without altering the frozen L0 mTLS cert/pairing format).
+- **N-1 Compatibility**: `N-1` nodes that do not advertise multi-user/scope capabilities remain in the implicit default scope and continue operating normally.

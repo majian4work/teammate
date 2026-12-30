@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod authz;
 pub mod layout;
 pub mod user_settings;
 pub use layout::*;
