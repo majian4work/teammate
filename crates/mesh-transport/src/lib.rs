@@ -1,7 +1,7 @@
 //! Pluggable Peer-to-Peer Mesh Transport with Mutual TLS (mTLS).
 //!
 //! v1 encrypts and mutually authenticates all peer-to-peer Mesh traffic (terminal streams,
-//! Workspace Deltas, causal anti-entropy sync, and zero-plaintext credential relays) over
+//! causal anti-entropy sync, and zero-plaintext credential relays) over
 //! TLS 1.3 (`tokio-rustls` + `ring`) using persistent per-node X.509 certificates whose SHA-256
 //! DER fingerprints deterministically bind each peer's `NodeId`. Works seamlessly across LAN,
 //! WireGuard, host Tailscale/MagicDNS, and SSH tunnels while reserving `MeshTransport` for future

@@ -144,7 +144,6 @@ pub fn runner_ipc_endpoint_name(os: ContractOs, data_dir: &str, runner_id: &str)
 // ---------------------------------------------------------------------------
 
 pub const DB_FILENAME: &str = "tmated.db";
-pub const MEMORY_DB_FILENAME: &str = "memory.db";
 pub const LOCK_FILENAME: &str = "tmated.lock";
 pub const LOG_FILENAME: &str = "tmated.log";
 pub const SOCKET_FILENAME: &str = "tmated.sock";

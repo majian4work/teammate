@@ -43,7 +43,7 @@ Reuse `tmated`'s existing loopback HTTP server (`127.0.0.1:<ephemeral>`, already
      - **Replaces the fragile 2-second PTY quiet-timeout heuristic in `apps/daemon/src/team.rs`** so Team Chat FIFO queue dequeues immediately and accurately on turn completion!
   6. `SessionEnded { session_id }`
 - **Dynamic Context Injection (`additionalContext`)**:
-  - `tmated` maintains a per-session `pending_context_queue` (e.g., unread Team Chat `@mentions`, cross-machine file/handoff notifications, user-pinned notes).
+  - `tmated` maintains a per-session `pending_context_queue` (e.g., unread Team Chat `@mentions`, cross-machine dispatch summaries, user-pinned notes).
   - On `TurnStarted` (`UserPromptSubmit` / `BeforeAgent`) or `PostToolUse`, the hook endpoint drains the queue and returns it in the agent's native `additionalContext` JSON shape — zero pollution of the user's terminal prompt.
 
 ### Layer 2: Embedded Loopback MCP Server (`tmated`)
@@ -73,7 +73,7 @@ Expose a lightweight loopback MCP server inside `tmated` (auto-wired via `--mcp-
    - **Dynamic Scenario Injection (first-turn bootstrap)**:
      - Daily sessions receive a concise 1-line interop hint (`server/w/t/p` + pull-on-demand `tmate_list_servers` / `tmate_list_panes`).
      - Self-Evolve sessions dynamically receive crate-boundary & sandbox-trial rules only when in Self-Evolve mode.
-     - Handoff workspaces with `HANDOFF.md` automatically inject handoff context on the first turn.
+     - First-turn hooks inject interop guidance and Self-Evolve guardrails when applicable.
    - **Zero-Noise Pull-First Mesh Awareness**:
      - Never broadcast Mesh topology changes to idle/single-machine coding agents.
      - Add `tmate_list_servers` MCP tool for pull-on-demand live Mesh inspection.
@@ -84,6 +84,5 @@ Expose a lightweight loopback MCP server inside `tmated` (auto-wired via `--mcp-
      - Add a restrained **"Needs You"** quick-jump pill (only visible when attention items > 0) prioritizing `NeedsApproval` over `unread_completed`.
    - **Future Backlog (Tracked)**:
      - Cross-machine `PreToolUse` approval forwarding (`ask` → local Desktop approval card).
-     - Hook-driven multi-agent pipeline handoffs (`TurnCompleted` on peer → `additionalContext` on reviewer).
-     - Automatic turn-completion memory distillation into SQLite FTS5 / Hindsight MCP.
+     - Hook-driven multi-agent pipeline notifications (`TurnCompleted` on peer → `additionalContext` on reviewer).
 

@@ -3,7 +3,7 @@ use crate::*;
 impl TmatedEngine {
     /// Handle an incoming Mesh frame authenticated by Mutual TLS (`peer_node_id` derived directly
     /// from the verified X.509 client certificate), enforcing identity binding & paired-peer trust
-    /// on privileged cross-node requests (`ForwardRequest`, `ApplyWorkspaceDelta`, `CredentialProxyRelay`).
+    /// on privileged cross-node requests (`ForwardRequest`, `CredentialProxyRelay`).
     pub(crate) async fn handle_join_peer(
         &self,
         peer_addr: String,
@@ -128,26 +128,6 @@ impl TmatedEngine {
                 MeshFrame::ForwardResponse {
                     response: Box::new(response),
                 }
-            }
-            MeshFrame::ApplyWorkspaceDelta {
-                workspace_name,
-                target_root,
-                delta_json,
-                read_only_slot,
-            } => {
-                if let Decision::Deny(reason) = authorize(
-                    &peer,
-                    Action::SyncPush("ApplyWorkspaceDelta"),
-                    &ResourceRef::local_node(),
-                ) {
-                    return Self::deny_to_mesh_frame(reason);
-                }
-                self.handle_apply_incoming_delta(
-                    workspace_name,
-                    target_root,
-                    delta_json,
-                    read_only_slot,
-                )
             }
             MeshFrame::WorkspaceFilesChanged {
                 workspace_id,
@@ -1294,103 +1274,6 @@ impl TmatedEngine {
             )
         }
     }
-
-    pub(crate) fn handle_apply_incoming_delta(
-        &self,
-        workspace_name: String,
-        target_root: Option<String>,
-        delta_json: String,
-        read_only_slot: bool,
-    ) -> MeshFrame {
-        let delta: WorkspaceDelta = match serde_json::from_str(&delta_json) {
-            Ok(d) => d,
-            Err(e) => {
-                return MeshFrame::Reject {
-                    reason: format!("invalid workspace delta json: {e}"),
-                };
-            }
-        };
-        let expand_tilde = |raw: String| -> PathBuf {
-            let trimmed = raw.trim();
-            if trimmed == "~" {
-                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-            } else if let Some(rest) = trimmed.strip_prefix("~/") {
-                dirs::home_dir()
-                    .map(|h| h.join(rest))
-                    .unwrap_or_else(|| PathBuf::from(trimmed))
-            } else {
-                PathBuf::from(trimmed)
-            }
-        };
-
-        let (target_dir, patches_applied) = if read_only_slot {
-            let slot_dir = target_root.map(expand_tilde).unwrap_or_else(|| {
-                self.config
-                    .data_dir
-                    .join("remote-verify-slots")
-                    .join(format!("{workspace_name}--ro"))
-            });
-            let patches = match apply_workspace_delta(&delta, &slot_dir) {
-                Ok(n) => n,
-                Err(e) => {
-                    return MeshFrame::Reject {
-                        reason: format!("failed to apply workspace delta: {e}"),
-                    };
-                }
-            };
-            (slot_dir, patches)
-        } else {
-            let isolated_fallback = self
-                .config
-                .data_dir
-                .join("workspaces")
-                .join(&workspace_name);
-            let requested = target_root.map(expand_tilde);
-            let home_dir = dirs::home_dir();
-            match resolve_and_apply_workspace_delta(
-                &delta,
-                requested.as_deref(),
-                &isolated_fallback,
-                home_dir.as_deref(),
-            ) {
-                Ok(outcome) => (outcome.target_path, outcome.patches_applied),
-                Err(e) => {
-                    return MeshFrame::Reject {
-                        reason: format!("failed to apply workspace delta: {e}"),
-                    };
-                }
-            }
-        };
-        let workspace = if read_only_slot {
-            None
-        } else {
-            scan_workspace(&self.node_id, &target_dir, Some(workspace_name.clone()))
-                .ok()
-                .inspect(|ws| {
-                    let _ = self.persist_local_workspace(ws);
-                })
-        };
-        self.emit_event(
-            if read_only_slot {
-                "workspace.remote_verify_received"
-            } else {
-                "workspace.handoff_received"
-            },
-            &workspace_name,
-            format!(
-                "Materialized workspace delta '{}' at {} ({} patches)",
-                workspace_name,
-                target_dir.display(),
-                patches_applied
-            ),
-            serde_json::json!({ "patches": patches_applied, "read_only_slot": read_only_slot }),
-        );
-        MeshFrame::ApplyWorkspaceDeltaAck {
-            target_path: target_dir.to_string_lossy().to_string(),
-            patches_applied,
-            workspace,
-        }
-    }
 }
 
 /// Classify a forwarded L1 `ClientRequest` arriving inside `MeshFrame::ForwardRequest`
@@ -1756,7 +1639,7 @@ mod authz_guard_tests {
                         authorize(&peer, action, &resource);
                         MeshFrame::Heartbeat { node_id: String::new(), timestamp: Utc::now() }
                     }
-                    MeshFrame::ApplyWorkspaceDelta { .. } => {
+                    MeshFrame::SyncUserSettings { .. } => {
                         // OOPS: forgot authorize()!
                         MeshFrame::Reject { reason: String::new() }
                     }
@@ -1765,6 +1648,6 @@ mod authz_guard_tests {
         "#;
         let missing = find_unprotected_mesh_arms(bad_src, "handle_mesh_frame");
         assert_eq!(missing.len(), 1);
-        assert!(missing[0].contains("ApplyWorkspaceDelta"));
+        assert!(missing[0].contains("SyncUserSettings"));
     }
 }

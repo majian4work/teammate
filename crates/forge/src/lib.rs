@@ -378,8 +378,8 @@ mod tests {
             },
             {
                 "number": 13,
-                "title": "Wire Hindsight MCP",
-                "headRefName": "feat/memory",
+                "title": "Add workspace diff preview",
+                "headRefName": "feat/diff-preview",
                 "state": "OPEN",
                 "isDraft": false,
                 "url": "https://github.com/majian4work/teammate/pull/13",

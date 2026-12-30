@@ -609,14 +609,9 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     remote.capabilities.detected_agents = vec!["copilot".to_string()];
     engine.store.upsert_server(&remote).unwrap();
 
-    // Seed a Self-Evolve session with HANDOFF.md in its working_dir
+    // Seed a Self-Evolve session
     let evolve_dir = dir.path().join("self-evolve-worktrees").join("test-slug");
     std::fs::create_dir_all(&evolve_dir).unwrap();
-    std::fs::write(
-        evolve_dir.join("HANDOFF.md"),
-        "Handoff summary: finish Layer 2 MCP tests.",
-    )
-    .unwrap();
     let now = chrono::Utc::now();
     engine
         .store
@@ -657,7 +652,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     let r_evolve = TestRunner::start(&data_dir, "pane-evolve").await;
     r_evolve.attach_to(&engine).await;
 
-    // 1. First turn: receives interop + Self-Evolve guardrails + HANDOFF.md
+    // 1. First turn: receives interop + Self-Evolve guardrails
     let (status, first) = http_post_json(
         r_evolve.addr,
         "/hook?agent=copilot",
@@ -670,7 +665,6 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
     let ctx1 = first["additionalContext"].as_str().unwrap_or("");
     assert!(ctx1.contains("tmate_list_servers"));
     assert!(ctx1.contains("Self-Evolve guardrails"));
-    assert!(ctx1.contains("finish Layer 2 MCP tests"));
     assert!(
         !ctx1.contains("bmg-dev"),
         "ordinary prompt must not inject remote peer noise"

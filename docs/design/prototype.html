@@ -1420,7 +1420,6 @@
     gap: 8px;
     max-width: 880px;
   }
-  .handoff-card {
     background: rgba(167, 139, 250, 0.08);
     border: 1px solid rgba(167, 139, 250, 0.32);
     border-radius: var(--radius-md);
@@ -1953,167 +1952,6 @@
   </div>
 </div>
 
-<!-- ==================== REMOTE VERIFY MODAL (BORROW IDLE GPU READ-ONLY) ==================== -->
-<div class="backdrop" id="verifyBackdrop" onclick="if(event.target===this) closeAllModals()">
-  <div class="modal">
-    <div class="modal-head">
-      <span>Remote verify (read-only borrowed GPU)</span>
-      <button class="btn sm ghost" onclick="closeAllModals()">Close</button>
-    </div>
-    <div class="modal-body">
-      <p style="font-size:12px;color:var(--fg-muted);">On-demand one-way push of structured multi-repo delta (~340 KB; skips build caches, weights, and venvs) to a <strong>strictly read-only slot</strong> on an idle GPU server. Zero merge conflicts.</p>
-      <div class="field">
-        <label>Verification server (online Mesh host with idle GPU)</label>
-        <select class="input" id="rvTarget">
-          <option value="gpu-02">gpu-02 · 2×RTX 4090 (1/2 free) · local alias models -> /data/weights + venv cuda124</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Verification command (uses target server's local .tm/models &amp; venv)</label>
-        <input class="input mono" id="rvCmd" value="pytest serving/tests/test_kv_quant.py && python eval-suite/run_bench.py --weights ./.tm/models/qwen2.5-72b-awq --html" />
-      </div>
-      <div class="field-help">Outputs &amp; HTML reports stream back to this session. Escalate to full server switch in one click if debugging is needed.</div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" onclick="closeAllModals()">Cancel</button>
-      <button class="btn primary" onclick="executeRemoteVerify()">Run remote verify</button>
-    </div>
-  </div>
-</div>
-
-<!-- ==================== SWITCH SERVER / HANDOFF MODAL ==================== -->
-<div class="backdrop" id="handoffBackdrop" onclick="if(event.target===this) closeAllModals()">
-  <div class="modal">
-    <div class="modal-head">
-      <span>Switch server (Workspace Handoff)</span>
-      <button class="btn sm ghost" onclick="closeAllModals()">Close</button>
-    </div>
-    <div class="modal-body">
-      <p style="font-size:12px;color:var(--fg-muted);">Automatically creates/updates this Workspace on the target server, transfers in-progress commits &amp; uncommitted patches, binds the target server’s own local <span class="mono">.tm/&lt;alias&gt;</span> &amp; venv, and marks the old folder as <strong>Read-Only Archive</strong>.</p>
-      <div class="field">
-        <label>Target server</label>
-        <select class="input" id="hoTarget">
-          <option value="gpu-02">gpu-02 · Ubuntu 24.04 · 2×RTX 4090 (1/2 free) · local models &amp; cuda124 ready</option>
-          <option value="dev-linux">dev-linux · Arch Linux · 32C CPU (no local model alias)</option>
-        </select>
-      </div>
-      <div class="group-box">
-        <div class="group-head"><span style="font-weight:600;font-size:12px;">On-demand structured delta (~380 KB · est. 1.4s)</span></div>
-        <div style="padding:10px 12px;font-size:11px;display:flex;flex-direction:column;gap:4px;" class="mono">
-          <div>• serving/ (2 commits + uncommitted patch)</div>
-          <div>• kernels/ (1 commit + uncommitted patch)</div>
-          <div>• workspace root: AGENTS.md, workspace.toml</div>
-          <div style="color:var(--fg-subtle);">• Skipped: target/, server-local model weights &amp; venvs (re-bound locally on target)</div>
-        </div>
-      </div>
-      <div class="field-help">Background auto-checkpointing is <strong>Off by default</strong> (enable in Settings if you later want crash failover when a server drops offline before switching).</div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" onclick="closeAllModals()">Cancel</button>
-      <button class="btn primary" onclick="executeHandoff()">Switch server</button>
-    </div>
-  </div>
-</div>
-
-<!-- ==================== SELF-EVOLVE MODAL (IMPROVE TEAMMATE) ==================== -->
-<div class="backdrop" id="evolveBackdrop" onclick="if(event.target===this) closeAllModals()">
-  <div class="modal">
-    <div class="modal-head">
-      <span>Improve Teammate (Self-Evolve)</span>
-      <button class="btn sm ghost" onclick="closeAllModals()">Close</button>
-    </div>
-    <div class="modal-body">
-      <p style="font-size:12px;color:var(--fg-muted);">Launch an isolated agent session on <span class="mono">teammate</span>: clones/fetches the repo, loads <span class="mono">AGENTS.md</span> and built-in <span class="mono">.agents/skills/self-evolve/</span>, implements and compiles your idea, safely trials the candidate build (with crash rollback), and prepares a GitHub PR.</p>
-      <div class="field">
-        <label>What would you like to improve?</label>
-        <textarea class="input" id="evolveIdea" rows="3" placeholder="e.g. Add a 'Hide Draft PRs' filter in the Pull Requests panel and persist it per workspace"></textarea>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div class="field">
-          <label>Build &amp; agent host</label>
-          <select class="input" id="evolveHost">
-            <option value="win-desktop">win-desktop (local · MSVC + Rust)</option>
-            <option value="dev-linux">dev-linux (32C fast build · Linux)</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Coding agent</label>
-          <select class="input" id="evolveAgent">
-            <option value="copilot-cli">copilot-cli</option>
-            <option value="opencode">opencode</option>
-          </select>
-        </div>
-      </div>
-      <div class="field">
-        <label>Trial safety mode</label>
-        <select class="input" id="evolveTrialMode">
-          <option value="preview">Side-by-side Preview Build (UI/client change · connects to live teammated)</option>
-          <option value="sandbox">Isolated Sandbox teammated (daemon/protocol change · copied SQLite + temp IPC)</option>
-        </select>
-      </div>
-      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);">
-        <input type="checkbox" id="evolveAttachCtx" checked />
-        Attach scrubbed current view context &amp; recent diagnostics
-      </label>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" onclick="closeAllModals()">Cancel</button>
-      <button class="btn primary" onclick="launchSelfEvolve()">Start Self-Evolve</button>
-    </div>
-  </div>
-</div>
-
-<!-- ==================== CUSTOM CREDENTIAL CRUD MODAL ==================== -->
-<div class="backdrop" id="credBackdrop" onclick="if(event.target===this) closeAllModals()">
-  <div class="modal">
-    <div class="modal-head">
-      <span id="credModalTitle">Add custom forwarded credential</span>
-      <button class="btn sm ghost" onclick="closeAllModals()">Close</button>
-    </div>
-    <div class="modal-body">
-      <div class="field">
-        <label>Credential name (logical key / env name)</label>
-        <input class="input mono" id="credNameInput" placeholder="e.g. HF_TOKEN, JIRA_TOKEN, WIKI_TOKEN" />
-      </div>
-      <div class="field">
-        <label>Secret value (stored only in local OS keychain — never written to remote servers)</label>
-        <input class="input mono" type="password" id="credValueInput" placeholder="Enter token value (leave blank on edit to keep unchanged)" />
-      </div>
-      <div class="field">
-        <label>Allowed target domain allowlist (comma-separated)</label>
-        <input class="input mono" id="credDomainsInput" placeholder="e.g. huggingface.co, cdn-lfs.hf.co" />
-      </div>
-      <div class="field">
-        <label>Forwarding security mode</label>
-        <select class="input" id="credModeInput">
-          <option value="proxy">Zero-plaintext domain proxy (recommended: remote never sees secret)</option>
-          <option value="ephemeral">Ephemeral memory injection + live stream redaction</option>
-        </select>
-      </div>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" onclick="closeAllModals()">Cancel</button>
-      <button class="btn primary" onclick="saveCustomCred()">Save &amp; sync metadata</button>
-    </div>
-  </div>
-</div>
-
-<!-- ==================== DELETE CONFIRM ALERT DIALOG ==================== -->
-<div class="backdrop" id="deleteBackdrop" onclick="if(event.target===this) closeAllModals()">
-  <div class="modal sm">
-    <div class="modal-head">
-      <span id="deleteTitle">Delete credential?</span>
-    </div>
-    <div class="modal-body">
-      <p style="font-size:12px;color:var(--fg-muted);line-height:1.55;" id="deleteDesc"></p>
-    </div>
-    <div class="modal-foot">
-      <button class="btn ghost" onclick="closeAllModals()">Cancel</button>
-      <button class="btn danger-solid" onclick="confirmDeleteCred()">Delete</button>
-    </div>
-  </div>
-</div>
-
 <!-- ==================== PAIR SERVER MODAL ==================== -->
 <div class="backdrop" id="pairBackdrop" onclick="if(event.target===this) closeAllModals()">
   <div class="modal">
@@ -2153,8 +1991,6 @@ const I18N = {
     envTab: 'Env',
     terminalBtn: 'Terminal',
     panelBtn: 'Panel',
-    remoteVerify: 'Remote verify…',
-    handoff: 'Switch server…',
     needsTitle: 'Needs You',
     needsSub: 'Cluster-wide blocking queue: tool approvals, SSH signing prompts, failing PR checks, and Bot approval gates',
     backWorkbench: 'Back to workbench',
@@ -2195,8 +2031,6 @@ const I18N = {
     envTab: '环境',
     terminalBtn: '终端',
     panelBtn: '面板',
-    remoteVerify: '借卡验证…',
-    handoff: '切换 Server…',
     needsTitle: '需要我处理 (Needs You)',
     needsSub: '聚合全集群阻塞项：权限审批、SSH 签名确认、CI 失败 PR 与 Bot 人工闸门',
     backWorkbench: '返回工作台',
@@ -2599,7 +2433,6 @@ const bots = [
       { n: 1, title: 'Event + Deduplicated Lease', host: 'Mesh election', detail: 'Claims (rule_id + head_sha + check_id) idempotently so 4 online servers fire strictly once.' },
       { n: 2, title: 'Low-Cost Precheck Gate', host: 'dev-linux', detail: 'Verifies failure is non-flaky and outside cooldown; exits non-zero as skipped_precheck with zero LLM cost.' },
       { n: 3, title: 'Isolated Container Fix', host: 'dev-linux · DevContainer', detail: 'Launches copilot-cli in an isolated multi-repo Task Folder to draft the minimal patch.' },
-      { n: 4, title: 'Remote Verify on Idle GPU', host: 'Remote Verify → gpu-02', detail: 'Pushes read-only structured delta to gpu-02, runs CUDA regression with local weights/venv, streams HTML report back.' },
       { n: 5, title: 'Human Approval Gate', host: 'Needs You', detail: 'Pauses until you review Diff & HTML report and approve SSH-forwarded git push.' }
     ],
     instructions: '# instructions.md\n\nWhen a PR check fails:\n1. Distinguish real regressions from transient flakes.\n2. Keep edits minimal inside the isolated Task Folder.\n3. Never auto-merge; always pause in Needs You before pushing.',
@@ -2750,7 +2583,6 @@ const auditLogs = [
 let needsItems = [
   { id: 'n1', kind: 'approval', badge: 'warning', tag: 'Approval', title: 'copilot-cli requests git push & Draft PR across serving/ + kernels/', meta: 'gpu-01 · DevContainer · llm-stack · feat/kv-cache-quant', detail: 'git push -u origin feat/kv-cache-quant && gh pr create --draft', actionLabel: 'Approve & run', sessionId: 's1' },
   { id: 'n2', kind: 'ssh', badge: 'cred', tag: 'SSH Sign', title: 'dev-linux requests Local SSH Agent signature for git push', meta: 'dev-linux · opencode · teammate-dev · SHA256:k9f2…8a1c', detail: 'Private key never leaves this desktop; only the signature returns', actionLabel: 'Confirm sign', sessionId: 's4' },
-  { id: 'n3', kind: 'ci', badge: 'danger', tag: 'CI Failing', title: 'majian/llm-serving #142 — cuda-regression-test failed', meta: 'Workspace: llm-stack · branch feat/kv-cache-quant', detail: 'Open the session or run Remote Verify on idle gpu-02', actionLabel: 'Open session', sessionId: 's1' },
   { id: 'n4', kind: 'bot', badge: 'warning', tag: 'Bot Gate', title: '"CI Failure Auto-Triage & Fix" completed gpu-02 verification', meta: 'Workflow Step 5/5 · Review Diff & HTML report before push', detail: 'Deliverables: serving/src/kv_cache.rs, awq-benchmark.html', actionLabel: 'Review diff', sessionId: 's1' }
 ];
 
@@ -3030,7 +2862,6 @@ function renderAgentChat(s) {
             return `
               <div class="verify-card">
                 <div style="display:flex;align-items:center;justify-content:space-between;">
-                  <span style="font-weight:600;color:var(--success);">Remote Verify completed on ${m.target} (read-only slot)</span>
                   <span class="badge success">PASS · ${m.dur}</span>
                 </div>
                 <div class="tool-code" style="background:var(--bg-code);border:1px solid var(--border);border-radius:var(--radius-sm);">${m.output}</div>
@@ -3038,16 +2869,12 @@ function renderAgentChat(s) {
                   <span style="font-size:11px;color:var(--fg-muted);">Source session on <span class="mono">${s.server}</span> untouched · zero merge conflicts</span>
                   <div style="display:flex;gap:6px;">
                     <button class="btn sm" onclick="openFilePreview('.teammate/artifacts/awq-benchmark.html','html')">Preview HTML report</button>
-                    <button class="btn sm outline" onclick="openHandoffModal('${m.target}')">Escalate to Handoff (${m.target})…</button>
                   </div>
                 </div>
               </div>`;
           }
-          if (m.kind === 'handoff') {
             return `
-              <div class="handoff-card">
                 <div style="display:flex;align-items:center;justify-content:space-between;">
-                  <span style="font-weight:600;color:var(--credential);">Workspace Handoff complete · ${m.from} → ${m.to}</span>
                   <span class="badge cred">Single-Writer Transferred</span>
                 </div>
                 <div style="font-size:12px;color:var(--fg-muted);">${m.summary}</div>
@@ -3284,10 +3111,7 @@ function renderRightPanel() {
         <div class="kv-row"><span class="kv-k">Runtime</span><span class="kv-v">${s.runtime} · ${s.agent}</span></div>
         <div class="kv-row"><span class="kv-k">Folder</span><span class="kv-v mono" title="${s.taskFolder}">${s.taskFolder}</span></div>
         <div style="display:flex;gap:6px;margin-top:4px;">
-          <button class="btn sm" style="flex:1;" onclick="openVerifyModal()">${t('remoteVerify')}</button>
-          <button class="btn sm outline" style="flex:1;" onclick="openHandoffModal()">${t('handoff')}</button>
         </div>
-        <div class="field-help">Server unavailable or GPU busy? Borrow an idle GPU read-only (<strong>Remote verify</strong>) or auto-sync patches &amp; switch (<strong>Switch server</strong>).</div>
       </div>
       <div class="insp-section">
         <div class="section-eyebrow">Server-Local Path Aliases &amp; Venv</div>
@@ -3657,7 +3481,6 @@ function renderServers() {
         <div style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:14px;">
           <div>
             <div style="font-size:12px;font-weight:500;">Background Auto-Checkpoint (Optional Extension)</div>
-            <div class="field-help">Default <strong>Off</strong> to avoid unnecessary background sync traffic. On-demand <strong>Switch server…</strong> and <strong>Remote verify…</strong> always work cleanly without background sync.</div>
           </div>
           <div class="switch ${autoCheckpointEnabled ? 'on' : ''}" onclick="toggleAutoCheckpoint()"></div>
         </div>
@@ -4288,18 +4111,14 @@ function saveCustomServer() {
   showToast(`Saved ${id} to Teammate servers.toml (~/.ssh/config untouched)`);
 }
 
-/* Remote Verify (borrowed idle GPU read-only run) */
-function openVerifyModal() {
   document.getElementById('verifyBackdrop').classList.add('open');
 }
 
-function executeRemoteVerify() {
   const target = document.getElementById('rvTarget').value;
   const cmd = document.getElementById('rvCmd').value.trim();
   const s = sessions.find(x => x.id === activeSessionId) || sessions[0];
   closeAllModals();
   if (s.kind === 'shell') {
-    s.terminalLines.push(`<span class="t-cyan">[remote-verify → ${target} RO slot]</span> ${cmd}`);
     s.terminalLines.push(`<span class="t-green">✓ PASS</span> · 14/14 tests passed on ${target} (0 code conflicts)`);
   } else {
     s.messages.push({
@@ -4310,16 +4129,11 @@ function executeRemoteVerify() {
     });
   }
   switchView('sessions');
-  showToast(`Remote Verify passed on ${target} (read-only slot)`);
 }
 
-/* Switch Server / Workspace Handoff */
-function openHandoffModal(presetTarget) {
   if (presetTarget) document.getElementById('hoTarget').value = presetTarget;
-  document.getElementById('handoffBackdrop').classList.add('open');
 }
 
-function executeHandoff() {
   const target = document.getElementById('hoTarget').value;
   const s = sessions.find(x => x.id === activeSessionId) || sessions[0];
   const prev = s.server;
@@ -4336,7 +4150,6 @@ function executeHandoff() {
   }
   if (s.kind !== 'shell') {
     s.messages.push({
-      kind: 'handoff',
       from: prev,
       to: target,
       summary: `Auto-prepared workspace on ${target}, applied uncommitted patches (380 KB), and bound ${target}’s local path aliases & venv. Old folder on ${prev} is now Read-Only Archive.`
@@ -4469,8 +4282,6 @@ const cmdActions = [
   { label: 'Setup ~/.ssh/config server (gpu-03) from GitHub Releases…', hint: 'Servers', fn: () => openSetupServerModal('gpu-03') },
   { label: 'Add custom server (saved to Teammate servers.toml)…', hint: 'Servers', fn: () => openAddServerModal() },
   { label: 'Improve Teammate (Launch Self-Evolve agent)…', hint: 'Self-Evolve', fn: () => openEvolveModal() },
-  { label: 'Remote verify on idle GPU (read-only slot)…', hint: 'Continuity', fn: () => openVerifyModal() },
-  { label: 'Switch server / Workspace Handoff (auto-sync patches)…', hint: 'Continuity', fn: () => openHandoffModal() },
   { label: 'Toggle bottom Terminal drawer (Ctrl+`)', hint: 'Terminal', fn: () => { switchView('sessions'); toggleTermDrawer(); } },
   { label: 'Open GitHub Pull Requests (grouped by Repo)', hint: 'PRs', fn: () => switchView('prs') },
   { label: 'Open Bots & Automations', hint: 'Bots', fn: () => switchView('bots') },

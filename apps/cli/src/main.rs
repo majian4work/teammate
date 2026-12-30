@@ -5,8 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tmate_client::{ClientOptions, TmateClient, default_client_ipc_endpoint};
 use tmate_domain::{
-    BotRule, BotTrigger, DynamicCredentialKind, LocalVenv, MemoryKind, PathAlias, RuntimeKind,
-    new_id,
+    BotRule, BotTrigger, DynamicCredentialKind, LocalVenv, PathAlias, RuntimeKind, new_id,
 };
 
 #[derive(Debug, Parser)]
@@ -123,22 +122,6 @@ enum Commands {
         #[command(subcommand)]
         action: PaneCmd,
     },
-    /// Fast server switch: hand off a Workspace (with uncommitted patches) to another server.
-    Handoff {
-        workspace_id: String,
-        #[arg(long = "to")]
-        target_server: String,
-        #[arg(long)]
-        target_path: Option<String>,
-    },
-    /// Push a read-only Workspace delta to verify/benchmark on another server without transferring ownership.
-    Verify {
-        workspace_id: String,
-        #[arg(long = "on")]
-        target_server: String,
-        #[arg(long, default_value = "pytest")]
-        cmd: String,
-    },
     /// Track Repo-grouped GitHub PRs.
     Prs {
         #[command(subcommand)]
@@ -179,11 +162,6 @@ enum Commands {
         /// Materialize the isolated `git worktree` and immediately start a live pane in it.
         #[arg(long, default_value_t = false)]
         launch: bool,
-    },
-    /// Two-Tier Agent Memory (Layer 1 SQLite FTS5 + HANDOFF.md, optional Layer 2 Hindsight MCP).
-    Memory {
-        #[command(subcommand)]
-        action: MemoryCmd,
     },
     /// Generate a short-lived pairing token so another server can join this Mesh.
     Token,
@@ -290,35 +268,6 @@ enum CompatCmd {
         /// Forget a specific incompatible peer by server name.
         #[arg(long)]
         peer: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum MemoryCmd {
-    /// Save a secret-scrubbed note into Layer 1 SQLite FTS5 (and optional Hindsight if enabled).
-    Add {
-        workspace: String,
-        content: String,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-    },
-    /// Recall notes by full-text query (Layer 1 SQLite FTS5 + optional Layer 2 Hindsight).
-    Recall {
-        #[arg(default_value = "")]
-        query: String,
-        #[arg(long)]
-        workspace: Option<String>,
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-    },
-    /// Inspect or configure optional Hindsight MCP integration (strictly OFF by default).
-    Config {
-        #[arg(long)]
-        enable_hindsight: Option<bool>,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        bank_prefix: Option<String>,
     },
 }
 
@@ -1380,26 +1329,6 @@ async fn main() -> anyhow::Result<()> {
                 println!("queued context for {label}");
             }
         },
-        Commands::Handoff {
-            workspace_id,
-            target_server,
-            target_path,
-        } => {
-            let report = client
-                .handoff_workspace(workspace_id, target_server, target_path)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Commands::Verify {
-            workspace_id,
-            target_server,
-            cmd,
-        } => {
-            let report = client
-                .remote_verify(workspace_id, target_server, cmd)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
         Commands::Prs { action } => match action.unwrap_or(PrCmd::Ls) {
             PrCmd::Ls => {
                 let prs = client.list_prs().await?;
@@ -1593,48 +1522,6 @@ async fn main() -> anyhow::Result<()> {
                     let plan = client.plan_self_evolve(idea, agent.into(), server).await?;
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 }
-            }
-        },
-        Commands::Memory { action } => match action {
-            MemoryCmd::Add {
-                workspace,
-                content,
-                tags,
-            } => {
-                let entry = client
-                    .remember_note(workspace, MemoryKind::Decision, content, tags)
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&entry)?);
-            }
-            MemoryCmd::Recall {
-                query,
-                workspace,
-                limit,
-            } => {
-                let entries = client.recall_memory(workspace, query, Some(limit)).await?;
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            }
-            MemoryCmd::Config {
-                enable_hindsight,
-                base_url,
-                bank_prefix,
-            } => {
-                let mut view = client.get_memory_config().await?;
-                let changed =
-                    enable_hindsight.is_some() || base_url.is_some() || bank_prefix.is_some();
-                if changed {
-                    if let Some(en) = enable_hindsight {
-                        view.hindsight.enabled = en;
-                    }
-                    if let Some(url) = base_url {
-                        view.hindsight.base_url = url;
-                    }
-                    if let Some(prefix) = bank_prefix {
-                        view.hindsight.bank_prefix = prefix;
-                    }
-                    view = client.set_memory_config(view.hindsight).await?;
-                }
-                println!("{}", serde_json::to_string_pretty(&view)?);
             }
         },
         Commands::Token => {

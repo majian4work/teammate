@@ -25,7 +25,7 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 - **Workspace (`w1`, `w2`, …)**: A real directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Supports plain non-Git parent folders containing multiple cloned Git repos + loose root files (`AGENTS.md`), and optional isolated **Task Folders** (aligned Git worktrees).
 - **Tab (`t1`, `t2`, …)**: An interactive view inside a Workspace.
 - **Pane (`p1`, `p2`, …)**: A single detached `tmate-runner` PTY / Login Shell / Agent process inside a Tab.
-- **Team**: A first-class, daemon-managed, Mesh-synced group linking 1+ Workspaces across local/remote Servers (1:N membership). Drives both **Team Chat** (`@mention` fan-out dispatch) and cross-machine **Handoff / Remote Verify** replica tracking (see [TEAMS_CHAT_DESIGN.md](TEAMS_CHAT_DESIGN.md)).
+- **Team**: A first-class, daemon-managed, Mesh-synced group linking 1+ Panes across local/remote Servers for **Team Chat** (`@mention` fan-out dispatch) (see [TEAMS_CHAT_DESIGN.md](TEAMS_CHAT_DESIGN.md)).
 - **Hierarchical Address (`server_id/wx/ty/pz`)**: Prefix-addressable coordinates with 1-based smallest-free numbering surfaced in UI, `tmate` CLI, and cross-machine agent workflows.
 
 ---
@@ -47,14 +47,12 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 - Detached `tmate-runner` per session with bounded monotonic ring buffer and VT snapshot (`alacritty_terminal`) for seamless reattach.
 - Live capability probing (never auto-installs third-party CLIs silently): `Login Shell`, `copilot-cli`, `opencode`, `claude`, `codex`, `gemini`, and Docker/Podman `Dev Container` isolation (mounting only `rw` workspace/task folder and `ro` `/tm/<alias>`, never host `~/.ssh`).
 
-### 3.4 Multi-Repo Workspaces, Server Switching & Two-Tier Memory (`crates/workspace-sync`, `crates/memory`)
-- **On-Demand Handoff & Remote Verify**: Transfers structured deltas (member Git repo state + uncommitted patches + loose root files, skipping weights/venvs/build dirs) to another server and attaches that server's local `.tm/<alias>` & venv. Background auto-checkpointing stays **OFF by default** (opt-in per Team/Workspace).
-- **Layer 1 Memory (Built-in)**: SQLite FTS5 local memory + scrubbed `HANDOFF.md` dossiers carried across server switches.
-- **Layer 2 Memory (Optional Plugin)**: `MemoryProvider` trait with optional [Hindsight](https://github.com/hindsightai/hindsight) MCP/HTTP integration mapped per workspace `bank_id`.
+### 3.4 Multi-Repo Workspaces (`crates/workspace-sync`)
+- Scans plain parent directories containing multiple Git repos + loose root files, with server-local `.tm/<alias>` path aliases and venv projection.
 
 ### 3.5 Environment & Dynamic Credentials (`crates/credentials`)
 - **Dynamic / External Credentials** (`Local SSH Agent`, `GitHub CLI (gh)`): **On/Off toggle ONLY** (dimmed when not detected locally)—never reads, displays, edits, or persists secret material.
-- **Environment (`.env`)**: Global + per-server `.env` variable configuration with live Login Shell refresh and secret redaction for memory/handoff capture.
+- **Environment (`.env`)**: Global + per-server `.env` variable configuration with live Login Shell refresh.
 
 ### 3.6 GitHub PRs, Bots & Self-Evolve (`crates/forge`, `crates/automation`, `crates/self-evolve`, `apps/cli`)
 - **Pull Requests**: Repo-grouped PR tracking with deterministic single-node poller election via `gh` CLI.
@@ -85,8 +83,7 @@ teammate/
     mesh-transport/           # mTLS transport & persistent connection pool
     mesh-sync/                # Gossip membership & causal anti-entropy replication
     ssh-bootstrap/            # Read-only ~/.ssh/config parser, SSH probe & GitHub Releases bootstrap
-    workspace-sync/           # Multi-repo scan, Path Aliases, Venvs, Handoff / Remote Verify deltas
-    memory/                   # Layer 1 SQLite FTS5 / HANDOFF.md + Layer 2 Hindsight provider
+    workspace-sync/           # Multi-repo scan, Path Aliases, Venvs, Workspace files/diff
     credentials/              # Dynamic SSH/gh toggles, .env shell refresh proxy, secret redaction
     devcontainer/             # Docker/Podman detection, .devcontainer JSONC parser, RO/RW mounts
     agent-adapters/           # Runtime & coding-agent launch adapters

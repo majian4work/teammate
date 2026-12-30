@@ -3,21 +3,16 @@
 //! and verifies that a client connected ONLY to `server-a` can:
 //! 1. See `server-b` online via Mesh gossip,
 //! 2. Launch a live PTY Login Shell session on `server-b`, write input, and read output over Mesh,
-//! 3. Browse single-level directory files & read file previews from `server-b` over Mesh,
-//! 4. Execute `HandoffWorkspace` from `server-a` to `server-b`, transmitting uncommitted Git patches
-//!    + root files across the Mesh and materializing them directly on `server-b`'s disk!
+//! 3. Browse single-level directory files & read file previews from `server-b` over Mesh.
 
-use std::process::Command;
 use std::time::Duration;
 use tempfile::tempdir;
 use tmate_client::{ClientOptions, TmateClient};
-use tmate_domain::{
-    BotRule, BotTrigger, MemoryKind, RuntimeKind, ServerStatus, WorkspaceOwnership,
-};
+use tmate_domain::{BotRule, BotTrigger, RuntimeKind, ServerStatus};
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
-async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
+async fn two_node_mesh_remote_pty_and_workspace_inspector() {
     let tmp_a = tempdir().unwrap();
     let tmp_b = tempdir().unwrap();
 
@@ -219,106 +214,6 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
 
     client_a.stop_pane(remote_pane.id).await.unwrap();
 
-    // 4. Real over-the-Mesh `HandoffWorkspace` from `server-a` -> `server-b`!
-    let ws_a_root = tmp_a.path().join("ml-workspace");
-    std::fs::create_dir_all(&ws_a_root).unwrap();
-    std::fs::write(ws_a_root.join("AGENTS.md"), "# Handed off over Mesh\n").unwrap();
-    let repo = ws_a_root.join("trainer");
-    std::fs::create_dir_all(&repo).unwrap();
-    Command::new("git")
-        .current_dir(&repo)
-        .args(["init", "-q"])
-        .status()
-        .unwrap();
-    Command::new("git")
-        .current_dir(&repo)
-        .args(["config", "user.email", "t@t"])
-        .status()
-        .unwrap();
-    Command::new("git")
-        .current_dir(&repo)
-        .args(["config", "user.name", "T"])
-        .status()
-        .unwrap();
-    std::fs::write(repo.join("train.py"), "EPOCHS = 1\n").unwrap();
-    Command::new("git")
-        .current_dir(&repo)
-        .args(["add", "."])
-        .status()
-        .unwrap();
-    Command::new("git")
-        .current_dir(&repo)
-        .args(["commit", "-qm", "init"])
-        .status()
-        .unwrap();
-    std::fs::write(repo.join("train.py"), "EPOCHS = 10\n").unwrap();
-    std::fs::write(repo.join("wip_notes.txt"), "untracked wip\n").unwrap();
-
-    let ws_a = client_a
-        .scan_workspace(
-            "local".into(),
-            ws_a_root.to_string_lossy().to_string(),
-            None,
-        )
-        .await
-        .unwrap();
-
-    // 4a. Layer 1 Agent Memory: Hindsight is strictly OFF by default, secrets are auto-redacted,
-    // and saved workspace notes are automatically packaged into `HANDOFF.md` on server switch!
-    let mem_cfg = client_a.get_memory_config().await.unwrap();
-    assert!(!mem_cfg.hindsight.enabled);
-
-    let saved = client_a
-        .remember_note(
-            ws_a.name.clone(),
-            MemoryKind::Decision,
-            "Use AWQ 4-bit quantization; never leak ghp_1234567890abcdef1234567890abcdef1234"
-                .into(),
-            vec!["gpu".into()],
-        )
-        .await
-        .unwrap();
-    assert!(!saved.content.contains("ghp_123456"));
-    assert!(saved.content.contains("[REDACTED:github_token]"));
-
-    let recalled = client_a
-        .recall_memory(Some(ws_a.name.clone()), "AWQ quantization".into(), Some(5))
-        .await
-        .unwrap();
-    assert_eq!(recalled.len(), 1);
-
-    let handoff = client_a
-        .handoff_workspace(ws_a.id.clone(), "server-b".into(), None)
-        .await
-        .unwrap();
-    assert!(handoff.source_marked_read_only);
-    assert_eq!(handoff.patches_packaged, 1);
-
-    // Verify files AND scrubbed `HANDOFF.md` materialized on `server-b`'s actual data directory!
-    let target_on_b = std::path::PathBuf::from(&handoff.target_path);
-    assert!(
-        target_on_b.starts_with(&data_b),
-        "expected handoff to materialize on server-b's disk ({}), got {}",
-        data_b.display(),
-        target_on_b.display()
-    );
-    assert!(target_on_b.join("AGENTS.md").is_file());
-    assert!(target_on_b.join("trainer/wip_notes.txt").is_file());
-    let handoff_md = std::fs::read_to_string(target_on_b.join("HANDOFF.md")).unwrap();
-    assert!(handoff_md.contains("# Teammate Handoff"));
-    assert!(handoff_md.contains("AWQ 4-bit quantization"));
-    assert!(!handoff_md.contains("ghp_123456"));
-
-    // Source workspace on `server-a` must be Read-Only Archive
-    let ws_after = client_a
-        .list_workspaces()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|w| w.id == ws_a.id)
-        .unwrap();
-    assert_eq!(ws_after.ownership, WorkspaceOwnership::HandedOffReadOnly);
-
     // 5. Bi-directional causal anti-entropy sync: PR & Needs You Approval created on `server-a`
     //    replicate cleanly to `server-b` via `sync_mesh_now()`!
     client_a
@@ -327,7 +222,7 @@ async fn two_node_mesh_remote_pty_workspace_inspector_and_handoff() {
             108,
             "Replicated PR across Mesh".into(),
             "feat/mesh-sync".into(),
-            Some(ws_a.id.clone()),
+            None,
             None,
         )
         .await

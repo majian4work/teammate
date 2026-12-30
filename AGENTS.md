@@ -19,13 +19,13 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - **Workspace** (`w1`, `w2`, …): a working directory on a Server, uniquely keyed by `(server_id, normalized root_path)`. Owns files, Git status, local env, its Tabs, and an automatically elected **Lead Tab/Pane** whose live `cd` (OSC 7 / Windows OSC 9;9 / Linux `/proc/<pid>/cwd`) tracks the Workspace's `root_path` and sidebar name.
   - **Tab** (`t1`, `t2`, …): an interactive view inside a Workspace.
   - **Pane** (`p1`, `p2`, …): a single PTY / Login Shell / Agent process (`tmate-runner`) inside a Tab (an unsplit Tab has one Pane `p1`).
-  - **Team**: a daemon-managed, Mesh-synced group linking Panes across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch). Cross-machine handoff and remote verification are performed directly by agents via MCP Mesh tools rather than static workspace links.
+  - **Team**: a daemon-managed, Mesh-synced group linking Panes across local/remote Servers for multi-agent **Team Chat** (`@mention` dispatch). Cross-machine work is coordinated by agents themselves (git, `tmate_dispatch_pane`); Teammate provides no handoff/remote-verify primitive.
   - **Hierarchical Address (`server_id/wx/ty/pz`)**:
     - `server_id` → whole Server
     - `server_id/w1` → Workspace #1 on that Server
     - `server_id/w1/t2` → entire Tab #2 in Workspace #1
     - `server_id/w1/t2/p1` → Pane #1 in Tab #2
-    - Indices `x`, `y`, `z` are **1-based** and allocate the **smallest free number** among live items (`wX` is held while the Workspace exists; `tY`/`pZ` among live `Running`/`Starting` panes), so addresses stay short; a closed number is reused immediately (a 5 s in-memory reservation only prevents concurrent allocations from colliding before persistence). Long-lived references (audit, cross-machine handoff) must anchor on stable IDs (`pane-*`, `ws-*`), and agents/CLI should resolve an address right before acting rather than caching it. UI displays these numbers directly.
+    - Indices `x`, `y`, `z` are **1-based** and allocate the **smallest free number** among live items (`wX` is held while the Workspace exists; `tY`/`pZ` among live `Running`/`Starting` panes), so addresses stay short; a closed number is reused immediately (a 5 s in-memory reservation only prevents concurrent allocations from colliding before persistence). Long-lived references (audit, cross-machine dispatch) must anchor on stable IDs (`pane-*`, `ws-*`), and agents/CLI should resolve an address right before acting rather than caching it. UI displays these numbers directly.
 - **Single Cargo Workspace**: all daemons, binaries, shared libraries, and UI live under `apps/*` and `crates/*`.
 - **Shared Client Control Crate (`crates/client`)**:
   - `apps/desktop` (`tmate-desktop`) and `apps/cli` (`tmate`) MUST communicate with the local `tmated` (`apps/daemon`) exclusively through `crates/client`.
@@ -46,8 +46,8 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
 - **Environment & Dynamic Credentials**:
   - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
   - User environment variables live in the `Environment` configuration (persisted in `tmated.db` `meta` + `<data_dir>/env-sync/gen` generation marker, global + per-server overrides; no plaintext `.env` file on disk) with live Login Shell refresh.
-- **Agent-Driven Cross-Machine Mesh & Memory**:
-  - Cross-machine delegation, handoff, and remote verification are performed on-demand by coding agents through Teammate's MCP Mesh tools rather than background auto-sync links. Shared local SQLite FTS5 + optional Hindsight agent memory is managed in the Labs **Memory** view.
+- **Agent-Driven Cross-Machine Mesh**:
+  - Cross-machine work is coordinated by agents themselves (git, `tmate_dispatch_pane`); Teammate provides no handoff/remote-verify primitive and no built-in agent memory layer.
 
 ## 2. Protocol, Migration & Compatibility Sunset Discipline (Epoch 1)
 

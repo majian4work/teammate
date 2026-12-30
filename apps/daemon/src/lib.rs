@@ -3,7 +3,7 @@
 //! - Peer-to-peer Mesh listener & anti-entropy sync
 //! - Read-only `~/.ssh/config` discovery + `servers.toml` custom servers
 //! - Detached `tmate-runner` lifecycle & zero-loss re-attach across restarts/upgrades
-//! - Multi-Repo Workspaces, Server-Local Path Aliases/Venvs, on-demand Handoff & Remote Verify
+//! - Multi-Repo Workspaces and Server-Local Path Aliases/Venvs
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
 pub mod agent_control;
@@ -48,33 +48,29 @@ pub(crate) use tmate_credentials::{
 };
 pub(crate) use tmate_devcontainer::inspect_workspace_devcontainer;
 pub(crate) use tmate_domain::{
-    ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger, HindsightConfig,
-    LocalVenv, MemoryKind, PaneRecord, PaneStatus, PathAlias, ServerRecord, ServerSource,
-    ServerStatus, SshEndpoint, WorkspaceOwnership, new_id,
+    ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger, LocalVenv, PaneRecord,
+    PaneStatus, PathAlias, ServerRecord, ServerSource, ServerStatus, SshEndpoint, new_id,
 };
 pub(crate) use tmate_forge::{
     ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
     sync_repo_prs_via_gh,
-};
-pub(crate) use tmate_memory::{
-    HandoffDossier, HindsightProvider, LocalMemoryStore, MemoryProvider,
 };
 pub(crate) use tmate_mesh_sync::MeshSyncEngine;
 pub(crate) use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 pub(crate) use tmate_protocol::{
     BootstrapPlanSummary, CAP_SCROLLBACK_PAGING, ClientEnvelope, ClientRequest, ClientResponse,
     CredentialCatalogView, DEFAULT_SCROLLBACK_LINES, DaemonEvent, DaemonStatus, DataDirKind,
-    DevContainerInfoView, EPOCH, HandoffReport, IncompatibleControlRow, IncompatibleEntitiesReport,
+    DevContainerInfoView, EPOCH, IncompatibleControlRow, IncompatibleEntitiesReport,
     IncompatibleRunnerInfo, IncompatibleRunnerRow, L0_PLANE_TAG, L0_STRATEGY_DRY_RUN,
     L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE,
     L0_STRATEGY_SELF_RESTART, L0_STRATEGY_UPGRADE_FAILED, L0_SUPPORTED, L0_VERSION, L0Envelope,
-    L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView,
-    MeshFrame, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest,
-    RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk,
-    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, clamp_scrollback_lines,
-    default_control_capabilities, is_compatible_version, is_version_newer, negotiate_l0_version,
-    read_frame, read_raw_frame, send_runner_request, write_frame,
+    L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MeshFrame,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
+    SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource,
+    WorkspaceFileContent, WorkspaceFileEntry, clamp_scrollback_lines, default_control_capabilities,
+    is_compatible_version, is_version_newer, negotiate_l0_version, read_frame, read_raw_frame,
+    send_runner_request, write_frame,
 };
 pub(crate) use tmate_self_evolve::{
     build_self_evolve_plan, materialize_worktree, remove_worktree_and_branch,
@@ -88,9 +84,8 @@ pub(crate) use tmate_ssh_bootstrap::{
 };
 pub(crate) use tmate_storage::Store;
 pub(crate) use tmate_workspace_sync::{
-    InlineFile, WorkspaceDelta, apply_workspace_delta, collect_workspace_diffs, list_workspace_dir,
-    list_workspace_files, package_workspace_delta, project_server_local_environment,
-    read_workspace_file_safe, resolve_and_apply_workspace_delta, scan_workspace,
+    collect_workspace_diffs, list_workspace_dir, list_workspace_files,
+    project_server_local_environment, read_workspace_file_safe, scan_workspace,
 };
 pub(crate) use tokio::io::{AsyncRead, AsyncWrite};
 pub(crate) use tokio::sync::{broadcast, watch};
@@ -103,8 +98,6 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("storage error: {0}")]
     Storage(#[from] tmate_storage::StorageError),
-    #[error("memory store error: {0}")]
-    Memory(#[from] tmate_memory::MemoryError),
     #[error("mesh transport error: {0}")]
     MeshTransport(#[from] tmate_mesh_transport::MeshTransportError),
     #[error("mesh sync error: {0}")]
@@ -432,7 +425,6 @@ pub struct TmatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
     pub store: Store,
-    pub memory: LocalMemoryStore,
     pub mesh: MeshSyncEngine,
     pub cred_proxy_state: Arc<RwLock<CredentialProxyStore>>,
     pub cred_proxy: Option<CredentialForwardingProxy>,
@@ -509,7 +501,6 @@ impl TmatedEngine {
 
         let identity = NodeIdentity::load_or_generate(&config.data_dir.join("identity"))?;
         let store = Store::open(config.data_dir.join("tmated.db"))?;
-        let memory = LocalMemoryStore::open(config.data_dir.join("memory.db"))?;
         store.set_meta("node_id", &identity.node_id)?;
 
         let caps = quick_local_capabilities();
@@ -582,7 +573,6 @@ impl TmatedEngine {
             config,
             node_id: identity.node_id.clone(),
             store,
-            memory,
             mesh,
             cred_proxy_state,
             cred_proxy,
@@ -2845,22 +2835,6 @@ impl TmatedEngine {
                     approved,
                     expected_version,
                 } => self.handle_resolve_approval(approval_id, approved, expected_version),
-                ClientRequest::HandoffWorkspace {
-                    workspace_id,
-                    target_server_id,
-                    target_root_path,
-                } => {
-                    self.handle_handoff_workspace(workspace_id, target_server_id, target_root_path)
-                        .await
-                }
-                ClientRequest::RemoteVerify {
-                    workspace_id,
-                    target_server_id,
-                    command,
-                } => {
-                    self.handle_remote_verify(workspace_id, target_server_id, command)
-                        .await
-                }
                 ClientRequest::PlanSelfEvolve {
                     idea,
                     agent: _,
@@ -2878,25 +2852,6 @@ impl TmatedEngine {
                 ClientRequest::DeleteSelfEvolveWorktree { workspace_id } => {
                     self.handle_delete_self_evolve_worktree(workspace_id).await
                 }
-                ClientRequest::RememberNote {
-                    workspace_name,
-                    kind,
-                    content,
-                    tags,
-                } => {
-                    self.handle_remember_note(workspace_name, kind, content, tags)
-                        .await
-                }
-                ClientRequest::RecallMemory {
-                    workspace_name,
-                    query,
-                    limit,
-                } => {
-                    self.handle_recall_memory(workspace_name, query, limit.unwrap_or(10))
-                        .await
-                }
-                ClientRequest::GetMemoryConfig => self.handle_get_memory_config(),
-                ClientRequest::SetMemoryConfig { config } => self.handle_set_memory_config(config),
                 ClientRequest::GetDotenvConfig => self.handle_get_dotenv_config(),
                 ClientRequest::SaveDotenvConfig { config } => {
                     self.handle_save_dotenv_config(config).await
@@ -2985,14 +2940,12 @@ impl TmatedEngine {
                     team_id,
                     name,
                     description,
-                    handoff_generation,
                     active_group_id,
                     require_chain_approval,
                 } => self.handle_update_team(
                     team_id,
                     name,
                     description,
-                    handoff_generation,
                     active_group_id,
                     require_chain_approval,
                 ),

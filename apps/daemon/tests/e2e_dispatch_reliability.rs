@@ -478,7 +478,6 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
                 pane_id: Some("pane-remote-worker".into()),
                 alias: "worker".into(),
                 role_label: "Worker".into(),
-                synced_generation: 0,
                 local_dirty: false,
                 extra: Default::default(),
             }],

@@ -111,15 +111,6 @@ impl SharedUserSettingsState {
 }
 
 impl TmatedEngine {
-    pub(crate) fn load_hindsight_config(&self) -> HindsightConfig {
-        self.store
-            .get_meta("hindsight_config")
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<HindsightConfig>(&raw).ok())
-            .unwrap_or_default()
-    }
-
     pub(crate) fn local_editor_label(&self) -> String {
         let slug = self.mesh.local_server_slug();
         if !slug.trim().is_empty() {
@@ -985,100 +976,6 @@ impl TmatedEngine {
             );
         }
         self.sync_peer_envs(changed || force_push).await;
-    }
-
-    pub(crate) fn handle_get_memory_config(&self) -> ClientResponse {
-        let hindsight = self.load_hindsight_config();
-        let local_entries_count = self.memory.count().unwrap_or(0);
-        ClientResponse::MemoryConfig(MemoryConfigView {
-            hindsight,
-            local_entries_count,
-        })
-    }
-
-    pub(crate) fn handle_set_memory_config(&self, config: HindsightConfig) -> ClientResponse {
-        let json = match serde_json::to_string(&config) {
-            Ok(j) => j,
-            Err(e) => return err_resp("serialize", e),
-        };
-        if let Err(e) = self.store.set_meta("hindsight_config", &json) {
-            return err_resp("storage", e);
-        }
-        self.emit_event(
-            "memory.config_updated",
-            "hindsight",
-            format!(
-                "Hindsight integration {}",
-                if config.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            ),
-            serde_json::json!({ "enabled": config.enabled, "base_url": config.base_url }),
-        );
-        self.handle_get_memory_config()
-    }
-
-    pub(crate) async fn handle_remember_note(
-        &self,
-        workspace_name: String,
-        kind: MemoryKind,
-        content: String,
-        tags: Vec<String>,
-    ) -> ClientResponse {
-        let entry =
-            match self
-                .memory
-                .remember(&workspace_name, kind, &content, tags.clone(), "local")
-            {
-                Ok(e) => e,
-                Err(e) => return err_resp("memory_store", e),
-            };
-        let hs_cfg = self.load_hindsight_config();
-        if hs_cfg.enabled {
-            let provider = HindsightProvider::new(hs_cfg, None);
-            let bank = provider.workspace_bank_id(&workspace_name);
-            if let Err(e) = provider
-                .retain(&bank, &entry.content, "remember-note", &tags, false)
-                .await
-            {
-                tracing::warn!("Hindsight retain failed (non-fatal): {e}");
-            }
-        }
-        self.emit_event(
-            "memory.remembered",
-            &entry.id,
-            format!("Saved memory note for workspace '{workspace_name}'"),
-            serde_json::json!({ "workspace": workspace_name }),
-        );
-        ClientResponse::MemoryEntry(entry)
-    }
-
-    pub(crate) async fn handle_recall_memory(
-        &self,
-        workspace_name: Option<String>,
-        query: String,
-        limit: usize,
-    ) -> ClientResponse {
-        let mut results = match self.memory.recall(workspace_name.as_deref(), &query, limit) {
-            Ok(entries) => entries,
-            Err(e) => return err_resp("memory_recall", e),
-        };
-
-        let hs_cfg = self.load_hindsight_config();
-        if hs_cfg.enabled
-            && !query.trim().is_empty()
-            && let Some(ws) = workspace_name.as_deref().filter(|w| !w.is_empty())
-        {
-            let provider = HindsightProvider::new(hs_cfg, None);
-            let bank = provider.workspace_bank_id(ws);
-            match provider.recall(&bank, ws, &query, limit).await {
-                Ok(mut remote) => results.append(&mut remote),
-                Err(e) => tracing::warn!("Hindsight recall failed (using local FTS5 only): {e}"),
-            }
-        }
-        ClientResponse::MemoryEntries(results)
     }
 }
 

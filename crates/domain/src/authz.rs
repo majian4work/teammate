@@ -85,7 +85,7 @@ pub enum Action {
         claimed_node_id: Option<String>,
     },
     /// L3 state/gossip/causal/settings/delta push (`GossipPeers`, `SyncBatch`,
-    /// `SyncUserSettings`, `ApplyWorkspaceDelta`).
+    /// `SyncUserSettings`, `SyncDynamicVars`).
     SyncPush(&'static str),
     /// L3 Team Chat send, dispatch, or team membership mutation.
     TeamChatSend {

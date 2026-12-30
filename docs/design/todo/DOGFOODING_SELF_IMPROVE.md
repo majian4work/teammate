@@ -13,7 +13,7 @@ Use a **release** build of Teammate's own built-in **Self-Improve** workflow (`S
   1. Selecting an idea / backlog item from `docs/design/todo/` inside `Self-Improve`.
   2. Materializing an isolated `self-evolve/<slug>` worktree and launching a coding agent (`copilot` / `claude` / `codex` / `opencode`) inside Teammate's own terminal.
   3. Inspecting live diffs, files, and environment in the right-hand Inspector panel.
-  4. Collaborating across Windows + Linux Mesh machines via **Team Chat** (`@all`, `@server/ws`, `Remote Verify`).
+  4. Collaborating across Windows + Linux Mesh machines via **Team Chat** (`@all`, `@server/ws`, `tmate_dispatch_pane`).
   5. Running a **Preview Build** (UI-only) or **`--sandbox` `tmated`** (daemon/protocol) trial with automatic crash rollback.
   6. Reviewing the generated diff and opening a GitHub PR directly from Teammate.
 

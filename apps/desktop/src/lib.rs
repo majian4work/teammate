@@ -33,14 +33,13 @@ pub(crate) use std::sync::Arc;
 pub(crate) use std::time::Duration;
 pub(crate) use tmate_client::TmateClient;
 pub(crate) use tmate_domain::{
-    ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, MemoryEntry,
-    PaneRecord, PaneStatus, PrRecord, RuntimeKind, ServerRecord, WorkspaceRecord, new_id,
+    ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, PaneRecord,
+    PaneStatus, PrRecord, RuntimeKind, ServerRecord, WorkspaceRecord, new_id,
 };
 pub(crate) use tmate_i18n::{Locale, TextKey, t};
 pub(crate) use tmate_protocol::{
-    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, MemoryConfigView,
-    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, UpdateSource,
-    WorkspaceFileEntry,
+    BootstrapPlanSummary, CredentialCatalogView, DaemonStatus, RemoteBootstrapOutcome,
+    RemoteSshProbeResult, RepoDiffFile, SelfEvolvePlanView, UpdateSource, WorkspaceFileEntry,
 };
 pub(crate) use tmate_term::{
     GridPoint, HoveredLink, MouseButtonCode, SearchMatch, SelectionRange, TermGrid, TerminalLayout,
@@ -54,7 +53,6 @@ pub enum ActiveView {
     PullRequests,
     Bots,
     Servers,
-    Memory,
     Settings,
     SelfImproveDebug,
 }
@@ -159,7 +157,6 @@ pub(crate) enum QuickSwitcherAction {
     OpenAddMachineModal,
     OpenPairMeshModal,
     CheckUpdates,
-    OpenMemory,
     OpenSettings,
     SwitchLanguage,
 }
@@ -546,7 +543,6 @@ pub(crate) struct UiPrefs {
     workspace_root_paths: BTreeMap<String, String>,
     workspace_lead_sessions: BTreeMap<String, String>,
     labs_prs_enabled: bool,
-    labs_memory_enabled: bool,
     labs_bots_enabled: bool,
     labs_agent_diagnostics_enabled: bool,
 }
@@ -560,7 +556,6 @@ impl Default for UiPrefs {
             workspace_root_paths: BTreeMap::new(),
             workspace_lead_sessions: BTreeMap::new(),
             labs_prs_enabled: false,
-            labs_memory_enabled: false,
             labs_bots_enabled: false,
             labs_agent_diagnostics_enabled: false,
         }
@@ -593,11 +588,6 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
             }
         } else if let Some(v) = line.strip_prefix("labs_prs_enabled=") {
             prefs.labs_prs_enabled = matches!(v.trim(), "true" | "1");
-        } else if let Some(v) = line
-            .strip_prefix("labs_memory_enabled=")
-            .or_else(|| line.strip_prefix("labs_sync_enabled="))
-        {
-            prefs.labs_memory_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_agent_diagnostics_enabled=") {
@@ -639,11 +629,10 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
 
 pub(crate) fn serialize_ui_prefs(prefs: &UiPrefs) -> String {
     let mut out = format!(
-        "locale={}\nterminal_font_size={}\nlabs_prs_enabled={}\nlabs_memory_enabled={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
+        "locale={}\nterminal_font_size={}\nlabs_prs_enabled={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
         locale_to_pref_str(prefs.locale),
         prefs.terminal_font_size,
         prefs.labs_prs_enabled,
-        prefs.labs_memory_enabled,
         prefs.labs_bots_enabled,
         prefs.labs_agent_diagnostics_enabled,
     );
@@ -1129,8 +1118,6 @@ pub struct WorkbenchSnapshot {
     pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
     pub audit_log: Vec<AuditEntry>,
-    pub memory_config: Option<MemoryConfigView>,
-    pub recent_memories: Vec<MemoryEntry>,
     pub incompatible: tmate_protocol::IncompatibleEntitiesReport,
     pub last_error: Option<String>,
 }
@@ -1333,7 +1320,6 @@ pub struct TmateApp {
     /// and default display name.
     pub(crate) workspace_lead_sessions: BTreeMap<String, String>,
     pub(crate) labs_prs_enabled: bool,
-    pub(crate) labs_memory_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) labs_agent_diagnostics_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
@@ -1441,10 +1427,6 @@ pub struct TmateApp {
     // Bots -> Quick add rule form state
     pub(crate) bot_name_input: Entity<InputState>,
     pub(crate) bot_cron_input: Entity<InputState>,
-    // Agent Memory & Hindsight inputs
-    pub(crate) hindsight_url_input: Entity<InputState>,
-    pub(crate) hindsight_prefix_input: Entity<InputState>,
-
     pub(crate) bot_precheck_input: Entity<InputState>,
 
     // Pair / Join Mesh modal state
@@ -1557,17 +1539,6 @@ impl TmateApp {
         let bot_precheck_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, TextKey::BotPrecheckPlaceholder))
-        });
-
-        let hindsight_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(initial_locale, TextKey::HindsightUrlPlaceholder))
-                .default_value("http://localhost:8888")
-        });
-        let hindsight_prefix_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(initial_locale, TextKey::HindsightPrefixPlaceholder))
-                .default_value("tm-ws-")
         });
 
         let mesh_peer_addr_input = cx.new(|cx| {
@@ -2203,7 +2174,6 @@ impl TmateApp {
             workspace_root_paths: ui_prefs.workspace_root_paths,
             workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
             labs_prs_enabled: ui_prefs.labs_prs_enabled,
-            labs_memory_enabled: ui_prefs.labs_memory_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             labs_agent_diagnostics_enabled: ui_prefs.labs_agent_diagnostics_enabled,
             agent_diagnostics: None,
@@ -2274,8 +2244,6 @@ impl TmateApp {
             bootstrap_commands_expanded: false,
             connect_notice: None,
             pending_connect_servers: BTreeMap::new(),
-            hindsight_url_input,
-            hindsight_prefix_input,
             self_improve_tab: SelfImproveSubTab::SelfImprove,
             settings_sub_tab: SettingsSubTab::General,
             self_improve_switcher_open: false,
@@ -2483,10 +2451,7 @@ impl Render for TmateApp {
                 self.render_bots_view(cx).into_any_element()
             }
             ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
-            ActiveView::Memory if self.labs_memory_enabled => {
-                self.render_memory_view(cx).into_any_element()
-            }
-            ActiveView::PullRequests | ActiveView::Bots | ActiveView::Memory => {
+            ActiveView::PullRequests | ActiveView::Bots => {
                 self.render_panes_view(cx).into_any_element()
             }
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
@@ -2582,11 +2547,6 @@ async fn fetch_snapshot(
     let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
     let approvals = client.list_approvals().await.unwrap_or_default();
     let audit_log = client.list_audit_log(60).await.unwrap_or_default();
-    let memory_config = client.get_memory_config().await.ok();
-    let recent_memories = client
-        .recall_memory(None, String::new(), Some(12))
-        .await
-        .unwrap_or_default();
     let incompatible = client
         .list_incompatible_entities()
         .await
@@ -2605,8 +2565,6 @@ async fn fetch_snapshot(
         bot_runs,
         approvals,
         audit_log,
-        memory_config,
-        recent_memories,
         incompatible,
         last_error: None,
     })
@@ -3438,8 +3396,6 @@ mod tests {
             bot_runs: Vec::new(),
             approvals: Vec::new(),
             audit_log: Vec::new(),
-            memory_config: None,
-            recent_memories: Vec::new(),
             incompatible: Default::default(),
             last_error: None,
         };
@@ -3548,14 +3504,16 @@ mod tests {
 
     #[test]
     fn ui_prefs_round_trips_locale_and_defaults_to_english_when_missing() {
-        let missing = super::parse_ui_prefs("terminal_font_size=14\nlabs_prs_enabled=true\n");
+        let missing = super::parse_ui_prefs(
+            "terminal_font_size=14\nlabs_prs_enabled=true\nunknown_legacy_pref=true\n",
+        );
         assert_eq!(missing.locale, Locale::En);
         assert!(missing.labs_prs_enabled);
 
         let zh = super::UiPrefs {
             locale: Locale::ZhCn,
             terminal_font_size: 15.0,
-            labs_memory_enabled: true,
+            labs_bots_enabled: true,
             ..super::UiPrefs::default()
         };
         let encoded = super::serialize_ui_prefs(&zh);
@@ -4860,7 +4818,6 @@ mod tests {
             "pub(crate) fn render_servers_view(",
             "pub(crate) fn render_credentials_view(",
             "pub(crate) fn render_settings_view(",
-            "pub(crate) fn render_memory_view(",
             "pub(crate) fn render_self_improve_debug_view(",
         ];
         for sig in full_page_fns {

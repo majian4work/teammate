@@ -6,7 +6,6 @@ Evolve the UI-only `VirtualSessionGroup` (`vgroup`) into a first-class, daemon-m
 
 - **Team Chat = Command Center**: A group chat where the user writes natural-language prompts and uses `@` mentions to address any member workspace, tab, or pane across local and remote servers.
 - **Terminal Panes = Live Cockpit**: Every dispatched message routes into real `tmate-runner` PTYs (shells or coding agents). Clicking any `@mention` or task card jumps straight to the live interactive pane—never a black box.
-- **Backward Compatibility with Handoff**: Existing cross-machine handoff replica chains (`Active / Standby / Outdated / Diverged` + `generation`) are preserved as optional replica metadata inside a Team (or auto-created Team on Handoff) so zero existing Handoff / Remote Verify behavior is lost.
 
 ---
 
@@ -20,9 +19,6 @@ pub struct Team {
     pub name: String,                    // e.g. "payments-v2"
     pub description: String,
     pub members: Vec<TeamMember>,
-    /// Optional handoff replica tracking (replaces UI-only VirtualSessionGroup).
-    #[serde(default)]
-    pub handoff_generation: u64,
     #[serde(default)]
     pub active_group_id: Option<String>,
     pub created_at_ms: i64,
@@ -40,9 +36,6 @@ pub struct TeamMember {
     /// Optional role hint (e.g. "Coder", "Reviewer", "Test Runner").
     #[serde(default)]
     pub role_label: String,
-    /// Handoff replica state (only used when linked via Handoff).
-    #[serde(default)]
-    pub synced_generation: u64,
     #[serde(default)]
     pub local_dirty: bool,
 }
@@ -137,7 +130,7 @@ Respecting `AGENTS.md` strictly:
 - **`apps/desktop`** (`tmate-desktop`):
   - Sidebar: **"Teams"** section (each Team shows member count, live active indicator, and opens Team Chat on click; expanding a Team lists its member workspaces/sessions for direct jump).
   - Main area: **Team Chat** view (`apps/desktop/src/team_chat.rs`), using `cx.theme()` semantic tokens only:
-    - Header: Team name, member pills (clickable to jump to pane / see online status), `+ Add Member`, `Sync / Handoff` quick action when applicable.
+    - Header: Team name, member pills (clickable to jump to pane / see online status), `+ Add Member`.
     - Message stream: User messages, Member reply / Dispatch Cards with status pill, collapsible ANSI-cleaned output, and `Jump to Pane` button.
     - Composer: Multiline input + clickable `@all` / `@member` quick-mention chips + `Enter` to send / `Shift+Enter` newline.
 - **`apps/cli`** (`tmate`): `tmate team ls | create | delete | add-member | remove-member | send | post | messages | cancel`.
@@ -163,12 +156,12 @@ Respecting `AGENTS.md` strictly:
 ---
 
 ## 7. Confirmed Decisions
-1. **Team membership is 1:N (one workspace belongs to at most one Team)**: eliminates cross-team preemption, keeps sidebar hierarchy clean, and maps 1:1 with Handoff replica chains.
+1. **Team membership is 1:N (one workspace belongs to at most one Team)**: eliminates cross-team preemption and keeps sidebar hierarchy clean.
 2. **Per-pane FIFO dispatch queue**: within a Team, if a target `session_id` already has a `Running` dispatch (or is `Working`), new dispatches enter `Queued` with UI controls to `Cancel` or `Interrupt & Send` — preventing interleaved PTY input.
 3. **No empty workspaces**: a live workspace always has ≥1 tab/pane; closing its last tab closes the workspace. Closed/offline Team members appear dimmed in `@` autocomplete (not dispatchable) with a clean remove/reopen indicator.
 4. **Multiline prompt delivery**: use bracketed paste (`\x1b[200~...\x1b[201~` + `\r`) by default so CLI agents treat multiline prompts as a single turn.
 5. **Multi-UI Node Identity (`node_id` replaces `"local"`) & User-Editable Server Names**:
-   - **Canonical identity = `node_id`**: All persisted & Mesh-synced records (`TeamMember`, `SessionRecord`, `WorkspaceRecord`, `TeamDispatch`, Handoff links) reference a server by its globally unique `node_id` — never the relative string `"local"`, so multiple Desktop UIs on different machines share an unambiguous view of the Mesh.
+   - **Canonical identity = `node_id`**: All persisted & Mesh-synced records (`TeamMember`, `SessionRecord`, `WorkspaceRecord`, `TeamDispatch`) reference a server by its globally unique `node_id` — never the relative string `"local"`, so multiple Desktop UIs on different machines share an unambiguous view of the Mesh.
    - **UI display**: Each server renders its user-chosen custom name (falling back to hostname), never a bare `"Local"` label; whichever server matches the connected daemon's `status.node_id` is pinned at the top with a subtle **`This device` / `本机`** badge.
    - **Backward-compatible `"local"` alias**: Local IPC & CLI requests may still pass `"local"`, which `tmated` resolves to `self.node_id` at the ingress boundary.
    - **Custom server renaming**: Users can rename any server (including the current device) from the UI or CLI (`RenameServer { server_id, display_name }`). The custom name is stored in `tmated` SQLite (`custom_display_name` with `#[serde(default)]`) and replicated over Mesh via LWW/causal sync, without ever modifying `~/.ssh/config` or breaking `node_id`-based references and `@` routing.

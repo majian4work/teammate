@@ -58,7 +58,7 @@
 ### 1. Ownership & L3 Choice (B1, B2)
 
 - **Choice**: Add an additive `#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub tab_layouts: BTreeMap<u32, TabLayout>` field directly on **`WorkspaceRecord`** (keyed by `tab_num: u32`).
-- **Owner-only write invariant (B2)**: Audited all `WorkspaceRecord` write sites (`ScanWorkspace` forwards to owner and preserves `existing.tab_layouts`; `SetWorkspaceAutoCheckpoint` forwards to owner; `ApplyWorkspaceDelta` runs on target owner; `SplitPane` / `UpdateTabLayout` / `CreatePane` / `ClosePane` / `RemovePane` forward to owner). No non-owner node ever emits a `"workspace"` causal event for a remote workspace, so `tab_layouts` cannot be clobbered by whole-record LWW.
+- **Owner-only write invariant (B2)**: Audited all `WorkspaceRecord` write sites (`ScanWorkspace` forwards to owner and preserves `existing.tab_layouts`; `SetWorkspaceAutoCheckpoint` forwards to owner; `SplitPane` / `UpdateTabLayout` / `CreatePane` / `ClosePane` / `RemovePane` forward to owner). No non-owner node ever emits a `"workspace"` causal event for a remote workspace, so `tab_layouts` cannot be clobbered by whole-record LWW.
 - **N-1 compatibility**: N-1 peers ignore the unknown `tab_layouts` field and render the default single-pane view.
 
 ### 2. New Domain Types (`crates/domain/src/lib.rs`)

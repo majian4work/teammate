@@ -24,11 +24,6 @@ impl TmateApp {
             (&self.bot_name_input, TextKey::BotNamePlaceholder),
             (&self.bot_cron_input, TextKey::BotCronPlaceholder),
             (&self.bot_precheck_input, TextKey::BotPrecheckPlaceholder),
-            (&self.hindsight_url_input, TextKey::HindsightUrlPlaceholder),
-            (
-                &self.hindsight_prefix_input,
-                TextKey::HindsightPrefixPlaceholder,
-            ),
             (&self.mesh_peer_addr_input, TextKey::MeshPeerAddrPlaceholder),
             (&self.term_search_input, TextKey::SearchTerminalPlaceholder),
             (&self.rename_session_input, TextKey::RenamePanePlaceholder),
@@ -81,7 +76,6 @@ impl TmateApp {
             workspace_root_paths: self.workspace_root_paths.clone(),
             workspace_lead_sessions: self.workspace_lead_sessions.clone(),
             labs_prs_enabled: self.labs_prs_enabled,
-            labs_memory_enabled: self.labs_memory_enabled,
             labs_bots_enabled: self.labs_bots_enabled,
             labs_agent_diagnostics_enabled: self.labs_agent_diagnostics_enabled,
         });
@@ -560,71 +554,5 @@ impl TmateApp {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn toggle_hindsight_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut cfg = self
-            .snapshot
-            .memory_config
-            .as_ref()
-            .map(|v| v.hindsight.clone())
-            .unwrap_or_default();
-        cfg.enabled = enabled;
-        let url = self.hindsight_url_input.read(cx).value().trim().to_string();
-        if !url.is_empty() {
-            cfg.base_url = url;
-        }
-        let prefix = self
-            .hindsight_prefix_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if !prefix.is_empty() {
-            cfg.bank_prefix = prefix;
-        }
-        let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    rt.block_on(async move {
-                        client
-                            .set_memory_config(cfg)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok::<_, String>(fetch_snapshot(client).await.ok())
-                    })
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                match res {
-                    Ok(maybe_snap) => {
-                        this.banner_message = Some(format!(
-                            "Hindsight MCP integration {}",
-                            if enabled { "enabled" } else { "disabled" }
-                        ));
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
-                            this.snapshot = snap;
-                        }
-                    }
-                    Err(e) => this.banner_message = Some(format!("Hindsight config failed: {e}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn save_hindsight_settings(&mut self, cx: &mut Context<Self>) {
-        let enabled = self
-            .snapshot
-            .memory_config
-            .as_ref()
-            .map(|v| v.hindsight.enabled)
-            .unwrap_or(false);
-        self.toggle_hindsight_enabled(enabled, cx);
     }
 }

@@ -23,14 +23,14 @@ Teammate orchestrates coding agents across multiple servers (Windows / Linux / m
 
 | Skill ID | Injection Scope | Default? | Responsibility |
 | --- | --- | --- | --- |
-| **`tmate`** | All Teammate-managed Agent sessions (and exposed via `$TMATE_SKILLS_DIR` in Login Shells) | **Yes** | Daily workbench & Mesh control: `tmate` CLI usage, hierarchical addressing (`server_id/wx/ty/pz`), inspecting servers/workspaces/sessions, sending commands & reading output from remote panes, Handoff / Remote Verify workflows, `.tm/<alias>` server-local path aliases, and environment rules. |
+| **`tmate`** | All Teammate-managed Agent sessions (and exposed via `$TMATE_SKILLS_DIR` in Login Shells) | **Yes** | Daily workbench & Mesh control: `tmate` CLI usage, hierarchical addressing (`server_id/wx/ty/pz`), inspecting servers/workspaces/sessions, sending commands & reading output from remote panes, `.tm/<alias>` server-local path aliases, and environment rules. |
 | **`tmate-team`** | **Only** sessions belonging to a `Team` (`team_id.is_some()`) | No | Multi-agent Team collaboration: identity (`TMATE_TEAM_ID`, `TMATE_TEAM_ALIAS`), `@alias` / `@all` routing semantics, concise reporting etiquette, avoiding `@mention` ping-pong loops, and handing artifacts across cross-machine Team members. |
 | **`self-evolve`** | **Only** dedicated Self-Evolve sessions launched in an isolated `self-evolve/<slug>` worktree | No | Teammate self-improvement workflow (migrated from `.agents/skills/self-evolve/SKILL.md` as single source of truth): strict crate dependency boundaries, `N`/`N-1` protocol compatibility, Preview vs. Sandbox trial with crash rollback, and PR preparation. |
 | **`tmate-bot`** *(Reserved)* | **Only** automated scheduled/event-triggered Bot sessions | No | Non-interactive automation rules: idempotency, structured concise output, precheck exit codes, and avoiding interactive prompts. |
 
 ### Why 3 Orthogonal Skills?
 
-- **Why keep Handoff / Remote Verify inside `tmate`?** Everyday debugging frequently escalates from local editing to remote GPU/Linux verification via `tmate`. Keeping all core `tmate` CLI workflows in one concise `tmate` skill prevents agents from hesitating between overlapping skills.
+- **Why keep cross-machine workflows inside `tmate`?** Everyday debugging frequently escalates from local editing to remote GPU/Linux verification via `tmate`. Keeping all core `tmate` CLI workflows in one concise `tmate` skill prevents agents from hesitating between overlapping skills.
 - **Why isolate `tmate-team`?** Non-Team sessions should not waste context on `@alias` routing or Team Chat etiquette. Conversely, Team members need explicit guardrails against reply storms.
 - **Why strictly isolate `self-evolve`?** Ordinary user project sessions must never confuse Teammate's internal architecture rules with the user's own repository.
 

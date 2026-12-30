@@ -193,7 +193,6 @@ impl TmatedEngine {
             description: description.trim().to_string(),
             kind: locked_kind,
             members: normalized_members,
-            handoff_generation: 0,
             active_group_id: None,
             require_chain_approval: false,
             created_at_ms: now,
@@ -212,7 +211,6 @@ impl TmatedEngine {
         team_id: TeamId,
         name: Option<String>,
         description: Option<String>,
-        handoff_generation: Option<u64>,
         active_group_id: Option<String>,
         require_chain_approval: Option<bool>,
     ) -> ClientResponse {
@@ -230,9 +228,6 @@ impl TmatedEngine {
         }
         if let Some(d) = description {
             team.description = d.trim().to_string();
-        }
-        if let Some(generation) = handoff_generation {
-            team.handoff_generation = generation;
         }
         if let Some(active) = active_group_id {
             team.active_group_id = if active.trim().is_empty() {

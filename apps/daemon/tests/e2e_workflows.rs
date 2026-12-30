@@ -6,12 +6,11 @@ use tempfile::tempdir;
 use tmate_client::{ClientOptions, TmateClient};
 use tmate_domain::{
     BotRule, BotTrigger, DynamicCredentialKind, PathAlias, RuntimeKind, ServerStatus,
-    WorkspaceOwnership,
 };
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 #[tokio::test]
-async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
+async fn full_ipc_workflow_workspaces_creds_bots_and_self_evolve() {
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let config_dir = tmp.path().join("config");
@@ -119,7 +118,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .unwrap();
     assert_eq!(updated_local.path_aliases.len(), 1);
 
-    // 4. Multi-Repo Workspace scan (auto-checkpoint defaults OFF) + Handoff + Remote Verify
+    // 4. Multi-Repo Workspace scan (auto-checkpoint defaults OFF)
     let ws_root = tmp.path().join("rag-platform");
     std::fs::create_dir_all(&ws_root).unwrap();
     std::fs::write(ws_root.join("AGENTS.md"), "# Multi-repo rules\n").unwrap();
@@ -231,31 +230,6 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
     assert!(dc_info.detected);
     assert_eq!(dc_info.image, "rust:1.85-bookworm");
     assert_eq!(dc_info.forward_ports, vec![8080, 8888]);
-
-    let rv = client
-        .remote_verify(ws.id.clone(), "gpu-lab".into(), "cargo test".into())
-        .await
-        .unwrap();
-    assert!(!rv.source_marked_read_only);
-    assert_eq!(rv.patches_packaged, 1);
-
-    let handoff = client
-        .handoff_workspace(ws.id.clone(), "gpu-lab".into(), None)
-        .await
-        .unwrap();
-    assert!(handoff.source_marked_read_only);
-    assert_eq!(handoff.patches_packaged, 1);
-    let refreshed_ws = client
-        .list_workspaces()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|w| w.id == ws.id)
-        .unwrap();
-    assert_eq!(
-        refreshed_ws.ownership,
-        WorkspaceOwnership::HandedOffReadOnly
-    );
 
     // 5. Dynamic Credentials: On/Off toggle only (no confirmation policy or custom credentials)
     let creds = client
@@ -378,8 +352,8 @@ async fn full_ipc_workflow_workspaces_creds_bots_handoff_and_self_evolve() {
         .link_pr(
             "majian4work/teammate".into(),
             7,
-            "Wire workspace handoff".into(),
-            "feat/handoff".into(),
+            "Wire workspace scan".into(),
+            "feat/workspace".into(),
             Some(ws.id.clone()),
             None,
         )
@@ -757,7 +731,6 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     pane_id: Some(sess_a.id.clone()),
                     alias: "alpha".into(),
                     role_label: "Coder".into(),
-                    synced_generation: 0,
                     local_dirty: false,
                     extra: Default::default(),
                 },
@@ -768,7 +741,6 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
                     pane_id: Some(sess_b.id.clone()),
                     alias: "beta".into(),
                     role_label: "Reviewer".into(),
-                    synced_generation: 0,
                     local_dirty: false,
                     extra: Default::default(),
                 },
@@ -779,7 +751,7 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
     assert!(!team.require_chain_approval);
 
     let updated = client
-        .update_team(team.id.clone(), None, None, None, None, Some(true))
+        .update_team(team.id.clone(), None, None, None, Some(true))
         .await
         .unwrap();
     assert!(updated.require_chain_approval);

@@ -60,14 +60,6 @@ impl TmateApp {
                 t(loc, TextKey::NavBots),
             ));
         }
-        if self.labs_memory_enabled {
-            items.push((
-                "nav-memory",
-                ActiveView::Memory,
-                IconName::BookOpen,
-                t(loc, TextKey::NavSync),
-            ));
-        }
 
         let mut bar = v_flex()
             .w_12()

@@ -26,7 +26,6 @@ tmate-credentials.workspace = true
 tmate-devcontainer.workspace = true
 tmate-domain.workspace = true
 tmate-forge.workspace = true
-tmate-memory.workspace = true
 tmate-mesh-sync.workspace = true
 tmate-mesh-transport.workspace = true
 tmate-protocol.workspace = true

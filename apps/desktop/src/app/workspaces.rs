@@ -49,7 +49,7 @@ impl TmateApp {
                 }
 
                 // Always keep the workspace root aligned with the Lead's live CWD
-                // (covers both leadership handoff and runner `/proc/<pid>/cwd` updates).
+                // (covers both lead-tab transfer and runner `/proc/<pid>/cwd` updates).
                 if let Some(lead_sess) = sessions.iter().find(|s| s.id == new_sid) {
                     let new_cwd = self.pane_display_cwd(lead_sess);
                     if !new_cwd.trim().is_empty()
@@ -1073,15 +1073,6 @@ impl TmateApp {
                 QuickSwitcherAction::SwitchLanguage,
             ),
         ];
-        if self.labs_memory_enabled {
-            actions.push((
-                "cmd-open-memory",
-                t(loc, TextKey::NavSync),
-                String::new(),
-                "memory hindsight sqlite fts5",
-                QuickSwitcherAction::OpenMemory,
-            ));
-        }
 
         let items = actions
             .into_iter()
@@ -1261,10 +1252,6 @@ impl TmateApp {
                 self.active_view = ActiveView::Servers;
                 self.server_sub_tab = ServerSubTab::Nodes;
                 self.trigger_check_updates(true, cx);
-            }
-            QuickSwitcherAction::OpenMemory => {
-                self.labs_memory_enabled = true;
-                self.active_view = ActiveView::Memory;
             }
             QuickSwitcherAction::OpenSettings => {
                 self.active_view = ActiveView::Settings;

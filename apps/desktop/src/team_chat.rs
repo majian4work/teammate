@@ -785,7 +785,6 @@ impl TmateApp {
                 pane_id: Some(sess.id.clone()),
                 alias,
                 role_label: String::new(),
-                synced_generation: 0,
                 local_dirty: false,
                 extra: Default::default(),
             });

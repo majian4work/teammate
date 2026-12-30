@@ -178,3 +178,17 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `servers rm` only purged local SQLite and kept a 60 s in-memory `forget_peer` TTL, allowing other Mesh nodes (especially `N-1` peers) to resurrect removed servers via causal replay or `GossipPeers`; third-party gossip/causal relays could overwrite existing server rows and bind unbound `SshConfig` entries purely by IP/hostname match.
 - **Reason**: Prevents deleted test/rebuilt servers from being resurrected across the Mesh, stops stale third-party relays from overwriting live server metadata or hijacking unrelated `~/.ssh/config` hosts (e.g. `aifw01`), and makes long-offline or replaced peers clearly distinguishable without risky auto-deletion.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Removal of Handoff & Remote Verify Primitives (FU100)
+
+- **Decision**: Remove all Handoff and Remote Verify primitives across L1 (`HandoffWorkspace`, `RemoteVerify`, `HandoffReport`), L3 (`ApplyWorkspaceDelta`, `ApplyWorkspaceDeltaAck`), MCP (`tmate_handoff_patch`), CLI (`tmate handoff`, `tmate verify`), `HANDOFF.md` hook injection, `WorkspaceDelta` packaging/apply in `crates/workspace-sync`, and `Team.handoff_generation` / `TeamMember.synced_generation`. Cross-machine work is coordinated by agents themselves (`git`, `tmate_dispatch_pane`); Teammate provides no handoff/remote-verify primitive.
+- **Previous design**: `AGENTS.md` §1 stated *"Cross-machine handoff and remote verification are performed directly by agents via MCP Mesh tools"*, backed by `tmate_handoff_patch`, `ClientRequest::HandoffWorkspace` / `RemoteVerify`, `MeshFrame::ApplyWorkspaceDelta`, and `HANDOFF.md` injection.
+- **Reason**: Leftover from the earlier removal of Switch Server; the handoff concept no longer exists and agents decide how to coordinate across machines on their own. Removed directly before tagging `v0.4.0` without `COMPAT` shims.
+- **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Removal of Built-In Agent Memory & Hindsight Integration (FU100)
+
+- **Decision**: Remove the entire Agent Memory / Hindsight subsystem: `crates/memory`, L1 RPCs (`RememberNote`, `RecallMemory`, `GetMemoryConfig`, `SetMemoryConfig`, `MemoryConfigView`), `MEMORY_DB_FILENAME` from `ssh_contract.rs` (with L0/SSH golden snapshot updated before `v0.4.0` tag), daemon `memory.db` open and `HINDSIGHT_*` / `TMATE_MEMORY_MCP_URL` env injection, CLI `tmate memory`, and Desktop Labs **Memory** view / `labs_memory_enabled` preference / Hindsight inputs. Existing `memory.db` files on disk and legacy `labs_memory_enabled=` lines in `ui-prefs.conf` are silently ignored. Agents configure their own MCP memory servers directly when needed; Teammate does not participate.
+- **Previous design**: Commit `528eeba` introduced local SQLite FTS5 memory (`crates/memory`) + optional Hindsight MCP integration + Labs **Memory** view without design review.
+- **Reason**: Unreviewed subsystem that should not be frozen into Epoch 1 protocol before `v0.4.0`; agents already have their own memory mechanisms, and removing it aligns with Teammate's lightweight workbench principles. Any future memory feature can be redesigned additively.
+- **Approver**: `@majian4work` (user)

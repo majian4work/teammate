@@ -53,7 +53,7 @@ Stack: [GPUI](https://github.com/zed-industries/gpui) + [GPUI Kit](https://githu
 4. **Right Inspector & Side-by-Side Native Preview Split**:
    - **`Files`**: Workspace file tree with native code/Markdown preview.
    - **`Changes`**: Multi-repo Git diff viewer grouped by member repository.
-   - **`Env`**: Host capabilities, `.tm/<alias>` server-local path aliases, local venvs, and **Remote Verify / Handoff** triggers.
+   - **`Env`**: Host capabilities, `.tm/<alias>` server-local path aliases, and local venvs.
 
 ---
 
@@ -65,10 +65,9 @@ Stack: [GPUI](https://github.com/zed-industries/gpui) + [GPUI Kit](https://githu
 | **Needs You** | Unified blocking queue across the Mesh: approvals, Bot gates, and attention items with one-click resolve. |
 | **Pull Requests** | Repo-grouped GitHub PR list with Workspace badge, CI/Review status, manual sync, and external `GitHub ↗` link. |
 | **Bots & Rules** | Declarative scheduled/event Bot rules, `Precheck` gate, On/Off switch, `Run now`, and run history. |
-| **Sync** | Cross-machine Team sync overview, on-demand **Handoff** and **Remote Verify** controls, and opt-in `Auto-Checkpoint` toggle (OFF by default). |
 | **Servers & Updates** | Local (`This device`) pinned at top + custom-named Mesh peers + read-only `~/.ssh/config` discovered hosts; live probed CLIs/GPUs, `+ Add server…`, `Rename`, `Setup / Connect…` (GitHub Releases or local push + manual fallback), **Path Aliases & Venvs**, and rolling **Server Updates**. |
 | **Environment & Credentials** | 1) **Dynamic / External Credentials** (`Local SSH Agent`, `GitHub CLI (gh)` — On/Off toggle only, dimmed when undetected). 2) **Environment (`.env`)** global + per-server variable editor with live Login Shell refresh. |
-| **Settings** | Local `tmated` status, Language (`English` / `简体中文`), Memory/Hindsight configuration, and **Self-Evolve** (`Improve Teammate…`) launcher & debug view. |
+| **Settings** | Local `tmated` status, Language (`English` / `简体中文`), and **Self-Evolve** (`Improve Teammate…`) launcher & debug view. |
 
 ---
 

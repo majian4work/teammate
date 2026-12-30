@@ -2846,11 +2846,9 @@ mod tests {
                 pane_id: Some("pane-1".into()),
                 alias: "backend".into(),
                 role_label: "Coder".into(),
-                synced_generation: 0,
                 local_dirty: false,
                 ..Default::default()
             }],
-            handoff_generation: 1,
             active_group_id: Some("ws-1".into()),
             require_chain_approval: false,
             created_at_ms: 1_000,

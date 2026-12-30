@@ -16,17 +16,16 @@ fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
 use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, Dispatch, DispatchMode,
-    DispatchOrigin, DispatchStatus, DynamicCredentialKind, HindsightConfig, LocalVenv, MemoryEntry,
-    MemoryKind, MentionTarget, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind, ServerId,
-    ServerRecord, Team, TeamId, TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId,
-    WorkspaceRecord,
+    DispatchOrigin, DispatchStatus, DynamicCredentialKind, LocalVenv, MentionTarget, PaneId,
+    PaneRecord, PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, Team, TeamId, TeamMember,
+    TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH, HandoffReport,
+    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH,
     IncompatibleEntitiesReport, IncompatiblePeerInfo, IncompatibleRunnerInfo, L0_SUPPORTED,
-    L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MemoryConfigView,
-    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MeshSyncReport,
+    NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
     RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
     TerminalHistoryLine, TerminalHistoryMatch, UpdateCheckReport, UpdateSource,
     WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities, is_compatible_version,
@@ -1352,46 +1351,6 @@ impl TmateClient {
         }
     }
 
-    pub async fn handoff_workspace(
-        &self,
-        workspace_id: WorkspaceId,
-        target_server_id: ServerId,
-        target_root_path: Option<String>,
-    ) -> Result<HandoffReport, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::HandoffWorkspace {
-                workspace_id,
-                target_server_id,
-                target_root_path,
-            })
-            .await?
-        {
-            ClientResponse::Handoff(h) => Ok(h),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn remote_verify(
-        &self,
-        workspace_id: WorkspaceId,
-        target_server_id: ServerId,
-        command: String,
-    ) -> Result<HandoffReport, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::RemoteVerify {
-                workspace_id,
-                target_server_id,
-                command,
-            })
-            .await?
-        {
-            ClientResponse::Handoff(h) => Ok(h),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
     pub async fn plan_self_evolve(
         &self,
         idea: String,
@@ -1454,67 +1413,6 @@ impl TmateClient {
             .await?
         {
             ClientResponse::Ok { message } => Ok(message),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn remember_note(
-        &self,
-        workspace_name: String,
-        kind: MemoryKind,
-        content: String,
-        tags: Vec<String>,
-    ) -> Result<MemoryEntry, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::RememberNote {
-                workspace_name,
-                kind,
-                content,
-                tags,
-            })
-            .await?
-        {
-            ClientResponse::MemoryEntry(entry) => Ok(entry),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn recall_memory(
-        &self,
-        workspace_name: Option<String>,
-        query: String,
-        limit: Option<usize>,
-    ) -> Result<Vec<MemoryEntry>, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::RecallMemory {
-                workspace_name,
-                query,
-                limit,
-            })
-            .await?
-        {
-            ClientResponse::MemoryEntries(entries) => Ok(entries),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn get_memory_config(&self) -> Result<MemoryConfigView, ClientError> {
-        self.ensure_connected().await?;
-        match self.send(ClientRequest::GetMemoryConfig).await? {
-            ClientResponse::MemoryConfig(cfg) => Ok(cfg),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn set_memory_config(
-        &self,
-        config: HindsightConfig,
-    ) -> Result<MemoryConfigView, ClientError> {
-        self.ensure_connected().await?;
-        match self.send(ClientRequest::SetMemoryConfig { config }).await? {
-            ClientResponse::MemoryConfig(cfg) => Ok(cfg),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1722,7 +1620,6 @@ impl TmateClient {
         team_id: TeamId,
         name: Option<String>,
         description: Option<String>,
-        handoff_generation: Option<u64>,
         active_group_id: Option<String>,
         require_chain_approval: Option<bool>,
     ) -> Result<Team, ClientError> {
@@ -1732,7 +1629,6 @@ impl TmateClient {
                 team_id,
                 name,
                 description,
-                handoff_generation,
                 active_group_id,
                 require_chain_approval,
             })

@@ -18,7 +18,7 @@ Items consolidated from `PROJECT_PLAN.md` and `UI_DESIGN_SPEC.md` that are not y
 
 - **`DockArea` layout serialization**: Persist and restore split ratios, open preview tabs, and panel widths across desktop restarts and upgrades.
 - **Narrow-window responsive polish (`< 1000px`)**: Overlay/swap Preview Split cleanly with the primary terminal pane when the window is narrow.
-- **Native HTML preview parity**: Complete `Rendered | Source` toggle and external browser `Link` handoff for `.html` benchmark/report previews in the side-by-side Preview Split.
+- **Native HTML preview parity**: Complete `Rendered | Source` toggle and external browser `Link` open for `.html` benchmark/report previews in the side-by-side Preview Split.
 - **Multi-repo inline Diff comments**: Complete the end-to-end `+` line-comment → active agent prompt injection loop.
 
 ## 3. Ecosystem Extensions (Future Phase)

@@ -85,7 +85,7 @@ Per finding: scenario → measured result vs. baseline/expectation → user impa
 Priorities: **P0** data loss, crash, hang, or pane loss; **P1** regression > 10%, leak, or failed auto-recovery;
 **P2** noisy logs, slow but correct recovery. Persist the backlog in session SQL todos plus a markdown copy.
 
-## 6. Handoff, verification, and guards
+## 6. Delivery, verification, and guards
 
 - Hand off only approved items (spec file + short message; one commit per item; no push; trial in `--sandbox`).
 - Verify by re-running the exact scenario and measurement that found the issue, and report before/after numbers.

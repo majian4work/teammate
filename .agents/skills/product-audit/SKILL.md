@@ -16,7 +16,7 @@ Run this skill in a **separate session from the one that wrote the code**. At th
 
 ## 0. Roles and boundaries
 
-- **Auditor (this skill)**: observes, judges, writes the backlog and handoff specs, verifies. It does **not** modify repository
+- **Auditor (this skill)**: observes, judges, writes the backlog and task specs, verifies. It does **not** modify repository
   files. Artifacts (backlog, specs) live outside the repo (session folder).
 - **Implementer**: a separate coding session; one commit per item; never pushes.
 - Only the user decides priorities, what to hand off and when, and whether to push or merge.
@@ -45,7 +45,7 @@ Visit **every** surface: each Activity Bar destination and sub-tab, Inspector (F
    commands). Note duplicates: the same capability reachable from several places.
 2. For each, answer:
    - **Who and how often?** Use evidence where available (local SQLite rows, logs, the user's own habits); otherwise ask.
-   - **Do agents already do this naturally?** (e.g. cross-machine handoff via MCP Mesh tools rather than a bespoke UI.)
+   - **Do agents already do this naturally?** (e.g. cross-machine coordination via git / MCP Mesh tools rather than a bespoke UI.)
    - **Cost**: idle CPU/memory, startup work, background polling, UI surface area, maintenance/test burden.
    - **Placement**: does its prominence match its frequency (Tier 1 inline / Tier 2 menu / Labs off-by-default)?
 3. Verdict per item: **Keep / Merge / Demote (menu or Settings) / Move to Labs (off by default) / Delete**, with the
@@ -81,7 +81,7 @@ Each item: what the user sees → why it is wrong (cite rule or journey) → con
 that may be intentional (e.g. a user-locked name) before calling it a bug. Persist the backlog (session SQL todos + a
 markdown copy in the session folder) so items can be resolved one by one.
 
-## 7. Handoff and verification
+## 7. Delivery and verification
 
 - Hand off only approved items as a written spec file plus a short message. Spec requirements: one commit per item, no
   push, en + zh-CN i18n, `USER_GUIDE.md` / `DESIGN.md` updates, regression test, Computer Use verification, ui-craft

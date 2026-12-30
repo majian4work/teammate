@@ -2,7 +2,6 @@
 //! - Causal `+ New session` (Target Server -> Folder -> Live-Probed Runtime -> Local Aliases)
 //! - `+ Add server…` (saved strictly to Teammate `servers.toml`, never modifying `~/.ssh/config`)
 //! - `Setup / Connect…` (GitHub Releases bootstrap + copyable Manual Fallback commands)
-//! - `Switch server…` (Handoff) & `Remote verify…` (Read-Only Borrowed GPU Slot)
 //! - `Improve Teammate…` (Built-in Self-Evolve planner)
 
 use crate::{ActiveModal, PairMeshTab, QuickSwitcherKind, TmateApp};

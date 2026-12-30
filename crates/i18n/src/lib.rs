@@ -41,7 +41,6 @@ pub enum TextKey {
     NavPullRequests,
     NavBots,
     NavServers,
-    NavSync,
     NavCredentials,
     NavSettings,
     NavSelfImproveDebug,
@@ -89,7 +88,6 @@ pub enum TextKey {
     LeadTabTooltip,
     ActionUseCurrentFolder,
     CloseWorkspace,
-    RemoteVerify,
     AddServer,
     ServerLabel,
     SidebarWorkspaces,
@@ -141,13 +139,6 @@ pub enum TextKey {
     CustomCredentialsNote,
     AutoCheckpointSetting,
     AutoCheckpointOffNote,
-    MemorySettingTitle,
-    MemorySettingNote,
-    MemoryLocalStatusActive,
-    HindsightSettingTitle,
-    HindsightUrlPlaceholder,
-    HindsightPrefixLabel,
-    HindsightPrefixPlaceholder,
     EnvKeyPlaceholder,
     EnvKeyShortPlaceholder,
     EnvValuePlaceholder,
@@ -197,7 +188,6 @@ pub enum TextKey {
     TerminalScrollbackLinesUnit,
     LabsSection,
     LabsPrsDesc,
-    LabsSyncDesc,
     LabsBotsDesc,
     LabsAgentDiagnostics,
     LabsAgentDiagnosticsDesc,
@@ -309,7 +299,6 @@ pub enum TextKey {
     EmptyNoAuditLog,
     TabServerNodes,
     TabServerUpdates,
-    TabMemory,
     TabSync,
     TabSettingsGeneral,
     TabSettingsShortcuts,
@@ -547,9 +536,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::NavServers) => "Servers",
         (Locale::ZhCn, TextKey::NavServers) => "服务器",
 
-        (Locale::En, TextKey::NavSync) => "Memory",
-        (Locale::ZhCn, TextKey::NavSync) => "记忆",
-
         (Locale::En, TextKey::NavCredentials) => "Credentials",
         (Locale::ZhCn, TextKey::NavCredentials) => "凭据管理",
 
@@ -704,9 +690,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::CloseWorkspace) => "Close workspace",
         (Locale::ZhCn, TextKey::CloseWorkspace) => "关闭工作区",
 
-        (Locale::En, TextKey::RemoteVerify) => "Remote verify",
-        (Locale::ZhCn, TextKey::RemoteVerify) => "远程验证",
-
         (Locale::En, TextKey::AddServer) => "Add server",
         (Locale::ZhCn, TextKey::AddServer) => "添加服务器",
 
@@ -860,40 +843,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::AutoCheckpointSetting) => "后台自动同步快照",
 
         (Locale::En, TextKey::AutoCheckpointOffNote) => {
-            "Off by default. Workspace patches transfer on demand when you click Switch server or Remote verify."
+            "Off by default. Enable to periodically checkpoint workspace git state."
         }
         (Locale::ZhCn, TextKey::AutoCheckpointOffNote) => {
-            "默认关闭。点击「切换服务器」或「远程验证」时按需打包并同步进行中的补丁。"
+            "默认关闭。开启后将按间隔自动记录工作区 Git 快照。"
         }
 
-        (Locale::En, TextKey::MemorySettingTitle) => "Agent Memory & Hindsight (Optional)",
-        (Locale::ZhCn, TextKey::MemorySettingTitle) => "Agent 记忆与 Hindsight（可选）",
-
-        (Locale::En, TextKey::MemorySettingNote) => {
-            "Built-in local memory (SQLite search + HANDOFF.md) works offline with zero setup. Enable Hindsight MCP only if you run a Hindsight server."
-        }
-        (Locale::ZhCn, TextKey::MemorySettingNote) => {
-            "内置本地记忆（SQLite 检索 + HANDOFF.md）零配置离线可用。仅在你运行 Hindsight 服务时再启用 Hindsight MCP。"
-        }
-        (Locale::En, TextKey::MemoryLocalStatusActive) => {
-            "Built-in local memory: Active ({n} entries, secrets redacted)"
-        }
-        (Locale::ZhCn, TextKey::MemoryLocalStatusActive) => {
-            "内置本地记忆：已启用（{n} 条记录，已脱敏）"
-        }
-
-        (Locale::En, TextKey::HindsightSettingTitle) => "Enable Hindsight MCP integration",
-        (Locale::ZhCn, TextKey::HindsightSettingTitle) => "启用 Hindsight MCP 长期记忆集成",
-        (Locale::En, TextKey::HindsightUrlPlaceholder) => {
-            "Hindsight server URL (e.g. http://127.0.0.1:8888)"
-        }
-        (Locale::ZhCn, TextKey::HindsightUrlPlaceholder) => {
-            "Hindsight 服务地址（如 http://127.0.0.1:8888）"
-        }
-        (Locale::En, TextKey::HindsightPrefixLabel) => "Bank prefix",
-        (Locale::ZhCn, TextKey::HindsightPrefixLabel) => "记忆库前缀",
-        (Locale::En, TextKey::HindsightPrefixPlaceholder) => "e.g. tm-ws-",
-        (Locale::ZhCn, TextKey::HindsightPrefixPlaceholder) => "如 tm-ws-",
         (Locale::En, TextKey::EnvKeyPlaceholder) => "Key (e.g. HTTP_PROXY)",
         (Locale::ZhCn, TextKey::EnvKeyPlaceholder) => "变量名（如 HTTP_PROXY）",
         (Locale::En, TextKey::EnvKeyShortPlaceholder) => "Key",
@@ -1048,9 +1003,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::LabsPrsDesc) => {
             "通过 gh CLI 同步 GitHub Pull Requests 并关联工作区。"
         }
-
-        (Locale::En, TextKey::LabsSyncDesc) => "Shared local and Hindsight agent memory.",
-        (Locale::ZhCn, TextKey::LabsSyncDesc) => "共享本地与 Hindsight Agent 记忆。",
 
         (Locale::En, TextKey::LabsBotsDesc) => {
             "Scheduled bots and automated rule triggers across workspaces."
@@ -1400,9 +1352,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TabServerUpdates) => "Version",
         (Locale::ZhCn, TextKey::TabServerUpdates) => "版本",
-
-        (Locale::En, TextKey::TabMemory) => "Memory",
-        (Locale::ZhCn, TextKey::TabMemory) => "记忆",
 
         (Locale::En, TextKey::TabSync) => "Sync",
         (Locale::ZhCn, TextKey::TabSync) => "同步",

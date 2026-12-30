@@ -14,10 +14,10 @@ pub mod control {
     pub use crate::{
         AgentDiagnosticsSnapshot, AgentHookEvent, AgentHookEventKind, BootstrapPlanSummary,
         ClientEnvelope, ClientRequest, ClientResponse, CompatibilityState, CredentialCatalogView,
-        DaemonStatus, DevContainerInfoView, HandoffReport, IncompatibleEntitiesReport,
-        IncompatiblePeerInfo, IncompatibleRunnerInfo, MemoryConfigView, MeshSyncReport,
-        NodeUpgradeOutcome, RemoteBootstrapOutcome, RemoteSshProbeResult, SelfEvolveLaunchView,
-        SelfEvolvePlanView, UpdateCheckReport, UpdateSource,
+        DaemonStatus, DevContainerInfoView, IncompatibleEntitiesReport, IncompatiblePeerInfo,
+        IncompatibleRunnerInfo, MeshSyncReport, NodeUpgradeOutcome, RemoteBootstrapOutcome,
+        RemoteSshProbeResult, SelfEvolveLaunchView, SelfEvolvePlanView, UpdateCheckReport,
+        UpdateSource,
     };
 }
 
@@ -35,9 +35,9 @@ use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent, Dispatch,
     DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
-    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, NodeId, PaneId, PaneRecord,
-    PathAlias, PrRecord, RuntimeKind, ServerCapabilities, ServerId, ServerRecord, Team, TeamId,
-    TeamMember, TeamMessage, TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
+    LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind,
+    ServerCapabilities, ServerId, ServerRecord, Team, TeamId, TeamMember, TeamMessage,
+    TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -483,16 +483,6 @@ pub enum ClientRequest {
         approved: bool,
         expected_version: u64,
     },
-    HandoffWorkspace {
-        workspace_id: WorkspaceId,
-        target_server_id: ServerId,
-        target_root_path: Option<String>,
-    },
-    RemoteVerify {
-        workspace_id: WorkspaceId,
-        target_server_id: ServerId,
-        command: String,
-    },
     PlanSelfEvolve {
         idea: String,
         agent: RuntimeKind,
@@ -512,24 +502,6 @@ pub enum ClientRequest {
     DeleteSelfEvolveWorktree {
         #[serde(default)]
         workspace_id: WorkspaceId,
-    },
-    RememberNote {
-        workspace_name: String,
-        kind: MemoryKind,
-        content: String,
-        #[serde(default)]
-        tags: Vec<String>,
-    },
-    RecallMemory {
-        #[serde(default)]
-        workspace_name: Option<String>,
-        query: String,
-        #[serde(default)]
-        limit: Option<usize>,
-    },
-    GetMemoryConfig,
-    SetMemoryConfig {
-        config: HindsightConfig,
     },
     GetDotenvConfig,
     SaveDotenvConfig {
@@ -625,8 +597,6 @@ pub enum ClientRequest {
         name: Option<String>,
         #[serde(default)]
         description: Option<String>,
-        #[serde(default)]
-        handoff_generation: Option<u64>,
         #[serde(default)]
         active_group_id: Option<String>,
         #[serde(default)]
@@ -1096,18 +1066,6 @@ pub struct CredentialCatalogView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HandoffReport {
-    pub workspace_id: WorkspaceId,
-    pub from_server_id: ServerId,
-    pub to_server_id: ServerId,
-    pub target_path: String,
-    pub repos_packaged: usize,
-    pub patches_packaged: usize,
-    pub delta_bytes: usize,
-    pub source_marked_read_only: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfEvolvePlanView {
     pub slug: String,
     pub branch: String,
@@ -1122,12 +1080,6 @@ pub struct SelfEvolveLaunchView {
     pub worktree_created: bool,
     pub brief_path: String,
     pub pane: PaneRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryConfigView {
-    pub hindsight: HindsightConfig,
-    pub local_entries_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1242,12 +1194,8 @@ pub enum ClientResponse {
     BotRun(BotRun),
     Approvals(Vec<ApprovalItem>),
     Approval(ApprovalItem),
-    Handoff(HandoffReport),
     SelfEvolvePlan(SelfEvolvePlanView),
     SelfEvolveLaunched(Box<SelfEvolveLaunchView>),
-    MemoryEntry(MemoryEntry),
-    MemoryEntries(Vec<MemoryEntry>),
-    MemoryConfig(MemoryConfigView),
     DotenvConfig(tmate_domain::DotenvConfig),
     SharedUserSettings(Box<tmate_domain::SharedUserSettingsView>),
     AuditLog(Vec<AuditEntry>),
@@ -1400,18 +1348,6 @@ pub enum MeshFrame {
     },
     ForwardResponse {
         response: Box<ClientResponse>,
-    },
-    /// Push a serialized on-demand `WorkspaceDelta` over Mesh for Handoff or Remote Verify.
-    ApplyWorkspaceDelta {
-        workspace_name: String,
-        target_root: Option<String>,
-        delta_json: String,
-        read_only_slot: bool,
-    },
-    ApplyWorkspaceDeltaAck {
-        target_path: String,
-        patches_applied: usize,
-        workspace: Option<WorkspaceRecord>,
     },
     /// Bidirectional in-memory replication of Mesh-wide shared user settings (`.env` + dynamic
     /// credential toggles) over paired mTLS. Never persisted into `causal_events` SQLite.

@@ -2059,8 +2059,6 @@ impl MeshSyncEngine {
             | MeshFrame::Unsupported { .. }
             | MeshFrame::ForwardRequest { .. }
             | MeshFrame::ForwardResponse { .. }
-            | MeshFrame::ApplyWorkspaceDelta { .. }
-            | MeshFrame::ApplyWorkspaceDeltaAck { .. }
             | MeshFrame::WorkspaceFilesChanged { .. }
             | MeshFrame::DispatchUpdated { .. }
             | MeshFrame::SyncUserSettings { .. }

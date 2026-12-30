@@ -299,7 +299,7 @@ impl TmatedEngine {
 
                 // N-1 rolling compatibility: if the remote peer is an older tmated that did not
                 // populate workspace_id / wX / tY / pZ, allocate them locally so multi-tab
-                // handoffs stay grouped in one Workspace with unique smallest-free addresses.
+                // panes stay grouped in one Workspace with unique smallest-free addresses.
                 if sess.workspace_id.trim().is_empty()
                     || sess.workspace_num == 0
                     || sess.tab_num == 0
@@ -683,19 +683,6 @@ impl TmatedEngine {
             if !has_explicit_path && let Some(fresh_path) = rebuild_windows_registry_path() {
                 env_vars.insert("PATH".to_string(), fresh_path);
             }
-        }
-        let hs_cfg = self.load_hindsight_config();
-        if hs_cfg.enabled {
-            let ws_key = if !workspace_name.trim().is_empty() {
-                workspace_name.to_string()
-            } else {
-                work_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "default".to_string())
-            };
-            let provider = HindsightProvider::new(hs_cfg, None);
-            env_vars.extend(provider.build_agent_env_vars(&ws_key));
         }
 
         let runner_endpoint = runner_ipc_endpoint(&self.config.data_dir, &runner_id);

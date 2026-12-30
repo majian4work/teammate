@@ -8,7 +8,6 @@
   "windows_config_dir_prod": "C:\\Users\\alice\\AppData\\Roaming\\tmate",
   "windows_config_dir_sandbox": "C:\\Users\\alice\\AppData\\Roaming\\tmate-sandbox",
   "db_filename": "tmated.db",
-  "memory_db_filename": "memory.db",
   "lock_filename": "tmated.lock",
   "log_filename": "tmated.log",
   "socket_filename": "tmated.sock",
