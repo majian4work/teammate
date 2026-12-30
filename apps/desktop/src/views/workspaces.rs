@@ -722,12 +722,31 @@ impl TmateApp {
         // The center pane *is* the terminal: a real VT100 grid (`crate::term`) rendered with
         // colors/cursor and real-time keyboard capture — no separate bordered input box or
         // "Send" button; typing goes straight to the PTY like any native terminal emulator.
-        let primary_pane = match self
+        let primary_pane: AnyElement = match self
             .selected_pane_id
             .clone()
             .and_then(|sid| self.terminal_buffers.get(&sid).map(|_| sid))
         {
-            Some(sid) => self.render_pane_terminal(&sid, cx),
+            Some(sid) => {
+                if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
+                    self.render_pane_terminal(&sid, cx).into_any_element()
+                } else if let Some((ws_id, tab_num, rev, root)) = self.active_tab_layout_root(&sid)
+                {
+                    let has_multiple = matches!(root, tmate_domain::LayoutNode::Split { .. });
+                    self.render_layout_node(
+                        &ws_id,
+                        tab_num,
+                        rev,
+                        &root,
+                        &root,
+                        Vec::new(),
+                        has_multiple,
+                        cx,
+                    )
+                } else {
+                    self.render_pane_terminal(&sid, cx).into_any_element()
+                }
+            }
             None => v_flex()
                 .flex_1()
                 .h_full()
@@ -741,10 +760,12 @@ impl TmateApp {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(stream_placeholder),
-                ),
+                )
+                .into_any_element(),
         };
 
         let preview_split = self.render_preview_split(cx);
+        let is_dragging_split = self.active_split_drag.is_some();
 
         let center = v_flex()
             .flex_1()
@@ -753,6 +774,56 @@ impl TmateApp {
             .h_full()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .when(is_dragging_split, |el| {
+                el.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    if let Some(drag) = this.active_split_drag.as_mut() {
+                        let delta_px = match drag.direction {
+                            tmate_domain::SplitDirection::Row => {
+                                f32::from(ev.position.x) - f32::from(drag.start_pos.x)
+                            }
+                            tmate_domain::SplitDirection::Column => {
+                                f32::from(ev.position.y) - f32::from(drag.start_pos.y)
+                            }
+                        };
+                        let delta_milli = ((delta_px / drag.container_extent_px.max(200.0))
+                            * 1000.0)
+                            .round() as i32;
+                        let next_ratio = tmate_domain::clamp_ratio_milli(
+                            (drag.start_ratio_milli as i32 + delta_milli).clamp(0, 1000) as u16,
+                        );
+                        if next_ratio != drag.current_ratio_milli {
+                            drag.current_ratio_milli = next_ratio;
+                            let mut preview_root = drag.base_root.clone();
+                            preview_root.update_ratio_at_path(&drag.path, next_ratio);
+                            this.pending_split_root =
+                                Some((drag.workspace_id.clone(), drag.tab_num, preview_root));
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(drag) = this.active_split_drag.take() {
+                            if drag.current_ratio_milli != drag.start_ratio_milli {
+                                let mut final_root = drag.base_root;
+                                final_root
+                                    .update_ratio_at_path(&drag.path, drag.current_ratio_milli);
+                                this.commit_tab_layout(
+                                    drag.workspace_id,
+                                    drag.tab_num,
+                                    final_root,
+                                    drag.expected_revision,
+                                    cx,
+                                );
+                            } else {
+                                this.pending_split_root = None;
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -780,6 +851,243 @@ impl TmateApp {
             .child(sidebar)
             .child(center)
             .children(right_panel)
+    }
+
+    fn active_tab_layout_root(
+        &self,
+        sid: &str,
+    ) -> Option<(String, u32, Option<u64>, tmate_domain::LayoutNode)> {
+        let pane = self.snapshot.sessions.iter().find(|s| s.id == sid)?;
+        let ws_id = pane.workspace_id.clone();
+        let tab_num = pane.tab_num;
+        let live_ids = self.tab_live_pane_ids(sid);
+        if live_ids.is_empty() {
+            return None;
+        }
+        let ws = self.snapshot.workspaces.iter().find(|w| w.id == ws_id);
+        let rev = ws
+            .and_then(|w| w.tab_layouts.get(&tab_num))
+            .map(|l| l.revision);
+        let existing_root = self
+            .pending_split_root
+            .as_ref()
+            .filter(|(p_ws, p_tab, _)| p_ws == &ws_id && *p_tab == tab_num)
+            .map(|(_, _, r)| r.clone())
+            .or_else(|| {
+                ws.and_then(|w| w.tab_layouts.get(&tab_num))
+                    .map(|l| l.root.clone())
+            });
+        let reconciled = tmate_domain::LayoutNode::reconcile_with_panes(existing_root, &live_ids)?;
+        Some((ws_id, tab_num, rev, reconciled))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layout_node(
+        &self,
+        workspace_id: &str,
+        tab_num: u32,
+        revision: Option<u64>,
+        full_root: &tmate_domain::LayoutNode,
+        node: &tmate_domain::LayoutNode,
+        path: Vec<bool>,
+        has_multiple: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            tmate_domain::LayoutNode::Leaf { pane_id } => {
+                let term = self.render_pane_terminal(pane_id, cx);
+                if !has_multiple {
+                    return term.into_any_element();
+                }
+                let is_focused = self.selected_pane_id.as_deref() == Some(pane_id.as_str());
+                let focus_pid = pane_id.clone();
+                div()
+                    .flex_1()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if is_focused {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if this.selected_pane_id.as_deref() != Some(focus_pid.as_str()) {
+                                this.select_pane(focus_pid.clone(), cx);
+                            }
+                            window.focus(&this.term_focus_handle, cx);
+                        }),
+                    )
+                    .child(term)
+                    .into_any_element()
+            }
+            tmate_domain::LayoutNode::Split {
+                direction,
+                ratio_milli,
+                first,
+                second,
+            } => {
+                let ratio_milli = tmate_domain::clamp_ratio_milli(*ratio_milli);
+                let ratio = ratio_milli as f32 / 1000.0;
+                let mut left_path = path.clone();
+                left_path.push(false);
+                let mut right_path = path.clone();
+                right_path.push(true);
+
+                let first_el = self.render_layout_node(
+                    workspace_id,
+                    tab_num,
+                    revision,
+                    full_root,
+                    first,
+                    left_path,
+                    has_multiple,
+                    cx,
+                );
+                let second_el = self.render_layout_node(
+                    workspace_id,
+                    tab_num,
+                    revision,
+                    full_root,
+                    second,
+                    right_path,
+                    has_multiple,
+                    cx,
+                );
+
+                let drag_ws_id = workspace_id.to_string();
+                let drag_path = path.clone();
+                let drag_dir = *direction;
+                let drag_root = full_root.clone();
+                let divider_id = SharedString::from(format!(
+                    "split-divider-{workspace_id}-{tab_num}-{}",
+                    path.iter()
+                        .map(|b| if *b { '1' } else { '0' })
+                        .collect::<String>()
+                ));
+
+                match direction {
+                    tmate_domain::SplitDirection::Row => h_flex()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(relative(ratio))
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(
+                            div()
+                                .id(divider_id)
+                                .w(px(4.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor_col_resize()
+                                .bg(cx.theme().border)
+                                .hover(|s| s.bg(cx.theme().primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let vw = f32::from(window.viewport_size().width);
+                                        let sidebar_w =
+                                            256.0 + if this.right_panel_open { 280.0 } else { 0.0 };
+                                        let extent = (vw - sidebar_w).max(320.0);
+                                        this.active_split_drag = Some(crate::SplitDragState {
+                                            workspace_id: drag_ws_id.clone(),
+                                            tab_num,
+                                            path: drag_path.clone(),
+                                            direction: drag_dir,
+                                            start_pos: ev.position,
+                                            start_ratio_milli: ratio_milli,
+                                            current_ratio_milli: ratio_milli,
+                                            container_extent_px: extent,
+                                            base_root: drag_root.clone(),
+                                            expected_revision: revision,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                    tmate_domain::SplitDirection::Column => v_flex()
+                        .flex_1()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(relative(ratio))
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(
+                            div()
+                                .id(divider_id)
+                                .h(px(4.0))
+                                .w_full()
+                                .flex_shrink_0()
+                                .cursor_row_resize()
+                                .bg(cx.theme().border)
+                                .hover(|s| s.bg(cx.theme().primary))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let vh = f32::from(window.viewport_size().height);
+                                        let extent = (vh - 64.0).max(240.0);
+                                        this.active_split_drag = Some(crate::SplitDragState {
+                                            workspace_id: drag_ws_id.clone(),
+                                            tab_num,
+                                            path: drag_path.clone(),
+                                            direction: drag_dir,
+                                            start_pos: ev.position,
+                                            start_ratio_milli: ratio_milli,
+                                            current_ratio_milli: ratio_milli,
+                                            container_extent_px: extent,
+                                            base_root: drag_root.clone(),
+                                            expected_revision: revision,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                }
+            }
+        }
     }
 
     fn render_preview_split(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

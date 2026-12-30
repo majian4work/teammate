@@ -418,6 +418,7 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_pane(&session) {
             return err_resp("storage", e);
         }
+        self.reconcile_tab_layout_on_owner(&session.workspace_id, session.tab_num, "pane_created");
         self.emit_event(
             "pane.created",
             &session.id,

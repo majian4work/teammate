@@ -1423,6 +1423,52 @@ impl TmateClient {
         }
     }
 
+    pub async fn split_pane(
+        &self,
+        target_pane_id: String,
+        direction: tmate_domain::SplitDirection,
+        runtime: Option<tmate_domain::RuntimeKind>,
+        title: Option<String>,
+        extra_args: Vec<String>,
+    ) -> Result<PaneRecord, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SplitPane {
+                target_pane_id,
+                direction,
+                runtime,
+                title,
+                extra_args,
+            })
+            .await?
+        {
+            ClientResponse::Pane(pane) => Ok(pane),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn update_tab_layout(
+        &self,
+        workspace_id: String,
+        tab_num: u32,
+        root: tmate_domain::LayoutNode,
+        expected_revision: Option<u64>,
+    ) -> Result<WorkspaceRecord, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::UpdateTabLayout {
+                workspace_id,
+                tab_num,
+                root,
+                expected_revision,
+            })
+            .await?
+        {
+            ClientResponse::Workspace(ws) => Ok(ws),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn create_join_token(&self) -> Result<(String, String), ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::CreateJoinToken).await? {

@@ -458,6 +458,132 @@ impl TmateApp {
         }
     }
 
+    /// Return all live (`Running` / `Starting`) pane IDs belonging to the same
+    /// `(workspace_id, tab_num)` as `pane_id`, deterministically ordered by `(pane_num, id)`.
+    pub(crate) fn tab_live_pane_ids(&self, pane_id: &str) -> Vec<String> {
+        let Some(active) = self.snapshot.sessions.iter().find(|s| s.id == pane_id) else {
+            return Vec::new();
+        };
+        let ws_id = active.workspace_id.as_str();
+        let tab_num = active.tab_num;
+        let mut panes: Vec<&PaneRecord> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.workspace_id == ws_id
+                    && s.tab_num == tab_num
+                    && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                    && !Self::is_self_evolve_pane(s)
+            })
+            .collect();
+        panes.sort_by(|a, b| a.pane_num.cmp(&b.pane_num).then_with(|| a.id.cmp(&b.id)));
+        panes.into_iter().map(|s| s.id.clone()).collect()
+    }
+
+    pub(crate) fn split_selected_pane(
+        &mut self,
+        direction: tmate_domain::SplitDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_pane_id) = self.selected_pane_id.clone() else {
+            return;
+        };
+        self.zoomed_pane_id = None;
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(client.split_pane(
+                        target_pane_id,
+                        direction,
+                        None,
+                        None,
+                        Vec::new(),
+                    ))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(new_pane) => {
+                    let new_id = new_pane.id.clone();
+                    this.terminal_buffers
+                        .entry(new_id.clone())
+                        .or_insert_with(PaneTerminalBuffer::new);
+                    this.select_pane(new_id, cx);
+                    this.refresh_async(cx);
+                }
+                Err(e) => {
+                    this.banner_message = Some(format!("Split pane error: {e}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn commit_tab_layout(
+        &mut self,
+        workspace_id: String,
+        tab_num: u32,
+        root: tmate_domain::LayoutNode,
+        expected_revision: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_split_root = Some((workspace_id.clone(), tab_num, root.clone()));
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(client.update_tab_layout(
+                        workspace_id,
+                        tab_num,
+                        root,
+                        expected_revision,
+                    ))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.pending_split_root = None;
+                match res {
+                    Ok(updated_ws) => {
+                        if let Some(ws) = this
+                            .snapshot
+                            .workspaces
+                            .iter_mut()
+                            .find(|w| w.id == updated_ws.id)
+                        {
+                            ws.tab_layouts = updated_ws.tab_layouts;
+                            ws.updated_at = updated_ws.updated_at;
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.banner_message = Some(format!("Update split layout error: {e}"));
+                        this.refresh_async(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_zoom_selected_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_pane_id.clone() else {
+            return;
+        };
+        if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
+            self.zoomed_pane_id = None;
+        } else {
+            self.zoomed_pane_id = Some(sid);
+        }
+        self.sync_visible_panes_if_changed(cx);
+        cx.notify();
+    }
+
     /// Start the single long-lived L1 push subscription stream (Epoch 1).
     /// Replaces all periodic polling timers; reconnects with 50ms -> 1s exponential backoff
     /// and immediately surfaces a subtle "Reconnecting…" indicator while disconnected.
@@ -1119,7 +1245,24 @@ impl TmateApp {
             {
                 self.active_self_evolve_pane().map(|s| s.id.clone())
             } else if self.active_view == ActiveView::Sessions {
-                self.selected_pane_id.clone()
+                if let Some(sid) = self.selected_pane_id.clone() {
+                    if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
+                        desired.push(sid);
+                    } else {
+                        let tab_panes = self.tab_live_pane_ids(&sid);
+                        if tab_panes.is_empty() {
+                            desired.push(sid);
+                        } else {
+                            for pid in tab_panes {
+                                self.terminal_buffers
+                                    .entry(pid.clone())
+                                    .or_insert_with(PaneTerminalBuffer::new);
+                                desired.push(pid);
+                            }
+                        }
+                    }
+                }
+                None
             } else {
                 None
             };

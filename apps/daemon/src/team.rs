@@ -803,10 +803,13 @@ impl TmatedEngine {
     }
 
     /// Remove any Team members bound to a pane (`pane_id`) that has been closed/exited
-    /// on its server. Unlocks `team.kind` if the team becomes empty.
+    /// on its server, and reconcile the Tab's split layout on the Workspace owner (B1).
     pub(crate) fn prune_closed_pane_from_teams(&self, pane_id: &str) {
         if pane_id.is_empty() {
             return;
+        }
+        if let Ok(Some(pane)) = self.store.get_pane(pane_id) {
+            self.reconcile_tab_layout_on_owner(&pane.workspace_id, pane.tab_num, "pane_closed");
         }
         let Ok(teams) = self.store.list_teams() else {
             return;

@@ -227,6 +227,20 @@ pub(crate) struct PaneContextMenu {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct SplitDragState {
+    pub(crate) workspace_id: String,
+    pub(crate) tab_num: u32,
+    pub(crate) path: Vec<bool>,
+    pub(crate) direction: tmate_domain::SplitDirection,
+    pub(crate) start_pos: Point<Pixels>,
+    pub(crate) start_ratio_milli: u16,
+    pub(crate) current_ratio_milli: u16,
+    pub(crate) container_extent_px: f32,
+    pub(crate) base_root: tmate_domain::LayoutNode,
+    pub(crate) expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct TeamContextMenu {
     pub(crate) team_id: String,
     pub(crate) position: Point<Pixels>,
@@ -692,7 +706,7 @@ pub struct PaneTerminalBuffer {
 }
 
 impl PaneTerminalBuffer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         const DEFAULT_COLS: usize = 120;
         const DEFAULT_ROWS: usize = 32;
         Self {
@@ -885,6 +899,12 @@ pub struct TmateApp {
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
     pub(crate) session_context_menu: Option<PaneContextMenu>,
+    /// Client-local pane zoom (never synced across Mesh).
+    pub(crate) zoomed_pane_id: Option<String>,
+    /// Active divider drag state for the current Tab's split layout.
+    pub(crate) active_split_drag: Option<SplitDragState>,
+    /// Optimistic local split layout preview during drag or in-flight commit.
+    pub(crate) pending_split_root: Option<(String, u32, tmate_domain::LayoutNode)>,
     pub(crate) notifications_open: bool,
     pub(crate) session_group_aliases: BTreeMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
@@ -1556,6 +1576,9 @@ impl TmateApp {
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,
             session_context_menu: None,
+            zoomed_pane_id: None,
+            active_split_drag: None,
+            pending_split_root: None,
             notifications_open: false,
             session_group_aliases: ui_prefs.session_group_aliases,
             workspace_root_paths: ui_prefs.workspace_root_paths,

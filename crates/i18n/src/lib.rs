@@ -255,6 +255,9 @@ pub enum TextKey {
     DynamicCredSourceLabel,
     DynamicCredSourceOffline,
     DynamicCredUseThisMachine,
+    SplitPaneRight,
+    SplitPaneDown,
+    PaneZoomToggle,
     ActionRemoveServer,
     ServerGroupOnline,
     ServerGroupOther,
@@ -1150,6 +1153,15 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::DynamicCredUseThisMachine) => "Use this server",
         (Locale::ZhCn, TextKey::DynamicCredUseThisMachine) => "切到本机",
+
+        (Locale::En, TextKey::SplitPaneRight) => "Split right",
+        (Locale::ZhCn, TextKey::SplitPaneRight) => "左右分屏",
+
+        (Locale::En, TextKey::SplitPaneDown) => "Split down",
+        (Locale::ZhCn, TextKey::SplitPaneDown) => "上下分屏",
+
+        (Locale::En, TextKey::PaneZoomToggle) => "Toggle pane zoom",
+        (Locale::ZhCn, TextKey::PaneZoomToggle) => "缩放当前分屏",
 
         (Locale::En, TextKey::ActionRemoveServer) => "Remove",
         (Locale::ZhCn, TextKey::ActionRemoveServer) => "移除",

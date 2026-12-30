@@ -483,6 +483,26 @@ pub enum ClientRequest {
     },
     /// Merge the archived local `.env` backup into the Mesh-wide shared user settings document.
     ImportLocalSettingsBackup,
+    /// Split an existing Pane in its Tab along `direction` (`Row` = left/right, `Column` = top/bottom).
+    /// Always executed on the Workspace's owner daemon (auto-forwarded across Mesh).
+    SplitPane {
+        target_pane_id: PaneId,
+        direction: tmate_domain::SplitDirection,
+        #[serde(default)]
+        runtime: Option<RuntimeKind>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
+    },
+    /// Commit a Tab's split layout tree (ratios/structure) on the Workspace's owner daemon.
+    UpdateTabLayout {
+        workspace_id: WorkspaceId,
+        tab_num: u32,
+        root: tmate_domain::LayoutNode,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
     /// Mesh-forwarded in-memory dotenv sync (never persisted to remote disk).
     // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 rolling upgrade fallback for peers without SyncUserSettings)
     SyncRemoteDotenv {

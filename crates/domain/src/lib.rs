@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub mod layout;
 pub mod user_settings;
+pub use layout::*;
 pub use user_settings::*;
 
 pub type NodeId = String;
@@ -337,6 +339,9 @@ pub struct WorkspaceRecord {
     pub root_files: Vec<String>,
     /// Opt-in background auto-checkpointing. Strictly OFF by default.
     pub auto_checkpoint_enabled: bool,
+    /// Shared per-tab split layouts owned by the Workspace's owner daemon (B1/B2/B3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_layouts: BTreeMap<u32, TabLayout>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -362,6 +367,7 @@ impl Default for WorkspaceRecord {
             repos: Vec::new(),
             root_files: Vec::new(),
             auto_checkpoint_enabled: false,
+            tab_layouts: BTreeMap::new(),
             updated_at: Utc::now(),
         }
     }

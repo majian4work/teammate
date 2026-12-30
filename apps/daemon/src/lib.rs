@@ -1062,7 +1062,6 @@ impl TmatedEngine {
             sess.updated_at = Utc::now();
             dirty = true;
             exited_now = true;
-            self.prune_closed_pane_from_teams(&sess.id);
         }
         if dirty {
             sess.updated_at = Utc::now();
@@ -1089,6 +1088,9 @@ impl TmatedEngine {
                     "exit_code": exit_code,
                 }),
             );
+            if exited_now {
+                self.prune_closed_pane_from_teams(&sess.id);
+            }
         }
     }
 
@@ -2570,7 +2572,10 @@ impl TmatedEngine {
                 ClientRequest::SetWorkspaceAutoCheckpoint {
                     workspace_id,
                     enabled,
-                } => self.handle_set_auto_checkpoint(workspace_id, enabled),
+                } => {
+                    self.handle_set_auto_checkpoint(workspace_id, enabled, is_forwarded)
+                        .await
+                }
                 ClientRequest::ListWorkspaceFiles {
                     working_dir,
                     server_id,
@@ -2787,6 +2792,38 @@ impl TmatedEngine {
                 }
                 ClientRequest::ImportLocalSettingsBackup => {
                     self.handle_import_local_settings_backup().await
+                }
+                ClientRequest::SplitPane {
+                    target_pane_id,
+                    direction,
+                    runtime,
+                    title,
+                    extra_args,
+                } => {
+                    self.handle_split_pane(
+                        target_pane_id,
+                        direction,
+                        runtime,
+                        title,
+                        extra_args,
+                        is_forwarded,
+                    )
+                    .await
+                }
+                ClientRequest::UpdateTabLayout {
+                    workspace_id,
+                    tab_num,
+                    root,
+                    expected_revision,
+                } => {
+                    self.handle_update_tab_layout(
+                        workspace_id,
+                        tab_num,
+                        root,
+                        expected_revision,
+                        is_forwarded,
+                    )
+                    .await
                 }
                 ClientRequest::SyncRemoteDotenv {
                     enabled,

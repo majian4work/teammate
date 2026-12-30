@@ -97,6 +97,7 @@ pub fn scan_workspace(
         repos,
         root_files,
         auto_checkpoint_enabled: false, // Strictly OFF by default.
+        tab_layouts: std::collections::BTreeMap::new(),
         updated_at: Utc::now(),
     })
 }

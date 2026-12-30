@@ -224,6 +224,15 @@ impl TmateApp {
                 }));
 
             let active_group_id = self.active_pane_group_id();
+            let active_tab_key = self.selected_pane_id.as_deref().and_then(|sid| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| (s.workspace_id.clone(), s.tab_num))
+            });
+            let mut seen_tab_keys: std::collections::HashSet<(String, u32)> =
+                std::collections::HashSet::new();
             let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
             for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
                 let Some(sess) = self
@@ -239,7 +248,11 @@ impl TmateApp {
                 {
                     continue;
                 }
-                let is_active = self.selected_pane_id.as_deref() == Some(tab_sid.as_str());
+                let tab_key = (sess.workspace_id.clone(), sess.tab_num);
+                if !seen_tab_keys.insert(tab_key.clone()) {
+                    continue;
+                }
+                let is_active = active_tab_key.as_ref() == Some(&tab_key);
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
                 let tab_agent = self.pane_detected_agent(sess);
@@ -547,13 +560,63 @@ impl TmateApp {
                 .child(new_tab_btn)
                 .child(div().flex_1().min_w_0());
 
+            let active_pane_count = self
+                .selected_pane_id
+                .as_deref()
+                .map(|sid| self.tab_live_pane_ids(sid).len())
+                .unwrap_or(0);
+            let is_zoomed =
+                self.selected_pane_id.is_some() && self.zoomed_pane_id == self.selected_pane_id;
+
             let header_actions = h_flex()
                 .flex_shrink_0()
                 .pr(px(6.0))
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
+                })
+                .when(self.selected_pane_id.is_some(), |el| {
+                    el.child(
+                        Button::new("btn-split-row")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelRight)
+                            .tooltip(t(loc, TextKey::SplitPaneRight))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-split-col")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelBottom)
+                            .tooltip(t(loc, TextKey::SplitPaneDown))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
+                    )
+                })
+                .when(active_pane_count > 1, |el| {
+                    el.child(
+                        Button::new("btn-pane-zoom")
+                            .ghost()
+                            .xsmall()
+                            .selected(is_zoomed)
+                            .icon(if is_zoomed {
+                                IconName::Minimize
+                            } else {
+                                IconName::Maximize
+                            })
+                            .tooltip(t(loc, TextKey::PaneZoomToggle))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_zoom_selected_pane(cx);
+                                window.focus(&this.term_focus_handle, cx);
+                            })),
+                    )
                 })
                 .child(
                     Button::new("btn-toggle-inspector")

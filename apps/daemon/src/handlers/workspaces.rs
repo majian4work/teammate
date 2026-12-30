@@ -176,6 +176,7 @@ impl TmatedEngine {
                     ws.id = existing.id;
                     ws.workspace_num = existing.workspace_num;
                     ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
+                    ws.tab_layouts = existing.tab_layouts;
                 } else {
                     ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
                 }
@@ -200,10 +201,11 @@ impl TmatedEngine {
         }
     }
 
-    pub(crate) fn handle_set_auto_checkpoint(
+    pub(crate) async fn handle_set_auto_checkpoint(
         &self,
         workspace_id: String,
         enabled: bool,
+        is_forwarded: bool,
     ) -> ClientResponse {
         let Ok(Some(mut ws)) = self.store.get_workspace(&workspace_id) else {
             return ClientResponse::Error {
@@ -211,11 +213,34 @@ impl TmatedEngine {
                 message: format!("workspace {workspace_id} not found"),
             };
         };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::SetWorkspaceAutoCheckpoint {
+                        workspace_id: workspace_id.clone(),
+                        enabled,
+                    },
+                )
+                .await;
+            if let ClientResponse::Workspace(mut updated) = remote_resp {
+                updated.primary_server_id = ws.primary_server_id;
+                let _ = self.store.upsert_workspace(&updated);
+                return ClientResponse::Workspace(updated);
+            }
+            return remote_resp;
+        }
         ws.auto_checkpoint_enabled = enabled;
         ws.updated_at = Utc::now();
         if let Err(e) = self.store.upsert_workspace(&ws) {
             return err_resp("storage", e);
         }
+        let _ = self.store.append_local_causal_event(
+            &self.node_id,
+            "workspace",
+            &ws.id,
+            &serde_json::to_string(&ws).unwrap_or_default(),
+        );
         self.emit_event(
             "workspace.checkpoint_policy",
             &ws.id,
