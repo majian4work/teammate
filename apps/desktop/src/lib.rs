@@ -903,6 +903,24 @@ impl PaneTerminalBuffer {
         self.set_virtual_display_offset(desired);
     }
 
+    /// Reset local VT state and runner history metadata when a pane's runner restarts
+    /// (e.g. `restore_orphaned_pane` after a runner crash).
+    pub(crate) fn reset_for_runner_restart(&mut self, cols: usize, rows: usize) {
+        self.grid = TermGrid::new(cols, rows);
+        self.next_offset = 0;
+        self.negotiated_cols = 0;
+        self.negotiated_rows = 0;
+        self.selection = None;
+        self.selecting = false;
+        self.selection_anchor = None;
+        self.runner_total_history_lines = 0;
+        self.runner_history_oldest_seq = 0;
+        self.history_generation = 0;
+        self.virtual_display_offset = 0;
+        self.history_pages.clear();
+        self.history_pending_before_seq = None;
+    }
+
     pub(crate) fn apply_history_metadata(
         &mut self,
         total: Option<u64>,
@@ -3621,6 +3639,52 @@ mod tests {
             tmate_term::DESKTOP_LOCAL_SCROLLBACK_LINES
         );
         assert!(buf.desired_prefetch_before_seq(false).is_none());
+    }
+
+    #[test]
+    fn pane_terminal_buffer_accepts_new_runner_history_after_restart() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        let make_page = |start: u64, prefix: &str| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 50)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("{prefix}-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+
+        // Old runner at generation 5_000 with evicted history (oldest_seq = 400).
+        buf.apply_history_metadata(Some(3_000), Some(400), Some(5_000));
+        buf.insert_history_page(&make_page(400, "old"), 3_000, 400, 5_000);
+        assert_eq!(buf.history_generation, 5_000);
+        assert_eq!(buf.runner_history_oldest_seq, 400);
+        assert_eq!(buf.history_pages.len(), 1);
+
+        // Case 1: Runner restarts with a strictly higher time-seeded generation (e.g. 6_024)
+        // even before an offset-0 reset chunk arrives: old pages are invalidated and oldest_seq resets.
+        buf.apply_history_metadata(Some(2_500), Some(0), Some(6_024));
+        assert_eq!(buf.history_generation, 6_024);
+        assert_eq!(buf.runner_history_oldest_seq, 0);
+        assert!(buf.history_pages.is_empty());
+        buf.insert_history_page(&make_page(0, "new1"), 2_500, 0, 6_024);
+        assert_eq!(buf.history_pages.len(), 1);
+        assert!(buf.lookup_cached_history_row(0).is_some());
+
+        // Case 2: Desktop receives an authoritative runner-restart reset (`reset_for_runner_restart`),
+        // e.g. followed by an older runner binary or clock-stepped instance whose generation starts at 1.
+        buf.reset_for_runner_restart(80, 10);
+        assert_eq!(buf.history_generation, 0);
+        assert_eq!(buf.runner_history_oldest_seq, 0);
+        assert!(buf.history_pages.is_empty());
+
+        buf.apply_history_metadata(Some(2_200), Some(10), Some(1));
+        assert_eq!(buf.history_generation, 1);
+        assert_eq!(buf.runner_total_history_lines, 2_200);
+        assert_eq!(buf.runner_history_oldest_seq, 10);
+        buf.insert_history_page(&make_page(10, "new2"), 2_200, 10, 1);
+        assert_eq!(buf.history_pages.len(), 1);
+        assert!(buf.lookup_cached_history_row(10).is_some());
     }
 
     #[test]

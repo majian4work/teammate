@@ -6,7 +6,9 @@
 //! instead of replaying a potentially truncated raw byte stream.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -15,8 +17,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     self, Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
-    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, PrivateMode,
-    Processor, Rgb, StandardCharset, TabulationClearMode,
+    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, NamedPrivateMode,
+    PrivateMode, Processor, Rgb, StandardCharset, TabulationClearMode,
 };
 
 /// Maximum primary-screen scrollback lines included in a reconnect snapshot.
@@ -102,6 +104,27 @@ impl Default for CellStyle {
     }
 }
 
+/// Seed `history_generation` from wall-clock microseconds shifted left by 10 bits (with a
+/// monotonic atomic floor) so a replacement runner spawned by `restore_orphaned_pane` after a
+/// crash starts strictly above the previous runner's generation instead of restarting at 1.
+fn initial_history_generation() -> u64 {
+    static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+    const STEP: u64 = 1 << 10;
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(1);
+    let candidate = now_us.saturating_mul(STEP).max(1);
+    let mut prev = NEXT_SEED.load(Ordering::Relaxed);
+    loop {
+        let next = candidate.max(prev.saturating_add(STEP));
+        match NEXT_SEED.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
 pub struct RunnerVtScreen {
     term: Term<RunnerEventSink>,
     parser: Processor,
@@ -141,7 +164,7 @@ impl RunnerVtScreen {
             scrollback_limit: clamped,
             evicted_lines: 0,
             scroll_region_top: 0,
-            history_generation: 1,
+            history_generation: initial_history_generation(),
         }
     }
 
@@ -814,7 +837,8 @@ impl Handler for TrackingHandler<'_> {
         self.term.insert_blank_lines(lines);
     }
     fn delete_lines(&mut self, lines: usize) {
-        let may_push = self.term.grid().cursor.point.line == Line(0);
+        let may_push =
+            self.term.grid().cursor.point.line == Line(0) && *self.scroll_region_top == 0;
         let max_push = lines.min(self.term.screen_lines());
         self.run_with_eviction_tracking(may_push, max_push, |t| t.delete_lines(lines));
     }
@@ -891,18 +915,19 @@ impl Handler for TrackingHandler<'_> {
         self.term.report_mode(mode);
     }
     fn set_private_mode(&mut self, mode: PrivateMode) {
-        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-        self.term.set_private_mode(mode);
-        if was_alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+        // Mirror `alacritty_terminal::Term`: `swap_alt` does NOT modify `scroll_region`,
+        // whereas DECCOLM (`?3h`) calls `deccolm()` -> `set_scrolling_region(1, None)`.
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
             *self.scroll_region_top = 0;
         }
+        self.term.set_private_mode(mode);
     }
     fn unset_private_mode(&mut self, mode: PrivateMode) {
-        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-        self.term.unset_private_mode(mode);
-        if was_alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+        // Mirror `alacritty_terminal::Term`: DECCOLM (`?3l`) also calls `deccolm()`.
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
             *self.scroll_region_top = 0;
         }
+        self.term.unset_private_mode(mode);
     }
     fn report_private_mode(&mut self, mode: PrivateMode) {
         self.term.report_private_mode(mode);
@@ -1234,5 +1259,118 @@ mod tests {
         let (empty, _, _, _, more_before_oldest) = vt.read_history_page(Some(o2), 50, Some(gen0));
         assert!(empty.is_empty());
         assert!(!more_before_oldest);
+    }
+
+    #[test]
+    fn scroll_region_top_gt_1_across_alt_screen_toggle_does_not_count_phantom_evictions() {
+        let mut vt = RunnerVtScreen::new(40, 6);
+        vt.set_scrollback_lines(1_000);
+
+        // Fill scrollback past capacity with an anchor near the newest end.
+        for i in 0..1_100 {
+            if i == 1_050 {
+                vt.feed(b"FU76-ALT-ANCHOR\r\n");
+            } else {
+                vt.feed(format!("line-{i:04}\r\n").as_bytes());
+            }
+        }
+        assert_eq!(vt.total_history_lines(), 1_000);
+        let oldest_before = vt.history_oldest_seq();
+        assert!(oldest_before > 0);
+        let (m_before, _, _, gen0, _) = vt.search_history("FU76-ALT-ANCHOR", true, Some(10));
+        assert_eq!(m_before.len(), 1);
+        let anchor_seq = m_before[0].seq;
+
+        // Set a scroll region starting at row 2 (`top > 1`), then toggle alt screen on and off.
+        // `alacritty_terminal::Term::swap_alt` preserves `scroll_region`, so subsequent linefeeds
+        // inside the region do NOT push to primary scrollback or evict any history lines.
+        vt.feed(b"\x1b[2;6r");
+        vt.feed(b"\x1b[?1049hALT-BODY\r\n\x1b[?1049l");
+        vt.feed(b"\x1b[6;1H");
+        for _ in 0..20 {
+            vt.feed(b"in-region-scroll\r\n");
+        }
+
+        assert_eq!(vt.total_history_lines(), 1_000);
+        assert_eq!(
+            vt.history_oldest_seq(),
+            oldest_before,
+            "scrolling inside a top>1 region after alt-screen toggle must not count phantom evictions"
+        );
+        let (m_after, _, o_after, g_after, _) =
+            vt.search_history("FU76-ALT-ANCHOR", true, Some(10));
+        assert_eq!(g_after, gen0);
+        assert_eq!(o_after, oldest_before);
+        assert_eq!(m_after.len(), 1);
+        assert_eq!(m_after[0].seq, anchor_seq);
+    }
+
+    #[test]
+    fn deccolm_resets_scroll_region_so_subsequent_evictions_are_counted() {
+        let mut vt = RunnerVtScreen::new(40, 6);
+        vt.set_scrollback_lines(1_000);
+
+        for i in 0..1_100 {
+            if i == 1_050 {
+                vt.feed(b"FU76-DECCOLM-ANCHOR\r\n");
+            } else {
+                vt.feed(format!("line-{i:04}\r\n").as_bytes());
+            }
+        }
+        assert_eq!(vt.total_history_lines(), 1_000);
+        let oldest_before = vt.history_oldest_seq();
+        assert!(oldest_before > 0);
+        let (m_before, _, _, gen0, _) = vt.search_history("FU76-DECCOLM-ANCHOR", true, Some(10));
+        assert_eq!(m_before.len(), 1);
+        let anchor_seq = m_before[0].seq;
+
+        // Set scroll region with top>1, then issue DECCOLM (?3h) which resets scroll_region to
+        // full screen inside `alacritty_terminal::Term`.
+        vt.feed(b"\x1b[2;6r");
+        vt.feed(b"\x1b[?3h");
+        vt.feed(b"\x1b[6;1H");
+        for _ in 0..10 {
+            vt.feed(b"after-deccolm-set\r\n");
+        }
+        assert_eq!(vt.history_oldest_seq(), oldest_before + 10);
+
+        // Also verify ?3l (unset ColumnMode) resets scroll_region after top>1.
+        vt.feed(b"\x1b[3;6r");
+        vt.feed(b"\x1b[?3l");
+        vt.feed(b"\x1b[6;1H");
+        for _ in 0..5 {
+            vt.feed(b"after-deccolm-unset\r\n");
+        }
+        assert_eq!(vt.history_oldest_seq(), oldest_before + 15);
+
+        let (m_after, _, o_after, g_after, _) =
+            vt.search_history("FU76-DECCOLM-ANCHOR", true, Some(10));
+        assert_eq!(g_after, gen0);
+        assert_eq!(o_after, oldest_before + 15);
+        assert_eq!(m_after.len(), 1);
+        assert_eq!(m_after[0].seq, anchor_seq);
+    }
+
+    #[test]
+    fn new_runner_instance_starts_with_strictly_higher_history_generation() {
+        let mut old_runner = RunnerVtScreen::new(80, 24);
+        old_runner.feed(b"before-crash\r\n");
+        let g0 = old_runner.history_generation();
+        assert!(g0 >= 1);
+        // Simulate several resizes and an ED3 clear on the old runner before it crashes.
+        old_runner.resize(100, 24);
+        old_runner.resize(90, 24);
+        old_runner.feed(b"\x1b[3J");
+        let old_final_gen = old_runner.history_generation();
+        assert!(old_final_gen > g0);
+
+        // Replacement runner spawned by `restore_orphaned_pane` must start strictly higher.
+        let new_runner = RunnerVtScreen::new(90, 24);
+        assert!(
+            new_runner.history_generation() > old_final_gen,
+            "new runner generation {} must exceed crashed runner generation {}",
+            new_runner.history_generation(),
+            old_final_gen
+        );
     }
 }

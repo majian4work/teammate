@@ -1429,18 +1429,7 @@ impl TmateApp {
                 // starting at offset 0; ignore stale out-of-order live chunks.
                 if !is_live_push || start_offset == 0 {
                     let (cols, rows) = viewport_size.unwrap_or((120, 32));
-                    buf.grid = TermGrid::new(cols as usize, rows as usize);
-                    buf.next_offset = 0;
-                    buf.negotiated_cols = 0;
-                    buf.negotiated_rows = 0;
-                    buf.selection = None;
-                    buf.selecting = false;
-                    buf.selection_anchor = None;
-                    buf.runner_total_history_lines = 0;
-                    buf.history_generation = 0;
-                    buf.virtual_display_offset = 0;
-                    buf.history_pages.clear();
-                    buf.history_pending_before_seq = None;
+                    buf.reset_for_runner_restart(cols as usize, rows as usize);
                 } else {
                     continue;
                 }
