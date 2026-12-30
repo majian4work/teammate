@@ -393,7 +393,8 @@ impl TmatedEngine {
                 .flatten()
                 .as_deref()
                 == Some("1");
-            if !incoming.is_empty()
+            let incoming_has_user_edits = incoming.has_user_authored_entries();
+            if incoming_has_user_edits
                 && !already_mesh_synced
                 && guard.is_holder
                 && !guard.doc.is_empty()
@@ -409,10 +410,13 @@ impl TmatedEngine {
                 guard.hydrated = true;
                 changed = true;
             } else if !incoming.is_empty() {
-                changed = guard.doc.merge_from(&incoming) || !guard.hydrated;
-                guard.hydrated = true;
+                let became_hydrated = incoming_has_user_edits && !guard.hydrated;
+                changed = guard.doc.merge_from(&incoming) || became_hydrated;
+                if incoming_has_user_edits {
+                    guard.hydrated = true;
+                }
             }
-            if !incoming.is_empty() {
+            if incoming_has_user_edits {
                 let _ = self.store.set_meta("user_settings_mesh_synced", "1");
             }
             if changed {
@@ -645,8 +649,10 @@ impl TmatedEngine {
 
         // If this node is actively providing an ephemeral `GH_TOKEN` and no explicit
         // `GithubCli` source is recorded yet in the in-memory `SharedUserSettingsDoc`,
-        // bind this node as the source (without marking `is_holder` / writing disk) so
-        // receiving peers can authorize `SyncDynamicVars` under the A2 mTLS check.
+        // bind this node as the source with a minimal stamp (`HlcTimestamp::default()`)
+        // and WITHOUT setting `hydrated` or `is_holder`. Any real user setting Mesh-wide
+        // (wall_ms > 0) always supersedes it, and an unhydrated node will never ignore
+        // N-1 `SyncRemoteDotenv` or push an empty env to N-1 peers.
         if has_gh_token {
             let editor_label = self.local_editor_label();
             let mut us = self.user_settings.write().expect("user_settings lock");
@@ -655,7 +661,11 @@ impl TmatedEngine {
                 .dynamic_cred(tmate_domain::DynamicCredentialKind::GithubCli)
                 .is_none()
             {
-                let stamp = us.next_stamp(&self.node_id, &editor_label);
+                let minimal_stamp = tmate_domain::LwwStamp::new(
+                    tmate_domain::HlcTimestamp::default(),
+                    &self.node_id,
+                    &editor_label,
+                );
                 let mut patch = tmate_domain::SharedUserSettingsPatch::default();
                 patch.dynamic_creds.insert(
                     tmate_domain::DynamicCredentialKind::GithubCli,
@@ -665,8 +675,7 @@ impl TmatedEngine {
                         source_label: Some(editor_label),
                     },
                 );
-                us.doc.apply_patch(patch, stamp);
-                us.hydrated = true;
+                us.doc.apply_patch(patch, minimal_stamp);
             }
         }
 
@@ -1603,5 +1612,74 @@ mod tests {
                 .is_err(),
             "retired boot-1 instance_id replay must be rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_bind_dynamic_gh_uses_minimal_stamp_and_stays_unhydrated() {
+        let (engine, _dir) = make_test_engine("m3_autobind_minimal").await;
+
+        // Non-editing restarted node discovers local GH_TOKEN before Mesh sync.
+        let (changed, _) =
+            engine.set_forwarded_dynamic_vars(BTreeMap::from([("GH_TOKEN".into(), "gho_local".into())]));
+        assert!(changed);
+
+        {
+            let guard = engine.user_settings.read().unwrap();
+            assert!(
+                !guard.hydrated,
+                "auto-bind must NOT mark a non-editing node as hydrated"
+            );
+            assert!(!guard.is_holder);
+            let entry = guard
+                .doc
+                .dynamic_creds
+                .get(&DynamicCredentialKind::GithubCli)
+                .expect("auto-bound GithubCli entry");
+            assert_eq!(entry.stamp.hlc.wall_ms, 0);
+            assert!(!guard.doc.has_user_authored_entries());
+        }
+
+        // Because node is still unhydrated, an N-1 peer's SyncRemoteDotenv is accepted (not ignored).
+        let _ = engine.handle_sync_remote_dotenv(
+            true,
+            BTreeMap::from([("N1_VAR".into(), "keep".into())]),
+            1,
+        );
+        assert_eq!(
+            engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .get("N1_VAR")
+                .map(String::as_str),
+            Some("keep")
+        );
+
+        // Any real user-authored choice (even with an older timestamp, e.g. wall_ms=1000) beats auto-bind.
+        let mut mesh_doc = SharedUserSettingsDoc::default();
+        mesh_doc.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some("node-user-choice".into()),
+                        source_label: Some("workstation".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(1000, "node-user-choice"),
+        );
+        let merged = engine.handle_incoming_sync_user_settings(mesh_doc);
+        assert_eq!(
+            merged
+                .dynamic_cred(DynamicCredentialKind::GithubCli)
+                .and_then(|s| s.source_node_id.as_deref()),
+            Some("node-user-choice"),
+            "user's earlier explicit source choice must beat minimal-stamp auto-bind"
+        );
+        assert!(engine.user_settings.read().unwrap().hydrated);
     }
 }

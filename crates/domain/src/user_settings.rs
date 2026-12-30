@@ -191,6 +191,37 @@ impl SharedUserSettingsDoc {
             && self.dynamic_creds.is_empty()
     }
 
+    /// True if the document contains at least one real user-authored entry (`hlc.wall_ms > 0`),
+    /// distinguishing real settings from ephemeral minimal-stamp auto-binds (`HlcTimestamp::default()`).
+    pub fn has_user_authored_entries(&self) -> bool {
+        if self
+            .master_enabled
+            .as_ref()
+            .is_some_and(|e| e.stamp.hlc.wall_ms > 0)
+        {
+            return true;
+        }
+        if self.global_vars.values().any(|e| e.stamp.hlc.wall_ms > 0) {
+            return true;
+        }
+        if self
+            .server_overrides
+            .values()
+            .flat_map(|m| m.values())
+            .any(|e| e.stamp.hlc.wall_ms > 0)
+        {
+            return true;
+        }
+        if self
+            .server_disabled
+            .values()
+            .any(|e| e.stamp.hlc.wall_ms > 0)
+        {
+            return true;
+        }
+        self.dynamic_creds.values().any(|e| e.stamp.hlc.wall_ms > 0)
+    }
+
     pub fn is_master_enabled(&self) -> bool {
         self.master_enabled
             .as_ref()
