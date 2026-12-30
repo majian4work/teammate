@@ -304,7 +304,7 @@ impl TmatedEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_add_custom_server(
+    pub(crate) async fn handle_add_custom_server(
         &self,
         id: String,
         _display_name: String,
@@ -313,6 +313,7 @@ impl TmatedEngine {
         port: Option<u16>,
         identity_file: Option<String>,
         default_workspace_root: Option<String>,
+        verify_ssh: bool,
     ) -> ClientResponse {
         let raw_id = id.trim().to_string();
         let clean_id = tmate_domain::normalize_server_id(&raw_id);
@@ -322,6 +323,102 @@ impl TmatedEngine {
                 message: "server id must not be empty".into(),
             };
         }
+
+        let servers_toml = self.config.config_dir.join("servers.toml");
+        let existing_servers = self.store.list_servers().unwrap_or_default();
+        let custom_file = load_custom_servers(&servers_toml).unwrap_or_default();
+
+        if verify_ssh {
+            let target_host = hostname.trim().to_ascii_lowercase();
+            let target_port = port.unwrap_or(22);
+            let local_slug = self.local_server_slug();
+            if local_slug.eq_ignore_ascii_case(&clean_id) {
+                return ClientResponse::Error {
+                    code: "already_exists".into(),
+                    message: format!("server already exists: {local_slug}"),
+                };
+            }
+            for s in &existing_servers {
+                let id_matches = s.id.eq_ignore_ascii_case(&clean_id)
+                    || s.server_slug
+                        .as_deref()
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(&clean_id));
+                let host_matches = s.id != "local"
+                    && s.ssh.as_ref().is_some_and(|ssh| {
+                        ssh.hostname.trim().eq_ignore_ascii_case(&target_host)
+                            && ssh.port.unwrap_or(22) == target_port
+                    });
+                if id_matches || host_matches {
+                    let label = s
+                        .server_slug
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&s.id);
+                    return ClientResponse::Error {
+                        code: "already_exists".into(),
+                        message: format!(
+                            "server already exists: {label} ({target_host}:{target_port})"
+                        ),
+                    };
+                }
+            }
+            for entry in &custom_file.servers {
+                let entry_id = tmate_domain::normalize_server_id(&entry.id);
+                let host_matches = entry.hostname.trim().eq_ignore_ascii_case(&target_host)
+                    && entry.port.unwrap_or(22) == target_port;
+                if entry_id.eq_ignore_ascii_case(&clean_id) || host_matches {
+                    return ClientResponse::Error {
+                        code: "already_exists".into(),
+                        message: format!(
+                            "server already exists: {} ({target_host}:{target_port})",
+                            entry.id
+                        ),
+                    };
+                }
+            }
+        }
+
+        let probed_caps = if verify_ssh {
+            let probe_id = clean_id.clone();
+            let probe_ssh = SshEndpoint {
+                host_alias: raw_id.clone(),
+                hostname: hostname.clone(),
+                user: user.clone(),
+                port,
+                identity_file: identity_file.clone(),
+                proxy_jump: None,
+            };
+            let probe = tokio::task::spawn_blocking(move || {
+                probe_remote_ssh_host(&probe_id, Some(&probe_ssh), 10)
+            })
+            .await;
+            match probe {
+                Ok(p) if p.reachable => {
+                    let mut caps = tmate_domain::ServerCapabilities::default();
+                    if let Some(os) = p.detected_os {
+                        caps.os = os;
+                    }
+                    if let Some(arch) = p.detected_arch {
+                        caps.arch = arch;
+                    }
+                    caps
+                }
+                Ok(p) => {
+                    return ClientResponse::Error {
+                        code: "ssh_verify_failed".into(),
+                        message: p.detail,
+                    };
+                }
+                Err(e) => {
+                    return ClientResponse::Error {
+                        code: "ssh_verify_failed".into(),
+                        message: format!("ssh probe task failed: {e}"),
+                    };
+                }
+            }
+        } else {
+            tmate_domain::ServerCapabilities::default()
+        };
 
         // Enforce uniqueness against all other known servers (auto-suffix `-2`, `-3`, ...).
         let occupied: std::collections::HashSet<String> = self
@@ -347,7 +444,6 @@ impl TmatedEngine {
             occupied.iter().map(String::as_str),
         );
 
-        let servers_toml = self.config.config_dir.join("servers.toml");
         let mut file = load_custom_servers(&servers_toml).unwrap_or_default();
         file.servers
             .retain(|s| tmate_domain::normalize_server_id(&s.id) != unique_id);
@@ -387,7 +483,7 @@ impl TmatedEngine {
             mesh_addr: None,
             daemon_version: None,
             default_workspace_root,
-            capabilities: Default::default(),
+            capabilities: probed_caps,
             path_aliases: Vec::new(),
             local_venvs: Vec::new(),
             last_seen_at: None,

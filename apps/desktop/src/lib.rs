@@ -434,6 +434,19 @@ pub(crate) enum ServerConnectNotice {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum AddServerVerifyState {
+    #[default]
+    Idle,
+    Verifying,
+    Failed {
+        friendly_error: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingConnectState {
     Connecting,
@@ -993,6 +1006,8 @@ pub struct TmateApp {
     pub(crate) add_srv_ssh_cmd_input: Entity<InputState>,
     pub(crate) add_srv_search_input: Entity<InputState>,
     pub(crate) add_srv_scroll_handle: ScrollHandle,
+    pub(crate) add_srv_verify_state: AddServerVerifyState,
+    pub(crate) add_srv_verify_gen: u64,
 
     // Setup Server (GitHub Releases + manual fallback) modal state
     pub(crate) bootstrap_os: String,
@@ -1539,8 +1554,7 @@ impl TmateApp {
                         if matches!(this.active_modal, Some(ActiveModal::IncompatibleEntities)) {
                             this.ignore_incompatible_and_continue(cx);
                         } else {
-                            this.active_modal = None;
-                            cx.notify();
+                            this.close_active_modal(cx);
                         }
                         true
                     } else if this.term_search_open {
@@ -1655,6 +1669,8 @@ impl TmateApp {
             add_srv_ssh_cmd_input,
             add_srv_search_input,
             add_srv_scroll_handle: ScrollHandle::new(),
+            add_srv_verify_state: AddServerVerifyState::Idle,
+            add_srv_verify_gen: 0,
             bootstrap_os: "linux".to_string(),
             bootstrap_arch: "x86_64".to_string(),
             bootstrap_plan: None,

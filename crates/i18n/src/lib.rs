@@ -459,8 +459,13 @@ pub enum TextKey {
     HideDetails,
     CopyDetails,
     CopiedDetails,
+    ActionDismiss,
+    ActionRetryInstall,
+    StatusNotInstalled,
+    ServerConnectStatusVerifyingSsh,
     ServerConnectStatusConnecting,
     ServerConnectStatusFailed,
+    ErrorServerAlreadyExists,
     ErrorServerNotPaired,
     ErrorSshAuthFailed,
     ErrorHostNotFound,
@@ -1797,11 +1802,26 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::CopiedDetails) => "Copied",
         (Locale::ZhCn, TextKey::CopiedDetails) => "已复制",
 
+        (Locale::En, TextKey::ActionDismiss) => "Dismiss",
+        (Locale::ZhCn, TextKey::ActionDismiss) => "关闭",
+
+        (Locale::En, TextKey::ActionRetryInstall) => "Retry Install",
+        (Locale::ZhCn, TextKey::ActionRetryInstall) => "重试安装",
+
+        (Locale::En, TextKey::StatusNotInstalled) => "Not installed",
+        (Locale::ZhCn, TextKey::StatusNotInstalled) => "未安装",
+
+        (Locale::En, TextKey::ServerConnectStatusVerifyingSsh) => "Verifying SSH…",
+        (Locale::ZhCn, TextKey::ServerConnectStatusVerifyingSsh) => "正在验证 SSH…",
+
         (Locale::En, TextKey::ServerConnectStatusConnecting) => "Connecting…",
         (Locale::ZhCn, TextKey::ServerConnectStatusConnecting) => "连接中…",
 
         (Locale::En, TextKey::ServerConnectStatusFailed) => "Connection failed",
         (Locale::ZhCn, TextKey::ServerConnectStatusFailed) => "连接失败",
+
+        (Locale::En, TextKey::ErrorServerAlreadyExists) => "This server is already in your list.",
+        (Locale::ZhCn, TextKey::ErrorServerAlreadyExists) => "该服务器已在列表中，无需重复添加。",
 
         (Locale::En, TextKey::ErrorServerNotPaired) => {
             "This server is not paired with this device. Please reconnect."
@@ -1809,9 +1829,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::ErrorServerNotPaired) => "该服务器未与本机配对，请重新连接。",
 
         (Locale::En, TextKey::ErrorSshAuthFailed) => {
-            "SSH authentication failed. Check your SSH key or login settings."
+            "SSH authentication failed. Add an SSH key or enable ssh-agent (password prompts are not supported)."
         }
-        (Locale::ZhCn, TextKey::ErrorSshAuthFailed) => "SSH 认证失败，请检查 SSH 密钥或登录配置。",
+        (Locale::ZhCn, TextKey::ErrorSshAuthFailed) => {
+            "SSH 认证失败，请配置 SSH 密钥或启用 ssh-agent（不支持交互式密码输入）。"
+        }
 
         (Locale::En, TextKey::ErrorHostNotFound) => {
             "Could not resolve the server hostname. Check the host address."
@@ -1875,7 +1897,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 /// `mesh_join`, raw Rust/serde errors). Raw details belong in logs or an expandable detail drawer.
 pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
     let lc = raw.to_ascii_lowercase();
-    let key = if lc.contains("peer rejected join")
+    let key = if lc.contains("already_exists") || lc.contains("server already exists") {
+        TextKey::ErrorServerAlreadyExists
+    } else if lc.contains("peer rejected join")
         || lc.contains("rejected join")
         || lc.contains("mesh_join")
         || lc.contains("unknown peer")
@@ -2029,6 +2053,7 @@ mod tests {
     fn user_facing_errors_never_expose_internal_protocol_terms() {
         const FORBIDDEN: &[&str] = &["node-", "mtls", "tmated", "mesh_join"];
         let samples = [
+            "already_exists: server already exists: bmg-dev (10.238.4.56:22)",
             "tmated mesh_join failed: peer rejected join from node-9b6db7077555 (mTLS unknown peer)",
             "ssh: Could not resolve hostname foreign-024: 不知道这样的主机。",
             "Permission denied (publickey,password).",
@@ -2073,7 +2098,7 @@ mod tests {
         );
         assert_eq!(
             format_user_facing_error(Locale::En, "Permission denied (publickey)."),
-            "SSH authentication failed. Check your SSH key or login settings."
+            "SSH authentication failed. Add an SSH key or enable ssh-agent (password prompts are not supported)."
         );
     }
 }

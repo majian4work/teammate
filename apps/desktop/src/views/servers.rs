@@ -256,6 +256,7 @@ impl TmateApp {
                         (s.id == "local"
                             || s.status != ServerStatus::NotInitialized
                             || s.source == tmate_domain::ServerSource::MeshPeer
+                            || s.source == tmate_domain::ServerSource::Custom
                             || self.pending_connect_servers.contains_key(&s.id))
                         .then_some(i)
                     })
@@ -364,8 +365,13 @@ impl TmateApp {
                         } else if srv.status == ServerStatus::Upgrading {
                             format!("{}…", t(loc, TextKey::StatusUpgrading))
                         } else if let Some(ssh) = &srv.ssh {
+                            let status_lbl = if srv.status == ServerStatus::NotInitialized {
+                                t(loc, TextKey::StatusNotInstalled)
+                            } else {
+                                t(loc, TextKey::StatusOffline)
+                            };
                             format!(
-                                "ssh {}{}",
+                                "{status_lbl} · ssh {}{}",
                                 ssh.user
                                     .as_deref()
                                     .map(|u| format!("{u}@"))
@@ -373,7 +379,7 @@ impl TmateApp {
                                 ssh.hostname
                             )
                         } else {
-                            t(loc, TextKey::StatusNotInitialized).to_string()
+                            t(loc, TextKey::StatusNotInstalled).to_string()
                         };
                         if let Some(alias) = super::secondary_local_alias(srv, &srv_label) {
                             detail.push_str(&format!(
@@ -580,12 +586,17 @@ impl TmateApp {
                         if pending_failed {
                             let sid_retry = sid.clone();
                             let sid_dismiss = sid.clone();
+                            let retry_label = if srv.status == ServerStatus::NotInitialized {
+                                t(loc, TextKey::ActionRetryInstall)
+                            } else {
+                                t(loc, TextKey::RetryAction)
+                            };
                             right = right
                                 .child(
                                     row_action_button(("srv-pending-retry", idx))
                                         .primary()
                                         .min_w(px(NODE_ACTION_MIN_W))
-                                        .label(t(loc, TextKey::RetryAction))
+                                        .label(retry_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.connect_server(sid_retry.clone(), cx);
                                         })),
@@ -593,7 +604,7 @@ impl TmateApp {
                                 .child(
                                     row_action_button(("srv-pending-remove", idx))
                                         .outline()
-                                        .label(t(loc, TextKey::ActionRemove))
+                                        .label(t(loc, TextKey::ActionDismiss))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_pending_connect_server(
                                                 sid_dismiss.clone(),
@@ -619,7 +630,7 @@ impl TmateApp {
                                     } else if srv.status == ServerStatus::Offline {
                                         t(loc, TextKey::ActionReconnectServer)
                                     } else {
-                                        t(loc, TextKey::SetupServer)
+                                        t(loc, TextKey::ActionRetryInstall)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.connect_server(sid.clone(), cx);
@@ -864,229 +875,6 @@ impl TmateApp {
                         col = col.child(card_el);
                         child_idx += 1;
                     }
-                }
-
-                // Render any newly added connecting/failed placeholder cards whose ServerRecord
-                // has not yet arrived in `snapshot.servers` so the list responds on frame 1.
-                for (p_idx, pending) in self.pending_connect_servers.values().enumerate() {
-                    if self
-                        .snapshot
-                        .servers
-                        .iter()
-                        .any(|s| s.id == pending.server_id)
-                    {
-                        continue;
-                    }
-                    let is_failed =
-                        matches!(pending.state, crate::PendingConnectState::Failed { .. });
-                    let dot_color = if is_failed {
-                        cx.theme().red
-                    } else {
-                        cx.theme().accent_foreground
-                    };
-                    let stage_label = self
-                        .bootstrap_progress
-                        .get(&pending.server_id)
-                        .map(|p| crate::format_bootstrap_progress(loc, p));
-                    let subtitle = match &pending.state {
-                        crate::PendingConnectState::Connecting => {
-                            let status = stage_label.unwrap_or_else(|| {
-                                t(loc, TextKey::ServerConnectStatusConnecting).to_string()
-                            });
-                            if let Some(ssh) = &pending.ssh_summary {
-                                format!("{status} · {ssh}")
-                            } else {
-                                status
-                            }
-                        }
-                        crate::PendingConnectState::Failed { .. } => {
-                            let status = t(loc, TextKey::ServerConnectStatusFailed);
-                            if let Some(ssh) = &pending.ssh_summary {
-                                format!("{status} · {ssh}")
-                            } else {
-                                status.to_string()
-                            }
-                        }
-                    };
-                    let sid_retry = pending.server_id.clone();
-                    let sid_remove = pending.server_id.clone();
-                    let mut right = h_flex().gap_2().items_center().flex_shrink_0();
-                    if is_failed {
-                        right = right
-                            .child(
-                                row_action_button(("srv-ph-retry", p_idx))
-                                    .primary()
-                                    .label(t(loc, TextKey::RetryAction))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.connect_server(sid_retry.clone(), cx);
-                                    })),
-                            )
-                            .child(
-                                row_action_button(("srv-ph-remove", p_idx))
-                                    .outline()
-                                    .label(t(loc, TextKey::ActionRemove))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.dismiss_pending_connect_server(sid_remove.clone(), cx);
-                                    })),
-                            );
-                    } else {
-                        right = right.child(
-                            row_action_button(("srv-ph-connecting", p_idx))
-                                .primary()
-                                .loading(true)
-                                .disabled(true)
-                                .label(t(loc, TextKey::ConnectingStatus)),
-                        );
-                    }
-
-                    let mut card_el = v_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .border_1()
-                        .border_color(if is_failed {
-                            cx.theme().red
-                        } else {
-                            cx.theme().border
-                        })
-                        .rounded(cx.theme().radius)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .size_2()
-                                                .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(dot_color),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .truncate()
-                                                        .child(pending.display_label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(subtitle),
-                                                ),
-                                        ),
-                                )
-                                .child(right),
-                        );
-
-                    if let crate::PendingConnectState::Failed {
-                        friendly_error,
-                        raw_detail,
-                        details_expanded,
-                        copied,
-                    } = &pending.state
-                    {
-                        let has_raw = !raw_detail.trim().is_empty();
-                        let sid_toggle = pending.server_id.clone();
-                        let sid_copy = pending.server_id.clone();
-                        let raw_for_copy = raw_detail.clone();
-                        let mut err_bar = h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(cx.theme().red)
-                                    .child(friendly_error.clone()),
-                            );
-                        if has_raw {
-                            let mut detail_btns = h_flex().items_center().gap_1p5().flex_shrink_0();
-                            detail_btns = detail_btns.child(
-                                row_action_button(("srv-ph-err-toggle", p_idx))
-                                    .outline()
-                                    .label(if *details_expanded {
-                                        t(loc, TextKey::HideDetails)
-                                    } else {
-                                        t(loc, TextKey::ShowDetails)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(card) =
-                                            this.pending_connect_servers.get_mut(&sid_toggle)
-                                            && let crate::PendingConnectState::Failed {
-                                                details_expanded,
-                                                ..
-                                            } = &mut card.state
-                                        {
-                                            *details_expanded = !*details_expanded;
-                                            cx.notify();
-                                        }
-                                    })),
-                            );
-                            if *details_expanded {
-                                detail_btns = detail_btns.child(
-                                    row_action_button(("srv-ph-err-copy", p_idx))
-                                        .outline()
-                                        .label(if *copied {
-                                            t(loc, TextKey::CopiedDetails)
-                                        } else {
-                                            t(loc, TextKey::CopyDetails)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                raw_for_copy.clone(),
-                                            ));
-                                            if let Some(card) =
-                                                this.pending_connect_servers.get_mut(&sid_copy)
-                                                && let crate::PendingConnectState::Failed {
-                                                    copied,
-                                                    ..
-                                                } = &mut card.state
-                                            {
-                                                *copied = true;
-                                                cx.notify();
-                                            }
-                                        })),
-                                );
-                            }
-                            err_bar = err_bar.child(detail_btns);
-                        }
-                        card_el = card_el.child(err_bar);
-                        if has_raw && *details_expanded {
-                            card_el = card_el.child(
-                                div()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().muted)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(raw_detail.clone()),
-                            );
-                        }
-                    }
-
-                    col = col.child(card_el);
-                    child_idx += 1;
                 }
 
                 // Remote incompatible Epoch 1 servers rendered inline in the Servers list with

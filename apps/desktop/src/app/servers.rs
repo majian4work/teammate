@@ -673,11 +673,22 @@ impl TmateApp {
         .detach();
     }
 
+    pub(crate) fn close_active_modal(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.active_modal, Some(ActiveModal::AddServer)) {
+            self.add_srv_verify_gen = self.add_srv_verify_gen.wrapping_add(1);
+            self.add_srv_verify_state = AddServerVerifyState::Idle;
+        }
+        self.active_modal = None;
+        cx.notify();
+    }
+
     pub(crate) fn open_add_machine_modal(&mut self, cx: &mut Context<Self>) {
         // Trigger a fresh `ListServers` call asynchronously so `tmated` rescans `~/.ssh/config` live
         // without blocking modal open.
         self.add_srv_scroll_handle
             .set_offset(point(px(0.0), px(0.0)));
+        self.add_srv_verify_gen = self.add_srv_verify_gen.wrapping_add(1);
+        self.add_srv_verify_state = AddServerVerifyState::Idle;
         self.active_modal = Some(ActiveModal::AddServer);
         self.refresh_async(cx);
         cx.notify();
@@ -689,10 +700,21 @@ impl TmateApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.add_srv_verify_state, AddServerVerifyState::Verifying) {
+            return;
+        }
         let raw = self.add_srv_ssh_cmd_input.read(cx).value().to_string();
         let Some(parsed) = parse_ssh_command(&raw) else {
-            self.banner_message =
-                Some("Enter a valid SSH command or host (e.g. ssh -p 2222 user@host).".into());
+            let msg = match self.locale {
+                Locale::ZhCn => "请输入有效的 SSH 命令或主机地址（例如 ssh -p 2222 user@host）。",
+                Locale::En => "Enter a valid SSH command or host (e.g. ssh -p 2222 user@host).",
+            };
+            self.add_srv_verify_state = AddServerVerifyState::Failed {
+                friendly_error: msg.to_string(),
+                raw_detail: String::new(),
+                details_expanded: false,
+                copied: false,
+            };
             cx.notify();
             return;
         };
@@ -705,32 +727,26 @@ impl TmateApp {
         let user = parsed.user.clone();
         let port = parsed.port;
         let identity = parsed.identity_file.clone();
-        let initial_id = id.clone();
-        if open_setup {
-            let ssh_summary = Some(format!(
-                "ssh {}{}",
-                user.as_deref().map(|u| format!("{u}@")).unwrap_or_default(),
-                host
-            ));
-            self.active_modal = None;
-            self.pending_connect_servers.insert(
-                initial_id.clone(),
-                PendingConnectCard {
-                    server_id: initial_id.clone(),
-                    display_label: display_name.clone(),
-                    ssh_summary,
-                    is_update: false,
-                    state: PendingConnectState::Connecting,
-                },
-            );
-            cx.notify();
-        }
+        self.add_srv_verify_gen = self.add_srv_verify_gen.wrapping_add(1);
+        let req_gen = self.add_srv_verify_gen;
+        self.add_srv_verify_state = AddServerVerifyState::Verifying;
+        cx.notify();
+
         cx.spawn_in(window, async move |weak, cx| {
             let res = bg
                 .spawn(async move {
                     rt.block_on(async move {
                         let srv = client
-                            .add_custom_server(id, display_name, host, user, port, identity, None)
+                            .add_custom_server_with_verify(
+                                id,
+                                display_name,
+                                host,
+                                user,
+                                port,
+                                identity,
+                                None,
+                                true,
+                            )
                             .await
                             .map_err(|e| e.to_string())?;
                         let snap = fetch_snapshot(client).await.ok();
@@ -739,33 +755,47 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                if this.add_srv_verify_gen != req_gen {
+                    // User cancelled via Esc / × while verifying; undo any late persistence.
+                    if let Ok((srv, _)) = res {
+                        let cleanup_client = Arc::clone(&this.client);
+                        let cleanup_rt = Arc::clone(&this.runtime);
+                        let cleanup_id = srv.id;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ =
+                                    cleanup_rt.block_on(cleanup_client.remove_server(cleanup_id));
+                            })
+                            .detach();
+                    }
+                    return;
+                }
                 match res {
                     Ok((srv, maybe_snap)) => {
+                        this.add_srv_verify_state = AddServerVerifyState::Idle;
                         this.add_srv_ssh_cmd_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
                         }
+                        this.active_modal = None;
                         if open_setup {
-                            if srv.id != initial_id {
-                                this.pending_connect_servers.remove(&initial_id);
-                            }
                             this.connect_server(srv.id, cx);
                             return;
                         }
-                        this.active_modal = None;
                         this.banner_message =
                             Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
                     }
                     Err(e) => {
                         eprintln!("[tmate-desktop] add_custom_server failed raw={e}");
                         let friendly = tmate_i18n::format_user_facing_error(this.locale, &e);
-                        if open_setup {
-                            this.record_pending_connect_failure(&initial_id, false, friendly, e);
-                        } else {
-                            this.banner_message = Some(friendly);
-                        }
+                        this.add_srv_verify_state = AddServerVerifyState::Failed {
+                            friendly_error: friendly,
+                            raw_detail: e,
+                            details_expanded: false,
+                            copied: false,
+                        };
                     }
                 }
                 cx.notify();
@@ -1083,16 +1113,7 @@ impl TmateApp {
         ) {
             self.connect_notice = None;
         }
-        let should_remove_uninit_custom = self.snapshot.servers.iter().any(|s| {
-            s.id == server_id
-                && s.status == tmate_domain::ServerStatus::NotInitialized
-                && s.source == tmate_domain::ServerSource::Custom
-        });
-        if should_remove_uninit_custom {
-            self.remove_server(server_id, cx);
-        } else {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
