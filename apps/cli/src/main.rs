@@ -671,7 +671,24 @@ async fn run_logs_command(
         };
         let len = meta.len();
         if len < pos {
-            // Log rotated or truncated; reopen from the beginning.
+            // Log rotated: drain any trailing bytes written to `tmated.log.1` after `pos`
+            // before rewinding to byte 0 of the newly opened active log file.
+            let mut rotated_os = log_path.as_os_str().to_os_string();
+            rotated_os.push(".1");
+            let rotated_path = std::path::PathBuf::from(rotated_os);
+            if let Ok(mut rf) = std::fs::File::open(&rotated_path)
+                && rf.metadata().map(|m| m.len() > pos).unwrap_or(false)
+                && rf.seek(SeekFrom::Start(pos)).is_ok()
+            {
+                buf.clear();
+                if let Ok(n) = rf.read_to_end(&mut buf)
+                    && n > 0
+                {
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(&buf);
+                    let _ = out.flush();
+                }
+            }
             pos = 0;
         }
         if len == pos {

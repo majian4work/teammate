@@ -21,6 +21,11 @@ struct RotatingState {
     file: Option<File>,
     current_bytes: u64,
     at_line_boundary: bool,
+    /// When a rename fails (e.g. Windows handle without FILE_SHARE_DELETE), defer the next
+    /// rotation attempt until at least this byte count so we keep appending without busy-failing.
+    next_rotate_at: u64,
+    #[cfg(test)]
+    fail_rename: bool,
 }
 
 impl RotatingState {
@@ -28,13 +33,17 @@ impl RotatingState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let max_bytes = max_bytes.max(1);
         let mut state = Self {
             path,
-            max_bytes: max_bytes.max(1),
+            max_bytes,
             max_backups,
             file: None,
             current_bytes: 0,
             at_line_boundary: true,
+            next_rotate_at: max_bytes,
+            #[cfg(test)]
+            fail_rename: false,
         };
         state.open_or_rotate_if_needed(0)?;
         Ok(state)
@@ -46,13 +55,54 @@ impl RotatingState {
         PathBuf::from(os)
     }
 
+    fn staging_path(&self) -> PathBuf {
+        let mut os = self.path.as_os_str().to_os_string();
+        os.push(".rotating");
+        PathBuf::from(os)
+    }
+
+    fn rename_active_to_staging(&self, staging: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_rename {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated rename failure",
+            ));
+        }
+        let _ = std::fs::remove_file(staging);
+        std::fs::rename(&self.path, staging)
+    }
+
+    fn open_append(&mut self) -> io::Result<()> {
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.current_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+        self.file = Some(f);
+        Ok(())
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
         if let Some(mut f) = self.file.take() {
             let _ = f.flush();
         }
         if self.max_backups == 0 {
-            let _ = std::fs::remove_file(&self.path);
-        } else {
+            if self.path.exists() && std::fs::remove_file(&self.path).is_err() {
+                self.open_append()?;
+                self.next_rotate_at = self.current_bytes.saturating_add(self.max_bytes);
+                return Ok(());
+            }
+        } else if self.path.exists() {
+            // Rename the active file FIRST before touching `.1`..`.N`. If another process
+            // holds the active file without FILE_SHARE_DELETE (Windows), abort rotation
+            // cleanly, keep existing backups intact, and continue appending.
+            let staging = self.staging_path();
+            if self.rename_active_to_staging(&staging).is_err() {
+                self.open_append()?;
+                self.next_rotate_at = self.current_bytes.saturating_add(self.max_bytes);
+                return Ok(());
+            }
             let oldest = self.backup_path(self.max_backups);
             let _ = std::fs::remove_file(&oldest);
             for i in (1..self.max_backups).rev() {
@@ -62,18 +112,13 @@ impl RotatingState {
                     let _ = std::fs::rename(&src, &dst);
                 }
             }
-            if self.path.exists() {
-                let _ = std::fs::rename(&self.path, self.backup_path(1));
-            }
+            let _ = std::fs::rename(&staging, self.backup_path(1));
         }
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)?;
-        self.file = Some(f);
-        self.current_bytes = 0;
+        // Always reopen with O_APPEND / FILE_APPEND_DATA (never truncate) so overlapping
+        // old/new daemons during self-upgrade never overwrite each other's startup logs.
+        self.open_append()?;
         self.at_line_boundary = true;
+        self.next_rotate_at = self.max_bytes;
         Ok(())
     }
 
@@ -83,18 +128,14 @@ impl RotatingState {
             if existing_len >= self.max_bytes {
                 return self.rotate();
             }
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            self.file = Some(f);
-            self.current_bytes = existing_len;
+            self.open_append()?;
             self.at_line_boundary = true;
+            self.next_rotate_at = self.max_bytes;
         }
         if self.at_line_boundary
             && self.current_bytes > 0
-            && (self.current_bytes >= self.max_bytes
-                || self.current_bytes.saturating_add(incoming) > self.max_bytes)
+            && (self.current_bytes >= self.next_rotate_at
+                || self.current_bytes.saturating_add(incoming) > self.next_rotate_at)
         {
             self.rotate()?;
         }
@@ -225,7 +266,11 @@ pub fn init_daemon_logging(data_dir: &Path) -> PathBuf {
                 let mut guard = panic_writer.make_writer();
                 let _ = guard.write_all(line.as_bytes());
                 let _ = guard.flush();
-                prev_hook(info);
+                // Only delegate to the default stderr panic hook when stderr is an interactive
+                // terminal; when detached (stderr -> tmated.log), delegating would log twice.
+                if tee_stderr {
+                    prev_hook(info);
+                }
             }));
 
             let _ = tracing_subscriber::fmt()
@@ -297,6 +342,88 @@ mod tests {
             active_text.contains("line-19"),
             "latest written line must be in active tmated.log"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_file_writer_preserves_content_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "tmate-log-rename-fail-{}",
+            std::process::id()
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join(DAEMON_LOG_FILENAME);
+        let backup1 = dir.join("tmated.log.1");
+        std::fs::write(&backup1, b"existing-backup-1\n").unwrap();
+
+        let writer = RotatingFileWriter::new(log_path.clone(), 40, 3, false).unwrap();
+        {
+            let mut st = writer.state.lock().unwrap();
+            st.fail_rename = true;
+        }
+
+        for i in 0..5 {
+            let mut g = writer.make_writer();
+            let line = format!("keep-line-{i:02}-0123456789abcdef\n");
+            g.write_all(line.as_bytes()).unwrap();
+            g.flush().unwrap();
+        }
+
+        let active_text = std::fs::read_to_string(&log_path).unwrap();
+        for i in 0..5 {
+            assert!(
+                active_text.contains(&format!("keep-line-{i:02}")),
+                "line {i} must not be lost when rotation rename fails"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&backup1).unwrap(),
+            "existing-backup-1\n",
+            "existing .1 backup must remain untouched when active rename fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_rotating_writers_append_without_overwriting_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "tmate-log-two-writers-{}",
+            std::process::id()
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join(DAEMON_LOG_FILENAME);
+
+        let w1 = RotatingFileWriter::new(log_path.clone(), 1024 * 1024, 3, false).unwrap();
+        let w2 = RotatingFileWriter::new(log_path.clone(), 1024 * 1024, 3, false).unwrap();
+
+        for i in 0..10 {
+            let mut g1 = w1.make_writer();
+            g1.write_all(format!("old-daemon-line-{i:02}\n").as_bytes())
+                .unwrap();
+            g1.flush().unwrap();
+
+            let mut g2 = w2.make_writer();
+            g2.write_all(format!("new-daemon-line-{i:02}\n").as_bytes())
+                .unwrap();
+            g2.flush().unwrap();
+        }
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        for i in 0..10 {
+            assert!(text.contains(&format!("old-daemon-line-{i:02}")));
+            assert!(text.contains(&format!("new-daemon-line-{i:02}")));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
