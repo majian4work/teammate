@@ -23,6 +23,29 @@ use tmate_domain::{
 };
 use tmate_i18n::{TextKey, t};
 
+/// Compact text-free sidebar status dot for a workspace's active/recent dispatches.
+pub(crate) struct SidebarDispatchDot {
+    pub color: gpui::Hsla,
+    pub tooltip: String,
+    pub jump_target: Option<(String, String)>,
+}
+
+/// Cached check for system/user reduced-motion preference (never spawns subprocesses in render).
+pub(crate) fn detect_reduced_motion() -> bool {
+    static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REDUCED.get_or_init(|| {
+        for key in ["TMATE_REDUCED_MOTION", "PREFERS_REDUCED_MOTION"] {
+            if let Ok(val) = std::env::var(key) {
+                let v = val.trim().to_ascii_lowercase();
+                if matches!(v.as_str(), "1" | "true" | "yes" | "reduce") {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
 fn format_local_hms(epoch_ms: i64) -> String {
     if epoch_ms <= 0 {
         return String::new();
@@ -421,7 +444,19 @@ impl TmateApp {
                 Ok(Ok(msgs)) => {
                     let _ = this.update(cx, |this, cx| {
                         let grew = msgs.len() > this.team_messages.len();
+                        for m in &msgs {
+                            for d in &m.dispatches {
+                                if let Some(slot) =
+                                    this.dispatches.iter_mut().find(|x| x.id == d.id)
+                                {
+                                    *slot = d.clone();
+                                } else {
+                                    this.dispatches.push(d.clone());
+                                }
+                            }
+                        }
                         this.team_messages = msgs;
+                        this.ensure_dispatch_anim_loop(cx);
                         if grew {
                             this.scroll_team_chat_to_bottom();
                         }
@@ -988,6 +1023,222 @@ impl TmateApp {
             self.refresh_workspace_inspector(cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn jump_to_team_dispatch(
+        &mut self,
+        team_id: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_team_id = Some(team_id);
+        self.highlighted_team_message_id = Some(message_id);
+        self.active_view = ActiveView::TeamChat;
+        self.refresh_active_team_messages(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_dispatches_async(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { client.list_dispatches(None, None).await })
+                .await;
+            if let Ok(Ok(list)) = res {
+                let _ = this.update(cx, |this, cx| {
+                    this.dispatches = list;
+                    this.ensure_dispatch_anim_loop(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_dispatch_update(&mut self, dispatch: Dispatch, cx: &mut Context<Self>) {
+        let prev_status = self
+            .dispatches
+            .iter()
+            .find(|d| d.id == dispatch.id)
+            .map(|d| d.status);
+
+        // Delivery fade-in flash (<= 300ms) on Sent/Undelivered -> Running.
+        if dispatch.status == DispatchStatus::Running
+            && matches!(
+                prev_status,
+                Some(DispatchStatus::Sent | DispatchStatus::Undelivered)
+            )
+        {
+            self.dispatch_acked_flash
+                .insert(dispatch.id.clone(), std::time::Instant::now());
+        }
+
+        // Reuse existing unread_completed highlight when a dispatch completes while its
+        // caller/target pane is not in the foreground.
+        if dispatch.status.is_terminal() && prev_status != Some(dispatch.status) {
+            let active_pane = if self.active_view == ActiveView::Sessions {
+                self.selected_pane_id.as_deref()
+            } else {
+                None
+            };
+            let caller_pid = match &dispatch.origin {
+                tmate_domain::DispatchOrigin::Mcp { caller_pane_id } => {
+                    Some(caller_pane_id.as_str())
+                }
+                _ => None,
+            };
+            for sess in &mut self.snapshot.sessions {
+                let is_relevant =
+                    sess.id == dispatch.resolved_pane_id || caller_pid == Some(sess.id.as_str());
+                if is_relevant && active_pane != Some(sess.id.as_str()) {
+                    sess.unread_completed = true;
+                }
+            }
+        }
+
+        // Update flat dispatch cache.
+        if let Some(slot) = self.dispatches.iter_mut().find(|d| d.id == dispatch.id) {
+            *slot = dispatch.clone();
+        } else {
+            self.dispatches.insert(0, dispatch.clone());
+            if self.dispatches.len() > 200 {
+                self.dispatches.truncate(200);
+            }
+        }
+
+        // Update matching message card in Team Chat if currently loaded.
+        for msg in &mut self.team_messages {
+            if let Some(slot) = msg.dispatches.iter_mut().find(|d| d.id == dispatch.id) {
+                *slot = dispatch.clone();
+            }
+        }
+
+        self.ensure_dispatch_anim_loop(cx);
+    }
+
+    pub(crate) fn has_running_dispatch_for_pane(&self, pane_id: &str) -> bool {
+        self.dispatches
+            .iter()
+            .any(|d| d.resolved_pane_id == pane_id && d.status == DispatchStatus::Running)
+    }
+
+    /// Calm breathing opacity (period 2.4s >= 2s) for a target pane currently executing a dispatch.
+    pub(crate) fn pane_breathing_opacity(&self) -> f32 {
+        if self.reduced_motion {
+            return 0.65;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f32())
+            .unwrap_or(0.0);
+        let phase = (secs % 2.4) / 2.4 * std::f32::consts::TAU;
+        let wave = 0.5 - 0.5 * phase.cos();
+        0.28 + 0.57 * wave
+    }
+
+    /// Returns `(dot_color, tooltip, Option<(team_id, message_id)>)` for the sidebar pane row
+    /// when any pane in the workspace has a Running or Undelivered dispatch.
+    /// Text-free dot only (Single Representation rule).
+    pub(crate) fn sidebar_dispatch_dot_for_workspace(
+        &self,
+        pane_ids: &[&str],
+        cx: &Context<Self>,
+    ) -> Option<SidebarDispatchDot> {
+        let loc = self.locale;
+        let jump_for = |d: &Dispatch| -> Option<(String, String)> {
+            match &d.origin {
+                tmate_domain::DispatchOrigin::TeamMessage {
+                    team_id,
+                    message_id,
+                } if !team_id.is_empty() && !message_id.is_empty() => {
+                    Some((team_id.clone(), message_id.clone()))
+                }
+                _ => None,
+            }
+        };
+
+        // Priority 1: Undelivered (warning, steady — never blinking)
+        if let Some(d) = self.dispatches.iter().find(|d| {
+            d.status == DispatchStatus::Undelivered
+                && pane_ids.contains(&d.resolved_pane_id.as_str())
+        }) {
+            let reason = d
+                .error_message
+                .clone()
+                .unwrap_or_else(|| t(loc, TextKey::TeamDispatchUndeliveredTooltip).to_string());
+            return Some(SidebarDispatchDot {
+                color: cx.theme().warning,
+                tooltip: reason,
+                jump_target: jump_for(d),
+            });
+        }
+
+        // Priority 2: Running (primary accent dot)
+        if let Some(d) = self.dispatches.iter().find(|d| {
+            d.status == DispatchStatus::Running && pane_ids.contains(&d.resolved_pane_id.as_str())
+        }) {
+            let tip = t(loc, TextKey::TeamDispatchJumpToChat).to_string();
+            return Some(SidebarDispatchDot {
+                color: cx.theme().primary,
+                tooltip: tip,
+                jump_target: jump_for(d),
+            });
+        }
+
+        None
+    }
+
+    /// Demand-driven animation ticker: runs ONLY while at least one dispatch is Running or
+    /// within the <= 300ms delivery fade-in window; exits immediately when idle (0 idle CPU).
+    pub(crate) fn ensure_dispatch_anim_loop(&mut self, cx: &mut Context<Self>) {
+        if self.dispatch_anim_running {
+            return;
+        }
+        let has_running = !self.reduced_motion
+            && self
+                .dispatches
+                .iter()
+                .any(|d| d.status == DispatchStatus::Running);
+        let has_flash = !self.dispatch_acked_flash.is_empty();
+        if !has_running && !has_flash {
+            return;
+        }
+        self.dispatch_anim_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let sleep_ms = this
+                    .update(cx, |this, cx| {
+                        let now = std::time::Instant::now();
+                        this.dispatch_acked_flash.retain(|_, ts| {
+                            now.saturating_duration_since(*ts)
+                                < std::time::Duration::from_millis(320)
+                        });
+                        let flash_active = !this.dispatch_acked_flash.is_empty();
+                        let running_active = !this.reduced_motion
+                            && this
+                                .dispatches
+                                .iter()
+                                .any(|d| d.status == DispatchStatus::Running);
+                        if !flash_active && !running_active {
+                            this.dispatch_anim_running = false;
+                            cx.notify();
+                            return None;
+                        }
+                        cx.notify();
+                        Some(if flash_active { 30u64 } else { 80u64 })
+                    })
+                    .ok()
+                    .flatten();
+                let Some(ms) = sleep_ms else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(ms))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn render_create_team_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2818,13 +3069,22 @@ impl TmateApp {
             && msg.dispatches.is_empty();
         let time_label = format_local_hms(msg.created_at_ms);
 
+        let is_highlighted = self
+            .highlighted_team_message_id
+            .as_deref()
+            .is_some_and(|id| id == msg.id);
+
         let mut card = v_flex()
             .p_3()
             .gap_2()
             .rounded_lg()
             .bg(cx.theme().sidebar)
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(if is_highlighted {
+                cx.theme().primary
+            } else {
+                cx.theme().border
+            })
             .child(
                 h_flex()
                     .items_center()
@@ -2905,26 +3165,102 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let loc = self.locale;
-        let (status_label, status_color) = match dispatch.status {
-            DispatchStatus::Queued => (
-                t(loc, TextKey::TeamDispatchQueued),
-                cx.theme().muted_foreground,
-            ),
-            DispatchStatus::Sent => (
-                t(loc, TextKey::TeamDispatchQueued),
-                cx.theme().muted_foreground,
-            ),
-            DispatchStatus::Running => (t(loc, TextKey::TeamDispatchRunning), cx.theme().primary),
-            DispatchStatus::Undelivered => {
-                (t(loc, TextKey::TeamDispatchFailed), cx.theme().warning)
-            }
-            DispatchStatus::Done => (t(loc, TextKey::TeamDispatchDone), cx.theme().primary),
-            DispatchStatus::Failed => (t(loc, TextKey::TeamDispatchFailed), cx.theme().danger),
-            DispatchStatus::Cancelled => (
-                t(loc, TextKey::TeamDispatchCancelled),
-                cx.theme().muted_foreground,
-            ),
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let quiet_mins = dispatch
+            .last_activity_ms
+            .or(dispatch.sent_at_ms)
+            .map(|ts| now_ms.saturating_sub(ts).max(0) / 60_000)
+            .unwrap_or(0);
+
+        let (status_label, status_color, status_tooltip): (String, gpui::Hsla, Option<String>) =
+            match dispatch.status {
+                DispatchStatus::Queued => (
+                    t(loc, TextKey::TeamDispatchQueued).to_string(),
+                    cx.theme().muted_foreground,
+                    None,
+                ),
+                DispatchStatus::Sent => {
+                    let lbl = if dispatch.mode == tmate_domain::DispatchMode::Context {
+                        t(loc, TextKey::TeamDispatchWaitingNextTurn)
+                    } else {
+                        t(loc, TextKey::TeamDispatchSent)
+                    };
+                    (lbl.to_string(), cx.theme().muted_foreground, None)
+                }
+                DispatchStatus::Running => {
+                    let mut parts = vec![t(loc, TextKey::TeamDispatchRunning).to_string()];
+                    if dispatch.no_completion_signal {
+                        parts.push(t(loc, TextKey::TeamDispatchNoSignal).to_string());
+                    } else if quiet_mins >= 1 {
+                        parts.push(format!(
+                            "{} {}{}",
+                            t(loc, TextKey::TeamDispatchQuietPrefix),
+                            quiet_mins,
+                            t(loc, TextKey::TeamDispatchMinutesUnit),
+                        ));
+                    }
+                    // Quiet > 10 minutes turns text to muted warning (no modal/toast).
+                    let color = if quiet_mins > 10 {
+                        cx.theme().warning.opacity(0.85)
+                    } else {
+                        cx.theme().primary
+                    };
+                    (parts.join(" · "), color, None)
+                }
+                DispatchStatus::Undelivered => {
+                    let reason = dispatch.error_message.clone().unwrap_or_else(|| {
+                        t(loc, TextKey::TeamDispatchUndeliveredTooltip).to_string()
+                    });
+                    (
+                        format!("{} ⚠", t(loc, TextKey::TeamDispatchUndelivered)),
+                        cx.theme().warning,
+                        Some(reason),
+                    )
+                }
+                DispatchStatus::Done => (
+                    t(loc, TextKey::TeamDispatchDone).to_string(),
+                    cx.theme().success,
+                    None,
+                ),
+                DispatchStatus::Failed => {
+                    let reason = dispatch.error_message.clone();
+                    let label = match &reason {
+                        Some(r) if !r.trim().is_empty() => {
+                            format!("{} · {}", t(loc, TextKey::TeamDispatchFailed), r.trim())
+                        }
+                        _ => t(loc, TextKey::TeamDispatchFailed).to_string(),
+                    };
+                    (label, cx.theme().danger, reason)
+                }
+                DispatchStatus::Cancelled => (
+                    t(loc, TextKey::TeamDispatchCancelled).to_string(),
+                    cx.theme().muted_foreground,
+                    None,
+                ),
+            };
+
+        // Delivery fade-in transition (<= 300ms) when transitioning Sent -> Running.
+        let flash_progress: Option<f32> = if !self.reduced_motion {
+            self.dispatch_acked_flash.get(&dispatch.id).and_then(|ts| {
+                let elapsed_ms = ts.elapsed().as_millis() as f32;
+                if elapsed_ms < 300.0 {
+                    Some((elapsed_ms / 300.0).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
         };
+        let rendered_status_color = match flash_progress {
+            Some(p) => status_color.opacity(0.25 + 0.75 * p),
+            None => status_color,
+        };
+        let card_bg = match flash_progress {
+            Some(p) => cx.theme().primary.opacity(0.14 * (1.0 - p)),
+            None => cx.theme().sidebar,
+        };
+
         let target_label = match &dispatch.target {
             tmate_domain::MentionTarget::All => "@all".to_string(),
             tmate_domain::MentionTarget::Workspace { label, .. }
@@ -2932,14 +3268,17 @@ impl TmateApp {
             | tmate_domain::MentionTarget::Pane { label, .. } => label.clone(),
         };
         let srv_label = self.team_server_label(&dispatch.resolved_server_id);
-        let is_queued = matches!(dispatch.status, DispatchStatus::Queued);
-        let is_running = matches!(dispatch.status, DispatchStatus::Running);
+        let is_cancellable = !dispatch.status.is_terminal();
         let has_output = !dispatch.output_excerpt.trim().is_empty();
         let is_expanded = self.expanded_dispatch_ids.contains(&dispatch.id);
         let duration_label = dispatch.finished_at_ms.and_then(|fin| {
             let ms = fin - dispatch.started_at_ms;
             if dispatch.started_at_ms > 0 && ms >= 0 {
-                Some(format!("{:.1}s", (ms as f64) / 1000.0))
+                if ms >= 60_000 {
+                    Some(format!("{}m", ms / 60_000))
+                } else {
+                    Some(format!("{:.1}s", (ms as f64) / 1000.0))
+                }
             } else {
                 None
             }
@@ -2947,14 +3286,32 @@ impl TmateApp {
 
         let d_id_toggle = dispatch.id.clone();
         let d_id_cancel = dispatch.id.clone();
-        let d_id_interrupt = dispatch.id.clone();
         let open_sid = dispatch.resolved_pane_id.clone();
+
+        let status_el = {
+            let mut el = div()
+                .id(gpui::SharedString::from(format!(
+                    "dsp-status-{}",
+                    dispatch.id
+                )))
+                .text_xs()
+                .font_medium()
+                .text_color(rendered_status_color)
+                .truncate()
+                .child(status_label);
+            if let Some(tip) = status_tooltip {
+                el = el.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                });
+            }
+            el
+        };
 
         v_flex()
             .p_2()
             .gap_1p5()
             .rounded_md()
-            .bg(cx.theme().sidebar)
+            .bg(card_bg)
             .child(
                 h_flex()
                     .items_center()
@@ -2962,10 +3319,12 @@ impl TmateApp {
                     .gap_2()
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(
-                                div().text_xs().font_semibold().child(
+                                div().flex_shrink_0().text_xs().font_semibold().child(
                                     if target_label.to_ascii_lowercase().starts_with(&format!(
                                         "@{}/",
                                         srv_label.to_ascii_lowercase()
@@ -2976,16 +3335,11 @@ impl TmateApp {
                                     },
                                 ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(status_color)
-                                    .child(status_label),
-                            )
+                            .child(status_el)
                             .when_some(duration_label, |el, dur| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(dur),
@@ -2994,6 +3348,7 @@ impl TmateApp {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .when(has_output, |el| {
@@ -3018,9 +3373,7 @@ impl TmateApp {
                                     )),
                                 )
                             })
-                            .when(is_queued || is_running, |el| {
-                                // Running -> Cancel sends Ctrl+C; Queued -> Cancel removes from queue.
-                                let send_ctrl_c = is_running;
+                            .when(is_cancellable, |el| {
                                 el.child(
                                     crate::views::row_action_button(gpui::SharedString::from(
                                         format!("dsp-cancel-{}", dispatch.id),
@@ -3031,25 +3384,7 @@ impl TmateApp {
                                         move |this, _, _, cx| {
                                             this.cancel_team_dispatch_action(
                                                 d_id_cancel.clone(),
-                                                send_ctrl_c,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(is_queued, |el| {
-                                el.child(
-                                    crate::views::row_action_button(gpui::SharedString::from(
-                                        format!("dsp-interrupt-{}", dispatch.id),
-                                    ))
-                                    .outline()
-                                    .label(t(loc, TextKey::TeamInterruptAndSend))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.cancel_team_dispatch_action(
-                                                d_id_interrupt.clone(),
-                                                true,
+                                                false,
                                                 cx,
                                             );
                                         },
@@ -3089,6 +3424,20 @@ impl TmateApp {
 #[cfg(test)]
 mod tests {
     use super::atomic_mention_backspace_range;
+
+    #[test]
+    fn dispatch_card_has_no_interrupt_or_ctrl_c_controls() {
+        let src = include_str!("team_chat.rs");
+        let body = src
+            .split("fn render_dispatch_card(")
+            .nth(1)
+            .and_then(|rest| rest.split("#[cfg(test)]").next())
+            .expect("render_dispatch_card body");
+        assert!(
+            !body.contains("TeamInterruptDispatch") && !body.contains("send_ctrl_c: true"),
+            "Dispatch card must not render Interrupt / Ctrl-C controls (users interrupt directly in the target pane)"
+        );
+    }
 
     #[test]
     fn atomic_backspace_deletes_completed_mentions() {

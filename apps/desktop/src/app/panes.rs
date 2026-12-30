@@ -1159,6 +1159,7 @@ impl TmateApp {
                 let mut bootstrap_progress_updates: Vec<(String, Option<BootstrapProgressUi>)> =
                     Vec::new();
                 let mut files_changed_events: Vec<(String, String)> = Vec::new();
+                let mut dispatch_updates: Vec<tmate_domain::Dispatch> = Vec::new();
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -1214,6 +1215,14 @@ impl TmateApp {
                                     .unwrap_or("")
                                     .to_string();
                                 files_changed_events.push((ws_id, rel_dir));
+                            } else if ev.event_type == "dispatch.updated" {
+                                if let Ok(d) =
+                                    serde_json::from_value::<tmate_domain::Dispatch>(ev.payload)
+                                {
+                                    dispatch_updates.push(d);
+                                } else {
+                                    need_snapshot_refresh = true;
+                                }
                             } else {
                                 if ev.event_type == "server.bootstrap" {
                                     bootstrap_progress_updates.push((ev.entity_id, None));
@@ -1271,6 +1280,10 @@ impl TmateApp {
                             reconnected_from_drop = true;
                         }
                         this.daemon_reconnecting = reconnecting;
+                        changed = true;
+                    }
+                    for d in dispatch_updates {
+                        this.apply_dispatch_update(d, cx);
                         changed = true;
                     }
                     for (sid, progress_opt) in bootstrap_progress_updates {

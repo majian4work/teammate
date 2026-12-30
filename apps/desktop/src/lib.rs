@@ -1139,6 +1139,11 @@ pub struct TmateApp {
     // Teams & Team Chat state
     pub(crate) active_team_id: Option<String>,
     pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
+    pub(crate) dispatches: Vec<tmate_domain::Dispatch>,
+    pub(crate) dispatch_acked_flash: std::collections::HashMap<String, std::time::Instant>,
+    pub(crate) dispatch_anim_running: bool,
+    pub(crate) highlighted_team_message_id: Option<String>,
+    pub(crate) reduced_motion: bool,
     pub(crate) team_chat_input: Entity<TextareaState>,
     pub(crate) team_new_name_input: Entity<InputState>,
     pub(crate) team_new_member_filter_input: Entity<InputState>,
@@ -1958,6 +1963,11 @@ impl TmateApp {
             mesh_peer_token_input,
             active_team_id: None,
             team_messages: Vec::new(),
+            dispatches: Vec::new(),
+            dispatch_acked_flash: std::collections::HashMap::new(),
+            dispatch_anim_running: false,
+            highlighted_team_message_id: None,
+            reduced_motion: team_chat::detect_reduced_motion(),
             team_chat_input,
             team_new_name_input,
             team_new_member_filter_input,
@@ -2029,6 +2039,7 @@ impl TmateApp {
         if app.local_protocol_mismatch.is_none() {
             // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
             app.start_l1_subscription(cx);
+            app.refresh_dispatches_async(cx);
 
             // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
             // audit log) right after first paint without slowing down window open.

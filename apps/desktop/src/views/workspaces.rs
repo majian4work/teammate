@@ -78,6 +78,19 @@ impl TmateApp {
                 callbacks,
             ));
 
+        if self.has_running_dispatch_for_pane(sid) {
+            let alpha = self.pane_breathing_opacity();
+            container = container.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.0))
+                    .bg(cx.theme().primary.opacity(alpha)),
+            );
+        }
+
         if self.term_search_open {
             let total = self.term_search_matches.len();
             let count_label = if total == 0 {
@@ -463,6 +476,8 @@ impl TmateApp {
                     let ws_row_tooltip =
                         format_workspace_row_tooltip(is_name_locked, &ws_root_path, loc);
                     let ws_num_label = first_tab.workspace_label();
+                    let ws_pane_ids: Vec<&str> = tabs.iter().map(|(_, s)| s.id.as_str()).collect();
+                    let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids, cx);
                     let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
                         .iter()
                         .any(|(_, s)| s.status == PaneStatus::NeedsApproval)
@@ -552,6 +567,46 @@ impl TmateApp {
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
+                                                    .when_some(
+                                                        ws_dispatch_dot,
+                                                        |el, dot_info| {
+                                                            let dot_tip = dot_info.tooltip;
+                                                            let mut dot = div()
+                                                                .id(gpui::SharedString::from(
+                                                                    format!(
+                                                                        "ws-dsp-dot-{first_idx}"
+                                                                    ),
+                                                                ))
+                                                                .flex_shrink_0()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(dot_info.color)
+                                                                .tooltip(move |window, cx| {
+                                                                    gpui_kit::component::tooltip::Tooltip::new(
+                                                                        dot_tip.clone(),
+                                                                    )
+                                                                    .build(window, cx)
+                                                                });
+                                                            if let Some((tid, mid)) =
+                                                                dot_info.jump_target
+                                                            {
+                                                                dot = dot.on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.jump_to_team_dispatch(
+                                                                                tid.clone(),
+                                                                                mid.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                                );
+                                                            }
+                                                            el.child(dot)
+                                                        },
+                                                    )
                                                     .when_some(
                                                         ws_attention_badge,
                                                         |el, (dot_color, micro_label)| {

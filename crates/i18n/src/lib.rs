@@ -416,7 +416,15 @@ pub enum TextKey {
     TeamHopLimitReached,
     TeamSend,
     TeamDispatchQueued,
+    TeamDispatchSent,
+    TeamDispatchWaitingNextTurn,
     TeamDispatchRunning,
+    TeamDispatchUndelivered,
+    TeamDispatchNoSignal,
+    TeamDispatchQuietPrefix,
+    TeamDispatchMinutesUnit,
+    TeamDispatchUndeliveredTooltip,
+    TeamDispatchJumpToChat,
     TeamDispatchDone,
     TeamDispatchFailed,
     TeamDispatchCancelled,
@@ -1700,8 +1708,34 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::TeamDispatchQueued) => "Queued",
         (Locale::ZhCn, TextKey::TeamDispatchQueued) => "排队中",
 
+        (Locale::En, TextKey::TeamDispatchSent) => "Sent",
+        (Locale::ZhCn, TextKey::TeamDispatchSent) => "已发送",
+
+        (Locale::En, TextKey::TeamDispatchWaitingNextTurn) => "Waiting for next turn",
+        (Locale::ZhCn, TextKey::TeamDispatchWaitingNextTurn) => "等待目标下一轮",
+
         (Locale::En, TextKey::TeamDispatchRunning) => "Running",
         (Locale::ZhCn, TextKey::TeamDispatchRunning) => "执行中",
+
+        (Locale::En, TextKey::TeamDispatchUndelivered) => "Undelivered",
+        (Locale::ZhCn, TextKey::TeamDispatchUndelivered) => "未送达",
+
+        (Locale::En, TextKey::TeamDispatchNoSignal) => "No completion signal",
+        (Locale::ZhCn, TextKey::TeamDispatchNoSignal) => "无完成信号",
+
+        (Locale::En, TextKey::TeamDispatchQuietPrefix) => "Quiet",
+        (Locale::ZhCn, TextKey::TeamDispatchQuietPrefix) => "静默",
+
+        (Locale::En, TextKey::TeamDispatchMinutesUnit) => "m",
+        (Locale::ZhCn, TextKey::TeamDispatchMinutesUnit) => " 分钟",
+
+        (Locale::En, TextKey::TeamDispatchUndeliveredTooltip) => {
+            "No delivery acknowledgement after 30s"
+        }
+        (Locale::ZhCn, TextKey::TeamDispatchUndeliveredTooltip) => "30 秒未收到送达回执",
+
+        (Locale::En, TextKey::TeamDispatchJumpToChat) => "Jump to Team Chat dispatch",
+        (Locale::ZhCn, TextKey::TeamDispatchJumpToChat) => "跳转到 Team Chat 派活消息",
 
         (Locale::En, TextKey::TeamDispatchDone) => "Done",
         (Locale::ZhCn, TextKey::TeamDispatchDone) => "已完成",
