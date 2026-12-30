@@ -50,12 +50,14 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
 Toggle the right inspector from the top-right panel icon (`Toggle inspector panel`).
 
 - **`Files` tab**:
+  - **Live auto-refresh**: While the `Files` tab is visible, the Workspace's owner daemon watches only the currently viewed directory (non-recursively, debounced over 300 ms) and pushes a lightweight invalidation to local or remote Desktop clients whenever files or folders are created, modified, or deleted on disk. Watching stops automatically when you switch tabs, close the inspector, or leave the view.
   - **Fuzzy filter input**: Type any exact name, prefix, substring, or ordered subsequence (e.g., `crgt` -> `Cargo.toml`) to filter and rank entries in the current directory. Press **`Enter`** to enter the top-matched folder or open the top-matched file preview. Click `×` to clear.
   - **Clean breadcrumbs**: Shown only inside subdirectories as `~ / dir / subdir` (click `~` or any ancestor segment to jump back).
 - **`Changes` tab**:
-  - Lists Git modifications in the Workspace's `root_path`. Click an entry to open the native Diff preview and send inline review comments directly to the active agent.
-- **Coherent preview lifecycle**:
+  - Lists Git modifications in the Workspace's `root_path` (refreshes when switching to `Changes` or when the window regains focus). Click an entry to open the native Diff preview and send inline review comments directly to the active agent.
+- **Coherent preview & focus lifecycle**:
   - Switching `Files` <-> `Changes`, collapsing the right inspector, or switching to another Workspace automatically closes stale file/diff previews.
+  - Returning focus to the Teammate window automatically refreshes whichever right-inspector tab (`Files` or `Changes`) is currently open.
 
 ---
 
