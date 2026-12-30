@@ -84,6 +84,11 @@ fn merge_owner_dispatch_status(local: &mut Dispatch, incoming: &Dispatch) {
     local.no_completion_signal = sanitized.no_completion_signal;
 }
 
+/// Minimum age (in ms) before an unacknowledged `Queued` remote dispatch placeholder may be
+/// settled as `owner_lost_dispatch` during reconciliation. Prevents racing with an in-flight
+/// `CreateDispatch` forward or transient clock/ordering jitter.
+const LOST_DISPATCH_PLACEHOLDER_MIN_AGE_MS: i64 = 30_000;
+
 pub(crate) struct DispatchRuntime {
     /// Currently active dispatch per `pane_id` -> `(dispatch_id, cancel_tx)`.
     active: BTreeMap<String, (String, watch::Sender<bool>)>,
@@ -93,6 +98,9 @@ pub(crate) struct DispatchRuntime {
     updated_tx: broadcast::Sender<String>,
     /// Tracks terminal dispatches whose MCP feedback context has already been injected locally.
     feedback_sent: HashSet<String>,
+    /// Remote dispatch IDs whose `CreateDispatch` forward is currently in flight to the owner.
+    /// `reconcile_remote_dispatches` must never query or settle these as `owner_lost_dispatch`.
+    in_flight_remote_creates: HashSet<String>,
     /// Configurable ack timeout (default 30s; overridable in tests).
     ack_timeout: Duration,
     /// Configurable delay before marking a Shell dispatch with no OSC 133 D signal.
@@ -107,10 +115,50 @@ impl Default for DispatchRuntime {
             queues: BTreeMap::new(),
             updated_tx,
             feedback_sent: HashSet::new(),
+            in_flight_remote_creates: HashSet::new(),
             ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
             shell_no_signal_delay: Duration::from_secs(SHELL_NO_SIGNAL_NOTICE_SECS),
         }
     }
+}
+
+/// RAII guard tracking an in-flight remote `CreateDispatch` forward so reconciliation skips it
+/// until the forward completes (even on task cancellation).
+struct InFlightRemoteCreateGuard {
+    runtime: Arc<std::sync::Mutex<DispatchRuntime>>,
+    dispatch_id: String,
+}
+
+impl InFlightRemoteCreateGuard {
+    fn new(runtime: Arc<std::sync::Mutex<DispatchRuntime>>, dispatch_id: String) -> Self {
+        runtime
+            .lock()
+            .expect("dispatch runtime mutex poisoned")
+            .in_flight_remote_creates
+            .insert(dispatch_id.clone());
+        Self {
+            runtime,
+            dispatch_id,
+        }
+    }
+}
+
+impl Drop for InFlightRemoteCreateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.in_flight_remote_creates.remove(&self.dispatch_id);
+        }
+    }
+}
+
+fn is_eligible_for_owner_lost_settle(local: &Dispatch, now_ms: i64) -> bool {
+    if local.sent_at_ms.is_some()
+        || local.acked_at_ms.is_some()
+        || !matches!(local.status, DispatchStatus::Queued)
+    {
+        return true;
+    }
+    now_ms.saturating_sub(local.started_at_ms) >= LOST_DISPATCH_PLACEHOLDER_MIN_AGE_MS
 }
 
 impl DispatchRuntime {
@@ -267,6 +315,10 @@ impl TmatedEngine {
                 exit_code: None,
                 no_completion_signal: false,
             };
+            let _in_flight_guard = InFlightRemoteCreateGuard::new(
+                Arc::clone(&self.dispatch_runtime),
+                forward_dispatch_id.clone(),
+            );
             let _ = self.store.upsert_dispatch(&placeholder, None);
 
             let forwarded = ClientRequest::CreateDispatch {
@@ -489,6 +541,10 @@ impl TmatedEngine {
             };
             // Persist the authoritative local placeholder BEFORE forwarding so that any
             // `MeshFrame::DispatchUpdated` pushed by the owner matches our trusted local record.
+            let _in_flight_guard = InFlightRemoteCreateGuard::new(
+                Arc::clone(&self.dispatch_runtime),
+                dispatch.id.clone(),
+            );
             let _ = self.store.upsert_dispatch(&dispatch, None);
             let forwarded = ClientRequest::CreateDispatch {
                 target_pane_id: pane.id.clone(),
@@ -1087,10 +1143,20 @@ impl TmatedEngine {
         let Ok(all) = self.store.list_non_terminal_dispatches() else {
             return;
         };
+        let in_flight: HashSet<String> = self
+            .dispatch_runtime
+            .lock()
+            .expect("dispatch runtime mutex poisoned")
+            .in_flight_remote_creates
+            .clone();
+        let now_ms = Utc::now().timestamp_millis();
         let mut by_owner: std::collections::BTreeMap<String, (String, Vec<String>)> =
             std::collections::BTreeMap::new();
         for d in all {
             if d.status.is_terminal() || d.resolved_server_id == "local" {
+                continue;
+            }
+            if in_flight.contains(&d.id) || !is_eligible_for_owner_lost_settle(&d, now_ms) {
                 continue;
             }
             let owner = canonicalize_server_id(&d.resolved_server_id, &self.node_id);
@@ -1154,10 +1220,23 @@ impl TmatedEngine {
     }
 
     fn settle_lost_remote_dispatch(&self, dispatch_id: &str, owner: &str) {
+        if self
+            .dispatch_runtime
+            .lock()
+            .expect("dispatch runtime mutex poisoned")
+            .in_flight_remote_creates
+            .contains(dispatch_id)
+        {
+            return;
+        }
         let Ok(Some(mut local)) = self.store.get_dispatch(dispatch_id) else {
             return;
         };
         if local.status.is_terminal() {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        if !is_eligible_for_owner_lost_settle(&local, now_ms) {
             return;
         }
         let expected_owner = canonicalize_server_id(&local.resolved_server_id, &self.node_id);
@@ -1167,7 +1246,7 @@ impl TmatedEngine {
         local.status = DispatchStatus::Failed;
         local.error_code = Some("owner_lost_dispatch".into());
         local.error_message = Some("Owning peer no longer has a record of this dispatch".into());
-        local.finished_at_ms = Some(Utc::now().timestamp_millis());
+        local.finished_at_ms = Some(now_ms);
         self.handle_incoming_dispatch_updated(local, Some(owner));
     }
 
@@ -3046,6 +3125,150 @@ mod tests {
         assert_eq!(om.status, DispatchStatus::Failed);
         assert_eq!(om.error_code.as_deref(), Some("owner_lost_dispatch"));
         assert!(om.finished_at_ms.is_some());
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fu72_reconcile_skips_in_flight_and_fresh_queued_placeholders() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-caller-72", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        let owner = "node-remote-owner-72";
+        let now = Utc::now().timestamp_millis();
+
+        // 1. In-flight remote CreateDispatch placeholder (even if status were Sent) must NOT be settled.
+        let in_flight_d = Dispatch {
+            id: "dsp-in-flight".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-remote-72".into(),
+            resolved_server_id: owner.into(),
+            payload: "creating".into(),
+            status: DispatchStatus::Sent,
+            started_at_ms: now - 60_000,
+            sent_at_ms: Some(now - 60_000),
+            ..Dispatch::default()
+        };
+        engine.store.upsert_dispatch(&in_flight_d, None).unwrap();
+        let guard = InFlightRemoteCreateGuard::new(
+            Arc::clone(&engine.dispatch_runtime),
+            "dsp-in-flight".into(),
+        );
+
+        // 2. Fresh unacknowledged Queued placeholder (no sent_at_ms, age < 30s) must NOT be settled.
+        let fresh_placeholder = Dispatch {
+            id: "dsp-fresh-queued".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-remote-72".into(),
+            resolved_server_id: owner.into(),
+            payload: "fresh".into(),
+            status: DispatchStatus::Queued,
+            started_at_ms: now,
+            sent_at_ms: None,
+            ..Dispatch::default()
+        };
+        engine
+            .store
+            .upsert_dispatch(&fresh_placeholder, None)
+            .unwrap();
+
+        // 3. Stale unacknowledged Queued placeholder (age >= 30s) IS eligible to be settled.
+        let stale_placeholder = Dispatch {
+            id: "dsp-stale-queued".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-remote-72".into(),
+            resolved_server_id: owner.into(),
+            payload: "stale".into(),
+            status: DispatchStatus::Queued,
+            started_at_ms: now - LOST_DISPATCH_PLACEHOLDER_MIN_AGE_MS - 1_000,
+            sent_at_ms: None,
+            ..Dispatch::default()
+        };
+        engine
+            .store
+            .upsert_dispatch(&stale_placeholder, None)
+            .unwrap();
+
+        engine.apply_remote_reconcile_response(
+            owner,
+            &[
+                "dsp-in-flight".into(),
+                "dsp-fresh-queued".into(),
+                "dsp-stale-queued".into(),
+            ],
+            ClientResponse::Error {
+                code: "dispatch_not_found".into(),
+                message: "not found".into(),
+            },
+        );
+
+        assert_eq!(
+            engine
+                .store
+                .get_dispatch("dsp-in-flight")
+                .unwrap()
+                .unwrap()
+                .status,
+            DispatchStatus::Sent,
+            "in-flight CreateDispatch must not be falsely settled"
+        );
+        assert_eq!(
+            engine
+                .store
+                .get_dispatch("dsp-fresh-queued")
+                .unwrap()
+                .unwrap()
+                .status,
+            DispatchStatus::Queued,
+            "fresh unacknowledged Queued placeholder must not be falsely settled"
+        );
+        let stale_after = engine
+            .store
+            .get_dispatch("dsp-stale-queued")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale_after.status, DispatchStatus::Failed);
+        assert_eq!(
+            stale_after.error_code.as_deref(),
+            Some("owner_lost_dispatch")
+        );
+
+        // Once the real owner update arrives for the fresh placeholder, it transitions to Done cleanly.
+        let mut real_done = fresh_placeholder;
+        real_done.status = DispatchStatus::Done;
+        real_done.finished_at_ms = Some(now + 50);
+        engine.handle_incoming_dispatch_updated(real_done, Some(owner));
+        assert_eq!(
+            engine
+                .store
+                .get_dispatch("dsp-fresh-queued")
+                .unwrap()
+                .unwrap()
+                .status,
+            DispatchStatus::Done
+        );
+
+        // Dropping the in-flight guard makes it eligible on subsequent reconciliation.
+        drop(guard);
+        engine.apply_remote_reconcile_response(
+            owner,
+            &["dsp-in-flight".into()],
+            ClientResponse::Error {
+                code: "dispatch_not_found".into(),
+                message: "not found".into(),
+            },
+        );
+        let after_drop = engine.store.get_dispatch("dsp-in-flight").unwrap().unwrap();
+        assert_eq!(after_drop.status, DispatchStatus::Failed);
+        assert_eq!(
+            after_drop.error_code.as_deref(),
+            Some("owner_lost_dispatch")
+        );
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();
