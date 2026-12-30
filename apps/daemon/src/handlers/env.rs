@@ -18,6 +18,12 @@ pub struct SharedUserSettingsState {
     /// Last accepted generation per `(kind, source_node_id)` for A2 monotonic `SyncDynamicVars`.
     pub last_dynamic_gen:
         std::collections::HashMap<(tmate_domain::DynamicCredentialKind, String), u64>,
+    /// Which `source_node_id` pushed the currently active `cred_proxy_state.dynamic_vars` per kind.
+    pub active_dynamic_sources:
+        std::collections::HashMap<tmate_domain::DynamicCredentialKind, String>,
+    /// True once this node has pushed `GithubCli` dynamic vars to peers as the designated source;
+    /// used to push an explicit empty unset when this node stops being source.
+    pub was_dynamic_gh_source: bool,
     /// Last synced `doc.revision` per online peer `server_id` (cleared when peer goes offline).
     pub peer_doc_sync_rev: std::collections::HashMap<String, u64>,
 }
@@ -461,6 +467,13 @@ impl TmatedEngine {
                 ));
             }
             guard.last_dynamic_gen.insert(key, generation);
+            if vars.is_empty() {
+                guard.active_dynamic_sources.remove(&kind);
+            } else {
+                guard
+                    .active_dynamic_sources
+                    .insert(kind, auth_id.to_string());
+            }
         }
 
         let next_gen = {
@@ -623,6 +636,22 @@ impl TmatedEngine {
             .expect("forwarded_dynamic_vars lock")
             .clone();
         let dyn_is_source = self.is_dynamic_gh_source_and_enabled();
+        let stopped_being_source = {
+            let mut guard = self.user_settings.write().expect("user_settings lock");
+            if !dyn_is_source && guard.was_dynamic_gh_source {
+                guard.was_dynamic_gh_source = false;
+                true
+            } else {
+                false
+            }
+        };
+        if stopped_being_source {
+            self.forwarded_dynamic_vars
+                .write()
+                .expect("forwarded_dynamic_vars lock")
+                .clear();
+            self.remote_env_generation.fetch_add(1, Ordering::SeqCst);
+        }
         let current_gen = self.remote_env_generation.load(Ordering::SeqCst);
 
         let Ok(servers) = self.store.list_servers() else {
@@ -646,6 +675,7 @@ impl TmatedEngine {
                     continue;
                 }
                 let already_synced = !force_all
+                    && !stopped_being_source
                     && hydrated
                     && synced_rev.peer_doc_sync_rev.get(&srv.id) == Some(&doc_rev)
                     && synced_legacy.get(&srv.id) == Some(&current_gen);
@@ -660,6 +690,31 @@ impl TmatedEngine {
         }
 
         for (srv_id, peer_node_id, peer_addr) in targets {
+            if stopped_being_source {
+                let clear_frame = MeshFrame::SyncDynamicVars {
+                    kind: tmate_domain::DynamicCredentialKind::GithubCli,
+                    source_node_id: self.node_id.clone(),
+                    vars: BTreeMap::new(),
+                    generation: current_gen.max(1),
+                };
+                match self.mesh.send_frame(&peer_addr, &clear_frame).await {
+                    Ok(MeshFrame::Reject { reason }) => {
+                        tracing::debug!(
+                            peer = %srv_id,
+                            reason = %reason,
+                            "peer rejected former-source empty SyncDynamicVars (expected if doc disable already merged)"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            peer = %srv_id,
+                            error = %e,
+                            "failed to send former-source empty SyncDynamicVars"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
             let frame = MeshFrame::SyncUserSettings {
                 doc: Box::new(doc.clone()),
             };
@@ -671,8 +726,9 @@ impl TmatedEngine {
                         .expect("user_settings lock")
                         .peer_doc_sync_rev
                         .insert(srv_id.clone(), merged.revision);
-                    // Push ephemeral dynamic vars ONLY if this node is the designated source.
-                    if dyn_is_source {
+                    // Push ephemeral dynamic vars ONLY if this node is still the designated source
+                    // after merging the peer's response.
+                    if self.is_dynamic_gh_source_and_enabled() {
                         let dyn_frame = MeshFrame::SyncDynamicVars {
                             kind: tmate_domain::DynamicCredentialKind::GithubCli,
                             source_node_id: self.node_id.clone(),
@@ -680,6 +736,12 @@ impl TmatedEngine {
                             generation: current_gen.max(1),
                         };
                         let _ = self.mesh.send_frame(&peer_addr, &dyn_frame).await;
+                        if !dyn_vars.is_empty() {
+                            self.user_settings
+                                .write()
+                                .expect("user_settings lock")
+                                .was_dynamic_gh_source = true;
+                        }
                     }
                     self.peer_env_sync_gen
                         .lock()
@@ -720,10 +782,30 @@ impl TmatedEngine {
     }
 
     pub(crate) fn apply_local_shared_env_to_proxy(&self) {
-        let (local_enabled, local_vars, doc_rev) = {
-            let guard = self.user_settings.read().expect("user_settings lock");
+        let (local_enabled, local_vars, doc_rev, clear_dynamic_gh) = {
+            let mut guard = self.user_settings.write().expect("user_settings lock");
             let (enabled, vars) = guard.doc.materialize_env_for_node(&self.node_id);
-            (enabled, vars, guard.doc.revision)
+            let gh_setting = guard
+                .doc
+                .dynamic_cred(tmate_domain::DynamicCredentialKind::GithubCli);
+            let active_src = guard
+                .active_dynamic_sources
+                .get(&tmate_domain::DynamicCredentialKind::GithubCli)
+                .cloned();
+            let still_authorized = match (gh_setting, active_src.as_deref()) {
+                (Some(s), Some(src)) => s.enabled && s.source_node_id.as_deref() == Some(src),
+                (Some(s), None) => s.enabled,
+                (None, _) => false,
+            };
+            let clear_dyn = if !still_authorized {
+                guard
+                    .active_dynamic_sources
+                    .remove(&tmate_domain::DynamicCredentialKind::GithubCli);
+                true
+            } else {
+                false
+            };
+            (enabled, vars, guard.doc.revision, clear_dyn)
         };
         let next_gen = {
             let mut guard = self
@@ -738,6 +820,9 @@ impl TmatedEngine {
                 BTreeMap::new()
             };
             guard.set_dotenv_vars(active_vars, effective_gen);
+            if clear_dynamic_gh && !guard.dynamic_vars.is_empty() {
+                guard.set_dynamic_vars(BTreeMap::new(), effective_gen);
+            }
             effective_gen
         };
         let _ = write_dotenv_gen_file(&self.config.data_dir, next_gen);
@@ -763,6 +848,18 @@ impl TmatedEngine {
                     .expect("cred proxy state lock");
                 let g = next_gen.max(proxy.dotenv_generation.saturating_add(1));
                 if is_source {
+                    {
+                        let mut us = self.user_settings.write().expect("user_settings lock");
+                        if next_vars.is_empty() {
+                            us.active_dynamic_sources
+                                .remove(&tmate_domain::DynamicCredentialKind::GithubCli);
+                        } else {
+                            us.active_dynamic_sources.insert(
+                                tmate_domain::DynamicCredentialKind::GithubCli,
+                                self.node_id.clone(),
+                            );
+                        }
+                    }
                     proxy.set_dynamic_vars(next_vars, g);
                 } else if self
                     .user_settings
@@ -772,6 +869,11 @@ impl TmatedEngine {
                     .dynamic_cred(tmate_domain::DynamicCredentialKind::GithubCli)
                     .is_none_or(|s| !s.enabled)
                 {
+                    self.user_settings
+                        .write()
+                        .expect("user_settings lock")
+                        .active_dynamic_sources
+                        .remove(&tmate_domain::DynamicCredentialKind::GithubCli);
                     proxy.set_dynamic_vars(BTreeMap::new(), g);
                 }
                 g
@@ -1186,6 +1288,137 @@ mod tests {
         assert_eq!(
             vars_after.get("LOCAL_ONLY").map(String::as_str),
             Some("from-local")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_or_switching_github_cli_source_clears_dynamic_vars() {
+        let (engine, _dir) = make_test_engine("m1_clear_dyn").await;
+
+        // 1) Configure node-a as enabled GithubCli source and receive GH_TOKEN.
+        let mut doc_enable = SharedUserSettingsDoc::default();
+        doc_enable.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some("node-a".into()),
+                        source_label: Some("alpha".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(100, "node-a"),
+        );
+        engine.handle_incoming_sync_user_settings(doc_enable);
+        engine
+            .handle_incoming_sync_dynamic_vars(
+                Some("node-a"),
+                DynamicCredentialKind::GithubCli,
+                "node-a",
+                BTreeMap::from([("GH_TOKEN".into(), "gho_from_a".into())]),
+                1,
+            )
+            .expect("node-a dynamic vars accepted");
+        assert_eq!(
+            engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .get("GH_TOKEN")
+                .map(String::as_str),
+            Some("gho_from_a")
+        );
+
+        // 2) Disabling GithubCli via synced doc immediately clears proxy.dynamic_vars and emits unset.
+        let mut doc_disable = SharedUserSettingsDoc::default();
+        doc_disable.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: false,
+                        source_node_id: Some("node-a".into()),
+                        source_label: Some("alpha".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(200, "node-a"),
+        );
+        engine.handle_incoming_sync_user_settings(doc_disable);
+        assert!(
+            !engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .contains_key("GH_TOKEN"),
+            "disabling GithubCli must clear GH_TOKEN immediately"
+        );
+        assert!(
+            engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .render_dotenv_shell_script()
+                .contains("unset GH_TOKEN"),
+            "shell refresh script must emit unset GH_TOKEN after disable"
+        );
+
+        // 3) Re-enable with node-a, receive token, then switch source to node-b -> node-a's token cleared.
+        let mut doc_reenable = SharedUserSettingsDoc::default();
+        doc_reenable.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some("node-a".into()),
+                        source_label: Some("alpha".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(300, "node-a"),
+        );
+        engine.handle_incoming_sync_user_settings(doc_reenable);
+        engine
+            .handle_incoming_sync_dynamic_vars(
+                Some("node-a"),
+                DynamicCredentialKind::GithubCli,
+                "node-a",
+                BTreeMap::from([("GH_TOKEN".into(), "gho_from_a_v2".into())]),
+                2,
+            )
+            .expect("node-a v2 dynamic vars accepted");
+
+        let mut doc_switch = SharedUserSettingsDoc::default();
+        doc_switch.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some("node-b".into()),
+                        source_label: Some("beta".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(400, "node-b"),
+        );
+        engine.handle_incoming_sync_user_settings(doc_switch);
+        assert!(
+            !engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .contains_key("GH_TOKEN"),
+            "switching GithubCli source must clear previous source's GH_TOKEN immediately"
         );
     }
 }
