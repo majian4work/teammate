@@ -806,6 +806,26 @@ impl MeshSyncEngine {
         Ok(reply)
     }
 
+    /// Backfill a missing `node_id` on local `ServerRecord`s matching `peer_addr` using strictly
+    /// the mTLS-verified `verified_id`. Skips when `verified_id` is empty or disagrees with the
+    /// peer-claimed `claimed_node_id`.
+    pub(crate) fn backfill_verified_peer_node_id(
+        &self,
+        peer_addr: &str,
+        claimed_node_id: &str,
+        verified_id: &str,
+    ) -> usize {
+        if verified_id.is_empty() {
+            return 0;
+        }
+        if !claimed_node_id.is_empty() && claimed_node_id != verified_id {
+            return 0;
+        }
+        self.store
+            .backfill_server_node_id_by_mesh_addr(peer_addr, verified_id)
+            .unwrap_or(0)
+    }
+
     async fn ensure_peer_hello(
         &self,
         peer_addr: &str,
@@ -1007,27 +1027,10 @@ impl MeshSyncEngine {
                 if !verified_id.is_empty() && verified_id != node_id {
                     self.mark_peer_compatible(&verified_id);
                 }
-                // Backfill missing `node_id` on any local ServerRecord matching `peer_addr` so
-                // subsequent periodic sync cycles hit `already_compatible` instead of re-sending
-                // Hello every tick.
-                let effective_nid = if !node_id.is_empty() {
-                    node_id
-                } else {
-                    verified_id
-                };
-                if !effective_nid.is_empty()
-                    && let Ok(servers) = self.store.list_servers()
-                {
-                    for mut srv in servers {
-                        if srv.id != "local"
-                            && srv.node_id.is_none()
-                            && srv.mesh_addr.as_deref() == Some(peer_addr)
-                        {
-                            srv.node_id = Some(effective_nid.clone());
-                            let _ = self.store.upsert_server(&srv);
-                        }
-                    }
-                }
+                // Backfill missing `node_id` on any local ServerRecord matching `peer_addr` using
+                // ONLY the mTLS-verified peer identity (never a peer-claimed or mismatched id) via
+                // an atomic single-field SQL update so concurrent field updates are never clobbered.
+                self.backfill_verified_peer_node_id(peer_addr, &node_id, &verified_id);
                 Ok(true)
             }
             MeshFrame::HelloAck {
@@ -4421,6 +4424,80 @@ mod tests {
         assert_eq!(
             srv_events2, 2,
             "changing daemon_version in Hello must append a new server causal event"
+        );
+    }
+
+    #[test]
+    fn hello_node_id_backfill_requires_matching_mtls_verified_id_and_preserves_other_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "majian-mobl".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let peer = ServerRecord {
+            id: "bmg-dvt02".into(),
+            display_name: "Custom Display Name".into(),
+            source: ServerSource::Custom,
+            status: ServerStatus::Online,
+            node_id: None,
+            mesh_addr: Some("10.0.0.2:9876".into()),
+            daemon_version: Some("0.4.0+keepme".into()),
+            ..ServerRecord::default()
+        };
+        store.upsert_server(&peer).unwrap();
+
+        // 1. Empty mTLS verified_id must never backfill using a peer-claimed node_id.
+        assert_eq!(
+            engine.backfill_verified_peer_node_id("10.0.0.2:9876", "claimed-evil", ""),
+            0
+        );
+        assert_eq!(
+            store.get_server("bmg-dvt02").unwrap().unwrap().node_id,
+            None
+        );
+
+        // 2. Claimed node_id mismatching mTLS verified_id must be skipped.
+        assert_eq!(
+            engine.backfill_verified_peer_node_id(
+                "10.0.0.2:9876",
+                "claimed-other",
+                "verified-real"
+            ),
+            0
+        );
+        assert_eq!(
+            store.get_server("bmg-dvt02").unwrap().unwrap().node_id,
+            None
+        );
+
+        // 3. Matching mTLS verified_id backfills ONLY node_id without clobbering other fields.
+        assert_eq!(
+            engine.backfill_verified_peer_node_id(
+                "10.0.0.2:9876",
+                "verified-real",
+                "verified-real"
+            ),
+            1
+        );
+        let updated = store.get_server("bmg-dvt02").unwrap().unwrap();
+        assert_eq!(updated.node_id.as_deref(), Some("verified-real"));
+        assert_eq!(updated.display_name, "Custom Display Name");
+        assert_eq!(updated.status, ServerStatus::Online);
+        assert_eq!(updated.daemon_version.as_deref(), Some("0.4.0+keepme"));
+
+        // 4. Already-populated node_id is never overwritten.
+        assert_eq!(
+            engine.backfill_verified_peer_node_id("10.0.0.2:9876", "verified-new", "verified-new"),
+            0
+        );
+        assert_eq!(
+            store
+                .get_server("bmg-dvt02")
+                .unwrap()
+                .unwrap()
+                .node_id
+                .as_deref(),
+            Some("verified-real")
         );
     }
 

@@ -542,6 +542,27 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically backfill `$.node_id` in `servers.payload_json` for non-local rows whose
+    /// `mesh_addr` matches `peer_addr` and whose `node_id` is currently missing/null, without
+    /// rewriting any other field of the row (avoids stale whole-row write-back).
+    pub fn backfill_server_node_id_by_mesh_addr(
+        &self,
+        peer_addr: &str,
+        verified_node_id: &str,
+    ) -> Result<usize, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE servers \
+             SET payload_json = json_set(payload_json, '$.node_id', ?1), updated_at = ?2 \
+             WHERE id != 'local' \
+               AND json_extract(payload_json, '$.mesh_addr') = ?3 \
+               AND (json_extract(payload_json, '$.node_id') IS NULL \
+                    OR json_extract(payload_json, '$.node_id') = '')",
+            params![verified_node_id, Utc::now().to_rfc3339(), peer_addr],
+        )?;
+        Ok(updated)
+    }
+
     pub fn get_server(&self, id: &str) -> Result<Option<ServerRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let raw: Option<String> = conn
