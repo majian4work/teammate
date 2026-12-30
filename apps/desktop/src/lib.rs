@@ -5004,6 +5004,47 @@ mod tests {
         assert!(!open_tabs.iter().any(|id| id == "pane-exited"));
         assert!(!buffers.contains_key("pane-exited"));
 
+        // Immediate-failure case after fresh snapshot: if the newly created pane IS present in
+        // the snapshot with Completed/Failed status, still select it so the user sees the error
+        // output, without overwriting the snapshot's Failed status.
+        let p_failed_creation = PaneRecord {
+            id: "pane-failed".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 3,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+        let mut p_failed_snap = p_failed_creation.clone();
+        p_failed_snap.status = PaneStatus::Failed;
+        sessions.push(p_failed_snap);
+        let failed_result = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p_failed_creation,
+            None,
+            true,
+        );
+        assert_eq!(
+            failed_result,
+            Some(false),
+            "Failed pane present in fresh snapshot must still be selected"
+        );
+        assert_eq!(selected.as_deref(), Some("pane-failed"));
+        assert_eq!(
+            sessions
+                .iter()
+                .find(|s| s.id == "pane-failed")
+                .unwrap()
+                .status,
+            PaneStatus::Failed
+        );
+
         // Selecting a pane in a different workspace still reports Some(true).
         let p3_other_ws = PaneRecord {
             id: "pane-3".into(),

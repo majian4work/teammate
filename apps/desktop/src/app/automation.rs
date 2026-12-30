@@ -142,13 +142,7 @@ impl TmateApp {
                         let should_select = if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
-                            this.snapshot.sessions.iter().any(|s| {
-                                s.id == pane_id
-                                    && !matches!(
-                                        s.status,
-                                        PaneStatus::Completed | PaneStatus::Failed
-                                    )
-                            })
+                            this.snapshot.sessions.iter().any(|s| s.id == pane_id)
                         } else {
                             this.insert_pane_if_absent_in_snapshot(launched.pane);
                             true
@@ -301,13 +295,7 @@ impl TmateApp {
                         let should_select = if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
-                            this.snapshot.sessions.iter().any(|s| {
-                                s.id == pane_id
-                                    && !matches!(
-                                        s.status,
-                                        PaneStatus::Completed | PaneStatus::Failed
-                                    )
-                            })
+                            this.snapshot.sessions.iter().any(|s| s.id == pane_id)
                         } else {
                             this.insert_pane_if_absent_in_snapshot(launched.pane);
                             true

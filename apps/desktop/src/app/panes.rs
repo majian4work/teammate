@@ -71,8 +71,10 @@ impl TmateApp {
     /// Apply a newly created/split `PaneRecord` and select it without a transient `None` frame.
     ///
     /// - When `applied_fresh_snapshot` is `true`, `sessions` already reflects a fresh snapshot
-    ///   fetched *after* creation: if `pane` is absent from `sessions` (or already exited), skip
-    ///   both insert and select (`None`) so an exited pane is never resurrected as a ghost tab.
+    ///   fetched *after* creation: if `pane` is absent from `sessions`, skip both insert and
+    ///   select (`None`) so a purged pane is never resurrected as a ghost tab; if present
+    ///   (including `Completed`/`Failed` so immediate command errors stay visible), select it
+    ///   without overwriting the fresher snapshot record.
     /// - When `applied_fresh_snapshot` is `false`, insert `pane` only if absent (never overwriting
     ///   a fresher push), then select it.
     ///
@@ -88,10 +90,7 @@ impl TmateApp {
     ) -> Option<bool> {
         let new_id = pane.id.clone();
         if applied_fresh_snapshot {
-            let live_in_snap = sessions.iter().any(|s| {
-                s.id == new_id && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
-            });
-            if !live_in_snap {
+            if !sessions.iter().any(|s| s.id == new_id) {
                 return None;
             }
         } else {
