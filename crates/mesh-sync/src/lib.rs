@@ -1884,6 +1884,7 @@ impl MeshSyncEngine {
             | MeshFrame::ApplyWorkspaceDelta { .. }
             | MeshFrame::ApplyWorkspaceDeltaAck { .. }
             | MeshFrame::WorkspaceFilesChanged { .. }
+            | MeshFrame::DispatchUpdated { .. }
             | MeshFrame::SyncUserSettings { .. }
             | MeshFrame::SyncDynamicVars { .. }
             | MeshFrame::ControlUpgrade { .. }

@@ -31,11 +31,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use tmate_domain::{
-    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent,
-    DynamicCredentialKind, DynamicCredentialState, HindsightConfig, LocalVenv, MemoryEntry,
-    MemoryKind, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind,
-    ServerCapabilities, ServerId, ServerRecord, Team, TeamDispatch, TeamId, TeamMember,
-    TeamMessage, TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
+    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent, Dispatch,
+    DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
+    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, NodeId, PaneId, PaneRecord,
+    PathAlias, PrRecord, RuntimeKind, ServerCapabilities, ServerId, ServerRecord, Team, TeamId,
+    TeamMember, TeamMessage, TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -634,7 +634,31 @@ pub enum ClientRequest {
         #[serde(default)]
         hop_depth: u32,
     },
-    CancelTeamDispatch {
+    CreateDispatch {
+        target_pane_id: PaneId,
+        payload: String,
+        #[serde(default)]
+        mode: DispatchMode,
+        #[serde(default)]
+        origin: DispatchOrigin,
+        #[serde(default)]
+        deadline_s: Option<u32>,
+        #[serde(default)]
+        parent_dispatch_id: Option<String>,
+    },
+    AwaitDispatch {
+        #[serde(default)]
+        dispatch_ids: Vec<String>,
+        #[serde(default)]
+        timeout_s: Option<u32>,
+    },
+    ListDispatches {
+        #[serde(default)]
+        origin_pane_id: Option<PaneId>,
+        #[serde(default)]
+        status: Option<DispatchStatus>,
+    },
+    CancelDispatch {
         dispatch_id: String,
         #[serde(default)]
         interrupt_and_send: bool,
@@ -972,6 +996,9 @@ pub struct TerminalChunk {
     pub data: Vec<u8>,
     pub exited: bool,
     pub exit_code: Option<i32>,
+    /// Exit code reported by shell integration OSC 133 D inside this chunk's byte range, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1126,7 +1153,14 @@ pub enum ClientResponse {
     Team(Box<Team>),
     TeamMessages(Vec<TeamMessage>),
     TeamMessage(Box<TeamMessage>),
-    TeamDispatch(Box<TeamDispatch>),
+    Dispatch(Box<Dispatch>),
+    Dispatches(Vec<Dispatch>),
+    AwaitDispatchResult {
+        #[serde(default)]
+        dispatches: Vec<Dispatch>,
+        #[serde(default)]
+        timed_out: bool,
+    },
     IncompatibleEntities(IncompatibleEntitiesReport),
     AgentDiagnostics(AgentDiagnosticsSnapshot),
     DatabaseBackedUp {
@@ -1544,6 +1578,13 @@ pub enum MeshFrame {
         #[serde(default)]
         rel_dir: String,
     },
+    /// **L3 Dispatch State Replication**: owner-authoritative push of a sanitized `Dispatch`
+    /// record (`payload` truncated to `<= 200` chars). Receivers MUST verify the authenticated
+    /// sender matches `dispatch.resolved_server_id`.
+    DispatchUpdated {
+        #[serde(default)]
+        dispatch: Box<Dispatch>,
+    },
     Heartbeat {
         node_id: NodeId,
         timestamp: DateTime<Utc>,
@@ -1808,6 +1849,9 @@ pub enum RunnerResponse {
         /// None" from "omitted by an older runner").
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         detected_agent_checked: bool,
+        /// Exit code reported by shell integration OSC 133 D within `(since_offset, next_offset]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_command_exit_code: Option<i32>,
     },
     Ok,
     Unsupported {

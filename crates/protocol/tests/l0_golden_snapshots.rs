@@ -634,6 +634,7 @@ fn l0_runner_golden_snapshots_match() {
             working_dir: None,
             detected_agent: None,
             detected_agent_checked: false,
+            last_command_exit_code: None,
         },
     );
     assert_golden("runner_ok", &RunnerResponse::Ok);

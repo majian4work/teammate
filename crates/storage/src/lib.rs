@@ -230,6 +230,25 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_team_messages_team_created
                 ON team_messages (team_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS dispatches (
+                id TEXT PRIMARY KEY,
+                origin_kind TEXT NOT NULL,
+                origin_pane_id TEXT NOT NULL DEFAULT '',
+                resolved_pane_id TEXT NOT NULL,
+                resolved_server_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_full TEXT NOT NULL DEFAULT '',
+                started_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_dispatches_started
+                ON dispatches (started_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_dispatches_origin_pane
+                ON dispatches (origin_pane_id, started_at_ms DESC);
             "#,
         )?;
 
@@ -1943,15 +1962,227 @@ impl Store {
         Ok(out)
     }
 
-    /// Update a single `TeamDispatch` inside its parent `TeamMessage`, returning the updated
-    /// `(team_id, TeamDispatch)` if found.
+    /// Persist a `Dispatch` record (storing the wire-sanitized preview in `payload_json`
+    /// and optionally the full payload strictly on the owner in `payload_full`), and mirror
+    /// the latest state into its parent `TeamMessage` when `origin` is `TeamMessage`.
+    pub fn upsert_dispatch(
+        &self,
+        dispatch: &tmate_domain::Dispatch,
+        full_payload: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let sanitized = dispatch.wire_sanitized();
+        let json = serde_json::to_string(&sanitized)?;
+        let (origin_kind, origin_pane_id) = match &sanitized.origin {
+            tmate_domain::DispatchOrigin::TeamMessage { .. } => ("team_message", ""),
+            tmate_domain::DispatchOrigin::Mcp { caller_pane_id } => {
+                ("mcp", caller_pane_id.as_str())
+            }
+            tmate_domain::DispatchOrigin::Cli => ("cli", ""),
+        };
+        let status_str = serde_json::to_string(&sanitized.status)
+            .unwrap_or_else(|_| "\"queued\"".into())
+            .trim_matches('"')
+            .to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            if let Some(full) = full_payload {
+                conn.execute(
+                    "INSERT INTO dispatches (
+                        id, origin_kind, origin_pane_id, resolved_pane_id, resolved_server_id,
+                        status, payload_full, started_at_ms, updated_at_ms, payload_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    ON CONFLICT(id) DO UPDATE SET
+                        origin_kind = excluded.origin_kind,
+                        origin_pane_id = excluded.origin_pane_id,
+                        resolved_pane_id = excluded.resolved_pane_id,
+                        resolved_server_id = excluded.resolved_server_id,
+                        status = excluded.status,
+                        payload_full = excluded.payload_full,
+                        started_at_ms = excluded.started_at_ms,
+                        updated_at_ms = excluded.updated_at_ms,
+                        payload_json = excluded.payload_json",
+                    params![
+                        sanitized.id,
+                        origin_kind,
+                        origin_pane_id,
+                        sanitized.resolved_pane_id,
+                        sanitized.resolved_server_id,
+                        status_str,
+                        full,
+                        sanitized.started_at_ms,
+                        now_ms,
+                        json,
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO dispatches (
+                        id, origin_kind, origin_pane_id, resolved_pane_id, resolved_server_id,
+                        status, payload_full, started_at_ms, updated_at_ms, payload_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9)
+                    ON CONFLICT(id) DO UPDATE SET
+                        origin_kind = excluded.origin_kind,
+                        origin_pane_id = excluded.origin_pane_id,
+                        resolved_pane_id = excluded.resolved_pane_id,
+                        resolved_server_id = excluded.resolved_server_id,
+                        status = excluded.status,
+                        started_at_ms = excluded.started_at_ms,
+                        updated_at_ms = excluded.updated_at_ms,
+                        payload_json = excluded.payload_json",
+                    params![
+                        sanitized.id,
+                        origin_kind,
+                        origin_pane_id,
+                        sanitized.resolved_pane_id,
+                        sanitized.resolved_server_id,
+                        status_str,
+                        sanitized.started_at_ms,
+                        now_ms,
+                        json,
+                    ],
+                )?;
+            }
+        }
+        // Keep embedded `TeamMessage.dispatches` synchronized for Team Chat rendering.
+        let msg_id = match &sanitized.origin {
+            tmate_domain::DispatchOrigin::TeamMessage { message_id, .. }
+                if !message_id.is_empty() =>
+            {
+                Some(message_id.as_str())
+            }
+            _ if !sanitized.message_id.is_empty() => Some(sanitized.message_id.as_str()),
+            _ => None,
+        };
+        if let Some(mid) = msg_id
+            && let Some(mut msg) = self.get_team_message(mid)?
+        {
+            let mut replaced = false;
+            for existing in &mut msg.dispatches {
+                if existing.id == sanitized.id {
+                    *existing = sanitized.clone();
+                    replaced = true;
+                    break;
+                }
+            }
+            if replaced {
+                self.upsert_team_message(&msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_dispatch(
+        &self,
+        dispatch_id: &str,
+    ) -> Result<Option<tmate_domain::Dispatch>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM dispatches WHERE id = ?1",
+                params![dispatch_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StorageError::from))
+            .transpose()
+    }
+
+    pub fn get_dispatch_full_payload(
+        &self,
+        dispatch_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_full FROM dispatches WHERE id = ?1",
+                params![dispatch_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.filter(|s| !s.is_empty()))
+    }
+
+    pub fn list_dispatches(
+        &self,
+        origin_pane_id: Option<&str>,
+        status: Option<tmate_domain::DispatchStatus>,
+        limit: usize,
+    ) -> Result<Vec<tmate_domain::Dispatch>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let status_str = status.map(|st| {
+            serde_json::to_string(&st)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string()
+        });
+        let lim = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        match (origin_pane_id.filter(|s| !s.is_empty()), status_str) {
+            (Some(pid), Some(st)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM dispatches
+                     WHERE origin_pane_id = ?1 AND status = ?2
+                     ORDER BY started_at_ms DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![pid, st, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(d) = serde_json::from_str::<tmate_domain::Dispatch>(&r?) {
+                        out.push(d);
+                    }
+                }
+            }
+            (Some(pid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM dispatches
+                     WHERE origin_pane_id = ?1
+                     ORDER BY started_at_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![pid, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(d) = serde_json::from_str::<tmate_domain::Dispatch>(&r?) {
+                        out.push(d);
+                    }
+                }
+            }
+            (None, Some(st)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM dispatches
+                     WHERE status = ?1
+                     ORDER BY started_at_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![st, lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(d) = serde_json::from_str::<tmate_domain::Dispatch>(&r?) {
+                        out.push(d);
+                    }
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM dispatches
+                     ORDER BY started_at_ms DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![lim], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    if let Ok(d) = serde_json::from_str::<tmate_domain::Dispatch>(&r?) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Update a single `Dispatch` inside its parent `TeamMessage` (and `dispatches` table),
+    /// returning the updated `(team_id, Dispatch)` if found.
     pub fn update_team_dispatch(
         &self,
         dispatch_id: &str,
         status: tmate_domain::DispatchStatus,
         output_excerpt: Option<String>,
         finished_at_ms: Option<i64>,
-    ) -> Result<Option<(String, tmate_domain::TeamDispatch)>, StorageError> {
+    ) -> Result<Option<(String, tmate_domain::Dispatch)>, StorageError> {
         let target_msg: Option<tmate_domain::TeamMessage> = {
             let conn = self.conn.lock().expect("store mutex poisoned");
             let mut stmt = conn.prepare(
@@ -1989,7 +2220,7 @@ impl Store {
             }
         }
         if let Some(d) = updated_dispatch {
-            self.upsert_team_message(&msg)?;
+            self.upsert_dispatch(&d, None)?;
             Ok(Some((msg.team_id, d)))
         } else {
             Ok(None)
@@ -2439,7 +2670,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 label: "backend".into(),
             }],
-            dispatches: vec![tmate_domain::TeamDispatch {
+            dispatches: vec![tmate_domain::Dispatch {
                 id: "tdsp-1".into(),
                 message_id: "tmsg-1".into(),
                 target: tmate_domain::MentionTarget::Pane {
@@ -2453,6 +2684,7 @@ mod tests {
                 output_excerpt: String::new(),
                 started_at_ms: 1_010,
                 finished_at_ms: None,
+                ..Default::default()
             }],
             reply_to_message_id: None,
             hop_depth: 0,

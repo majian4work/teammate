@@ -860,11 +860,13 @@ impl TmatedEngine {
                         working_dir,
                         detected_agent,
                         detected_agent_checked,
+                        last_command_exit_code,
                     }) => {
                         if data.is_empty()
                             && !exited
                             && !detected_agent_checked
                             && working_dir.is_none()
+                            && last_command_exit_code.is_none()
                             && let Some(deadline) = wait_deadline
                         {
                             let now = std::time::Instant::now();
@@ -905,6 +907,7 @@ impl TmatedEngine {
                             data,
                             exited,
                             exit_code,
+                            last_command_exit_code,
                         });
                     }
                     Ok(RunnerResponse::Error { message }) => {

@@ -86,7 +86,12 @@ impl TmatedEngine {
                     idempotency_key: None,
                     request: *request,
                 };
-                let response = self.handle_request_inner(env, true).await;
+                let response = self
+                    .handle_request_inner(
+                        env,
+                        authenticated_peer_node_id.or(Some(origin_node_id.as_str())),
+                    )
+                    .await;
                 MeshFrame::ForwardResponse {
                     response: Box::new(response),
                 }
@@ -141,6 +146,30 @@ impl TmatedEngine {
                         "rel_dir": rel_dir,
                     }),
                 );
+                MeshFrame::Heartbeat {
+                    node_id: self.node_id.clone(),
+                    timestamp: Utc::now(),
+                }
+            }
+            MeshFrame::DispatchUpdated { dispatch } => {
+                let resource = if dispatch.resolved_pane_id.is_empty() {
+                    ResourceRef::local_node()
+                } else {
+                    ResourceRef::Pane {
+                        pane_id: dispatch.resolved_pane_id.clone(),
+                    }
+                };
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ForwardRequest {
+                        kind: "DispatchUpdated",
+                        claimed_origin_node_id: None,
+                    },
+                    &resource,
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
+                self.handle_incoming_dispatch_updated(*dispatch, authenticated_peer_node_id);
                 MeshFrame::Heartbeat {
                     node_id: self.node_id.clone(),
                     timestamp: Utc::now(),
@@ -1102,11 +1131,22 @@ fn classify_forwarded_request(
                 team_id: team_id.clone(),
             },
         ),
-        ClientRequest::CreateTeam { .. } | ClientRequest::CancelTeamDispatch { .. } => (
+        ClientRequest::CreateTeam { .. }
+        | ClientRequest::CancelDispatch { .. }
+        | ClientRequest::AwaitDispatch { .. }
+        | ClientRequest::ListDispatches { .. } => (
             Action::TeamChatSend {
                 claimed_origin_node_id: origin,
             },
             ResourceRef::local_node(),
+        ),
+        ClientRequest::CreateDispatch { target_pane_id, .. } => (
+            Action::TeamChatSend {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Pane {
+                pane_id: target_pane_id.clone(),
+            },
         ),
         ClientRequest::RequestDynamicCredentialUse { .. }
         | ClientRequest::ToggleDynamicCredential { .. } => (

@@ -15,10 +15,11 @@ fn spawn_lock() -> &'static tokio::sync::Mutex<()> {
 }
 use thiserror::Error;
 use tmate_domain::{
-    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, DynamicCredentialKind,
-    HindsightConfig, LocalVenv, MemoryEntry, MemoryKind, MentionTarget, PaneId, PaneRecord,
-    PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, Team, TeamDispatch, TeamId,
-    TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
+    ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, Dispatch, DispatchMode,
+    DispatchOrigin, DispatchStatus, DynamicCredentialKind, HindsightConfig, LocalVenv, MemoryEntry,
+    MemoryKind, MentionTarget, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind, ServerId,
+    ServerRecord, Team, TeamId, TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId,
+    WorkspaceRecord,
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
@@ -1725,20 +1726,85 @@ impl TmateClient {
         }
     }
 
-    pub async fn cancel_team_dispatch(
+    pub async fn create_dispatch(
+        &self,
+        target_pane_id: PaneId,
+        payload: String,
+        mode: DispatchMode,
+        origin: DispatchOrigin,
+        deadline_s: Option<u32>,
+        parent_dispatch_id: Option<String>,
+    ) -> Result<Dispatch, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::CreateDispatch {
+                target_pane_id,
+                payload,
+                mode,
+                origin,
+                deadline_s,
+                parent_dispatch_id,
+            })
+            .await?
+        {
+            ClientResponse::Dispatch(d) => Ok(*d),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn await_dispatch(
+        &self,
+        dispatch_ids: Vec<String>,
+        timeout_s: Option<u32>,
+    ) -> Result<(Vec<Dispatch>, bool), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::AwaitDispatch {
+                dispatch_ids,
+                timeout_s,
+            })
+            .await?
+        {
+            ClientResponse::AwaitDispatchResult {
+                dispatches,
+                timed_out,
+            } => Ok((dispatches, timed_out)),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_dispatches(
+        &self,
+        origin_pane_id: Option<PaneId>,
+        status: Option<DispatchStatus>,
+    ) -> Result<Vec<Dispatch>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListDispatches {
+                origin_pane_id,
+                status,
+            })
+            .await?
+        {
+            ClientResponse::Dispatches(ds) => Ok(ds),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn cancel_dispatch(
         &self,
         dispatch_id: String,
         interrupt_and_send: bool,
-    ) -> Result<TeamDispatch, ClientError> {
+    ) -> Result<Dispatch, ClientError> {
         self.ensure_connected().await?;
         match self
-            .send(ClientRequest::CancelTeamDispatch {
+            .send(ClientRequest::CancelDispatch {
                 dispatch_id,
                 interrupt_and_send,
             })
             .await?
         {
-            ClientResponse::TeamDispatch(d) => Ok(*d),
+            ClientResponse::Dispatch(d) => Ok(*d),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

@@ -18,7 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use tmate_domain::{
-    DispatchStatus, PaneRecord, PaneStatus, Team, TeamDispatch, TeamKind, TeamMember, TeamMessage,
+    Dispatch, DispatchStatus, PaneRecord, PaneStatus, Team, TeamKind, TeamMember, TeamMessage,
     TeamMessageAuthor, new_id,
 };
 use tmate_i18n::{TextKey, t};
@@ -961,7 +961,7 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move {
                     client
-                        .cancel_team_dispatch(dispatch_id, interrupt_and_send)
+                        .cancel_dispatch(dispatch_id, interrupt_and_send)
                         .await
                 })
                 .await;
@@ -2901,7 +2901,7 @@ impl TmateApp {
 
     fn render_dispatch_card(
         &self,
-        dispatch: &TeamDispatch,
+        dispatch: &Dispatch,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let loc = self.locale;
@@ -2910,7 +2910,14 @@ impl TmateApp {
                 t(loc, TextKey::TeamDispatchQueued),
                 cx.theme().muted_foreground,
             ),
+            DispatchStatus::Sent => (
+                t(loc, TextKey::TeamDispatchQueued),
+                cx.theme().muted_foreground,
+            ),
             DispatchStatus::Running => (t(loc, TextKey::TeamDispatchRunning), cx.theme().primary),
+            DispatchStatus::Undelivered => {
+                (t(loc, TextKey::TeamDispatchFailed), cx.theme().warning)
+            }
             DispatchStatus::Done => (t(loc, TextKey::TeamDispatchDone), cx.theme().primary),
             DispatchStatus::Failed => (t(loc, TextKey::TeamDispatchFailed), cx.theme().danger),
             DispatchStatus::Cancelled => (

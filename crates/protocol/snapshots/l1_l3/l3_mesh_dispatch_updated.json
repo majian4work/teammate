@@ -1,0 +1,36 @@
+{
+  "type": "dispatch_updated",
+  "dispatch": {
+    "id": "dsp-1",
+    "message_id": "tmsg-1",
+    "origin": {
+      "kind": "team_message",
+      "team_id": "team-1",
+      "message_id": "tmsg-1"
+    },
+    "mode": "pty",
+    "target": {
+      "kind": "pane",
+      "server_id": "node-owner",
+      "pane_id": "pane-target",
+      "label": "bmg-dev/w1/t1/p1"
+    },
+    "resolved_pane_id": "pane-target",
+    "resolved_server_id": "node-owner",
+    "resolved_addr": "bmg-dev/w1/t1/p1",
+    "payload": "run cargo test",
+    "status": "running",
+    "output_excerpt": "",
+    "started_at_ms": 1700000000000,
+    "sent_at_ms": 1700000000100,
+    "acked_at_ms": 1700000000500,
+    "last_activity_ms": 1700000001000,
+    "finished_at_ms": null,
+    "deadline_s": 300,
+    "parent_dispatch_id": null,
+    "error_code": null,
+    "error_message": null,
+    "exit_code": null,
+    "no_completion_signal": false
+  }
+}

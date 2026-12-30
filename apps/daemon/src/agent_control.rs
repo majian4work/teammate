@@ -72,18 +72,24 @@ pub struct AgentControlRuntime {
     bootstrapped_panes: Mutex<HashSet<String>>,
     /// Per-runner bounded deduplication window for `(runner_id, seq)` hook deliveries.
     seen_hooks: Mutex<HashMap<String, SeenHookWindow>>,
+    /// Panes currently inside an active agent turn (`TurnStarted` without `TurnCompleted`).
+    in_turn_panes: Mutex<HashSet<String>>,
     diagnostics: Mutex<DiagnosticsState>,
+    turn_started_tx: broadcast::Sender<String>,
     turn_completed_tx: broadcast::Sender<String>,
 }
 
 impl Default for AgentControlRuntime {
     fn default() -> Self {
+        let (turn_started_tx, _) = broadcast::channel(256);
         let (turn_completed_tx, _) = broadcast::channel(256);
         Self {
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_panes: Mutex::new(HashSet::new()),
             seen_hooks: Mutex::new(HashMap::new()),
+            in_turn_panes: Mutex::new(HashSet::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
+            turn_started_tx,
             turn_completed_tx,
         }
     }
@@ -158,7 +164,37 @@ impl AgentControlRuntime {
         Some(lines.join("\n"))
     }
 
+    pub fn notify_turn_started(&self, pane_id: &str) {
+        if !pane_id.is_empty() {
+            let mut set = self
+                .in_turn_panes
+                .lock()
+                .expect("agent_control in_turn_panes lock");
+            set.insert(pane_id.to_string());
+        }
+        let _ = self.turn_started_tx.send(pane_id.to_string());
+    }
+
+    pub fn subscribe_turn_started(&self) -> broadcast::Receiver<String> {
+        self.turn_started_tx.subscribe()
+    }
+
+    pub fn is_in_turn(&self, pane_id: &str) -> bool {
+        let set = self
+            .in_turn_panes
+            .lock()
+            .expect("agent_control in_turn_panes lock");
+        set.contains(pane_id)
+    }
+
     pub fn notify_turn_completed(&self, pane_id: &str) {
+        if !pane_id.is_empty() {
+            let mut set = self
+                .in_turn_panes
+                .lock()
+                .expect("agent_control in_turn_panes lock");
+            set.remove(pane_id);
+        }
         let _ = self.turn_completed_tx.send(pane_id.to_string());
     }
 
@@ -769,6 +805,7 @@ impl TmatedEngine {
                     sess.status = PaneStatus::Running;
                     sess.unread_completed = false;
                     changed = true;
+                    self.agent_control.notify_turn_started(&event.pane_id);
                 }
                 Some(AgentHookEventKind::ToolStarted) => {
                     sess.status = PaneStatus::Running;
@@ -815,6 +852,10 @@ impl TmatedEngine {
                 sess.version = sess.version.saturating_add(1);
                 let _ = self.store.upsert_pane(&sess);
             }
+        } else if matches!(event.kind, Some(AgentHookEventKind::TurnStarted))
+            && !event.pane_id.is_empty()
+        {
+            self.agent_control.notify_turn_started(&event.pane_id);
         } else if matches!(
             event.kind,
             Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded)

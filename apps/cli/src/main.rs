@@ -1911,7 +1911,7 @@ async fn main() -> anyhow::Result<()> {
                 dispatch_id,
                 interrupt,
             } => {
-                let d = client.cancel_team_dispatch(dispatch_id, interrupt).await?;
+                let d = client.cancel_dispatch(dispatch_id, interrupt).await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&d)?);
                 } else {

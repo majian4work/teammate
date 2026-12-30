@@ -1,17 +1,15 @@
 //! Daemon-managed Teams, Team Chat `@mention` resolution, per-pane FIFO dispatch queue,
 //! bracketed-paste PTY injection (local & Mesh-relayed), and ANSI-stripped output capture.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
 use tmate_domain::{
-    DispatchStatus, MentionTarget, PaneId, PaneRecord, PaneStatus, Team, TeamDispatch, TeamId,
-    TeamKind, TeamMember, TeamMessage, TeamMessageAuthor, WorkspaceId, new_id,
+    Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MAX_DISPATCH_PAYLOAD_BYTES,
+    MentionTarget, PaneId, PaneRecord, PaneStatus, Team, TeamId, TeamKind, TeamMember, TeamMessage,
+    TeamMessageAuthor, WorkspaceId, new_id, truncate_dispatch_payload_preview,
 };
 use tmate_protocol::ClientResponse;
-use tokio::sync::watch;
 
 use crate::{TmatedEngine, err_resp};
 
@@ -19,21 +17,7 @@ use crate::{TmatedEngine, err_resp};
 pub const MAX_TEAM_HOP_DEPTH: u32 = 3;
 
 const MAX_EXCERPT_LINES: usize = 40;
-const MAX_EXCERPT_BYTES: usize = 4096;
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingDispatch {
-    pub dispatch: TeamDispatch,
-    pub prompt_body: String,
-}
-
-#[derive(Default)]
-pub(crate) struct TeamDispatchRuntime {
-    /// Currently running dispatch per `pane_id` -> `(dispatch_id, cancel_tx)`.
-    active: BTreeMap<String, (String, watch::Sender<bool>)>,
-    /// FIFO queue of waiting dispatches per `pane_id`.
-    queues: BTreeMap<String, VecDeque<PendingDispatch>>,
-}
+const MAX_EXCERPT_BYTES: usize = 64 * 1024;
 
 impl TmatedEngine {
     /// Resolve any server reference (`"local"`, canonical `server_slug`, local SSH alias,
@@ -484,31 +468,54 @@ impl TmatedEngine {
         };
 
         let mut dispatches = Vec::with_capacity(resolved_targets.len());
-        let mut to_enqueue = Vec::with_capacity(resolved_targets.len());
+        let mut to_enqueue: Vec<(Dispatch, String)> = Vec::with_capacity(resolved_targets.len());
         let clean_prompt = strip_leading_mentions(&body_trimmed);
         let prompt_to_send = if clean_prompt.is_empty() {
             body_trimmed.clone()
         } else {
             clean_prompt
         };
+        if prompt_to_send.len() > MAX_DISPATCH_PAYLOAD_BYTES && !resolved_targets.is_empty() {
+            return ClientResponse::Error {
+                code: "payload_too_large".into(),
+                message: format!(
+                    "Dispatch payload exceeds maximum size of {} bytes",
+                    MAX_DISPATCH_PAYLOAD_BYTES
+                ),
+            };
+        }
 
         for (target, sess) in resolved_targets {
             let canonical_server_id = canonicalize_server_id(&sess.server_id, &self.node_id);
-            let dispatch = TeamDispatch {
-                id: new_id("tdsp"),
+            let resolved_addr = self.resolve_pane_display_addr(&sess);
+            let dispatch = Dispatch {
+                id: new_id("dsp"),
                 message_id: msg_id.clone(),
+                origin: DispatchOrigin::TeamMessage {
+                    team_id: team_id.clone(),
+                    message_id: msg_id.clone(),
+                },
+                mode: DispatchMode::Pty,
                 target,
                 resolved_pane_id: sess.id.clone(),
                 resolved_server_id: canonical_server_id,
+                resolved_addr,
+                payload: truncate_dispatch_payload_preview(&prompt_to_send),
                 status: DispatchStatus::Queued,
                 output_excerpt: String::new(),
                 started_at_ms: now,
+                sent_at_ms: None,
+                acked_at_ms: None,
+                last_activity_ms: None,
                 finished_at_ms: None,
+                deadline_s: None,
+                parent_dispatch_id: None,
+                error_code: None,
+                error_message: None,
+                exit_code: None,
+                no_completion_signal: false,
             };
-            to_enqueue.push(PendingDispatch {
-                dispatch: dispatch.clone(),
-                prompt_body: prompt_to_send.clone(),
-            });
+            to_enqueue.push((dispatch.clone(), prompt_to_send.clone()));
             dispatches.push(dispatch);
         }
 
@@ -539,6 +546,7 @@ impl TmatedEngine {
         if needs_chain_approval && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
         {
             let team_name = team.name.clone();
+            let team_kind = team.kind;
             let tid = team_id.clone();
             let mid = msg.id.clone();
             let target_count = to_enqueue.len();
@@ -573,8 +581,10 @@ impl TmatedEngine {
                     .await;
                 match decision {
                     Ok(true) => {
-                        for pending in to_enqueue {
-                            engine.enqueue_team_dispatch(pending);
+                        for (dispatch, full_payload) in to_enqueue {
+                            engine
+                                .start_team_message_dispatch(team_kind, dispatch, full_payload)
+                                .await;
                         }
                     }
                     other => {
@@ -584,22 +594,19 @@ impl TmatedEngine {
                             Ok(true) => unreachable!(),
                         };
                         let finished = Utc::now().timestamp_millis();
-                        for pending in to_enqueue {
-                            if let Ok(Some((team_id, dispatch))) =
-                                engine.store.update_team_dispatch(
-                                    &pending.dispatch.id,
-                                    DispatchStatus::Cancelled,
-                                    Some(reason.clone()),
-                                    Some(finished),
-                                )
-                            {
+                        for (mut dispatch, _) in to_enqueue {
+                            dispatch.status = DispatchStatus::Cancelled;
+                            dispatch.finished_at_ms = Some(finished);
+                            dispatch.error_code = Some("approval_rejected".into());
+                            dispatch.error_message = Some(reason.clone());
+                            if engine.store.upsert_dispatch(&dispatch, None).is_ok() {
                                 engine.emit_event(
-                                    "team.dispatch_updated",
+                                    "dispatch.updated",
                                     &dispatch.id,
                                     reason.clone(),
                                     serde_json::json!({
-                                        "team_id": team_id,
-                                        "dispatch": dispatch,
+                                        "team_id": tid,
+                                        "dispatch": dispatch.wire_sanitized(),
                                     }),
                                 );
                             }
@@ -611,120 +618,14 @@ impl TmatedEngine {
                 }
             });
         } else {
-            // Enqueue each resolved dispatch into its per-pane FIFO queue.
-            for pending in to_enqueue {
-                self.enqueue_team_dispatch(pending);
+            // Enqueue each resolved dispatch into its owner-authoritative per-pane FIFO queue.
+            for (dispatch, full_payload) in to_enqueue {
+                self.start_team_message_dispatch(team.kind, dispatch, full_payload)
+                    .await;
             }
         }
 
         ClientResponse::TeamMessage(Box::new(msg))
-    }
-
-    pub(crate) async fn handle_cancel_team_dispatch(
-        &self,
-        dispatch_id: String,
-        interrupt_and_send: bool,
-    ) -> ClientResponse {
-        let mut cancelled_session: Option<String> = None;
-        let mut removed_from_queue = false;
-        let mut promoted_queued: Option<TeamDispatch> = None;
-        let mut interrupted_active_id: Option<String> = None;
-
-        {
-            let mut rt = self
-                .team_dispatch_runtime
-                .lock()
-                .expect("team dispatch mutex poisoned");
-            // 1. Check queued dispatches first.
-            let mut matched_sess_id: Option<String> = None;
-            for (sess_id, q) in &mut rt.queues {
-                if let Some(pos) = q.iter().position(|p| p.dispatch.id == dispatch_id) {
-                    if !interrupt_and_send {
-                        q.remove(pos);
-                        removed_from_queue = true;
-                    } else {
-                        if let Some(item) = q.remove(pos) {
-                            promoted_queued = Some(item.dispatch.clone());
-                            q.push_front(item);
-                        }
-                        matched_sess_id = Some(sess_id.clone());
-                    }
-                    break;
-                }
-            }
-            if let Some(sess_id) = matched_sess_id
-                && let Some((active_id, cancel_tx)) = rt.active.get(&sess_id)
-            {
-                interrupted_active_id = Some(active_id.clone());
-                let _ = cancel_tx.send(true);
-                cancelled_session = Some(sess_id);
-            }
-            // 2. Check active running dispatches.
-            if !removed_from_queue && promoted_queued.is_none() && cancelled_session.is_none() {
-                for (sess_id, (active_id, cancel_tx)) in &rt.active {
-                    if active_id == &dispatch_id {
-                        let _ = cancel_tx.send(true);
-                        cancelled_session = Some(sess_id.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        if interrupt_and_send && let Some(sid) = cancelled_session {
-            // Send Ctrl+C to interrupt current command on the pane.
-            let _ = self.handle_write_terminal(sid, vec![0x03], false).await;
-        }
-
-        let now = Utc::now().timestamp_millis();
-        // If `interrupt_and_send` promoted a queued dispatch, cancel the interrupted active
-        // dispatch (if any) and leave the promoted queued dispatch untouched so it runs next.
-        if let Some(promoted) = promoted_queued {
-            if let Some(active_id) = interrupted_active_id
-                && let Ok(Some((team_id, cancelled))) = self.store.update_team_dispatch(
-                    &active_id,
-                    DispatchStatus::Cancelled,
-                    None,
-                    Some(now),
-                )
-            {
-                self.emit_event(
-                    "team.dispatch_updated",
-                    &cancelled.id,
-                    format!("Interrupted dispatch {}", cancelled.id),
-                    serde_json::json!({ "team_id": team_id, "dispatch": cancelled }),
-                );
-                if let Ok(Some(msg)) = self.store.get_team_message(&cancelled.message_id) {
-                    self.replicate_team_message(&msg);
-                }
-            }
-            return ClientResponse::TeamDispatch(Box::new(promoted));
-        }
-
-        match self.store.update_team_dispatch(
-            &dispatch_id,
-            DispatchStatus::Cancelled,
-            None,
-            Some(now),
-        ) {
-            Ok(Some((team_id, dispatch))) => {
-                self.emit_event(
-                    "team.dispatch_updated",
-                    &dispatch.id,
-                    format!("Cancelled dispatch {}", dispatch.id),
-                    serde_json::json!({ "team_id": team_id, "dispatch": dispatch }),
-                );
-                if let Ok(Some(msg)) = self.store.get_team_message(&dispatch.message_id) {
-                    self.replicate_team_message(&msg);
-                }
-                ClientResponse::TeamDispatch(Box::new(dispatch))
-            }
-            Ok(None) => ClientResponse::Error {
-                code: "dispatch_not_found".into(),
-                message: format!("Dispatch '{dispatch_id}' not found"),
-            },
-            Err(e) => err_resp("cancel_team_dispatch", e),
-        }
     }
 
     fn resolve_member_server_id(&self, workspace_id: &str, requested_server_id: &str) -> String {
@@ -848,7 +749,7 @@ impl TmatedEngine {
         );
     }
 
-    fn replicate_team_message(&self, msg: &TeamMessage) {
+    pub(crate) fn replicate_team_message(&self, msg: &TeamMessage) {
         if let Ok(json) = serde_json::to_string(msg) {
             let _ =
                 self.store
@@ -860,227 +761,6 @@ impl TmatedEngine {
             format!("Team message in {}", msg.team_id),
             serde_json::json!({ "team_id": msg.team_id, "message": msg }),
         );
-    }
-
-    fn enqueue_team_dispatch(&self, pending: PendingDispatch) {
-        let pane_id = pending.dispatch.resolved_pane_id.clone();
-        let should_start = {
-            let mut rt = self
-                .team_dispatch_runtime
-                .lock()
-                .expect("team dispatch mutex poisoned");
-            rt.queues
-                .entry(pane_id.clone())
-                .or_default()
-                .push_back(pending);
-            !rt.active.contains_key(&pane_id)
-        };
-        if should_start {
-            self.start_next_dispatch_for_pane(pane_id);
-        }
-    }
-
-    fn start_next_dispatch_for_pane(&self, pane_id: String) {
-        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
-            return;
-        };
-        let next = {
-            let mut rt = self
-                .team_dispatch_runtime
-                .lock()
-                .expect("team dispatch mutex poisoned");
-            if rt.active.contains_key(&pane_id) {
-                return;
-            }
-            let Some(item) = rt.queues.get_mut(&pane_id).and_then(|q| q.pop_front()) else {
-                rt.queues.remove(&pane_id);
-                return;
-            };
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            rt.active
-                .insert(pane_id.clone(), (item.dispatch.id.clone(), cancel_tx));
-            (item, cancel_rx)
-        };
-
-        tokio::spawn(async move {
-            let (pending, cancel_rx) = next;
-            engine.run_single_dispatch(pending, cancel_rx).await;
-
-            // Mark slot free and drain next queued item for this pane.
-            {
-                let mut rt = engine
-                    .team_dispatch_runtime
-                    .lock()
-                    .expect("team dispatch mutex poisoned");
-                rt.active.remove(&pane_id);
-            }
-            engine.start_next_dispatch_for_pane(pane_id);
-        });
-    }
-
-    async fn run_single_dispatch(
-        self: &Arc<Self>,
-        pending: PendingDispatch,
-        mut cancel_rx: watch::Receiver<bool>,
-    ) {
-        let pane_id = pending.dispatch.resolved_pane_id.clone();
-        let dispatch_id = pending.dispatch.id.clone();
-
-        // Transition Queued -> Running.
-        if let Ok(Some((team_id, d))) =
-            self.store
-                .update_team_dispatch(&dispatch_id, DispatchStatus::Running, None, None)
-        {
-            self.emit_event(
-                "team.dispatch_updated",
-                &d.id,
-                format!("Dispatch {} running on {}", d.id, pane_id),
-                serde_json::json!({ "team_id": team_id, "dispatch": d }),
-            );
-        }
-
-        // Capture current PTY cursor before writing so we only collect output from this turn.
-        let mut cursor = match self
-            .handle_read_terminal(pane_id.clone(), u64::MAX, Some(0), false)
-            .await
-        {
-            ClientResponse::Terminal(chunk) => chunk.next_offset,
-            _ => 0,
-        };
-
-        // Format payload: bracketed paste for multiline prompts so CLI agents treat it as one turn.
-        let payload = format_prompt_for_pty(&pending.prompt_body);
-        let mut raw_buf: Vec<u8> = Vec::new();
-        let write_res = self
-            .handle_write_terminal(pane_id.clone(), payload, false)
-            .await;
-        if let ClientResponse::Error { message, .. } = write_res {
-            if message.contains("has no live runner")
-                && let Ok(Some(mut dead_sess)) = self.store.get_pane(&pane_id)
-            {
-                dead_sess.status = PaneStatus::Completed;
-                dead_sess.updated_at = Utc::now();
-                let _ = self.store.upsert_pane(&dead_sess);
-                self.prune_closed_pane_from_teams(&pane_id);
-            }
-            let now = Utc::now().timestamp_millis();
-            if let Ok(Some((team_id, d))) = self.store.update_team_dispatch(
-                &dispatch_id,
-                DispatchStatus::Failed,
-                Some(format!("Dispatch write failed: {message}")),
-                Some(now),
-            ) {
-                self.emit_event(
-                    "team.dispatch_updated",
-                    &d.id,
-                    format!("Dispatch {} failed", d.id),
-                    serde_json::json!({ "team_id": team_id, "dispatch": d }),
-                );
-                if let Ok(Some(msg)) = self.store.get_team_message(&d.message_id) {
-                    self.replicate_team_message(&msg);
-                }
-            }
-            return;
-        }
-
-        // Collect output delta until deterministic hook TurnCompleted, quiet timeout fallback,
-        // exit, cancellation, or max cap.
-        let mut turn_done_rx = self.agent_control.subscribe_turn_completed();
-        let started = Instant::now();
-        let mut last_output = Instant::now();
-        let mut received_any = false;
-        let max_wait = Duration::from_secs(60);
-        let quiet_after_output = Duration::from_millis(2000);
-        let quiet_no_output = Duration::from_secs(5);
-
-        let mut final_status = DispatchStatus::Done;
-        let mut consecutive_errors = 0u32;
-
-        loop {
-            if *cancel_rx.borrow() {
-                final_status = DispatchStatus::Cancelled;
-                break;
-            }
-            if started.elapsed() >= max_wait {
-                break;
-            }
-            let quiet_limit = if received_any {
-                quiet_after_output
-            } else {
-                quiet_no_output
-            };
-            if last_output.elapsed() >= quiet_limit {
-                break;
-            }
-
-            let read_fut = self.handle_read_terminal(pane_id.clone(), cursor, Some(350), false);
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        final_status = DispatchStatus::Cancelled;
-                        break;
-                    }
-                }
-                Ok(done_sid) = turn_done_rx.recv() => {
-                    if done_sid == pane_id {
-                        // Drain any trailing PTY bytes buffered right before the Stop hook fired.
-                        if let ClientResponse::Terminal(chunk) = self
-                            .handle_read_terminal(pane_id.clone(), cursor, Some(50), false)
-                            .await
-                            && !chunk.data.is_empty()
-                            && raw_buf.len() < 64 * 1024
-                        {
-                            raw_buf.extend_from_slice(&chunk.data);
-                        }
-                        break;
-                    }
-                }
-                resp = read_fut => {
-                    match resp {
-                        ClientResponse::Terminal(chunk) => {
-                            consecutive_errors = 0;
-                            if !chunk.data.is_empty() {
-                                received_any = true;
-                                last_output = Instant::now();
-                                if raw_buf.len() < 64 * 1024 {
-                                    raw_buf.extend_from_slice(&chunk.data);
-                                }
-                            }
-                            cursor = chunk.next_offset;
-                            if chunk.exited {
-                                break;
-                            }
-                        }
-                        ClientResponse::Error { .. } => {
-                            consecutive_errors += 1;
-                            if consecutive_errors >= 3 {
-                                final_status = DispatchStatus::Failed;
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let excerpt = clean_output_excerpt(&raw_buf, &pending.prompt_body);
-        let now = Utc::now().timestamp_millis();
-        if let Ok(Some((team_id, d))) =
-            self.store
-                .update_team_dispatch(&dispatch_id, final_status, Some(excerpt), Some(now))
-        {
-            self.emit_event(
-                "team.dispatch_updated",
-                &d.id,
-                format!("Dispatch {} {:?}", d.id, d.status),
-                serde_json::json!({ "team_id": team_id, "dispatch": d }),
-            );
-            if let Ok(Some(msg)) = self.store.get_team_message(&d.message_id) {
-                self.replicate_team_message(&msg);
-            }
-        }
     }
 }
 
