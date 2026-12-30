@@ -30,7 +30,7 @@ Layers are split by **endpoints × required version-skew tolerance**:
 - **Auth-First Mesh Security**: `tmated` / `tmate-mesh-sync` verifies mTLS identity (`auth_id == node_id`) and pairing *before* classifying L1/L3 incompatibility or recording peers in `IncompatibleRegistry`. Paired incompatible peers stay connected in an authenticated **L0 control-only session** that supports heartbeat, `Stage`/`Activate`, `OpStatus`, and **L0 artifact transfer frames** (`ListArtifacts`/`FetchArtifact`/`PushArtifact`).
 - **Two-Phase Upgrade & Idempotency**: every L0 write carries an `operation_id`, acquires a per-node upgrade lock, enforces timeout/cancellation, emits `OpProgress` + supports `OpStatus`, and returns structured error codes. `Stage` verifies SHA-256 and manifest signer (GitHub `SHA256SUMS` or paired node key); `Activate` preserves `*.prev`, runs health checks, and auto-rolls back on failure.
 - **Boot-Loop Guard**: `K` consecutive crashes within `N` minutes after an upgrade automatically revert to `*.prev` and restore the pre-upgrade SQLite WAL backup.
-- **Frozen SSH Contract**: install paths, `tmated --version --json`, `tmate daemon start|stop|status` semantics/exit codes, data directory layout, IPC endpoint naming, and Mesh ports are frozen as part of L0 and guarded by golden tests.
+- **Frozen SSH Contract**: install paths, `tmated --build-info`, `tmate status` / `tmate daemon stop|restart` semantics/exit codes, data directory layout, IPC endpoint naming, and Mesh ports are frozen as part of L0 and guarded by golden tests.
 
 ---
 
@@ -45,6 +45,6 @@ Layers are split by **endpoints × required version-skew tolerance**:
 ## 5. Automated Guards & CI Matrix
 
 - **Static Isolation Tests**: verify `L0` never references `L1`/`L2`/`L3` types, and `L2` never references `L1`/`L3` types.
-- **Four-Layer Golden Snapshots**: golden wire fixtures for `L0`, `L1`, `L2`, `L3` plus frozen SSH contract output (`tmated --version --json`, CLI exit codes).
+- **Four-Layer Golden Snapshots**: golden wire fixtures for `L0`, `L1`, `L2`, `L3` plus frozen SSH contract output (`tmated --build-info`, CLI exit codes).
 - **Cross-Version CI Matrix**: pins every published Epoch 1 release binary against `HEAD` and verifies bidirectional `Hello`, `Restart`, `Stage`/`Activate`, `Rollback`, and `OpStatus`.
 
