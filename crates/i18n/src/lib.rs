@@ -38,7 +38,6 @@ pub enum TextKey {
     AppTitle,
     NavWorkspaces,
     NavNeedsYou,
-    NavPullRequests,
     NavBots,
     NavServers,
     NavCredentials,
@@ -142,13 +141,11 @@ pub enum TextKey {
     EnvKeyPlaceholder,
     EnvKeyShortPlaceholder,
     EnvValuePlaceholder,
-    PrAutoLinked,
     WorkspaceNoneSelectedHint,
     ReviewCommentPlaceholder,
     WorkspaceTitlePlaceholder,
     SshInputPlaceholder,
     SelfImproveGoalPlaceholder,
-    PrTitlePlaceholder,
     BotNamePlaceholder,
     BotCronPlaceholder,
     BotPrecheckPlaceholder,
@@ -187,7 +184,6 @@ pub enum TextKey {
     TerminalScrollbackLinesNote,
     TerminalScrollbackLinesUnit,
     LabsSection,
-    LabsPrsDesc,
     LabsBotsDesc,
     LabsAgentDiagnostics,
     LabsAgentDiagnosticsDesc,
@@ -278,9 +274,6 @@ pub enum TextKey {
     ActionReprobe,
     ActionStartPane,
     ActionAddCustomCred,
-    ActionLinkPr,
-    ActionSyncPrs,
-    HideDraftPrs,
     ActionAddBot,
     ActionGeneratePlan,
     ActionLaunchSelfEvolve,
@@ -325,18 +318,6 @@ pub enum TextKey {
     ShortcutsConflictReplace,
     ShortcutsTerminalReservedWarn,
     ShortcutsNoMatches,
-    PrStateOpen,
-    PrStateDraft,
-    PrStateMerged,
-    PrStateClosed,
-    PrReviewApproved,
-    PrReviewChangesRequested,
-    PrReviewRequired,
-    PrCiPassing,
-    PrCiFailing,
-    PrCiPending,
-    PrCiUnknown,
-    PrConflicts,
     ConfirmRemoveAction,
     ConfirmDeleteAction,
     MoreActionsTooltip,
@@ -368,7 +349,6 @@ pub enum TextKey {
     EmptyNoMatchingFiles,
     EmptyNoChanges,
     EmptyNoApprovals,
-    EmptyNoPrs,
     EmptyNoBots,
     RoleActive,
     RoleStandby,
@@ -526,10 +506,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NavNeedsYou) => "Needs You",
         (Locale::ZhCn, TextKey::NavNeedsYou) => "待你处理",
-
-        (Locale::En, TextKey::NavPullRequests) => "Pull Requests",
-        (Locale::ZhCn, TextKey::NavPullRequests) => "拉取请求 (PR)",
-
         (Locale::En, TextKey::NavBots) => "Bots & Rules",
         (Locale::ZhCn, TextKey::NavBots) => "自动化 Bot",
 
@@ -855,8 +831,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::EnvKeyShortPlaceholder) => "变量名",
         (Locale::En, TextKey::EnvValuePlaceholder) => "Value",
         (Locale::ZhCn, TextKey::EnvValuePlaceholder) => "变量值",
-        (Locale::En, TextKey::PrAutoLinked) => "Auto-linked",
-        (Locale::ZhCn, TextKey::PrAutoLinked) => "自动关联",
         (Locale::En, TextKey::WorkspaceNoneSelectedHint) => {
             "No workspace selected.\n\nClick + next to a server in the sidebar to open a terminal."
         }
@@ -878,13 +852,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "ssh -p 2222 user@10.0.0.24 或 user@gpu-lab"
         }
         (Locale::En, TextKey::SelfImproveGoalPlaceholder) => {
-            "e.g. Add a filter in the PR panel to hide Draft PRs"
+            "e.g. Add a keyboard shortcut to toggle the right inspector"
         }
         (Locale::ZhCn, TextKey::SelfImproveGoalPlaceholder) => {
-            "例如：在 PR 面板中新增隐藏草稿 PR 的筛选器"
+            "例如：为右侧检查器面板新增快捷键切换"
         }
-        (Locale::En, TextKey::PrTitlePlaceholder) => "PR title",
-        (Locale::ZhCn, TextKey::PrTitlePlaceholder) => "PR 标题",
         (Locale::En, TextKey::BotNamePlaceholder) => "Bot rule name",
         (Locale::ZhCn, TextKey::BotNamePlaceholder) => "自动化规则名称",
         (Locale::En, TextKey::BotCronPlaceholder) => "Optional cron (e.g. */5 * * * *)",
@@ -996,13 +968,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::LabsSection) => "Labs",
         (Locale::ZhCn, TextKey::LabsSection) => "实验室",
-
-        (Locale::En, TextKey::LabsPrsDesc) => {
-            "GitHub pull request tracking and workspace linking via gh CLI."
-        }
-        (Locale::ZhCn, TextKey::LabsPrsDesc) => {
-            "通过 gh CLI 同步 GitHub Pull Requests 并关联工作区。"
-        }
 
         (Locale::En, TextKey::LabsBotsDesc) => {
             "Scheduled bots and automated rule triggers across workspaces."
@@ -1280,15 +1245,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
         (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",
 
-        (Locale::En, TextKey::ActionLinkPr) => "Link PR",
-        (Locale::ZhCn, TextKey::ActionLinkPr) => "关联 PR",
-
-        (Locale::En, TextKey::ActionSyncPrs) => "Sync from GitHub (gh)",
-        (Locale::ZhCn, TextKey::ActionSyncPrs) => "从 GitHub (gh) 同步",
-
-        (Locale::En, TextKey::HideDraftPrs) => "Hide Drafts",
-        (Locale::ZhCn, TextKey::HideDraftPrs) => "隐藏草稿",
-
         (Locale::En, TextKey::ActionAddBot) => "Add rule",
         (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则",
 
@@ -1431,32 +1387,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ShortcutsNoMatches) => "No matching shortcuts",
         (Locale::ZhCn, TextKey::ShortcutsNoMatches) => "没有匹配的快捷键",
 
-        (Locale::En, TextKey::PrStateOpen) => "Open",
-        (Locale::ZhCn, TextKey::PrStateOpen) => "开放",
-        (Locale::En, TextKey::PrStateDraft) => "Draft",
-        (Locale::ZhCn, TextKey::PrStateDraft) => "草稿",
-        (Locale::En, TextKey::PrStateMerged) => "Merged",
-        (Locale::ZhCn, TextKey::PrStateMerged) => "已合并",
-        (Locale::En, TextKey::PrStateClosed) => "Closed",
-        (Locale::ZhCn, TextKey::PrStateClosed) => "已关闭",
-
-        (Locale::En, TextKey::PrReviewApproved) => "Approved",
-        (Locale::ZhCn, TextKey::PrReviewApproved) => "已批准",
-        (Locale::En, TextKey::PrReviewChangesRequested) => "Changes requested",
-        (Locale::ZhCn, TextKey::PrReviewChangesRequested) => "需修改",
-        (Locale::En, TextKey::PrReviewRequired) => "Review required",
-        (Locale::ZhCn, TextKey::PrReviewRequired) => "待审查",
-
-        (Locale::En, TextKey::PrCiPassing) => "CI passing",
-        (Locale::ZhCn, TextKey::PrCiPassing) => "CI 通过",
-        (Locale::En, TextKey::PrCiFailing) => "CI failing",
-        (Locale::ZhCn, TextKey::PrCiFailing) => "CI 失败",
-        (Locale::En, TextKey::PrCiPending) => "CI pending",
-        (Locale::ZhCn, TextKey::PrCiPending) => "CI 运行中",
-        (Locale::En, TextKey::PrCiUnknown) => "CI unknown",
-        (Locale::ZhCn, TextKey::PrCiUnknown) => "CI 未知",
-        (Locale::En, TextKey::PrConflicts) => "Conflicts",
-        (Locale::ZhCn, TextKey::PrConflicts) => "有冲突",
         (Locale::En, TextKey::ConfirmRemoveAction) => "Confirm remove",
         (Locale::ZhCn, TextKey::ConfirmRemoveAction) => "确认移除",
         (Locale::En, TextKey::ConfirmDeleteAction) => "Confirm delete",
@@ -1540,13 +1470,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "All clear — no pending approvals across all servers."
         }
         (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — 所有服务器均无待你审批项。",
-
-        (Locale::En, TextKey::EmptyNoPrs) => {
-            "No Pull Requests tracked yet. Agent PRs appear automatically grouped by GitHub Repo."
-        }
-        (Locale::ZhCn, TextKey::EmptyNoPrs) => {
-            "暂未关联 Pull Request。Agent 创建的 PR 会自动按 GitHub 仓库分组展示。"
-        }
 
         (Locale::En, TextKey::EmptyNoBots) => {
             "No Bot rules configured yet. New rules start paused so you can test with Run now."

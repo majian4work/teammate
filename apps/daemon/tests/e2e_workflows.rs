@@ -322,44 +322,7 @@ async fn full_ipc_workflow_workspaces_creds_bots_and_self_evolve() {
             break;
         }
     }
-    let sess_id_for_pr = sess.id.clone();
     let _ = client.stop_pane(sess.id).await;
-
-    // 6. Auto-linked PR from terminal + Manual Link PR + `gh` toggle guard
-    let auto_prs = client.list_prs().await.unwrap();
-    let auto_pr = auto_prs
-        .iter()
-        .find(|p| p.repo == "majian4work/teammate" && p.number == 99)
-        .expect("expected PR #99 to be auto-linked from live terminal output");
-    assert_eq!(auto_pr.pane_id.as_deref(), Some(sess_id_for_pr.as_str()));
-
-    // When Dynamic GitHub CLI credential is toggled OFF, sync_prs refuses to invoke `gh` cleanly.
-    client
-        .toggle_dynamic_credential(DynamicCredentialKind::GithubCli, false)
-        .await
-        .unwrap();
-    let blocked_sync = client.sync_prs(None).await.unwrap();
-    assert_eq!(blocked_sync.prs_updated, 0);
-    assert!(
-        blocked_sync
-            .warning
-            .as_deref()
-            .unwrap_or("")
-            .contains("OFF")
-    );
-
-    let pr = client
-        .link_pr(
-            "majian4work/teammate".into(),
-            7,
-            "Wire workspace scan".into(),
-            "feat/workspace".into(),
-            Some(ws.id.clone()),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(pr.repo, "majian4work/teammate");
 
     let rule = BotRule {
         id: "bot-test".into(),

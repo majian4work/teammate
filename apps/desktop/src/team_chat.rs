@@ -985,7 +985,7 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move {
                     client
-                        .update_team(team_id, None, None, None, None, Some(enabled))
+                        .update_team(team_id, None, None, None, Some(enabled))
                         .await
                 })
                 .await;

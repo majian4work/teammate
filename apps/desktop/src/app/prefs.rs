@@ -20,7 +20,6 @@ impl TmateApp {
             (&self.env_val_input, TextKey::EnvValuePlaceholder),
             (&self.server_env_key_input, TextKey::EnvKeyPlaceholder),
             (&self.server_env_val_input, TextKey::EnvValuePlaceholder),
-            (&self.pr_title_input, TextKey::PrTitlePlaceholder),
             (&self.bot_name_input, TextKey::BotNamePlaceholder),
             (&self.bot_cron_input, TextKey::BotCronPlaceholder),
             (&self.bot_precheck_input, TextKey::BotPrecheckPlaceholder),
@@ -75,7 +74,6 @@ impl TmateApp {
             session_group_aliases: self.session_group_aliases.clone(),
             workspace_root_paths: self.workspace_root_paths.clone(),
             workspace_lead_sessions: self.workspace_lead_sessions.clone(),
-            labs_prs_enabled: self.labs_prs_enabled,
             labs_bots_enabled: self.labs_bots_enabled,
             labs_agent_diagnostics_enabled: self.labs_agent_diagnostics_enabled,
         });

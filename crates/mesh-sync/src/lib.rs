@@ -2962,11 +2962,6 @@ impl MeshSyncEngine {
                             let _ = self.store.upsert_pane(&pane);
                         }
                     }
-                    "pr" => {
-                        if let Ok(pr) = serde_json::from_str(&ev.payload_json) {
-                            let _ = self.store.upsert_pr(&pr);
-                        }
-                    }
                     "bot_rule" => {
                         if let Ok(rule) = serde_json::from_str(&ev.payload_json) {
                             let _ = self.store.upsert_bot_rule(&rule);

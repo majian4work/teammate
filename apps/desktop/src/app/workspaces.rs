@@ -889,7 +889,7 @@ impl TmateApp {
 
         // Ctrl+Shift+P Command Palette: all Teammate commands with live keymap shortcut hints.
         let hint = |id: crate::keymap::ActionId| self.keymap.hint_for(id);
-        let mut actions: Vec<(&str, &str, String, &str, QuickSwitcherAction)> = vec![
+        let actions: Vec<(&str, &str, String, &str, QuickSwitcherAction)> = vec![
             (
                 "cmd-new-tab",
                 t(loc, TextKey::QuickSwitcherActionNewTab),

@@ -34,7 +34,7 @@ pub(crate) use std::time::Duration;
 pub(crate) use tmate_client::TmateClient;
 pub(crate) use tmate_domain::{
     ApprovalItem, AuditEntry, BotRule, BotRun, BotTrigger, DynamicCredentialKind, PaneRecord,
-    PaneStatus, PrRecord, RuntimeKind, ServerRecord, WorkspaceRecord, new_id,
+    PaneStatus, RuntimeKind, ServerRecord, WorkspaceRecord, new_id,
 };
 pub(crate) use tmate_i18n::{Locale, TextKey, t};
 pub(crate) use tmate_protocol::{
@@ -50,7 +50,6 @@ pub(crate) use tmate_term::{
 pub enum ActiveView {
     Sessions,
     TeamChat,
-    PullRequests,
     Bots,
     Servers,
     Settings,
@@ -117,7 +116,6 @@ pub enum ActiveModal {
         display_name: String,
     },
     IncompatibleEntities,
-    LinkPr,
     AddBotRule,
     QuickSwitcher {
         commands: bool,
@@ -542,7 +540,6 @@ pub(crate) struct UiPrefs {
     session_group_aliases: BTreeMap<String, String>,
     workspace_root_paths: BTreeMap<String, String>,
     workspace_lead_sessions: BTreeMap<String, String>,
-    labs_prs_enabled: bool,
     labs_bots_enabled: bool,
     labs_agent_diagnostics_enabled: bool,
 }
@@ -555,7 +552,6 @@ impl Default for UiPrefs {
             session_group_aliases: BTreeMap::new(),
             workspace_root_paths: BTreeMap::new(),
             workspace_lead_sessions: BTreeMap::new(),
-            labs_prs_enabled: false,
             labs_bots_enabled: false,
             labs_agent_diagnostics_enabled: false,
         }
@@ -586,8 +582,6 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
                 prefs.terminal_font_size =
                     parsed.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
             }
-        } else if let Some(v) = line.strip_prefix("labs_prs_enabled=") {
-            prefs.labs_prs_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(v) = line.strip_prefix("labs_agent_diagnostics_enabled=") {
@@ -629,10 +623,9 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
 
 pub(crate) fn serialize_ui_prefs(prefs: &UiPrefs) -> String {
     let mut out = format!(
-        "locale={}\nterminal_font_size={}\nlabs_prs_enabled={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
+        "locale={}\nterminal_font_size={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
         locale_to_pref_str(prefs.locale),
         prefs.terminal_font_size,
-        prefs.labs_prs_enabled,
         prefs.labs_bots_enabled,
         prefs.labs_agent_diagnostics_enabled,
     );
@@ -1110,7 +1103,6 @@ pub struct WorkbenchSnapshot {
     pub workspaces: Vec<WorkspaceRecord>,
     pub sessions: Vec<PaneRecord>,
     pub teams: Vec<tmate_domain::Team>,
-    pub prs: Vec<PrRecord>,
     pub credentials: Option<CredentialCatalogView>,
     pub dotenv_config: tmate_domain::DotenvConfig,
     pub shared_user_settings: Option<tmate_domain::SharedUserSettingsView>,
@@ -1319,7 +1311,6 @@ pub struct TmateApp {
     /// Per-workspace Lead session (Pane or single-pane Tab) whose `cd` updates the workspace root
     /// and default display name.
     pub(crate) workspace_lead_sessions: BTreeMap<String, String>,
-    pub(crate) labs_prs_enabled: bool,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) labs_agent_diagnostics_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
@@ -1417,12 +1408,6 @@ pub struct TmateApp {
     pub(crate) env_rows_synced_raw: Option<String>,
     pub(crate) server_env_key_input: Entity<InputState>,
     pub(crate) server_env_val_input: Entity<InputState>,
-
-    // PRs -> Quick link & filter state
-    pub(crate) pr_repo_input: Entity<InputState>,
-    pub(crate) pr_number_input: Entity<InputState>,
-    pub(crate) pr_title_input: Entity<InputState>,
-    pub(crate) hide_draft_prs: bool,
 
     // Bots -> Quick add rule form state
     pub(crate) bot_name_input: Entity<InputState>,
@@ -1522,12 +1507,6 @@ impl TmateApp {
         });
         let server_env_val_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(initial_locale, TextKey::EnvValuePlaceholder))
-        });
-
-        let pr_repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
-        let pr_number_input = cx.new(|cx| InputState::new(window, cx).placeholder("#"));
-        let pr_title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::PrTitlePlaceholder))
         });
 
         let bot_name_input = cx.new(|cx| {
@@ -2173,7 +2152,6 @@ impl TmateApp {
             rename_workspace_unsupported_owners: std::collections::HashMap::new(),
             workspace_root_paths: ui_prefs.workspace_root_paths,
             workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
-            labs_prs_enabled: ui_prefs.labs_prs_enabled,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             labs_agent_diagnostics_enabled: ui_prefs.labs_agent_diagnostics_enabled,
             agent_diagnostics: None,
@@ -2260,10 +2238,6 @@ impl TmateApp {
             env_rows_synced_raw: None,
             server_env_key_input,
             server_env_val_input,
-            pr_repo_input,
-            pr_number_input,
-            pr_title_input,
-            hide_draft_prs: false,
             bot_name_input,
             bot_cron_input,
             bot_precheck_input,
@@ -2444,16 +2418,11 @@ impl Render for TmateApp {
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
-            ActiveView::PullRequests if self.labs_prs_enabled => {
-                self.render_prs_view(cx).into_any_element()
-            }
             ActiveView::Bots if self.labs_bots_enabled => {
                 self.render_bots_view(cx).into_any_element()
             }
             ActiveView::Servers => self.render_servers_view(window, cx).into_any_element(),
-            ActiveView::PullRequests | ActiveView::Bots => {
-                self.render_panes_view(cx).into_any_element()
-            }
+            ActiveView::Bots => self.render_panes_view(cx).into_any_element(),
             ActiveView::Settings => self.render_settings_view(cx).into_any_element(),
             ActiveView::SelfImproveDebug => {
                 self.render_self_improve_debug_view(cx).into_any_element()
@@ -2540,7 +2509,6 @@ async fn fetch_snapshot(
     let workspaces = client.list_workspaces().await.unwrap_or_default();
     let sessions = client.list_panes().await.unwrap_or_default();
     let teams = client.list_teams().await.unwrap_or_default();
-    let prs = client.list_prs().await.unwrap_or_default();
     let credentials = client.list_credentials().await.ok();
     let dotenv_config = client.get_dotenv_config().await.unwrap_or_default();
     let shared_user_settings = client.get_shared_user_settings().await.ok();
@@ -2557,7 +2525,6 @@ async fn fetch_snapshot(
         workspaces,
         sessions,
         teams,
-        prs,
         credentials,
         dotenv_config,
         shared_user_settings,
@@ -3064,78 +3031,6 @@ pub(crate) fn format_dropped_paths_for_shell(
         .join(" ")
 }
 
-/// Deduplicates a PR title against its number and extracts any trailing `(detected in ...)` source
-/// into an optional tooltip string so `#99 PR #99 (detected in Login Shell • majian)` renders cleanly.
-pub(crate) fn format_pr_display_title(number: u64, raw_title: &str) -> (String, Option<String>) {
-    let mut title = raw_title.trim();
-    let mut source_tooltip: Option<String> = None;
-
-    if let Some(open_idx) = title.rfind("(detected in ")
-        && title.ends_with(')')
-    {
-        let extracted = title[open_idx + 1..title.len() - 1].trim();
-        if !extracted.is_empty() {
-            let cleaned = extracted.replace("detected in Login Shell", "Detected in terminal");
-            source_tooltip = Some(cleaned);
-        }
-        title = title[..open_idx].trim();
-    }
-
-    let hash_num = format!("#{number}");
-    let pr_hash_num = format!("PR #{number}");
-    for prefix in [pr_hash_num.as_str(), hash_num.as_str()] {
-        if let Some(rest) = title.strip_prefix(prefix) {
-            let trimmed_rest = rest
-                .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '-' || c == '—')
-                .trim();
-            title = trimmed_rest;
-            break;
-        }
-    }
-
-    let display = if title.is_empty() {
-        format!("#{number}")
-    } else {
-        format!("#{number} {title}")
-    };
-    (display, source_tooltip)
-}
-
-/// Formats localized PR state and review decision without raw Rust enum names.
-pub(crate) fn format_pr_status_label(
-    state: tmate_domain::PrState,
-    review: tmate_domain::ReviewDecision,
-    loc: Locale,
-) -> String {
-    let state_str = match state {
-        tmate_domain::PrState::Open => t(loc, TextKey::PrStateOpen),
-        tmate_domain::PrState::Draft => t(loc, TextKey::PrStateDraft),
-        tmate_domain::PrState::Merged => t(loc, TextKey::PrStateMerged),
-        tmate_domain::PrState::Closed => t(loc, TextKey::PrStateClosed),
-    };
-    let review_str = match review {
-        tmate_domain::ReviewDecision::Approved => Some(t(loc, TextKey::PrReviewApproved)),
-        tmate_domain::ReviewDecision::ChangesRequested => {
-            Some(t(loc, TextKey::PrReviewChangesRequested))
-        }
-        tmate_domain::ReviewDecision::ReviewRequired => Some(t(loc, TextKey::PrReviewRequired)),
-        tmate_domain::ReviewDecision::None => None,
-    };
-    match review_str {
-        Some(r) => format!("{state_str} · {r}"),
-        None => state_str.to_string(),
-    }
-}
-
-pub(crate) fn format_pr_ci_label(ci: tmate_domain::CiStatus, loc: Locale) -> &'static str {
-    match ci {
-        tmate_domain::CiStatus::Passing => t(loc, TextKey::PrCiPassing),
-        tmate_domain::CiStatus::Failing => t(loc, TextKey::PrCiFailing),
-        tmate_domain::CiStatus::Pending => t(loc, TextKey::PrCiPending),
-        tmate_domain::CiStatus::Unknown => t(loc, TextKey::PrCiUnknown),
-    }
-}
-
 impl Drop for TmateApp {
     fn drop(&mut self) {
         if let Some(prev) = self.active_file_watch.take() {
@@ -3164,8 +3059,8 @@ mod tests {
         parse_ssh_command,
     };
     use tmate_domain::{
-        CiStatus, DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, PrRecord,
-        PrState, ReviewDecision, RuntimeKind, ServerRecord, ServerSource, ServerStatus,
+        DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, RuntimeKind,
+        ServerRecord, ServerSource, ServerStatus,
     };
     use tmate_i18n::{Locale, TextKey, t};
     use tmate_protocol::CredentialCatalogView;
@@ -3367,19 +3262,6 @@ mod tests {
                 ..Default::default()
             }],
             teams: Vec::new(),
-            prs: vec![PrRecord {
-                id: "majian4work/teammate#1".into(),
-                repo: "majian4work/teammate".into(),
-                number: 1,
-                title: "Initial GPUI workbench".into(),
-                branch: "feat/ui".into(),
-                url: "https://github.com/majian4work/teammate/pull/1".into(),
-                state: PrState::Open,
-                ci_status: CiStatus::Passing,
-                review_decision: ReviewDecision::Approved,
-                workspace_name: Some("teammate-dev".into()),
-                ..Default::default()
-            }],
             dotenv_config: Default::default(),
             shared_user_settings: None,
             credentials: Some(CredentialCatalogView {
@@ -3401,7 +3283,6 @@ mod tests {
         };
 
         assert_eq!(snap.servers.len(), 2);
-        assert_eq!(snap.prs[0].repo, "majian4work/teammate");
         assert_eq!(snap.credentials.as_ref().unwrap().dynamic.len(), 1);
         assert_eq!(t(Locale::En, TextKey::NavWorkspaces), "Workspaces");
         assert_eq!(t(Locale::ZhCn, TextKey::NavWorkspaces), "工作区");
@@ -3504,11 +3385,8 @@ mod tests {
 
     #[test]
     fn ui_prefs_round_trips_locale_and_defaults_to_english_when_missing() {
-        let missing = super::parse_ui_prefs(
-            "terminal_font_size=14\nlabs_prs_enabled=true\nunknown_legacy_pref=true\n",
-        );
+        let missing = super::parse_ui_prefs("terminal_font_size=14\nunknown_legacy_pref=true\n");
         assert_eq!(missing.locale, Locale::En);
-        assert!(missing.labs_prs_enabled);
 
         let zh = super::UiPrefs {
             locale: Locale::ZhCn,
@@ -4757,63 +4635,9 @@ mod tests {
     }
 
     #[test]
-    fn format_pr_display_title_deduplicates_number_and_extracts_source_tooltip() {
-        assert_eq!(
-            super::format_pr_display_title(99, "PR #99 (detected in Login Shell • majian)"),
-            (
-                "#99".to_string(),
-                Some("Detected in terminal • majian".to_string()),
-            )
-        );
-        assert_eq!(
-            super::format_pr_display_title(
-                42,
-                "#42: Fix reflow on resize (detected in Copilot • bmg-dev)"
-            ),
-            (
-                "#42 Fix reflow on resize".to_string(),
-                Some("detected in Copilot • bmg-dev".to_string()),
-            )
-        );
-        assert_eq!(
-            super::format_pr_display_title(7, "Add dark theme"),
-            ("#7 Add dark theme".to_string(), None)
-        );
-    }
-
-    #[test]
-    fn format_pr_status_label_localizes_review_required_without_raw_enum() {
-        assert_eq!(
-            super::format_pr_status_label(
-                tmate_domain::PrState::Open,
-                tmate_domain::ReviewDecision::ReviewRequired,
-                Locale::En,
-            ),
-            "Open · Review required"
-        );
-        assert_eq!(
-            super::format_pr_status_label(
-                tmate_domain::PrState::Open,
-                tmate_domain::ReviewDecision::ReviewRequired,
-                Locale::ZhCn,
-            ),
-            "开放 · 待审查"
-        );
-        assert_eq!(
-            super::format_pr_status_label(
-                tmate_domain::PrState::Draft,
-                tmate_domain::ReviewDecision::None,
-                Locale::En,
-            ),
-            "Draft"
-        );
-    }
-
-    #[test]
     fn full_page_views_do_not_render_text_base_title_outside_page_header() {
         let views_src = collect_desktop_views_source();
         let full_page_fns = [
-            "pub(crate) fn render_prs_view(",
             "pub(crate) fn render_bots_view(",
             "pub(crate) fn render_servers_view(",
             "pub(crate) fn render_credentials_view(",
@@ -5492,7 +5316,6 @@ mod tests {
         // via `header_action_button(` (never raw `Button::new(`).
         let views_prod = collect_desktop_views_source();
         for (fn_sig, header_end_marker) in [
-            ("fn render_prs_view(", "self.render_page_header("),
             ("fn render_bots_view(", "self.render_page_header("),
             ("fn render_servers_view(", "if is_env {"),
             (

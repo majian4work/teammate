@@ -35,7 +35,7 @@ use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, CausalEvent, Dispatch,
     DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
-    LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, PrRecord, RuntimeKind,
+    LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, RuntimeKind,
     ServerCapabilities, ServerId, ServerRecord, Team, TeamId, TeamMember, TeamMessage,
     TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
 };
@@ -439,19 +439,6 @@ pub enum ClientRequest {
     /// live to all local runners without restarting login shells.
     SetTerminalScrollbackLines {
         lines: u32,
-    },
-    ListPrs,
-    LinkPr {
-        repo: String,
-        number: u64,
-        title: String,
-        branch: String,
-        workspace_id: Option<WorkspaceId>,
-        pane_id: Option<PaneId>,
-    },
-    SyncPrs {
-        #[serde(default)]
-        repo: Option<String>,
     },
     ListCredentials,
     ToggleDynamicCredential {
@@ -1091,15 +1078,6 @@ pub struct MeshSyncReport {
     pub events_pushed: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrSyncReport {
-    pub repos_synced: Vec<String>,
-    pub prs_updated: usize,
-    pub prs: Vec<PrRecord>,
-    #[serde(default)]
-    pub warning: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
     pub relative_path: String,
@@ -1183,9 +1161,6 @@ pub enum ClientResponse {
         history_generation: u64,
         truncated: bool,
     },
-    Prs(Vec<PrRecord>),
-    Pr(PrRecord),
-    PrSync(PrSyncReport),
     Credentials(CredentialCatalogView),
     Bots {
         rules: Vec<BotRule>,

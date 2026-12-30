@@ -17,7 +17,6 @@ pub type NodeId = String;
 pub type ServerId = String;
 pub type WorkspaceId = String;
 pub type PaneId = String;
-pub type PrId = String;
 pub type BotRuleId = String;
 pub type CredentialId = String;
 pub type ApprovalId = String;
@@ -1331,82 +1330,6 @@ impl Default for PaneRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrState {
-    Open,
-    Draft,
-    Merged,
-    Closed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CiStatus {
-    Passing,
-    Failing,
-    Pending,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewDecision {
-    Approved,
-    ChangesRequested,
-    ReviewRequired,
-    None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PrRecord {
-    pub id: PrId,
-    pub repo: String,
-    pub number: u64,
-    pub title: String,
-    pub branch: String,
-    pub url: String,
-    pub state: PrState,
-    pub ci_status: CiStatus,
-    pub review_decision: ReviewDecision,
-    pub has_conflicts: bool,
-    pub workspace_id: Option<WorkspaceId>,
-    pub workspace_name: Option<String>,
-    pub pane_id: Option<PaneId>,
-    pub server_id: Option<ServerId>,
-    pub etag: Option<String>,
-    pub synced_at: DateTime<Utc>,
-    pub stale: bool,
-    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-impl Default for PrRecord {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            repo: String::new(),
-            number: 0,
-            title: String::new(),
-            branch: String::new(),
-            url: String::new(),
-            state: PrState::Open,
-            ci_status: CiStatus::Unknown,
-            review_decision: ReviewDecision::None,
-            has_conflicts: false,
-            workspace_id: None,
-            workspace_name: None,
-            pane_id: None,
-            server_id: None,
-            etag: None,
-            synced_at: Utc::now(),
-            stale: false,
-            extra: serde_json::Map::new(),
-        }
-    }
-}
-
 /// Dynamic / external credentials managed strictly as On/Off toggles (never reading key/token contents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2631,7 +2554,6 @@ EMPTY=
         assert_unknown_fields_roundtrip::<ServerTombstone>();
         assert_unknown_fields_roundtrip::<WorkspaceRecord>();
         assert_unknown_fields_roundtrip::<PaneRecord>();
-        assert_unknown_fields_roundtrip::<PrRecord>();
         assert_unknown_fields_roundtrip::<BotRule>();
         assert_unknown_fields_roundtrip::<ApprovalItem>();
         assert_unknown_fields_roundtrip::<Team>();
@@ -2718,7 +2640,6 @@ EMPTY=
         has_extra_map(&ServerTombstone::default().extra);
         has_extra_map(&WorkspaceRecord::default().extra);
         has_extra_map(&PaneRecord::default().extra);
-        has_extra_map(&PrRecord::default().extra);
         has_extra_map(&BotRule::default().extra);
         has_extra_map(&ApprovalItem::default().extra);
         has_extra_map(&Team::default().extra);
@@ -2756,7 +2677,6 @@ EMPTY=
             "ServerTombstone",
             "WorkspaceRecord",
             "PaneRecord",
-            "PrRecord",
             "BotRule",
             "ApprovalItem",
             "Team",

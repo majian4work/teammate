@@ -122,11 +122,6 @@ enum Commands {
         #[command(subcommand)]
         action: PaneCmd,
     },
-    /// Track Repo-grouped GitHub PRs.
-    Prs {
-        #[command(subcommand)]
-        action: Option<PrCmd>,
-    },
     /// Manage Two-Zone Credentials (Dynamic toggle-only + Custom CRUD).
     Creds {
         #[command(subcommand)]
@@ -379,28 +374,6 @@ enum PaneCmd {
         text: String,
         #[arg(long)]
         source: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum PrCmd {
-    Ls,
-    Link {
-        repo: String,
-        number: u64,
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        branch: String,
-        #[arg(long)]
-        workspace_id: Option<String>,
-        #[arg(long)]
-        pane_id: Option<String>,
-    },
-    /// Sync PR status, CI checks, and reviews from GitHub via local `gh` CLI.
-    Sync {
-        #[arg(long)]
-        repo: Option<String>,
     },
 }
 
@@ -1327,29 +1300,6 @@ async fn main() -> anyhow::Result<()> {
                     })
                     .unwrap_or(resolved);
                 println!("queued context for {label}");
-            }
-        },
-        Commands::Prs { action } => match action.unwrap_or(PrCmd::Ls) {
-            PrCmd::Ls => {
-                let prs = client.list_prs().await?;
-                println!("{}", serde_json::to_string_pretty(&prs)?);
-            }
-            PrCmd::Link {
-                repo,
-                number,
-                title,
-                branch,
-                workspace_id,
-                pane_id,
-            } => {
-                let pr = client
-                    .link_pr(repo, number, title, branch, workspace_id, pane_id)
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&pr)?);
-            }
-            PrCmd::Sync { repo } => {
-                let report = client.sync_prs(repo).await?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
         Commands::Creds { action } => match action {

@@ -63,7 +63,6 @@ Stack: [GPUI](https://github.com/zed-industries/gpui) + [GPUI Kit](https://githu
 | --- | --- |
 | **Sessions** *(default)* | Left Sidebar (Teams + Servers/Workspaces/Tabs/Panes), primary GPU Terminal or Team Chat canvas, Right Inspector (`Files` / `Changes` / `Env`), causal **New Session** modal (`Server -> Directory -> Live-Probed Runtime -> Local Aliases/Venv`). |
 | **Needs You** | Unified blocking queue across the Mesh: approvals, Bot gates, and attention items with one-click resolve. |
-| **Pull Requests** | Repo-grouped GitHub PR list with Workspace badge, CI/Review status, manual sync, and external `GitHub ↗` link. |
 | **Bots & Rules** | Declarative scheduled/event Bot rules, `Precheck` gate, On/Off switch, `Run now`, and run history. |
 | **Servers & Updates** | Local (`This device`) pinned at top + custom-named Mesh peers + read-only `~/.ssh/config` discovered hosts; live probed CLIs/GPUs, `+ Add server…`, `Rename`, `Setup / Connect…` (GitHub Releases or local push + manual fallback), **Path Aliases & Venvs**, and rolling **Server Updates**. |
 | **Environment & Credentials** | 1) **Dynamic / External Credentials** (`Local SSH Agent`, `GitHub CLI (gh)` — On/Off toggle only, dimmed when undetected). 2) **Environment (`.env`)** global + per-server variable editor with live Login Shell refresh. |

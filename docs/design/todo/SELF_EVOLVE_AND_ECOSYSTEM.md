@@ -25,5 +25,4 @@ Items consolidated from `PROJECT_PLAN.md` and `UI_DESIGN_SPEC.md` that are not y
 
 - **External Event Connectors**: Reference scripts / webhooks consuming `tmate events --json` for Slack, Feishu, Telegram, and Jira notifications.
 - **Pluggable DAG Workflow Engine**: Extend `crates/automation` `WorkflowEngine` trait beyond sequential multi-host pipelines + optional HMAC-verified local Webhook trigger.
-- **Additional Forges**: GitLab and Gitea adapters behind `crates/forge`.
 - **Optional E2EE Client-to-Client `.env` / Secret Sync**: Encrypted peer sync for sensitive environment overrides without plaintext storage on intermediate servers.

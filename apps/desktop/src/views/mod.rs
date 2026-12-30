@@ -18,10 +18,8 @@ pub(crate) use gpui_kit::component::{
     v_flex,
 };
 pub(crate) use gpui_kit::*;
-pub(crate) use std::collections::{BTreeMap, HashMap};
-pub(crate) use tmate_domain::{
-    ApprovalStatus, CiStatus, PaneStatus, PrRecord, PrState, ServerStatus,
-};
+pub(crate) use std::collections::HashMap;
+pub(crate) use tmate_domain::{ApprovalStatus, PaneStatus, ServerStatus};
 pub(crate) use tmate_i18n::{Locale, TextKey, t};
 
 mod automation;

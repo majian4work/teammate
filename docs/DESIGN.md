@@ -74,13 +74,13 @@ Never dump every possible action into a panel header or toolbar. Classify every 
 
 - **Two canonical page layouts (38px header alignment)**:
   - **Layout A — Sidebar + Main (`Workspaces`, `Teams`)**: Both the left sidebar header and the main canvas header are strictly `38px` high (`h(px(38.0))`) with matching bottom hairline dividers (`border_b_1`) aligned to the title bar.
-  - **Layout B — Full Page (`Pull Requests`, `Bots & Rules`, `Servers`, `Memory`, `Self-Improve & Debug`, `Settings`)**:
+  - **Layout B — Full Page (`Bots & Rules`, `Servers`, `Self-Improve & Debug`, `Settings`)**:
     - Single `38px` top bar via `render_page_header(PageHeaderLeft::Title | Tabs, actions)` using `tab_bar` surface + `border_b_1`.
     - Left side renders the page title, OR sub-tabs when the page has ≥2 sections (tabs replace the title — never duplicate a big `.text_base()` heading in the body).
     - Right side holds at most 2 Tier A actions via `header_action_button`.
     - Content area uses `p_4().pr_3()` and single-level grouped cards via `section_group(rows)` (no nested card-inside-card wrappers).
 - **Button size tiers (enforced via shared helpers in `apps/desktop/src/views.rs`)**:
-  - **Tier A — Page header, card, list row & inline toolbar text actions** (`header_action_button` / `row_action_button`): `.xsmall().h(px(24.0)).px_2p5()` (12px label, 24px height). Applies to all `render_page_header` actions, inline filters (`Hide Drafts`), bottom/section actions (`Add server`, `Sync All`, `Refresh`), and card/row actions (`Update`, `Sync Build`, `Reconnect`/`Connect`, `Run now`, `Show output`, `Open pane`, `Restart`, `Stop`, `Save`, `Approve`/`Reject`).
+  - **Tier A — Page header, card, list row & inline toolbar text actions** (`header_action_button` / `row_action_button`): `.xsmall().h(px(24.0)).px_2p5()` (12px label, 24px height). Applies to all `render_page_header` actions, bottom/section actions (`Add server`, `Sync All`, `Refresh`), and card/row actions (`Update`, `Sync Build`, `Reconnect`/`Connect`, `Run now`, `Show output`, `Open pane`, `Restart`, `Stop`, `Save`, `Approve`/`Reject`).
   - **Tier B — Modal footer actions & composer `Send`** (`.small()`): keep standard `.small()` sizing; sibling buttons in the same modal footer share equal width.
   - **Tier C — Centered empty-state primary CTA** (`empty_state_cta_button`): `.primary().small()`.
   - Never hand-write `.small().h(px(24.0))` or `.xsmall().h(px(24.0))` in feature views — always use the shared helpers.

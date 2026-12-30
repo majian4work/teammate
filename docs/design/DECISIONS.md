@@ -192,3 +192,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Commit `528eeba` introduced local SQLite FTS5 memory (`crates/memory`) + optional Hindsight MCP integration + Labs **Memory** view without design review.
 - **Reason**: Unreviewed subsystem that should not be frozen into Epoch 1 protocol before `v0.4.0`; agents already have their own memory mechanisms, and removing it aligns with Teammate's lightweight workbench principles. Any future memory feature can be redesigned additively.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Removal of Built-In GitHub PR Tracking (`crates/forge`) (FU100)
+
+- **Decision**: Remove the entire GitHub PR tracking feature: `crates/forge`, domain types (`PrId`, `PrState`, `CiStatus`, `ReviewDecision`, `PrRecord`), L1 RPCs (`ListPrs`, `LinkPr`, `SyncPrs`, `PrSyncReport`), L3 `"pr"` causal sync arm, SQLite `prs` table creation and helpers (schema stays `v1`; existing `prs` tables in pre-existing dev databases are silently ignored), terminal output PR link scanning (`auto_link_prs_from_terminal_output`), CLI `tmate prs`, and Desktop Labs **Pull Requests** view / `LinkPr` modal / `labs_prs_enabled` preference / PR i18n entries.
+- **Previous design**: `crates/forge` + `PrRecord` provided repo-grouped GitHub PR tracking via `gh` CLI and automatic PR URL scanning from terminal output, gated behind `Settings -> Labs -> Pull Requests`.
+- **Reason**: PR tracking is outside Teammate's core lightweight multi-machine terminal/agent workbench scope and should not be frozen into Epoch 1 protocol before `v0.4.0` (removed directly without `COMPAT` shims).
+- **Approver**: `@majian4work` (user)

@@ -17,7 +17,7 @@ use thiserror::Error;
 use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, Dispatch, DispatchMode,
     DispatchOrigin, DispatchStatus, DynamicCredentialKind, LocalVenv, MentionTarget, PaneId,
-    PaneRecord, PathAlias, PrRecord, RuntimeKind, ServerId, ServerRecord, Team, TeamId, TeamMember,
+    PaneRecord, PathAlias, RuntimeKind, ServerId, ServerRecord, Team, TeamId, TeamMember,
     TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
 };
 use tmate_protocol::{
@@ -25,11 +25,11 @@ use tmate_protocol::{
     DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH,
     IncompatibleEntitiesReport, IncompatiblePeerInfo, IncompatibleRunnerInfo, L0_SUPPORTED,
     L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MeshSyncReport,
-    NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
-    TerminalHistoryLine, TerminalHistoryMatch, UpdateCheckReport, UpdateSource,
-    WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities, is_compatible_version,
-    negotiate_l0_version, read_frame, write_frame,
+    NodeUpgradeOutcome, PROTOCOL_VERSION, RemoteBootstrapOutcome, RemoteSshProbeResult,
+    RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk, TerminalHistoryLine,
+    TerminalHistoryMatch, UpdateCheckReport, UpdateSource, WorkspaceFileContent,
+    WorkspaceFileEntry, default_control_capabilities, is_compatible_version, negotiate_l0_version,
+    read_frame, write_frame,
 };
 use uuid::Uuid;
 
@@ -1200,48 +1200,6 @@ impl TmateClient {
         self.ensure_connected().await?;
         match self.send(ClientRequest::GetAgentDiagnostics).await? {
             ClientResponse::AgentDiagnostics(snap) => Ok(snap),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn list_prs(&self) -> Result<Vec<PrRecord>, ClientError> {
-        self.ensure_connected().await?;
-        match self.send(ClientRequest::ListPrs).await? {
-            ClientResponse::Prs(prs) => Ok(prs),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn link_pr(
-        &self,
-        repo: String,
-        number: u64,
-        title: String,
-        branch: String,
-        workspace_id: Option<WorkspaceId>,
-        pane_id: Option<PaneId>,
-    ) -> Result<PrRecord, ClientError> {
-        self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::LinkPr {
-                repo,
-                number,
-                title,
-                branch,
-                workspace_id,
-                pane_id,
-            })
-            .await?
-        {
-            ClientResponse::Pr(pr) => Ok(pr),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
-    }
-
-    pub async fn sync_prs(&self, repo: Option<String>) -> Result<PrSyncReport, ClientError> {
-        self.ensure_connected().await?;
-        match self.send(ClientRequest::SyncPrs { repo }).await? {
-            ClientResponse::PrSync(report) => Ok(report),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

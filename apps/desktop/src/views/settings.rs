@@ -907,20 +907,6 @@ impl TmateApp {
             col = col.child(Self::section_group(
                 vec![
                     settings_row(
-                        t(loc, TextKey::NavPullRequests).to_string(),
-                        t(loc, TextKey::LabsPrsDesc).to_string(),
-                        Switch::new("labs-prs-sw")
-                            .small()
-                            .checked(self.labs_prs_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.labs_prs_enabled = *checked;
-                                this.persist_ui_prefs();
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        cx,
-                    ),
-                    settings_row(
                         t(loc, TextKey::NavBots).to_string(),
                         t(loc, TextKey::LabsBotsDesc).to_string(),
                         Switch::new("labs-bots-sw")

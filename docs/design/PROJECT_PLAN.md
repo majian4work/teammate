@@ -54,8 +54,7 @@ Teammate is a **lightweight, low-memory, 100% native Rust** multi-machine coding
 - **Dynamic / External Credentials** (`Local SSH Agent`, `GitHub CLI (gh)`): **On/Off toggle ONLY** (dimmed when not detected locally)—never reads, displays, edits, or persists secret material.
 - **Environment (`.env`)**: Global + per-server `.env` variable configuration with live Login Shell refresh.
 
-### 3.6 GitHub PRs, Bots & Self-Evolve (`crates/forge`, `crates/automation`, `crates/self-evolve`, `apps/cli`)
-- **Pull Requests**: Repo-grouped PR tracking with deterministic single-node poller election via `gh` CLI.
+### 3.6 Bots & Self-Evolve (`crates/automation`, `crates/self-evolve`, `apps/cli`)
 - **Bots & Rules**: Declarative cron/event rules with deterministic `Precheck` gates, single-owner idempotency leases, and `tmate events --json` stream.
 - **Self-Evolve**: In-app **Improve Teammate…** workflow creating isolated `self-evolve/<slug>` worktrees, classifying UI-only vs. daemon/protocol diffs, and launching Preview Builds or isolated `--sandbox` `tmated` trials via `tmate evolve trial` / `tmate evolve sandbox-trial`.
 - **Online Upgrade (`tmated` self-managed)**: `tmated` owns its own upgrade, restart, and rollback lifecycle — SHA-256 verification, pre-upgrade SQLite WAL backup, in-place replacement preserving `*.prev`, detached self-restart + health check, and automatic rollback on failure.
@@ -87,7 +86,6 @@ teammate/
     credentials/              # Dynamic SSH/gh toggles, .env shell refresh proxy, secret redaction
     devcontainer/             # Docker/Podman detection, .devcontainer JSONC parser, RO/RW mounts
     agent-adapters/           # Runtime & coding-agent launch adapters
-    forge/                    # GitHub PR tracking & single-poller election
     automation/               # Bot rules, cron matcher, Precheck & dedup leases
     self-evolve/              # Isolated worktree creation, diff classification & trial planning
   docs/design/                # Architecture specs + todo/ backlog

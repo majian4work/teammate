@@ -214,19 +214,8 @@ async fn two_node_mesh_remote_pty_and_workspace_inspector() {
 
     client_a.stop_pane(remote_pane.id).await.unwrap();
 
-    // 5. Bi-directional causal anti-entropy sync: PR & Needs You Approval created on `server-a`
-    //    replicate cleanly to `server-b` via `sync_mesh_now()`!
-    client_a
-        .link_pr(
-            "majian4work/teammate".into(),
-            108,
-            "Replicated PR across Mesh".into(),
-            "feat/mesh-sync".into(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+    // 5. Bi-directional causal anti-entropy sync: Needs You Approval created on `server-a`
+    //    replicates cleanly to `server-b` via `sync_mesh_now()`!
     client_a
         .upsert_bot_rule(BotRule {
             id: "bot-mesh".into(),
@@ -245,13 +234,6 @@ async fn two_node_mesh_remote_pty_and_workspace_inspector() {
     assert_eq!(sync_rep.peers_online, 1);
     assert!(sync_rep.events_pushed >= 1);
 
-    let prs_on_b = client_b.list_prs().await.unwrap();
-    assert!(
-        prs_on_b
-            .iter()
-            .any(|p| p.repo == "majian4work/teammate" && p.number == 108),
-        "expected PR #108 to replicate to server-b, got: {prs_on_b:?}"
-    );
     let approvals_on_b = client_b.list_approvals().await.unwrap();
     assert!(
         approvals_on_b

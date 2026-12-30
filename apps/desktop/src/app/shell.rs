@@ -38,14 +38,6 @@ impl TmateApp {
                 t(loc, TextKey::NavTeams),
             ),
         ];
-        if self.labs_prs_enabled {
-            items.push((
-                "nav-prs",
-                ActiveView::PullRequests,
-                IconName::Github,
-                t(loc, TextKey::NavPullRequests),
-            ));
-        }
         items.push((
             "nav-servers",
             ActiveView::Servers,

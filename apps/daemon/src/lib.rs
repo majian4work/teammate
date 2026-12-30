@@ -51,10 +51,6 @@ pub(crate) use tmate_domain::{
     ApprovalStatus, AuditEntry, BotRule, BotRun, BotRunStatus, BotTrigger, LocalVenv, PaneRecord,
     PaneStatus, PathAlias, ServerRecord, ServerSource, ServerStatus, SshEndpoint, new_id,
 };
-pub(crate) use tmate_forge::{
-    ForgeAdapter, GitHubForgeAdapter, infer_github_repo_from_git_remote, make_linked_pr,
-    sync_repo_prs_via_gh,
-};
 pub(crate) use tmate_mesh_sync::MeshSyncEngine;
 pub(crate) use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 pub(crate) use tmate_protocol::{
@@ -65,7 +61,7 @@ pub(crate) use tmate_protocol::{
     L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE,
     L0_STRATEGY_SELF_RESTART, L0_STRATEGY_UPGRADE_FAILED, L0_SUPPORTED, L0_VERSION, L0Envelope,
     L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MeshFrame,
-    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
+    MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, RemoteBootstrapOutcome,
     RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
     SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource,
     WorkspaceFileContent, WorkspaceFileEntry, clamp_scrollback_lines, default_control_capabilities,
@@ -2780,19 +2776,6 @@ impl TmatedEngine {
                     self.handle_resize_terminal(pane_id, cols, rows, is_forwarded)
                         .await
                 }
-                ClientRequest::ListPrs => match self.store.list_prs() {
-                    Ok(prs) => ClientResponse::Prs(prs),
-                    Err(e) => err_resp("storage", e),
-                },
-                ClientRequest::LinkPr {
-                    repo,
-                    number,
-                    title,
-                    branch,
-                    workspace_id,
-                    pane_id,
-                } => self.handle_link_pr(repo, number, title, branch, workspace_id, pane_id),
-                ClientRequest::SyncPrs { repo } => self.handle_sync_prs(repo).await,
                 ClientRequest::ListCredentials => match self.credential_catalog_view() {
                     Ok(view) => {
                         self.refresh_dynamic_gh_token_and_sync(false).await;

@@ -954,7 +954,6 @@ impl TmatedEngine {
                                 exit_code,
                             );
                         }
-                        self.auto_link_prs_from_terminal_output(&sess, &data);
                         return ClientResponse::Terminal(TerminalChunk {
                             pane_id,
                             next_offset,

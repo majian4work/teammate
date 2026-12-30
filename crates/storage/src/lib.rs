@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent, DynamicCredentialState,
-    HlcTimestamp, PaneRecord, PaneStatus, PrRecord, ServerRecord, VersionVector, WorkspaceRecord,
+    HlcTimestamp, PaneRecord, PaneStatus, ServerRecord, VersionVector, WorkspaceRecord,
 };
 
 pub const STORAGE_EPOCH: i64 = 1;
@@ -20,7 +20,6 @@ const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
     ("servers", &["id", "payload_json", "updated_at"]),
     ("workspaces", &["id", "payload_json", "updated_at"]),
     ("panes", &["id", "payload_json", "updated_at"]),
-    ("prs", &["id", "repo", "payload_json", "updated_at"]),
     ("bot_rules", &["id", "payload_json", "updated_at"]),
     (
         "bot_runs",
@@ -169,13 +168,6 @@ impl Store {
 
             CREATE TABLE IF NOT EXISTS panes (
                 id TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS prs (
-                id TEXT PRIMARY KEY,
-                repo TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1535,29 +1527,6 @@ impl Store {
     pub fn list_panes(&self) -> Result<Vec<PaneRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare("SELECT payload_json FROM panes ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(serde_json::from_str(&row?)?);
-        }
-        Ok(out)
-    }
-
-    // --- PRs ---
-    pub fn upsert_pr(&self, pr: &PrRecord) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let json = serde_json::to_string(pr)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO prs (id, repo, payload_json, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![pr.id, pr.repo, json, pr.synced_at.to_rfc3339()],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_prs(&self) -> Result<Vec<PrRecord>, StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt =
-            conn.prepare("SELECT payload_json FROM prs ORDER BY repo ASC, updated_at DESC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
