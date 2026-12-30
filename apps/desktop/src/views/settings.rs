@@ -577,15 +577,34 @@ impl TmateApp {
                 .child(t(loc, TextKey::SettingsAboutReleases))
                 .into_any_element();
 
-            col = col.child(Self::section_group(
-                vec![settings_row(
-                    t(loc, TextKey::SettingsAboutTitle).to_string(),
-                    version_line,
-                    releases_link,
-                    cx,
-                )],
+            let mut about_rows = vec![settings_row(
+                t(loc, TextKey::SettingsAboutTitle).to_string(),
+                version_line,
+                releases_link,
                 cx,
-            ));
+            )];
+            if let Some((running_dir, current_dir)) = detect_duplicate_install_dirs(
+                self.snapshot
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.executable_path.as_deref()),
+                current_desktop_install_dir(),
+            ) {
+                let notice = t(loc, TextKey::DuplicateInstallNotice)
+                    .replace("{running}", &running_dir)
+                    .replace("{current}", &current_dir);
+                about_rows.push(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(notice)
+                        .into_any_element(),
+                );
+            }
+            col = col.child(Self::section_group(about_rows, cx));
         } else if is_shortcuts {
             let query = self
                 .shortcuts_search_input
@@ -1057,5 +1076,82 @@ impl TmateApp {
             .bg(cx.theme().background)
             .child(header)
             .child(col)
+    }
+}
+
+/// Process-lifetime cached directory containing the running `tmate-desktop` executable.
+/// Cached via `OnceLock` so `render()` never performs filesystem syscalls.
+fn current_desktop_install_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let parent = exe.parent()?;
+        Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+    })
+    .as_deref()
+}
+
+fn normalize_install_dir_for_compare(p: &std::path::Path) -> String {
+    let raw = p.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Compares the running `tmated` executable directory against `tmate-desktop`'s directory.
+/// Returns `Some((running_dir, current_dir))` only when both exist and differ.
+pub(crate) fn detect_duplicate_install_dirs(
+    daemon_exe_path: Option<&str>,
+    desktop_dir: Option<&std::path::Path>,
+) -> Option<(String, String)> {
+    let daemon_exe = daemon_exe_path?.trim();
+    if daemon_exe.is_empty() {
+        return None;
+    }
+    let daemon_dir = std::path::Path::new(daemon_exe).parent()?;
+    let desktop_dir = desktop_dir?;
+    let a = normalize_install_dir_for_compare(daemon_dir);
+    let b = normalize_install_dir_for_compare(desktop_dir);
+    if a.is_empty() || b.is_empty() || a == b {
+        None
+    } else {
+        Some((
+            daemon_dir.display().to_string(),
+            desktop_dir.display().to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[::core::prelude::v1::test]
+    fn detect_duplicate_install_dirs_matches_same_and_flags_different() {
+        assert_eq!(
+            detect_duplicate_install_dirs(
+                Some("/home/alice/.local/bin/tmated"),
+                Some(Path::new("/home/alice/.local/bin")),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_duplicate_install_dirs(
+                Some("/usr/bin/tmated"),
+                Some(Path::new("/home/alice/.local/bin")),
+            ),
+            Some(("/usr/bin".to_string(), "/home/alice/.local/bin".to_string(),))
+        );
+        assert_eq!(
+            detect_duplicate_install_dirs(None, Some(Path::new("/home/alice/.local/bin"))),
+            None
+        );
     }
 }

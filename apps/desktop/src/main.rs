@@ -22,6 +22,9 @@ icon_assets!(
     ]
 );
 
+#[cfg(target_os = "linux")]
+const TEAMMATE_APP_ID: &str = "teammate";
+#[cfg(not(target_os = "linux"))]
 const TEAMMATE_APP_ID: &str = "dev.tmate.desktop";
 const TEAMMATE_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/teammate-128.png");
 #[cfg(target_os = "macos")]

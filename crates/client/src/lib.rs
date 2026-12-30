@@ -706,6 +706,11 @@ impl TmateClient {
                 restarted_daemon: upgraded,
                 desktop_updated: false,
                 desktop_bin_path: None,
+                error_code: if !upgraded && message.contains("install_dir_not_writable:") {
+                    Some("install_dir_not_writable".to_string())
+                } else {
+                    None
+                },
                 message,
             }),
             _ => Err(ClientError::UnexpectedResponse),

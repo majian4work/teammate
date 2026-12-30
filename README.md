@@ -26,8 +26,6 @@ curl -fsSL https://raw.githubusercontent.com/majian4work/teammate/main/scripts/i
 curl -fsSL https://raw.githubusercontent.com/majian4work/teammate/main/scripts/install.sh | bash -s -- --server
 ```
 
-Debian/Ubuntu `.deb` packages are also on the Releases page.
-
 **Windows** (`x86_64`, PowerShell) — or use the `.msi` installer from Releases:
 
 ```powershell

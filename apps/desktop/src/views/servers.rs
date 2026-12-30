@@ -590,6 +590,16 @@ impl TmateApp {
                                             )),
                                     );
                                 }
+                                Some(crate::NodeUpdateUiStatus::SkippedReadOnly(_)) => {
+                                    right = right.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().warning)
+                                            .max_w(px(220.))
+                                            .truncate()
+                                            .child(t(loc, TextKey::UpdateSkippedReadOnlyLabel)),
+                                    );
+                                }
                                 Some(crate::NodeUpdateUiStatus::Failed { .. }) => {}
                                 None => {}
                             }
@@ -934,6 +944,37 @@ impl TmateApp {
                                         .child(raw_detail),
                                 );
                             }
+                        } else if let Some(crate::NodeUpdateUiStatus::SkippedReadOnly(msg)) =
+                            self.node_update_status.get(&srv.id).cloned()
+                        {
+                            let sid_dismiss = srv.id.clone();
+                            card_el = card_el.child(
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().warning)
+                                            .child(msg),
+                                    )
+                                    .child(
+                                        Button::new(("srv-ro-dismiss", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.node_update_status.remove(&sid_dismiss);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            );
                         } else if let Some(crate::NodeUpdateUiStatus::Failed {
                             raw_error,
                             details_expanded,
