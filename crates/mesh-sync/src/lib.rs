@@ -565,6 +565,9 @@ impl MeshSyncEngine {
         if name_updated_at_ms > 0 && local_srv.name_updated_at_ms > name_updated_at_ms {
             return Ok(());
         }
+        let changed = local_srv.server_slug.as_deref() != Some(clean.as_str())
+            || (claimed && !local_srv.server_slug_claimed)
+            || name_updated_at_ms > local_srv.name_updated_at_ms;
         local_srv.server_slug = Some(clean.clone());
         local_srv.display_name = clean.clone();
         local_srv.server_slug_claimed = claimed || local_srv.server_slug_claimed;
@@ -573,6 +576,17 @@ impl MeshSyncEngine {
         }
         self.store.upsert_server(&local_srv)?;
         self.set_local_server_slug(clean.clone(), local_srv.server_slug_claimed);
+        if changed {
+            let wire = sanitize_server_for_wire(local_srv.clone(), true);
+            if let Ok(json) = serde_json::to_string(&wire) {
+                let _ = self.store.append_local_causal_event(
+                    &self.local_node_id,
+                    "server",
+                    "local",
+                    &json,
+                );
+            }
+        }
         // Prune only nameless or same-node_id stale MeshPeer ghosts that collide with our
         // canonical local slug. Never remove an Online or distinct-node_id paired peer —
         // real peer name collisions are resolved via the `-2` suffix path.
@@ -2840,9 +2854,30 @@ impl MeshSyncEngine {
                                     .or_else(|| self.store.get_server(&srv.id).ok().flatten());
 
                                 // B. Self-authority: third-party relays may only seed a server
-                                //    record we do not have yet; they must never overwrite an
-                                //    existing record.
-                                if is_remote && !is_self_announcement && existing.is_some() {
+                                //    record we do not have yet; when a record already exists,
+                                //    identity/liveness/version/capabilities stay strictly
+                                //    self-authoritative, while a newer LWW rename (`name_updated_at_ms`)
+                                //    is allowed to update ONLY `server_slug`/`display_name`/`name_updated_at_ms`.
+                                if is_remote
+                                    && !is_self_announcement
+                                    && let Some(mut cur) = existing
+                                {
+                                    if srv.name_updated_at_ms > cur.name_updated_at_ms
+                                        && let Some(new_slug) = srv
+                                            .server_slug
+                                            .as_deref()
+                                            .map(tmate_domain::sanitize_server_slug)
+                                            .filter(|s| {
+                                                !s.is_empty()
+                                                    && !tmate_domain::is_reserved_server_name(s)
+                                            })
+                                    {
+                                        cur.server_slug = Some(new_slug.clone());
+                                        cur.server_slug_claimed = true;
+                                        cur.display_name = new_slug;
+                                        cur.name_updated_at_ms = srv.name_updated_at_ms;
+                                        let _ = self.store.upsert_server(&cur);
+                                    }
                                     continue;
                                 }
 
@@ -6432,5 +6467,116 @@ mod tests {
                 .is_none(),
             "tombstone without node_id must never block a paired peer"
         );
+    }
+
+    #[test]
+    fn fu87_third_party_rename_reaches_other_peers_and_triggers_self_announcement() {
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let id_x = NodeIdentity::generate_ephemeral().unwrap();
+
+        // Node B already has an authoritative record for X.
+        let store_b = Store::open_in_memory().unwrap();
+        let engine_b =
+            MeshSyncEngine::new(id_b, "node-b".into(), "0.4.0".into(), store_b.clone()).unwrap();
+        let x_auth = ServerRecord {
+            id: "x-old".into(),
+            node_id: Some(id_x.node_id.clone()),
+            server_slug: Some("x-old".into()),
+            server_slug_claimed: true,
+            name_updated_at_ms: 100,
+            display_name: "x-old".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            daemon_version: Some("0.4.0+auth".into()),
+            mesh_addr: Some("10.0.0.88:9876".into()),
+            ..Default::default()
+        };
+        store_b.upsert_server(&x_auth).unwrap();
+
+        // Node A renames X to `x-renamed` (newer LWW timestamp) while carrying stale
+        // version/status fields in its relayed snapshot.
+        let mut a_rename_payload = x_auth.clone();
+        a_rename_payload.server_slug = Some("x-renamed".into());
+        a_rename_payload.display_name = "x-renamed".into();
+        a_rename_payload.name_updated_at_ms = 200;
+        a_rename_payload.daemon_version = Some("0.4.0+stale-relay".into());
+        a_rename_payload.status = ServerStatus::Offline;
+        let rename_ev = CausalEvent {
+            origin_node_id: id_a.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 5_000,
+                logical: 0,
+                node_id: id_a.node_id.clone(),
+            },
+            entity_type: "server".into(),
+            entity_id: "x-old".into(),
+            payload_json: serde_json::to_string(&a_rename_payload).unwrap(),
+        };
+
+        // 1. Node B applies A's rename event: slug/display_name/name_updated_at_ms update,
+        //    while daemon_version and status remain strictly self-authoritative.
+        engine_b
+            .apply_causal_batch(std::slice::from_ref(&rename_ev))
+            .unwrap();
+        let x_on_b = store_b.get_server("x-old").unwrap().unwrap();
+        assert_eq!(x_on_b.server_slug.as_deref(), Some("x-renamed"));
+        assert_eq!(x_on_b.display_name, "x-renamed");
+        assert_eq!(x_on_b.name_updated_at_ms, 200);
+        assert_eq!(
+            x_on_b.daemon_version.as_deref(),
+            Some("0.4.0+auth"),
+            "third-party rename must not overwrite daemon_version"
+        );
+        assert_eq!(
+            x_on_b.status,
+            ServerStatus::Online,
+            "third-party rename must not overwrite status"
+        );
+
+        // 2. Node X itself receives A's rename event: X updates its local slug AND appends
+        //    a self-authored `"server"` causal event so peers receive X's own announcement.
+        let store_x = Store::open_in_memory().unwrap();
+        store_x
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(id_x.node_id.clone()),
+                server_slug: Some("x-old".into()),
+                server_slug_claimed: true,
+                name_updated_at_ms: 100,
+                display_name: "x-old".into(),
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let engine_x = MeshSyncEngine::new(
+            id_x.clone(),
+            "x-old".into(),
+            "0.4.0".into(),
+            store_x.clone(),
+        )
+        .unwrap();
+        engine_x.apply_causal_batch(&[rename_ev]).unwrap();
+
+        let local_x = store_x.get_server("local").unwrap().unwrap();
+        assert_eq!(local_x.server_slug.as_deref(), Some("x-renamed"));
+        assert_eq!(local_x.name_updated_at_ms, 200);
+
+        let self_events: Vec<_> = store_x
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.origin_node_id == id_x.node_id && ev.entity_type == "server")
+            .collect();
+        assert!(
+            !self_events.is_empty(),
+            "X must append a self-announcement causal event after apply_local_server_name changes its slug"
+        );
+        let announced: ServerRecord =
+            serde_json::from_str(&self_events.last().unwrap().payload_json).unwrap();
+        assert_eq!(announced.server_slug.as_deref(), Some("x-renamed"));
+        assert_eq!(announced.name_updated_at_ms, 200);
     }
 }
