@@ -250,6 +250,8 @@ pub enum TextKey {
     StatusOnline,
     StatusNotInitialized,
     StatusOffline,
+    StatusStale,
+    StatusSuperseded,
     StatusUpgrading,
     ProtocolMismatchTitle,
     ProtocolMismatchRestartDaemon,
@@ -1213,6 +1215,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::StatusOffline) => "Offline",
         (Locale::ZhCn, TextKey::StatusOffline) => "离线",
+        (Locale::En, TextKey::StatusStale) => "Stale",
+        (Locale::ZhCn, TextKey::StatusStale) => "长期离线",
+        (Locale::En, TextKey::StatusSuperseded) => "Superseded",
+        (Locale::ZhCn, TextKey::StatusSuperseded) => "已被新节点替代",
 
         (Locale::En, TextKey::StatusUpgrading) => "Upgrading",
         (Locale::ZhCn, TextKey::StatusUpgrading) => "升级中",

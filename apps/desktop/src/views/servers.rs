@@ -415,7 +415,19 @@ impl TmateApp {
                             }
                             parts.join(" · ")
                         } else if srv.status == ServerStatus::Offline {
-                            let offline = t(loc, TextKey::StatusOffline);
+                            const STALE_PEER_THRESHOLD_DAYS: i64 = 7;
+                            let is_stale = srv.source == tmate_domain::ServerSource::MeshPeer
+                                && srv.last_seen_at.is_some_and(|ts| {
+                                    (chrono::Utc::now() - ts).num_days()
+                                        >= STALE_PEER_THRESHOLD_DAYS
+                                });
+                            let offline = if srv.superseded {
+                                t(loc, TextKey::StatusSuperseded)
+                            } else if is_stale {
+                                t(loc, TextKey::StatusStale)
+                            } else {
+                                t(loc, TextKey::StatusOffline)
+                            };
                             if let Some(addr) = &srv.mesh_addr {
                                 format!("{offline} · {addr}")
                             } else if let Some(ssh) = &srv.ssh {
