@@ -150,6 +150,7 @@ prioritized backlog, hand user-approved items to a coding session (one commit pe
 Before cutting the first release of, or any release changing, the L0 protocol:
 
 - **L0 ownership review**: Inspect every field and name in `crates/protocol/snapshots/l0/*.json` to confirm it reflects real long-lived architectural ownership (no temporary concepts or retired binary names).
+- **Cross-version compatibility matrix**: The `l0-cross-version` CI job (L0/L2 static isolation, golden JSON snapshots, and real-binary `scripts/run-compat-matrix.sh` against all active entries in `ci/compat-baselines.toml`) MUST be green; append the new release tag to `ci/compat-baselines.toml` immediately after tagging.
 - **Upgrade & rollback acceptance**: Verify both (1) **kill + auto-spawn after upgrade runs the NEW version** (single unified install path), and (2) **first-ever upgrade failure automatically rolls back** (`*.prev` + SQLite WAL backup).
 - **Design log audit**: Diff `docs/design/DECISIONS.md` since the previous Git tag and confirm every entry has explicit user approval.
 
