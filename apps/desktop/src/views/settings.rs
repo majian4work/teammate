@@ -331,14 +331,14 @@ impl TmateApp {
         let Some(path) = crate::keymap::keymap_path() else {
             return;
         };
-        let km = self.keymap.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) = km.save_to_path_atomic(&path) {
-                    eprintln!("Failed to save keymap.toml: {err}");
-                }
-            })
-            .detach();
+        if self.keymap_saver.enqueue(path, self.keymap.clone()) {
+            let saver = std::sync::Arc::clone(&self.keymap_saver);
+            cx.background_executor()
+                .spawn(async move {
+                    saver.drain_blocking();
+                })
+                .detach();
+        }
     }
 
     pub(crate) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {

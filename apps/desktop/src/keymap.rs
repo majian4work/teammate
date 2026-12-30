@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{Keystroke, Modifiers};
 use tmate_i18n::TextKey;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Target platform family for default keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,11 +688,85 @@ impl Keymap {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), seq));
         let content = self.serialize_toml();
-        std::fs::write(&tmp, content)?;
-        std::fs::rename(&tmp, path)?;
+        if let Err(err) = std::fs::write(&tmp, content) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         Ok(())
+    }
+}
+
+/// Single serialized writer for `keymap.toml` with latest-snapshot-wins coalescing.
+///
+/// Concurrent UI edits never spawn overlapping writes or let an older snapshot
+/// overwrite a newer one: while a write is in flight, newer snapshots replace the
+/// pending slot (bumping `generation`) and the active worker drains until empty.
+#[derive(Default)]
+pub(crate) struct KeymapSaver {
+    state: Mutex<KeymapSaverState>,
+}
+
+#[derive(Default)]
+struct KeymapSaverState {
+    generation: u64,
+    pending: Option<(PathBuf, Keymap, u64)>,
+    running: bool,
+}
+
+impl KeymapSaver {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue a snapshot for persistence. Returns `true` if the caller must spawn
+    /// a background worker calling [`Self::drain_blocking`]; returns `false` when an
+    /// active worker is already running and will pick up this newer snapshot.
+    pub(crate) fn enqueue(&self, path: PathBuf, keymap: Keymap) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        let generation = st.generation;
+        st.pending = Some((path, keymap, generation));
+        if st.running {
+            false
+        } else {
+            st.running = true;
+            true
+        }
+    }
+
+    /// Drain queued snapshots sequentially until none remain, skipping any stale
+    /// snapshots that were superseded before their write started.
+    pub(crate) fn drain_blocking(&self) {
+        self.drain_with(|path, km| km.save_to_path_atomic(path));
+    }
+
+    fn drain_with<F>(&self, mut write_fn: F)
+    where
+        F: FnMut(&Path, &Keymap) -> std::io::Result<()>,
+    {
+        loop {
+            let next = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.pending.take() {
+                    Some(item) => item,
+                    None => {
+                        st.running = false;
+                        return;
+                    }
+                }
+            };
+            let (path, km, _gen) = next;
+            if let Err(err) = write_fn(&path, &km) {
+                eprintln!("Failed to save keymap.toml: {err}");
+            }
+        }
     }
 }
 
@@ -903,6 +981,104 @@ mod tests {
         km.save_to_path_atomic(&path).unwrap();
         let loaded = Keymap::load_from_path(&path, KeymapOs::LinuxWin);
         assert_eq!(loaded, km);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_successive_saves_are_serialized_and_latest_snapshot_wins() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tm-keymap-rapid-test-{}-{}",
+            std::process::id(),
+            TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("keymap.toml");
+
+        // 1. Coalescing: rapid enqueues before/during an active write skip stale snapshots
+        //    and always end with the latest snapshot on disk.
+        let saver = Arc::new(KeymapSaver::new());
+        let first_write_started = Arc::new(Barrier::new(2));
+        let allow_first_write_finish = Arc::new(Barrier::new(2));
+
+        let mut km_first = Keymap::new(KeymapOs::LinuxWin);
+        km_first.set_binding(
+            ActionId::PaneSplitRight,
+            Some(KeyChord::parse("ctrl-alt-a").unwrap()),
+        );
+        assert!(saver.enqueue(path.clone(), km_first));
+
+        let worker_saver = Arc::clone(&saver);
+        let started_clone = Arc::clone(&first_write_started);
+        let finish_clone = Arc::clone(&allow_first_write_finish);
+        let writes = Arc::new(AtomicU64::new(0));
+        let writes_clone = Arc::clone(&writes);
+
+        let handle = std::thread::spawn(move || {
+            worker_saver.drain_with(|p, km| {
+                let n = writes_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    started_clone.wait();
+                    finish_clone.wait();
+                }
+                km.save_to_path_atomic(p)
+            });
+        });
+
+        // Wait until the first write is actively in flight, then flood 20 newer snapshots.
+        first_write_started.wait();
+        let mut expected_final = Keymap::new(KeymapOs::LinuxWin);
+        for idx in 0..20u8 {
+            let mut km = Keymap::new(KeymapOs::LinuxWin);
+            let ch = (b'b' + (idx % 20)) as char;
+            km.set_binding(
+                ActionId::PaneSplitRight,
+                Some(KeyChord::parse(&format!("ctrl-alt-{ch}")).unwrap()),
+            );
+            // Worker is already running, so enqueue must NOT request a second worker.
+            assert!(!saver.enqueue(path.clone(), km.clone()));
+            expected_final = km;
+        }
+        allow_first_write_finish.wait();
+        handle.join().unwrap();
+
+        // Exactly 2 writes happened (the in-flight 1st + the coalesced 20th), and the
+        // latest snapshot won on disk with no leftover temp files.
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        let loaded = Keymap::load_from_path(&path, KeymapOs::LinuxWin);
+        assert_eq!(loaded, expected_final);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no leftover .tmp files expected, found: {leftover_tmps:?}"
+        );
+
+        // 2. Direct concurrent save_to_path_atomic calls use unique temp filenames.
+        let barrier = Arc::new(Barrier::new(4));
+        let mut threads = Vec::new();
+        for t in 0..4u8 {
+            let p = path.clone();
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..5u8 {
+                    let mut km = Keymap::new(KeymapOs::LinuxWin);
+                    let ch = (b'a' + ((t * 5 + iter) % 26)) as char;
+                    km.set_binding(
+                        ActionId::PaneSplitDown,
+                        Some(KeyChord::parse(&format!("ctrl-alt-{ch}")).unwrap()),
+                    );
+                    km.save_to_path_atomic(&p).unwrap();
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

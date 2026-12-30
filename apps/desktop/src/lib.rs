@@ -915,6 +915,7 @@ pub struct TmateApp {
     pub(crate) terminal_pane_context_menu: Option<TerminalPaneContextMenu>,
     /// Client-local desktop keyboard shortcuts registry (persisted to `keymap.toml`).
     pub(crate) keymap: crate::keymap::Keymap,
+    pub(crate) keymap_saver: std::sync::Arc<crate::keymap::KeymapSaver>,
     pub(crate) shortcuts_search_input: Entity<InputState>,
     pub(crate) recording_shortcut_action: Option<crate::keymap::ActionId>,
     pub(crate) pending_shortcut_conflict: Option<(
@@ -1738,6 +1739,7 @@ impl TmateApp {
                     crate::keymap::Keymap::load_from_path(&p, crate::keymap::KeymapOs::current())
                 })
                 .unwrap_or_default(),
+            keymap_saver: std::sync::Arc::new(crate::keymap::KeymapSaver::new()),
             shortcuts_search_input,
             recording_shortcut_action: None,
             pending_shortcut_conflict: None,
