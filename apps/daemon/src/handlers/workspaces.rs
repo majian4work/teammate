@@ -45,6 +45,151 @@ impl TmatedEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_watch_workspace_files(
+        &self,
+        workspace_id: String,
+        working_dir: String,
+        server_id: Option<String>,
+        rel_dir: String,
+        viewer_id: String,
+        viewer_node_id: Option<String>,
+        lease_secs: Option<u64>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::WatchWorkspaceFiles {
+                        workspace_id,
+                        working_dir,
+                        server_id: Some("local".into()),
+                        rel_dir,
+                        viewer_id,
+                        viewer_node_id: Some(self.node_id.clone()),
+                        lease_secs,
+                    },
+                )
+                .await;
+        }
+        let resolved_working_dir = if !working_dir.trim().is_empty() {
+            working_dir
+        } else if let Ok(Some(ws)) = self.store.get_workspace(&workspace_id) {
+            ws.root_path
+        } else {
+            return err_resp(
+                "workspace_watch",
+                "working_dir or known workspace_id required",
+            );
+        };
+        let Some(fw) = self.file_watcher.get() else {
+            return err_resp("workspace_watch", "file watcher not initialized");
+        };
+        let effective_viewer_node = if is_forwarded {
+            viewer_node_id.filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        match fw.watch(
+            &workspace_id,
+            Path::new(&resolved_working_dir),
+            &rel_dir,
+            &viewer_id,
+            effective_viewer_node,
+            lease_secs,
+        ) {
+            Ok(norm_rel) => ClientResponse::Ok {
+                message: format!("watching {workspace_id}:{norm_rel}"),
+            },
+            Err(msg) => ClientResponse::Error {
+                code: if msg.contains("limit reached") {
+                    "watch_limit_reached".into()
+                } else {
+                    "workspace_watch".into()
+                },
+                message: msg,
+            },
+        }
+    }
+
+    pub(crate) async fn handle_unwatch_workspace_files(
+        &self,
+        workspace_id: String,
+        server_id: Option<String>,
+        rel_dir: String,
+        viewer_id: String,
+        viewer_node_id: Option<String>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        if !is_forwarded
+            && let Some(sid) = server_id.as_deref()
+            && let Some(peer_addr) = self.peer_mesh_addr(sid)
+        {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::UnwatchWorkspaceFiles {
+                        workspace_id,
+                        server_id: Some("local".into()),
+                        rel_dir,
+                        viewer_id,
+                        viewer_node_id: Some(self.node_id.clone()),
+                    },
+                )
+                .await;
+        }
+        let effective_viewer_node = if is_forwarded {
+            viewer_node_id.filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        if let Some(fw) = self.file_watcher.get() {
+            fw.unwatch(&workspace_id, &rel_dir, &viewer_id, effective_viewer_node);
+        }
+        ClientResponse::Ok {
+            message: "unwatched".into(),
+        }
+    }
+
+    pub(crate) fn dispatch_workspace_files_invalidation(
+        &self,
+        inv: crate::file_watcher::WatchInvalidation,
+    ) {
+        if inv.has_local_viewer {
+            self.emit_event(
+                "workspace.files_changed",
+                &inv.workspace_id,
+                format!("Files changed in {}:{}", inv.workspace_id, inv.rel_dir),
+                serde_json::json!({
+                    "workspace_id": inv.workspace_id,
+                    "rel_dir": inv.rel_dir,
+                }),
+            );
+        }
+        for remote_node_id in inv.remote_viewer_nodes {
+            if let Some(peer_addr) = self.peer_mesh_addr(&remote_node_id) {
+                let mesh = self.mesh.clone();
+                let frame = MeshFrame::WorkspaceFilesChanged {
+                    workspace_id: inv.workspace_id.clone(),
+                    rel_dir: inv.rel_dir.clone(),
+                };
+                tokio::spawn(async move {
+                    if let Err(err) = mesh.send_frame(&peer_addr, &frame).await {
+                        tracing::debug!(
+                            peer = %peer_addr,
+                            %err,
+                            "failed to push workspace.files_changed invalidation to remote viewer"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
     pub(crate) async fn handle_read_workspace_file(
         &self,
         working_dir: String,

@@ -1,0 +1,10 @@
+{
+  "type": "watch_workspace_files",
+  "workspace_id": "ws-alpha",
+  "working_dir": "/tmp/demo",
+  "server_id": "local",
+  "rel_dir": "src/components",
+  "viewer_id": "viewer-1",
+  "viewer_node_id": "node-viewer",
+  "lease_secs": 60
+}

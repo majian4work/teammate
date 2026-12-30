@@ -111,6 +111,41 @@ impl TmatedEngine {
                     read_only_slot,
                 )
             }
+            MeshFrame::WorkspaceFilesChanged {
+                workspace_id,
+                rel_dir,
+            } => {
+                let resource = if workspace_id.is_empty() {
+                    ResourceRef::local_node()
+                } else {
+                    ResourceRef::Workspace {
+                        workspace_id: workspace_id.clone(),
+                    }
+                };
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ForwardRequest {
+                        kind: "WorkspaceFilesChanged",
+                        claimed_origin_node_id: None,
+                    },
+                    &resource,
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
+                self.emit_event(
+                    "workspace.files_changed",
+                    &workspace_id,
+                    format!("Files changed in {workspace_id}:{rel_dir}"),
+                    serde_json::json!({
+                        "workspace_id": workspace_id,
+                        "rel_dir": rel_dir,
+                    }),
+                );
+                MeshFrame::Heartbeat {
+                    node_id: self.node_id.clone(),
+                    timestamp: Utc::now(),
+                }
+            }
             MeshFrame::SyncUserSettings { doc } => {
                 if let Decision::Deny(reason) = authorize(
                     &peer,
@@ -1090,6 +1125,20 @@ fn classify_forwarded_request(
             },
             ResourceRef::Workspace {
                 workspace_id: workspace_id.clone(),
+            },
+        ),
+        ClientRequest::WatchWorkspaceFiles { workspace_id, .. }
+        | ClientRequest::UnwatchWorkspaceFiles { workspace_id, .. } => (
+            Action::ForwardRequest {
+                kind: "WorkspaceFilesWatch",
+                claimed_origin_node_id: origin,
+            },
+            if workspace_id.is_empty() {
+                ResourceRef::local_node()
+            } else {
+                ResourceRef::Workspace {
+                    workspace_id: workspace_id.clone(),
+                }
             },
         ),
         ClientRequest::ListWorkspaceFiles { .. }

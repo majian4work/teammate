@@ -805,6 +805,56 @@ impl TmateClient {
         }
     }
 
+    pub async fn watch_workspace_files(
+        &self,
+        workspace_id: WorkspaceId,
+        working_dir: String,
+        server_id: Option<ServerId>,
+        rel_dir: String,
+        viewer_id: String,
+        lease_secs: Option<u64>,
+    ) -> Result<(), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::WatchWorkspaceFiles {
+                workspace_id,
+                working_dir,
+                server_id,
+                rel_dir,
+                viewer_id,
+                viewer_node_id: None,
+                lease_secs,
+            })
+            .await?
+        {
+            ClientResponse::Ok { .. } => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn unwatch_workspace_files(
+        &self,
+        workspace_id: WorkspaceId,
+        server_id: Option<ServerId>,
+        rel_dir: String,
+        viewer_id: String,
+    ) -> Result<(), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::UnwatchWorkspaceFiles {
+                workspace_id,
+                server_id,
+                rel_dir,
+                viewer_id,
+                viewer_node_id: None,
+            })
+            .await?
+        {
+            ClientResponse::Ok { .. } => Ok(()),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn inspect_devcontainer(
         &self,
         working_dir: String,

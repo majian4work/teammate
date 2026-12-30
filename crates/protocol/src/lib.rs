@@ -323,6 +323,35 @@ pub enum ClientRequest {
         #[serde(default)]
         max_entries: Option<usize>,
     },
+    /// Register or renew a non-recursive filesystem watch on a workspace directory (FU54).
+    WatchWorkspaceFiles {
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        working_dir: String,
+        #[serde(default)]
+        server_id: Option<ServerId>,
+        #[serde(default)]
+        rel_dir: String,
+        #[serde(default)]
+        viewer_id: String,
+        #[serde(default)]
+        viewer_node_id: Option<NodeId>,
+        #[serde(default)]
+        lease_secs: Option<u64>,
+    },
+    /// Release a viewer's filesystem watch on a workspace directory (FU54).
+    UnwatchWorkspaceFiles {
+        #[serde(default)]
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        server_id: Option<ServerId>,
+        #[serde(default)]
+        rel_dir: String,
+        #[serde(default)]
+        viewer_id: String,
+        #[serde(default)]
+        viewer_node_id: Option<NodeId>,
+    },
     ReadWorkspaceFile {
         working_dir: String,
         #[serde(default)]
@@ -1506,6 +1535,14 @@ pub enum MeshFrame {
         rolled_back: bool,
         #[serde(default)]
         error: Option<String>,
+    },
+    /// **L3 Files Panel Invalidation (FU54)**: lightweight owner-to-viewer push notification
+    /// when files in a watched workspace directory change on disk (no file list payload).
+    WorkspaceFilesChanged {
+        #[serde(default)]
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        rel_dir: String,
     },
     Heartbeat {
         node_id: NodeId,

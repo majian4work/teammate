@@ -1,0 +1,8 @@
+{
+  "type": "unwatch_workspace_files",
+  "workspace_id": "ws-alpha",
+  "server_id": "local",
+  "rel_dir": "src/components",
+  "viewer_id": "viewer-1",
+  "viewer_node_id": "node-viewer"
+}
