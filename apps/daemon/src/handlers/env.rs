@@ -15,9 +15,18 @@ pub struct SharedUserSettingsState {
     pub hydrated: bool,
     pub is_holder: bool,
     pub last_hlc: tmate_domain::HlcTimestamp,
-    /// Last accepted generation per `(kind, source_node_id)` for A2 monotonic `SyncDynamicVars`.
-    pub last_dynamic_gen:
-        std::collections::HashMap<(tmate_domain::DynamicCredentialKind, String), u64>,
+    /// Last accepted `(source_instance_id, generation)` per `(kind, source_node_id)` for A2
+    /// monotonic `SyncDynamicVars` with restart-safe session resets.
+    pub last_dynamic_gen: std::collections::HashMap<
+        (tmate_domain::DynamicCredentialKind, String),
+        (Option<String>, u64),
+    >,
+    /// Retired `source_instance_id`s per `(kind, source_node_id)` so replayed frames from a
+    /// previous boot session cannot reset the watermark.
+    pub retired_dynamic_instances: std::collections::HashMap<
+        (tmate_domain::DynamicCredentialKind, String),
+        std::collections::HashSet<String>,
+    >,
     /// Which `source_node_id` pushed the currently active `cred_proxy_state.dynamic_vars` per kind.
     pub active_dynamic_sources:
         std::collections::HashMap<tmate_domain::DynamicCredentialKind, String>,
@@ -436,6 +445,7 @@ impl TmatedEngine {
         authenticated_peer_node_id: Option<&str>,
         kind: tmate_domain::DynamicCredentialKind,
         source_node_id: &str,
+        source_instance_id: Option<&str>,
         vars: BTreeMap<String, String>,
         generation: u64,
     ) -> Result<u64, String> {
@@ -460,13 +470,62 @@ impl TmatedEngine {
                 ));
             }
             let key = (kind, auth_id.to_string());
-            let prev_gen = guard.last_dynamic_gen.get(&key).copied().unwrap_or(0);
-            if generation <= prev_gen {
-                return Err(format!(
-                    "stale dynamic vars generation {generation} <= {prev_gen} for {kind:?}"
-                ));
+            let clean_inst = source_instance_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(inst) = clean_inst {
+                if guard
+                    .retired_dynamic_instances
+                    .get(&key)
+                    .is_some_and(|set| set.contains(inst))
+                {
+                    return Err(format!(
+                        "retired dynamic vars source_instance_id '{inst}' rejected for {kind:?}"
+                    ));
+                }
+                if generation == 0 {
+                    return Err(format!(
+                        "invalid dynamic vars generation 0 for {kind:?} (instance '{inst}')"
+                    ));
+                }
+                match guard.last_dynamic_gen.get(&key).cloned() {
+                    Some((Some(prev_inst), prev_gen)) if prev_inst == inst => {
+                        if generation <= prev_gen {
+                            return Err(format!(
+                                "stale dynamic vars generation {generation} <= {prev_gen} for {kind:?}"
+                            ));
+                        }
+                    }
+                    Some((prev_inst, _)) => {
+                        if let Some(old_inst) = prev_inst {
+                            let retired = guard
+                                .retired_dynamic_instances
+                                .entry(key.clone())
+                                .or_default();
+                            if retired.len() >= 32 {
+                                retired.clear();
+                            }
+                            retired.insert(old_inst);
+                        }
+                    }
+                    None => {}
+                }
+                guard
+                    .last_dynamic_gen
+                    .insert(key, (Some(inst.to_string()), generation));
+            } else {
+                let prev_gen = guard
+                    .last_dynamic_gen
+                    .get(&key)
+                    .map(|(_, g)| *g)
+                    .unwrap_or(0);
+                if generation <= prev_gen {
+                    return Err(format!(
+                        "stale dynamic vars generation {generation} <= {prev_gen} for {kind:?}"
+                    ));
+                }
+                guard.last_dynamic_gen.insert(key, (None, generation));
             }
-            guard.last_dynamic_gen.insert(key, generation);
             if vars.is_empty() {
                 guard.active_dynamic_sources.remove(&kind);
             } else {
@@ -694,6 +753,7 @@ impl TmatedEngine {
                 let clear_frame = MeshFrame::SyncDynamicVars {
                     kind: tmate_domain::DynamicCredentialKind::GithubCli,
                     source_node_id: self.node_id.clone(),
+                    source_instance_id: Some(self.instance_id.clone()),
                     vars: BTreeMap::new(),
                     generation: current_gen.max(1),
                 };
@@ -728,25 +788,48 @@ impl TmatedEngine {
                         .insert(srv_id.clone(), merged.revision);
                     // Push ephemeral dynamic vars ONLY if this node is still the designated source
                     // after merging the peer's response.
+                    let mut dyn_ok = true;
                     if self.is_dynamic_gh_source_and_enabled() {
                         let dyn_frame = MeshFrame::SyncDynamicVars {
                             kind: tmate_domain::DynamicCredentialKind::GithubCli,
                             source_node_id: self.node_id.clone(),
+                            source_instance_id: Some(self.instance_id.clone()),
                             vars: dyn_vars.clone(),
                             generation: current_gen.max(1),
                         };
-                        let _ = self.mesh.send_frame(&peer_addr, &dyn_frame).await;
-                        if !dyn_vars.is_empty() {
-                            self.user_settings
-                                .write()
-                                .expect("user_settings lock")
-                                .was_dynamic_gh_source = true;
+                        match self.mesh.send_frame(&peer_addr, &dyn_frame).await {
+                            Ok(MeshFrame::Reject { reason }) => {
+                                tracing::warn!(
+                                    peer = %srv_id,
+                                    reason = %reason,
+                                    "peer rejected SyncDynamicVars"
+                                );
+                                dyn_ok = false;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    peer = %srv_id,
+                                    error = %e,
+                                    "failed to send SyncDynamicVars to peer"
+                                );
+                                dyn_ok = false;
+                            }
+                            Ok(_) => {
+                                if !dyn_vars.is_empty() {
+                                    self.user_settings
+                                        .write()
+                                        .expect("user_settings lock")
+                                        .was_dynamic_gh_source = true;
+                                }
+                            }
                         }
                     }
-                    self.peer_env_sync_gen
-                        .lock()
-                        .expect("peer_env_sync_gen lock")
-                        .insert(srv_id, current_gen);
+                    if dyn_ok {
+                        self.peer_env_sync_gen
+                            .lock()
+                            .expect("peer_env_sync_gen lock")
+                            .insert(srv_id, current_gen);
+                    }
                 }
                 Ok(MeshFrame::Unsupported { .. }) => {
                     // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 rolling upgrade fallback for peers without SyncUserSettings)
@@ -1154,6 +1237,7 @@ mod tests {
                     None,
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok1.clone(),
                     1,
                 )
@@ -1166,6 +1250,7 @@ mod tests {
                     Some("node-evil"),
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok1.clone(),
                     1,
                 )
@@ -1178,6 +1263,7 @@ mod tests {
                     Some("node-other"),
                     DynamicCredentialKind::GithubCli,
                     "node-other",
+                    Some("inst-1"),
                     tok1.clone(),
                     1,
                 )
@@ -1190,6 +1276,7 @@ mod tests {
                     Some("node-src"),
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok1.clone(),
                     5,
                 )
@@ -1206,6 +1293,7 @@ mod tests {
                     Some("node-src"),
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok2.clone(),
                     5,
                 )
@@ -1217,6 +1305,7 @@ mod tests {
                     Some("node-src"),
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok2.clone(),
                     4,
                 )
@@ -1229,6 +1318,7 @@ mod tests {
                     Some("node-src"),
                     DynamicCredentialKind::GithubCli,
                     "node-src",
+                    Some("inst-1"),
                     tok2,
                     6,
                 )
@@ -1317,6 +1407,7 @@ mod tests {
                 Some("node-a"),
                 DynamicCredentialKind::GithubCli,
                 "node-a",
+                Some("inst-a1"),
                 BTreeMap::from([("GH_TOKEN".into(), "gho_from_a".into())]),
                 1,
             )
@@ -1390,6 +1481,7 @@ mod tests {
                 Some("node-a"),
                 DynamicCredentialKind::GithubCli,
                 "node-a",
+                Some("inst-a1"),
                 BTreeMap::from([("GH_TOKEN".into(), "gho_from_a_v2".into())]),
                 2,
             )
@@ -1419,6 +1511,97 @@ mod tests {
                 .effective_vars()
                 .contains_key("GH_TOKEN"),
             "switching GithubCli source must clear previous source's GH_TOKEN immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_dynamic_vars_resets_generation_on_source_restart_and_blocks_retired_replay() {
+        let (engine, _dir) = make_test_engine("m2_restart_gen").await;
+        let mut doc = SharedUserSettingsDoc::default();
+        doc.apply_patch(
+            SharedUserSettingsPatch {
+                dynamic_creds: BTreeMap::from([(
+                    DynamicCredentialKind::GithubCli,
+                    DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some("node-src".into()),
+                        source_label: Some("src".into()),
+                    },
+                )]),
+                ..Default::default()
+            },
+            test_stamp(100, "node-src"),
+        );
+        engine.handle_incoming_sync_user_settings(doc);
+
+        // Boot 1 reaches generation 10.
+        engine
+            .handle_incoming_sync_dynamic_vars(
+                Some("node-src"),
+                DynamicCredentialKind::GithubCli,
+                "node-src",
+                Some("boot-1"),
+                BTreeMap::from([("GH_TOKEN".into(), "gho_boot1".into())]),
+                10,
+            )
+            .expect("boot-1 gen 10 accepted");
+
+        // Source restarts (new boot-2 instance_id) and pushes generation 1 (token rotation) -> accepted!
+        engine
+            .handle_incoming_sync_dynamic_vars(
+                Some("node-src"),
+                DynamicCredentialKind::GithubCli,
+                "node-src",
+                Some("boot-2"),
+                BTreeMap::from([("GH_TOKEN".into(), "gho_boot2".into())]),
+                1,
+            )
+            .expect("boot-2 gen 1 after restart must be accepted");
+        assert_eq!(
+            engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .get("GH_TOKEN")
+                .map(String::as_str),
+            Some("gho_boot2")
+        );
+
+        // Source restarts again (boot-3) after `gh auth logout` and sends empty vars with generation 1 -> accepted!
+        engine
+            .handle_incoming_sync_dynamic_vars(
+                Some("node-src"),
+                DynamicCredentialKind::GithubCli,
+                "node-src",
+                Some("boot-3"),
+                BTreeMap::new(),
+                1,
+            )
+            .expect("boot-3 logout unset gen 1 after restart must be accepted");
+        assert!(
+            !engine
+                .cred_proxy_state
+                .read()
+                .unwrap()
+                .effective_vars()
+                .contains_key("GH_TOKEN"),
+            "GH_TOKEN must be cleared after restarted source logout"
+        );
+
+        // Replaying retired boot-1 with higher generation must be rejected.
+        assert!(
+            engine
+                .handle_incoming_sync_dynamic_vars(
+                    Some("node-src"),
+                    DynamicCredentialKind::GithubCli,
+                    "node-src",
+                    Some("boot-1"),
+                    BTreeMap::from([("GH_TOKEN".into(), "gho_replay".into())]),
+                    99,
+                )
+                .is_err(),
+            "retired boot-1 instance_id replay must be rejected"
         );
     }
 }

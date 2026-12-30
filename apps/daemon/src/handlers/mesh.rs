@@ -114,6 +114,7 @@ impl TmatedEngine {
             MeshFrame::SyncDynamicVars {
                 kind,
                 source_node_id,
+                source_instance_id,
                 vars,
                 generation,
             } => {
@@ -121,6 +122,7 @@ impl TmatedEngine {
                     authenticated_peer_node_id,
                     kind,
                     &source_node_id,
+                    source_instance_id.as_deref(),
                     vars,
                     generation,
                 ) {

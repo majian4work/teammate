@@ -1246,6 +1246,10 @@ pub enum MeshFrame {
     SyncDynamicVars {
         kind: tmate_domain::DynamicCredentialKind,
         source_node_id: NodeId,
+        /// Per-boot random instance ID of `source_node_id` so receivers can safely reset
+        /// monotonic `generation` tracking when the source daemon restarts.
+        #[serde(default)]
+        source_instance_id: Option<String>,
         #[serde(default)]
         vars: std::collections::BTreeMap<String, String>,
         #[serde(default)]
