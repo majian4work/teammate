@@ -329,8 +329,22 @@ impl TmatedEngine {
         let custom_file = load_custom_servers(&servers_toml).unwrap_or_default();
 
         if verify_ssh {
+            // `tmated` runs per-user, so `dev@box:22` and `root@box:22` are distinct servers.
+            // When an SSH user is omitted, resolve it to the local OS username so two implicit
+            // entries (or one implicit + one matching explicit local user) still dedupe cleanly.
+            let local_os_user = std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_default();
+            let effective_user = |u: Option<&str>| -> String {
+                u.map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| local_os_user.clone())
+            };
+
             let target_host = hostname.trim().to_ascii_lowercase();
             let target_port = port.unwrap_or(22);
+            let target_user = effective_user(user.as_deref());
             let local_slug = self.local_server_slug();
             if local_slug.eq_ignore_ascii_case(&clean_id) {
                 return ClientResponse::Error {
@@ -347,6 +361,7 @@ impl TmatedEngine {
                     && s.ssh.as_ref().is_some_and(|ssh| {
                         ssh.hostname.trim().eq_ignore_ascii_case(&target_host)
                             && ssh.port.unwrap_or(22) == target_port
+                            && effective_user(ssh.user.as_deref()) == target_user
                     });
                 if id_matches || host_matches {
                     let label = s
@@ -365,7 +380,8 @@ impl TmatedEngine {
             for entry in &custom_file.servers {
                 let entry_id = tmate_domain::normalize_server_id(&entry.id);
                 let host_matches = entry.hostname.trim().eq_ignore_ascii_case(&target_host)
-                    && entry.port.unwrap_or(22) == target_port;
+                    && entry.port.unwrap_or(22) == target_port
+                    && effective_user(entry.user.as_deref()) == target_user;
                 if entry_id.eq_ignore_ascii_case(&clean_id) || host_matches {
                     return ClientResponse::Error {
                         code: "already_exists".into(),

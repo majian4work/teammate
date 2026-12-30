@@ -102,7 +102,7 @@ async fn verify_ssh_failure_and_duplicates_leave_servers_toml_unchanged() {
     );
     assert_eq!(std::fs::read_to_string(&servers_toml).unwrap(), before);
 
-    // 4. Duplicate host:port under a different ID is rejected before probing; servers.toml unchanged.
+    // 4. Duplicate user@host:port under a different ID is rejected before probing; servers.toml unchanged.
     let dup_host_err = client
         .add_custom_server_with_verify(
             "gpu-lab-alias".into(),
@@ -115,10 +115,31 @@ async fn verify_ssh_failure_and_duplicates_leave_servers_toml_unchanged() {
             true,
         )
         .await
-        .expect_err("duplicate server host:port must be rejected before probing");
+        .expect_err("duplicate server user@host:port must be rejected before probing");
     assert!(
         dup_host_err.to_string().contains("already exists"),
         "expected already exists error, got: {dup_host_err}"
+    );
+    assert_eq!(std::fs::read_to_string(&servers_toml).unwrap(), before);
+
+    // 5. Same host:port with a DIFFERENT SSH user is NOT a duplicate (per-user tmated);
+    // it must proceed past duplicate detection to SSH verification (and fail there on unreachable host).
+    let diff_user_err = client
+        .add_custom_server_with_verify(
+            "gpu-lab-root".into(),
+            "gpu-lab-root".into(),
+            "10.0.0.88".into(),
+            Some("root".into()),
+            Some(2222),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect_err("unreachable host should fail at SSH probe, not succeed");
+    assert!(
+        !diff_user_err.to_string().contains("already exists"),
+        "different SSH user on same host:port must not be rejected as duplicate, got: {diff_user_err}"
     );
     assert_eq!(std::fs::read_to_string(&servers_toml).unwrap(), before);
 
