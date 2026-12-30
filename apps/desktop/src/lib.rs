@@ -3928,6 +3928,98 @@ mod tests {
     }
 
     #[test]
+    fn stable_server_sort_pins_local_and_ignores_status_flips() {
+        let mk = |id: &str, name: &str, status: ServerStatus| tmate_domain::ServerRecord {
+            id: id.into(),
+            display_name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let mut servers = [
+            mk("z-host", "zeta", ServerStatus::Online),
+            mk("local", "zz-this-machine", ServerStatus::Offline),
+            mk("a-host-2", "Alpha", ServerStatus::Foreign),
+            mk("a-host-1", "alpha", ServerStatus::Offline),
+            mk("m-host", "Mid", ServerStatus::Upgrading),
+        ];
+
+        servers.sort_by(super::views::cmp_servers_stable);
+        let initial_order: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(
+            initial_order,
+            vec!["local", "a-host-1", "a-host-2", "m-host", "z-host"]
+        );
+
+        let flipped_statuses = [
+            ServerStatus::Online,
+            ServerStatus::Foreign,
+            ServerStatus::Online,
+            ServerStatus::NotInitialized,
+            ServerStatus::Offline,
+        ];
+        for (srv, status) in servers.iter_mut().zip(flipped_statuses) {
+            srv.status = status;
+        }
+        servers.reverse();
+        servers.sort_by(super::views::cmp_servers_stable);
+        let after_flip: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(after_flip, initial_order);
+
+        let mut bucket_ids: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
+        bucket_ids.reverse();
+        bucket_ids.sort_by(|a, b| {
+            let a_rec = servers.iter().find(|s| &s.id == a);
+            let b_rec = servers.iter().find(|s| &s.id == b);
+            super::views::cmp_server_entries_stable(a, a_rec, b, b_rec)
+        });
+        assert_eq!(bucket_ids, initial_order);
+    }
+
+    #[test]
+    fn secondary_local_alias_only_shown_for_joined_peers_with_different_alias() {
+        let mut joined_diff = tmate_domain::ServerRecord {
+            id: "my-desk".into(),
+            display_name: "bmg-dev".into(),
+            server_slug: Some("bmg-dev".into()),
+            source: tmate_domain::ServerSource::SshConfig,
+            status: ServerStatus::Online,
+            ssh: Some(tmate_domain::SshEndpoint {
+                host_alias: "my-desk".into(),
+                hostname: "10.0.0.5".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::views::secondary_local_alias(&joined_diff, "bmg-dev"),
+            Some("my-desk")
+        );
+        assert_eq!(
+            super::views::secondary_local_alias(&joined_diff, "MY-DESK"),
+            None
+        );
+
+        joined_diff.server_slug = None;
+        assert_eq!(
+            super::views::secondary_local_alias(&joined_diff, "my-desk"),
+            None
+        );
+        assert_eq!(
+            super::views::canonical_server_name(&joined_diff, "my-desk"),
+            "bmg-dev"
+        );
+
+        let local = tmate_domain::ServerRecord {
+            id: "local".into(),
+            display_name: "bmg-dev".into(),
+            server_slug: Some("bmg-dev".into()),
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        assert_eq!(super::views::secondary_local_alias(&local, "bmg-dev"), None);
+    }
+
+    #[test]
     fn desktop_ui_guards_against_known_hardcoded_english_regressions() {
         const BANNED_LITERALS: &[&str] = &[
             "\"Schedule: {cron}\"",

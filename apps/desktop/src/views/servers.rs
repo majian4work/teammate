@@ -298,7 +298,9 @@ impl TmateApp {
                                 foreign_ver,
                                 env!("CARGO_PKG_VERSION"),
                             );
-                        let detail = if srv.status == ServerStatus::Online {
+                        let srv_label = self.server_display_label(&srv.id);
+                        let srv_label_env = srv_label.clone();
+                        let mut detail = if srv.status == ServerStatus::Online {
                             let ver_prefix = srv
                                 .daemon_version
                                 .as_deref()
@@ -357,12 +359,16 @@ impl TmateApp {
                         } else {
                             t(loc, TextKey::StatusNotInitialized).to_string()
                         };
+                        if let Some(alias) = super::secondary_local_alias(srv, &srv_label) {
+                            detail.push_str(&format!(
+                                " · {}: {alias}",
+                                t(loc, TextKey::ServerSshAliasPrefix)
+                            ));
+                        }
 
                         let sid = srv.id.clone();
                         let sid_rm = srv.id.clone();
                         let sid_custom = srv.id.clone();
-                        let srv_label = self.server_display_label(&srv.id);
-                        let srv_label_env = srv_label.clone();
                         let env_hook_on = self.snapshot.dotenv_config.enabled
                             && !self
                                 .snapshot

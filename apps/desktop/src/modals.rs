@@ -146,12 +146,13 @@ impl TmateApp {
             .unwrap_or(false);
 
         fn server_short_name(loc: tmate_i18n::Locale, srv: &tmate_domain::ServerRecord) -> String {
+            let name = crate::views::canonical_server_name(srv, &srv.id);
             if srv.is_local_alias {
-                format!("{} {}", srv.id, t(loc, TextKey::ServerLocalAliasSuffix))
+                format!("{name} {}", t(loc, TextKey::ServerLocalAliasSuffix))
             } else if srv.id == "local" {
                 t(loc, TextKey::LocalServerLabel).to_string()
             } else {
-                srv.display_name.clone()
+                name.to_string()
             }
         }
 

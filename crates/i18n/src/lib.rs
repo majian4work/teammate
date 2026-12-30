@@ -248,6 +248,7 @@ pub enum TextKey {
     ProtocolMismatchUpdateDesktop,
     ProtocolMismatchManualReinstall,
     ServerLocalAliasSuffix,
+    ServerSshAliasPrefix,
     ActionRemoveServer,
     ServerGroupOnline,
     ServerGroupOther,
@@ -1118,6 +1119,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ServerLocalAliasSuffix) => "(local)",
         (Locale::ZhCn, TextKey::ServerLocalAliasSuffix) => "（本机）",
+
+        (Locale::En, TextKey::ServerSshAliasPrefix) => "SSH alias",
+        (Locale::ZhCn, TextKey::ServerSshAliasPrefix) => "SSH 别名",
 
         (Locale::En, TextKey::ActionRemoveServer) => "Remove",
         (Locale::ZhCn, TextKey::ActionRemoveServer) => "移除",

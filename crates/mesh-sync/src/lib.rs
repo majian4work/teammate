@@ -3590,6 +3590,120 @@ mod tests {
     }
 
     #[test]
+    fn alias_bootstrap_auto_claims_unclaimed_node_and_preserves_claimed_node() {
+        let store_hub = Store::open_in_memory().unwrap();
+        let id_hub = NodeIdentity::generate_ephemeral().unwrap();
+        let hub =
+            MeshSyncEngine::new(id_hub, "hub".into(), "0.4.0".into(), store_hub.clone()).unwrap();
+
+        // 1. Unclaimed node (`server_slug_claimed = false`, default hostname "ubuntu-2404")
+        //    bootstrapped via SSH alias "gpu-lab" automatically claims "gpu-lab" as its Mesh name.
+        let store_unclaimed = Store::open_in_memory().unwrap();
+        let id_unclaimed = NodeIdentity::generate_ephemeral().unwrap();
+        let unclaimed = MeshSyncEngine::new(
+            id_unclaimed.clone(),
+            "ubuntu-2404".into(),
+            "0.4.0".into(),
+            store_unclaimed.clone(),
+        )
+        .unwrap();
+        assert!(!unclaimed.is_local_server_slug_claimed());
+
+        let tok_gpu = hub.create_join_token_for(Some("gpu-lab".into()));
+        let ack_unclaimed = hub
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    epoch: EPOCH,
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: id_unclaimed.node_id.clone(),
+                    server_slug: Some(unclaimed.local_server_slug()),
+                    server_slug_claimed: false,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.21:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_gpu),
+                },
+                Some(&id_unclaimed.node_id),
+            )
+            .unwrap();
+        match ack_unclaimed {
+            MeshFrame::HelloAck {
+                assigned_server_slug,
+                control_only,
+                ..
+            } => {
+                assert!(!control_only);
+                assert_eq!(assigned_server_slug.as_deref(), Some("gpu-lab"));
+                unclaimed
+                    .apply_local_server_name(assigned_server_slug.as_deref().unwrap(), true, 0)
+                    .unwrap();
+            }
+            other => panic!("expected HelloAck, got {other:?}"),
+        }
+        assert!(unclaimed.is_local_server_slug_claimed());
+        assert_eq!(unclaimed.local_server_slug(), "gpu-lab");
+        let saved_unclaimed = store_hub
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id.as_deref() == Some(id_unclaimed.node_id.as_str()))
+            .unwrap();
+        assert_eq!(saved_unclaimed.server_slug.as_deref(), Some("gpu-lab"));
+        assert_eq!(saved_unclaimed.display_name, "gpu-lab");
+        assert!(saved_unclaimed.server_slug_claimed);
+
+        // 2. Already-claimed node (`server_slug_claimed = true`, canonical name "bmg-dev")
+        //    joined via a different local SSH alias "my-desk" keeps its canonical name "bmg-dev"
+        //    while the initiator preserves "my-desk" as its local record id (secondary alias).
+        let id_claimed = NodeIdentity::generate_ephemeral().unwrap();
+        let tok_alias = hub.create_join_token_for(Some("my-desk".into()));
+        let ack_claimed = hub
+            .handle_incoming_authenticated(
+                MeshFrame::Hello {
+                    epoch: EPOCH,
+                    l0_supported: L0_SUPPORTED,
+                    protocol_version: PROTOCOL_VERSION,
+                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                    node_id: id_claimed.node_id.clone(),
+                    server_slug: Some("bmg-dev".into()),
+                    server_slug_claimed: true,
+                    daemon_version: "0.4.0".into(),
+                    mesh_addr: "10.0.0.22:9876".into(),
+                    control_capabilities: default_control_capabilities(),
+                    join_token: Some(tok_alias),
+                },
+                Some(&id_claimed.node_id),
+            )
+            .unwrap();
+        match ack_claimed {
+            MeshFrame::HelloAck {
+                assigned_server_slug,
+                control_only,
+                ..
+            } => {
+                assert!(!control_only);
+                assert_eq!(
+                    assigned_server_slug, None,
+                    "already-claimed node must keep its canonical name"
+                );
+            }
+            other => panic!("expected HelloAck, got {other:?}"),
+        }
+        let saved_claimed = store_hub
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id.as_deref() == Some(id_claimed.node_id.as_str()))
+            .unwrap();
+        assert_eq!(saved_claimed.id, "my-desk");
+        assert_eq!(saved_claimed.server_slug.as_deref(), Some("bmg-dev"));
+        assert_eq!(saved_claimed.display_name, "bmg-dev");
+        assert!(saved_claimed.server_slug_claimed);
+    }
+
+    #[test]
     fn remote_causal_server_event_strips_custom_ssh_and_drops_stale_self_ghost() {
         let store = Store::open_in_memory().unwrap();
         let id = NodeIdentity::generate_ephemeral().unwrap();

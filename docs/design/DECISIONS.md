@@ -98,3 +98,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Only the initiator ran SSH bootstrap directly, pulling cross-platform artifacts exclusively from GitHub Releases.
 - **Reason**: Shortest path with direct same-platform P2P delivery and no unnecessary coordinator relay, while preserving a reliable L0 artifact-fetch fallback when the peer lacks SSH access to the target.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-30 — Unified Mesh Canonical Server Naming (Scheme A)
+
+- **Decision**: Unify every Mesh-joined server's primary display name across the entire Mesh to its canonical Mesh slug (`server_slug`), matching its hierarchical address (`<server_id>/wX/tY/pZ`). Machine-local SSH aliases and `Custom` names are never shown on sidebar primary rows and never overwrite a joined peer's `display_name`; they appear solely as secondary metadata in the **Servers** page subtitle (`SSH alias: <alias>`) when different from the Mesh canonical name. Unjoined `SshConfig` / `Custom` servers (which have no `server_slug` yet) continue displaying their alias. On first-time SSH bootstrap/join of an unclaimed node (`server_slug_claimed == false`), the initiator's SSH/Custom alias is automatically claimed as the target's canonical Mesh name (via the existing join-token `desired_slug` + `HelloAck.assigned_server_slug` path, with `-2` collision suffixing); already-claimed nodes (`server_slug_claimed == true`) retain their existing canonical name. No new L3 wire concepts are introduced.
+- **Previous design**: `link_mesh_peer_aliases` and `reconcile_ssh_config_servers` overwrote `display_name` with local `~/.ssh/config` aliases, causing the same Mesh machine to display under different names on different hosts and diverging from its Mesh address.
+- **Reason**: Keeps server names consistent across every machine, sidebar, Servers page, modal, and Team Chat address while still letting users recognize their local SSH alias in server details and automatically adopting intuitive aliases on first-time onboarding.
+- **Approver**: `@majian4work` (user)

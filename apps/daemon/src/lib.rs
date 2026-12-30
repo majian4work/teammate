@@ -1360,7 +1360,15 @@ impl TmatedEngine {
 
             let old_id = srv.id.clone();
             srv.id = canonical_id.clone();
-            srv.display_name = best_ep.host_alias.clone();
+            if let Some(canonical) = srv
+                .server_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("node-"))
+            {
+                srv.display_name = canonical.to_string();
+            } else {
+                srv.display_name = best_ep.host_alias.clone();
+            }
             if srv.ssh.is_none() {
                 srv.ssh = Some(best_ep.clone());
             }
@@ -1391,6 +1399,13 @@ impl TmatedEngine {
                     ssh_srv.node_id = prev.node_id;
                     ssh_srv.mesh_addr = prev.mesh_addr;
                     ssh_srv.daemon_version = prev.daemon_version;
+                    if let Some(canonical) = prev
+                        .server_slug
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && !s.starts_with("node-"))
+                    {
+                        ssh_srv.display_name = canonical.to_string();
+                    }
                     ssh_srv.server_slug = prev.server_slug;
                     ssh_srv.server_slug_claimed = prev.server_slug_claimed;
                     ssh_srv.name_updated_at_ms = prev.name_updated_at_ms;
