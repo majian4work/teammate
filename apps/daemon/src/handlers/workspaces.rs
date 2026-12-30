@@ -167,6 +167,11 @@ impl TmatedEngine {
         name: Option<String>,
     ) -> ClientResponse {
         let server_id = self.canonical_server_id(&server_id);
+        let explicit_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
         match scan_workspace(&server_id, &root_path, name) {
             Ok(mut ws) => {
                 if let Ok(Some(existing)) = self
@@ -177,6 +182,14 @@ impl TmatedEngine {
                     ws.workspace_num = existing.workspace_num;
                     ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
                     ws.tab_layouts = existing.tab_layouts;
+                    if explicit_name {
+                        ws.name_pinned = true;
+                    } else {
+                        ws.name_pinned = existing.name_pinned;
+                        if existing.name_pinned {
+                            ws.name = existing.name;
+                        }
+                    }
                 } else {
                     ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
                 }
@@ -826,5 +839,615 @@ impl TmatedEngine {
         ClientResponse::Ok {
             message: format!("Deleted worktree & branch {branch}"),
         }
+    }
+
+    /// Resolve the live Lead pane's `working_dir` for `workspace_id` (lowest `(tab_num, pane_num, id)`
+    /// among all live non-terminal panes, including `Idle`, `NeedsApproval`, and `WaitingCredential`
+    /// agent panes).
+    fn lead_pane_cwd_for_workspace(&self, workspace_id: &str) -> Option<String> {
+        let mut live: Vec<_> = self
+            .store
+            .list_panes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                p.workspace_id == workspace_id
+                    && !matches!(p.status, PaneStatus::Completed | PaneStatus::Failed)
+                    && !p.working_dir.trim().is_empty()
+            })
+            .collect();
+        live.sort_by(|a, b| {
+            a.tab_num
+                .cmp(&b.tab_num)
+                .then_with(|| a.pane_num.cmp(&b.pane_num))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        live.into_iter().next().map(|p| p.working_dir)
+    }
+
+    /// Recompute the auto display `name` on the Workspace's owner daemon from the Lead pane's
+    /// live CWD (falling back to `ws.root_path`).
+    ///
+    /// - Strictly a no-op on non-owner nodes (owner-only write invariant).
+    /// - Never alters `ws.root_path` (`upsert_workspace` deduplicates by `(server, root_path)`,
+    ///   so moving `root_path` on `cd` would delete another Workspace rooted at the target path).
+    /// - Never alters `ws.name` while `ws.name_pinned` is `true`.
+    pub(crate) fn sync_workspace_auto_name_on_owner(&self, workspace_id: &str, reason: &str) {
+        if workspace_id.trim().is_empty() {
+            return;
+        }
+        let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
+            return;
+        };
+        if !self.is_local_server_id(&ws.primary_server_id) || ws.name_pinned {
+            return;
+        }
+        let lead_cwd = self.lead_pane_cwd_for_workspace(workspace_id);
+        let effective_dir = lead_cwd.as_deref().unwrap_or(ws.root_path.as_str());
+        let auto_name = tmate_domain::compute_local_workspace_auto_name(effective_dir);
+        if ws.name == auto_name {
+            return;
+        }
+        ws.name = auto_name;
+        ws.updated_at = Utc::now();
+        if let Err(e) = self.store.upsert_workspace(&ws) {
+            tracing::warn!(workspace_id = %ws.id, "failed to persist workspace auto-name: {e}");
+            return;
+        }
+        let _ = self.store.append_local_causal_event(
+            &self.node_id,
+            "workspace",
+            &ws.id,
+            &serde_json::to_string(&ws).unwrap_or_default(),
+        );
+        self.emit_event(
+            "workspace.updated",
+            &ws.id,
+            format!("Updated workspace '{}' ({reason})", ws.name),
+            serde_json::json!({
+                "workspace_id": ws.id,
+                "name": ws.name,
+                "name_pinned": ws.name_pinned,
+                "root_path": ws.root_path,
+                "reason": reason,
+            }),
+        );
+    }
+
+    /// Re-derive auto names for all locally owned, unpinned workspaces on daemon startup so
+    /// legacy persisted names (e.g. username instead of `~`) converge immediately across Mesh.
+    pub(crate) fn backfill_local_workspace_auto_names(&self) {
+        let Ok(workspaces) = self.store.list_workspaces() else {
+            return;
+        };
+        for ws in workspaces {
+            if self.is_local_server_id(&ws.primary_server_id) && !ws.name_pinned {
+                self.sync_workspace_auto_name_on_owner(&ws.id, "startup_backfill");
+            }
+        }
+    }
+
+    /// Rename (pin) a Workspace or reset it to auto-naming (`name: None` / empty) on the owner daemon.
+    pub(crate) async fn handle_rename_workspace(
+        &self,
+        workspace_id: String,
+        name: Option<String>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(mut ws)) = self.store.get_workspace(&workspace_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("workspace {workspace_id} not found"),
+            };
+        };
+
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+            let peer_supports_rename =
+                self.resolve_server(&ws.primary_server_id).is_some_and(|s| {
+                    s.capabilities
+                        .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME)
+                });
+            if !peer_supports_rename {
+                return ClientResponse::Error {
+                    code: "unsupported".into(),
+                    message: format!(
+                        "workspace owner '{}' does not advertise '{}' capability",
+                        ws.primary_server_id,
+                        tmate_domain::MESH_CAP_WORKSPACE_RENAME
+                    ),
+                };
+            }
+            let remote_resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::RenameWorkspace {
+                        workspace_id: workspace_id.clone(),
+                        name,
+                    },
+                )
+                .await;
+            if let ClientResponse::Workspace(mut updated) = remote_resp {
+                updated.primary_server_id = ws.primary_server_id;
+                let _ = self.store.upsert_workspace(&updated);
+                return ClientResponse::Workspace(updated);
+            }
+            return remote_resp;
+        }
+
+        if !self.is_local_server_id(&ws.primary_server_id) {
+            return ClientResponse::Error {
+                code: "not_workspace_owner".into(),
+                message: format!(
+                    "workspace '{}' is owned by '{}' which is not reachable",
+                    ws.id, ws.primary_server_id
+                ),
+            };
+        }
+
+        let trimmed = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match trimmed {
+            Some(pinned) => {
+                ws.name = pinned;
+                ws.name_pinned = true;
+            }
+            None => {
+                ws.name_pinned = false;
+                let lead_cwd = self.lead_pane_cwd_for_workspace(&ws.id);
+                let effective_dir = lead_cwd.as_deref().unwrap_or(ws.root_path.as_str());
+                ws.name = tmate_domain::compute_local_workspace_auto_name(effective_dir);
+            }
+        }
+        ws.updated_at = Utc::now();
+
+        if let Err(e) = self.store.upsert_workspace(&ws) {
+            return err_resp("storage", e);
+        }
+        let _ = self.store.append_local_causal_event(
+            &self.node_id,
+            "workspace",
+            &ws.id,
+            &serde_json::to_string(&ws).unwrap_or_default(),
+        );
+        self.emit_event(
+            "workspace.renamed",
+            &ws.id,
+            format!(
+                "Workspace {} '{}' (pinned={})",
+                ws.id, ws.name, ws.name_pinned
+            ),
+            serde_json::json!({
+                "workspace_id": ws.id,
+                "name": ws.name,
+                "name_pinned": ws.name_pinned,
+            }),
+        );
+        ClientResponse::Workspace(ws)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonConfig;
+    use tmate_domain::WorkspaceRecord;
+
+    #[tokio::test]
+    async fn owner_auto_name_tracks_lead_cwd_and_respects_pin_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-name-1".into(),
+                workspace_num: 1,
+                name: "alpha".into(),
+                name_pinned: false,
+                primary_server_id: node_id.clone(),
+                root_path: "/tmp/alpha".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-lead".into(),
+                title: "shell".into(),
+                workspace_id: "ws-name-1".into(),
+                workspace_name: "alpha".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/alpha".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Unpinned workspace follows Lead pane CWD change.
+        engine.apply_runner_output_metadata(
+            "pane-lead",
+            Some("/tmp/beta".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
+        assert_eq!(ws.name, "beta");
+        assert!(!ws.name_pinned);
+        assert_eq!(ws.root_path, "/tmp/alpha");
+
+        // 1b. Idle Lead agent pane retains leadership over a secondary Running pane.
+        let mut lead_idle = engine.store.get_pane("pane-lead").unwrap().unwrap();
+        lead_idle.status = PaneStatus::Idle;
+        engine.store.upsert_pane(&lead_idle).unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-second".into(),
+                title: "shell2".into(),
+                workspace_id: "ws-name-1".into(),
+                workspace_name: "beta".into(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/secondary".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.sync_workspace_auto_name_on_owner("ws-name-1", "test_idle_lead");
+        let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
+        assert_eq!(ws.name, "beta");
+        assert_eq!(ws.root_path, "/tmp/alpha");
+
+        // 2. Pinning via RenameWorkspace locks the name across Lead CWD changes.
+        let resp = engine
+            .handle_rename_workspace("ws-name-1".into(), Some("code1".into()), false)
+            .await;
+        match resp {
+            ClientResponse::Workspace(w) => {
+                assert_eq!(w.name, "code1");
+                assert!(w.name_pinned);
+            }
+            other => panic!("expected Workspace, got {other:?}"),
+        }
+
+        engine.apply_runner_output_metadata(
+            "pane-lead",
+            Some("/tmp/gamma".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
+        assert_eq!(ws.name, "code1");
+        assert!(ws.name_pinned);
+        assert_eq!(ws.root_path, "/tmp/alpha");
+
+        // 3. Resetting to auto name (`name: None`) unpins and re-derives from Lead CWD.
+        let reset_resp = engine
+            .handle_rename_workspace("ws-name-1".into(), None, false)
+            .await;
+        match reset_resp {
+            ClientResponse::Workspace(w) => {
+                assert_eq!(w.name, "gamma");
+                assert!(!w.name_pinned);
+            }
+            other => panic!("expected Workspace, got {other:?}"),
+        }
+
+        // 4. Non-owner workspace cannot be renamed locally when owner is unreachable.
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-remote".into(),
+                workspace_num: 1,
+                name: "remote".into(),
+                name_pinned: false,
+                primary_server_id: "node-other-offline".into(),
+                root_path: "/tmp/remote".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let err = engine
+            .handle_rename_workspace("ws-remote".into(), Some("hack".into()), false)
+            .await;
+        assert!(matches!(
+            err,
+            ClientResponse::Error { code, .. } if code == "not_workspace_owner"
+        ));
+    }
+
+    #[tokio::test]
+    async fn lead_cd_into_another_workspace_root_preserves_both_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-cd-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-a".into(),
+                workspace_num: 1,
+                name: "proj-a".into(),
+                name_pinned: false,
+                primary_server_id: node_id.clone(),
+                root_path: "/tmp/proj-a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-b".into(),
+                workspace_num: 2,
+                name: "proj-b".into(),
+                name_pinned: false,
+                primary_server_id: node_id.clone(),
+                root_path: "/tmp/proj-b".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-a".into(),
+                title: "shell".into(),
+                workspace_id: "ws-a".into(),
+                workspace_name: "proj-a".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/proj-a".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Lead pane of ws-a cd's into ws-b's root_path: ws-b MUST survive, ws-a's name updates
+        // to "proj-b", and neither workspace's root_path is mutated.
+        engine.apply_runner_output_metadata(
+            "pane-a",
+            Some("/tmp/proj-b".into()),
+            None,
+            false,
+            false,
+            None,
+        );
+        let ws_a = engine
+            .store
+            .get_workspace("ws-a")
+            .unwrap()
+            .expect("ws-a must survive");
+        let ws_b = engine
+            .store
+            .get_workspace("ws-b")
+            .unwrap()
+            .expect("ws-b must NOT be deleted when ws-a Lead cd's into ws-b root_path");
+        assert_eq!(ws_a.name, "proj-b");
+        assert_eq!(ws_a.root_path, "/tmp/proj-a");
+        assert_eq!(ws_b.name, "proj-b");
+        assert_eq!(ws_b.root_path, "/tmp/proj-b");
+
+        // Pin ws-a then reset auto name while Lead is still in /tmp/proj-b: ws-b MUST still survive.
+        let _ = engine
+            .handle_rename_workspace("ws-a".into(), Some("custom-a".into()), false)
+            .await;
+        let reset = engine
+            .handle_rename_workspace("ws-a".into(), None, false)
+            .await;
+        assert!(
+            matches!(reset, ClientResponse::Workspace(w) if w.name == "proj-b" && !w.name_pinned)
+        );
+        let ws_a2 = engine.store.get_workspace("ws-a").unwrap().unwrap();
+        let ws_b2 = engine
+            .store
+            .get_workspace("ws-b")
+            .unwrap()
+            .expect("ws-b must survive reset auto name");
+        assert_eq!(ws_a2.root_path, "/tmp/proj-a");
+        assert_eq!(ws_b2.root_path, "/tmp/proj-b");
+    }
+
+    #[tokio::test]
+    async fn explicit_workspace_name_pins_and_survives_auto_name_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-explicit-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+
+        // 1. StartPane/CreatePane path (`create_workspace_with_id` with explicit name) pins it.
+        let ws_dir = dir.path().join("repo-one");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = engine
+            .store
+            .create_workspace_with_id(
+                None,
+                &node_id,
+                &ws_dir.to_string_lossy(),
+                Some("  Backend API  ".into()),
+            )
+            .unwrap();
+        assert_eq!(ws.name, "Backend API");
+        assert!(ws.name_pinned);
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-exp".into(),
+                title: "shell".into(),
+                workspace_id: ws.id.clone(),
+                workspace_name: ws.name.clone(),
+                workspace_num: ws.workspace_num,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: dir.path().join("other").to_string_lossy().into_owned(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.sync_workspace_auto_name_on_owner(&ws.id, "pane_created");
+        let after_sync = engine.store.get_workspace(&ws.id).unwrap().unwrap();
+        assert_eq!(after_sync.name, "Backend API");
+        assert!(after_sync.name_pinned);
+
+        // 2. ScanWorkspace with explicit name pins both new and existing workspaces.
+        let scan_dir = dir.path().join("repo-two");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        let resp = engine.handle_scan_workspace(
+            node_id.clone(),
+            scan_dir.to_string_lossy().into_owned(),
+            Some("ML Pipeline".into()),
+        );
+        let scanned = match resp {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert_eq!(scanned.name, "ML Pipeline");
+        assert!(scanned.name_pinned);
+        engine.sync_workspace_auto_name_on_owner(&scanned.id, "after_scan");
+        let scanned_after = engine.store.get_workspace(&scanned.id).unwrap().unwrap();
+        assert_eq!(scanned_after.name, "ML Pipeline");
+        assert!(scanned_after.name_pinned);
+
+        // Re-scanning an unpinned workspace with an explicit name pins it too.
+        let scan_dir3 = dir.path().join("repo-three");
+        std::fs::create_dir_all(&scan_dir3).unwrap();
+        let resp3 = engine.handle_scan_workspace(
+            node_id.clone(),
+            scan_dir3.to_string_lossy().into_owned(),
+            None,
+        );
+        let ws3 = match resp3 {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert!(!ws3.name_pinned);
+        let resp3_pin = engine.handle_scan_workspace(
+            node_id,
+            scan_dir3.to_string_lossy().into_owned(),
+            Some("Custom Three".into()),
+        );
+        let ws3_pin = match resp3_pin {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert_eq!(ws3_pin.id, ws3.id);
+        assert_eq!(ws3_pin.name, "Custom Three");
+        assert!(ws3_pin.name_pinned);
+    }
+
+    #[tokio::test]
+    async fn rename_workspace_blocks_forward_and_returns_unsupported_for_n_minus_1_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-cap-gate-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Bind a real TCP listener to verify that zero connections/frames are sent to an N-1 peer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let n_minus_1_peer = ServerRecord {
+            id: "peer-n-minus-1".to_string(),
+            node_id: Some("node-n-minus-1".to_string()),
+            server_slug: Some("peer-n-minus-1".to_string()),
+            display_name: "Old Peer".to_string(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some(peer_addr),
+            daemon_version: Some("0.4.0".to_string()),
+            // No `workspace_rename` in mesh_capabilities (N-1 peer).
+            capabilities: tmate_domain::ServerCapabilities::default(),
+            ..Default::default()
+        };
+        engine.store.upsert_server(&n_minus_1_peer).unwrap();
+
+        let ws = WorkspaceRecord {
+            id: "ws-remote-n1".to_string(),
+            workspace_num: 1,
+            name: "old-repo".to_string(),
+            name_pinned: false,
+            primary_server_id: "peer-n-minus-1".to_string(),
+            root_path: "/home/dev/old-repo".to_string(),
+            ..Default::default()
+        };
+        engine.store.upsert_workspace(&ws).unwrap();
+
+        // Both pin-rename and reset-to-auto must short-circuit with `code == "unsupported"`.
+        for req_name in [Some("Pinned Name".to_string()), None] {
+            let resp = engine
+                .handle_rename_workspace("ws-remote-n1".to_string(), req_name, false)
+                .await;
+            match resp {
+                ClientResponse::Error { code, .. } => assert_eq!(code, "unsupported"),
+                other => panic!("expected Error(unsupported), got {other:?}"),
+            }
+        }
+
+        // Yield briefly and assert the N-1 peer listener never even received a TCP connection.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "daemon must not forward RenameWorkspace to an N-1 peer lacking workspace_rename"
+        );
+        accept_task.abort();
     }
 }

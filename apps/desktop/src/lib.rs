@@ -939,7 +939,14 @@ pub struct TmateApp {
     /// Optimistic local split layout preview during drag or in-flight commit.
     pub(crate) pending_split_root: Option<(String, u32, tmate_domain::LayoutNode)>,
     pub(crate) notifications_open: bool,
+    /// Legacy client-local workspace aliases loaded from `ui-prefs.conf` strictly for one-time
+    /// migration to owner-authoritative `WorkspaceRecord.name` + `name_pinned`.
     pub(crate) session_group_aliases: BTreeMap<String, String>,
+    pub(crate) alias_migration_in_flight: std::collections::HashSet<String>,
+    pub(crate) alias_migration_retry_after: std::collections::HashMap<String, std::time::Instant>,
+    /// Owners known to reject `ClientRequest::RenameWorkspace` at a specific `daemon_version`
+    /// signature (N-1 peers). Cleared/retried automatically once the owner's version changes.
+    pub(crate) rename_workspace_unsupported_owners: std::collections::HashMap<String, String>,
     pub(crate) workspace_root_paths: BTreeMap<String, String>,
     /// Per-workspace Lead session (Pane or single-pane Tab) whose `cd` updates the workspace root
     /// and default display name.
@@ -1764,6 +1771,9 @@ impl TmateApp {
             pending_split_root: None,
             notifications_open: false,
             session_group_aliases: ui_prefs.session_group_aliases,
+            alias_migration_in_flight: std::collections::HashSet::new(),
+            alias_migration_retry_after: std::collections::HashMap::new(),
+            rename_workspace_unsupported_owners: std::collections::HashMap::new(),
             workspace_root_paths: ui_prefs.workspace_root_paths,
             workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
             labs_prs_enabled: ui_prefs.labs_prs_enabled,
@@ -1941,6 +1951,7 @@ impl TmateApp {
                             this.local_protocol_mismatch = None;
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
+                            this.migrate_legacy_workspace_aliases(cx);
                         }
                         Err(tmate_client::ClientError::ProtocolMismatch {
                             daemon_version,

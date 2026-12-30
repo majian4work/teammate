@@ -503,6 +503,13 @@ pub enum ClientRequest {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    /// Rename (pin) a Workspace or reset it to auto-naming (`name: None`) on the Workspace's
+    /// owner daemon (auto-forwarded across Mesh).
+    RenameWorkspace {
+        workspace_id: WorkspaceId,
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Mesh-forwarded in-memory dotenv sync (never persisted to remote disk).
     // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 rolling upgrade fallback for peers without SyncUserSettings)
     SyncRemoteDotenv {
@@ -1941,6 +1948,52 @@ mod tests {
         assert!(matches!(
             defaulted,
             ClientRequest::DeleteSelfEvolveWorktree { workspace_id } if workspace_id.is_empty()
+        ));
+    }
+
+    #[test]
+    fn workspace_record_n_minus_1_deserialization_and_rename_request_roundtrip() {
+        let legacy_json = r#"{
+            "id": "ws-legacy",
+            "workspace_num": 1,
+            "name": "code",
+            "primary_server_id": "node-1",
+            "root_path": "/home/majian/code"
+        }"#;
+        let ws: WorkspaceRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(ws.id, "ws-legacy");
+        assert_eq!(ws.name, "code");
+        assert!(!ws.name_pinned);
+        let serialized = serde_json::to_string(&ws).unwrap();
+        assert!(!serialized.contains("name_pinned"));
+
+        let pinned = WorkspaceRecord {
+            name_pinned: true,
+            ..ws
+        };
+        let pinned_json = serde_json::to_string(&pinned).unwrap();
+        assert!(pinned_json.contains("\"name_pinned\":true"));
+        let roundtrip: WorkspaceRecord = serde_json::from_str(&pinned_json).unwrap();
+        assert!(roundtrip.name_pinned);
+
+        let pin_req = ClientRequest::RenameWorkspace {
+            workspace_id: "ws-1".into(),
+            name: Some("code1".into()),
+        };
+        let pin_json = serde_json::to_string(&pin_req).unwrap();
+        let decoded_pin: ClientRequest = serde_json::from_str(&pin_json).unwrap();
+        assert!(matches!(
+            decoded_pin,
+            ClientRequest::RenameWorkspace { workspace_id, name }
+                if workspace_id == "ws-1" && name.as_deref() == Some("code1")
+        ));
+
+        let reset_req: ClientRequest =
+            serde_json::from_str(r#"{"type":"rename_workspace","workspace_id":"ws-1"}"#).unwrap();
+        assert!(matches!(
+            reset_req,
+            ClientRequest::RenameWorkspace { workspace_id, name }
+                if workspace_id == "ws-1" && name.is_none()
         ));
     }
 }

@@ -1469,6 +1469,21 @@ impl TmateClient {
         }
     }
 
+    pub async fn rename_workspace(
+        &self,
+        workspace_id: String,
+        name: Option<String>,
+    ) -> Result<WorkspaceRecord, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::RenameWorkspace { workspace_id, name })
+            .await?
+        {
+            ClientResponse::Workspace(ws) => Ok(ws),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn create_join_token(&self) -> Result<(String, String), ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::CreateJoinToken).await? {
