@@ -555,13 +555,18 @@ pub(crate) fn spawn_detached_runner_pending(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Detach into its own session so `tmated` stop/upgrade never sends SIGHUP/SIGTERM to runners.
+        // Detach into its own session and double-fork so `tmated` stop/upgrade never sends
+        // SIGHUP/SIGTERM to runners and exited runners never linger as `<defunct>` zombies.
         unsafe {
             cmd.pre_exec(|| {
                 if libc_setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
+                match libc_fork() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc_exit_immediate(0),
+                }
             });
         }
     }
@@ -575,7 +580,15 @@ pub(crate) fn spawn_detached_runner_pending(
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
     }
 
-    cmd.spawn()?;
+    #[cfg(unix)]
+    {
+        let mut child = cmd.spawn()?;
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn()?;
+    }
     Ok(())
 }
 
@@ -585,4 +598,20 @@ pub(crate) fn libc_setsid() -> i32 {
         fn setsid() -> i32;
     }
     unsafe { setsid() }
+}
+
+#[cfg(unix)]
+fn libc_fork() -> i32 {
+    unsafe extern "C" {
+        fn fork() -> i32;
+    }
+    unsafe { fork() }
+}
+
+#[cfg(unix)]
+fn libc_exit_immediate(code: i32) -> ! {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    unsafe { _exit(code) }
 }

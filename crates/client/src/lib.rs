@@ -2311,12 +2311,19 @@ fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // Double-fork inside `pre_exec` so the daemon is immediately reparented to PID 1 /
+        // subreaper and can never become a `<defunct>` zombie child of a long-lived caller
+        // (such as `tmate-desktop`) when `tmated` later exits or restarts.
         unsafe {
             cmd.pre_exec(|| {
                 if libc_setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
+                match libc_fork() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc_exit_immediate(0),
+                }
             });
         }
     }
@@ -2343,7 +2350,9 @@ fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result
 
     #[cfg(not(windows))]
     {
-        cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        // Reap the short-lived intermediate process immediately.
+        let _ = child.wait();
         Ok(())
     }
 }
@@ -2354,6 +2363,22 @@ fn libc_setsid() -> i32 {
         fn setsid() -> i32;
     }
     unsafe { setsid() }
+}
+
+#[cfg(unix)]
+fn libc_fork() -> i32 {
+    unsafe extern "C" {
+        fn fork() -> i32;
+    }
+    unsafe { fork() }
+}
+
+#[cfg(unix)]
+fn libc_exit_immediate(code: i32) -> ! {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    unsafe { _exit(code) }
 }
 
 async fn probe_ipc_server_pid(endpoint: &str, data_dir: Option<&Path>) -> Option<u32> {
@@ -2769,5 +2794,57 @@ mod tests {
         }
 
         server_task.await.expect("mock mismatch server");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_detached_daemon_leaves_zero_defunct_zombies_on_linux() {
+        let opts = ClientOptions {
+            ipc_endpoint: "/tmp/tm-zombie-test.sock".into(),
+            data_dir: None,
+            auto_spawn: false,
+            sandbox_mode: false,
+            daemon_binary: None,
+        };
+        let true_bin = Path::new("/bin/true");
+        let bin = if true_bin.exists() {
+            true_bin
+        } else {
+            Path::new("/usr/bin/true")
+        };
+        for _ in 0..5 {
+            spawn_detached_daemon(bin, &opts).expect("spawn detached short-lived binary");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let my_pid = std::process::id();
+        let mut zombies = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(pid_str) = name.to_str() else {
+                    continue;
+                };
+                if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                // Format: `<pid> (<comm>) <state> <ppid> ...`
+                let Some(rparen) = stat.rfind(')') else {
+                    continue;
+                };
+                let rest: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+                if rest.len() >= 2 && rest[0] == "Z" && rest[1].parse::<u32>().ok() == Some(my_pid)
+                {
+                    zombies.push(stat);
+                }
+            }
+        }
+        assert!(
+            zombies.is_empty(),
+            "spawn_detached_daemon must not leave <defunct> zombie children: {zombies:?}"
+        );
     }
 }
