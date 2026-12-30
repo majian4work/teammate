@@ -880,10 +880,12 @@ mod tests {
 
     #[tokio::test]
     async fn continuous_activity_emits_at_least_once_per_max_wait_without_starving() {
-        assert!(
-            DEFAULT_MAX_WAIT_MS <= 1000,
-            "default max_wait must be <= 1s to guarantee >= 1 invalidation/sec"
-        );
+        const {
+            assert!(
+                DEFAULT_MAX_WAIT_MS <= 1000,
+                "default max_wait must be <= 1s to guarantee >= 1 invalidation/sec"
+            );
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchInvalidation>();
         // Trailing debounce = 300ms, max_wait = 500ms. Writing every 60ms would starve a
