@@ -75,17 +75,11 @@ impl TmateApp {
             workspace_root_paths: self.workspace_root_paths.clone(),
             workspace_lead_sessions: self.workspace_lead_sessions.clone(),
             labs_bots_enabled: self.labs_bots_enabled,
-            labs_agent_diagnostics_enabled: self.labs_agent_diagnostics_enabled,
         });
     }
 
-    /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics.
-    /// No-op when `Settings -> Labs -> Agent Hook & MCP Diagnostics` is disabled (default).
+    /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics when Debug view is visible.
     pub(crate) fn refresh_agent_diagnostics(&mut self, cx: &mut Context<Self>) {
-        if !self.labs_agent_diagnostics_enabled {
-            self.agent_diagnostics = None;
-            return;
-        }
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |weak, cx| {
@@ -94,9 +88,7 @@ impl TmateApp {
                 .spawn(async move { rt.block_on(client.get_agent_diagnostics()) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.labs_agent_diagnostics_enabled
-                    && let Ok(snap) = res
-                {
+                if let Ok(snap) = res {
                     this.agent_diagnostics = Some(snap);
                     cx.notify();
                 }

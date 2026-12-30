@@ -966,8 +966,8 @@ impl TmateApp {
         }
         col = col.child(versions_card);
 
-        // 2. Agent Hooks & MCP Health card (opt-in via Settings -> Labs, zero overhead when off).
-        if self.labs_agent_diagnostics_enabled {
+        // 2. Agent Hooks & MCP Health card (fetched on demand when Debug view is visible).
+        {
             let mut hooks_card = v_flex()
                 .p_3()
                 .gap_2()

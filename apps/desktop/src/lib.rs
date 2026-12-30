@@ -541,7 +541,6 @@ pub(crate) struct UiPrefs {
     workspace_root_paths: BTreeMap<String, String>,
     workspace_lead_sessions: BTreeMap<String, String>,
     labs_bots_enabled: bool,
-    labs_agent_diagnostics_enabled: bool,
 }
 
 impl Default for UiPrefs {
@@ -553,7 +552,6 @@ impl Default for UiPrefs {
             workspace_root_paths: BTreeMap::new(),
             workspace_lead_sessions: BTreeMap::new(),
             labs_bots_enabled: false,
-            labs_agent_diagnostics_enabled: false,
         }
     }
 }
@@ -584,8 +582,6 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
             }
         } else if let Some(v) = line.strip_prefix("labs_bots_enabled=") {
             prefs.labs_bots_enabled = matches!(v.trim(), "true" | "1");
-        } else if let Some(v) = line.strip_prefix("labs_agent_diagnostics_enabled=") {
-            prefs.labs_agent_diagnostics_enabled = matches!(v.trim(), "true" | "1");
         } else if let Some(rest) = line.strip_prefix("session_name.")
             && let Some((gid, name)) = rest.split_once('=')
         {
@@ -623,11 +619,10 @@ pub(crate) fn parse_ui_prefs(raw: &str) -> UiPrefs {
 
 pub(crate) fn serialize_ui_prefs(prefs: &UiPrefs) -> String {
     let mut out = format!(
-        "locale={}\nterminal_font_size={}\nlabs_bots_enabled={}\nlabs_agent_diagnostics_enabled={}\n",
+        "locale={}\nterminal_font_size={}\nlabs_bots_enabled={}\n",
         locale_to_pref_str(prefs.locale),
         prefs.terminal_font_size,
         prefs.labs_bots_enabled,
-        prefs.labs_agent_diagnostics_enabled,
     );
     for (gid, name) in &prefs.session_group_aliases {
         let clean = name.replace(['\r', '\n'], " ");
@@ -1312,7 +1307,6 @@ pub struct TmateApp {
     /// and default display name.
     pub(crate) workspace_lead_sessions: BTreeMap<String, String>,
     pub(crate) labs_bots_enabled: bool,
-    pub(crate) labs_agent_diagnostics_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
@@ -2153,7 +2147,6 @@ impl TmateApp {
             workspace_root_paths: ui_prefs.workspace_root_paths,
             workspace_lead_sessions: ui_prefs.workspace_lead_sessions,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
-            labs_agent_diagnostics_enabled: ui_prefs.labs_agent_diagnostics_enabled,
             agent_diagnostics: None,
             dynamic_creds_probing: false,
             rename_session_input,

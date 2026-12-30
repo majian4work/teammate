@@ -905,39 +905,20 @@ impl TmateApp {
             }
         } else {
             col = col.child(Self::section_group(
-                vec![
-                    settings_row(
-                        t(loc, TextKey::NavBots).to_string(),
-                        t(loc, TextKey::LabsBotsDesc).to_string(),
-                        Switch::new("labs-bots-sw")
-                            .small()
-                            .checked(self.labs_bots_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.labs_bots_enabled = *checked;
-                                this.persist_ui_prefs();
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        cx,
-                    ),
-                    settings_row(
-                        t(loc, TextKey::LabsAgentDiagnostics).to_string(),
-                        t(loc, TextKey::LabsAgentDiagnosticsDesc).to_string(),
-                        Switch::new("labs-agent-diagnostics-sw")
-                            .small()
-                            .checked(self.labs_agent_diagnostics_enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.labs_agent_diagnostics_enabled = *checked;
-                                if !*checked {
-                                    this.agent_diagnostics = None;
-                                }
-                                this.persist_ui_prefs();
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        cx,
-                    ),
-                ],
+                vec![settings_row(
+                    t(loc, TextKey::NavBots).to_string(),
+                    t(loc, TextKey::LabsBotsDesc).to_string(),
+                    Switch::new("labs-bots-sw")
+                        .small()
+                        .checked(self.labs_bots_enabled)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.labs_bots_enabled = *checked;
+                            this.persist_ui_prefs();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    cx,
+                )],
                 cx,
             ));
         }

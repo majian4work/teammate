@@ -185,8 +185,6 @@ pub enum TextKey {
     TerminalScrollbackLinesUnit,
     LabsSection,
     LabsBotsDesc,
-    LabsAgentDiagnostics,
-    LabsAgentDiagnosticsDesc,
     NeedsYouJump,
     AgentWaitingApproval,
     AgentCompletedUnread,
@@ -973,15 +971,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Scheduled bots and automated rule triggers across workspaces."
         }
         (Locale::ZhCn, TextKey::LabsBotsDesc) => "跨工作区的定时机器人与自动化规则触发。",
-
-        (Locale::En, TextKey::LabsAgentDiagnostics) => "Agent Hook & MCP Diagnostics",
-        (Locale::ZhCn, TextKey::LabsAgentDiagnostics) => "Agent Hook 与 MCP 本地诊断",
-        (Locale::En, TextKey::LabsAgentDiagnosticsDesc) => {
-            "Local-only, metadata-only Hook & MCP health view inside Self-Improve → Debug."
-        }
-        (Locale::ZhCn, TextKey::LabsAgentDiagnosticsDesc) => {
-            "在自我进化 → 调试中按需查看本地脱敏的 Hook 与 MCP 运行状态。"
-        }
 
         (Locale::En, TextKey::NeedsYouJump) => "Needs You",
         (Locale::ZhCn, TextKey::NeedsYouJump) => "待你处理",
