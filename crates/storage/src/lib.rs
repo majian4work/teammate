@@ -1057,12 +1057,7 @@ impl Store {
         let norm_path = Self::normalize_workspace_path(root_path);
         let ws_name = name_override
             .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| {
-                Path::new(&norm_path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "workspace".to_string())
-            });
+            .unwrap_or_else(|| tmate_domain::compute_local_workspace_auto_name(&norm_path));
         let workspace_num = self.alloc_workspace_num(server_id)?;
         let ws = WorkspaceRecord {
             id: id_override
@@ -1169,10 +1164,7 @@ impl Store {
                         id: tmate_domain::new_id("ws"),
                         workspace_num: wnum,
                         name: if sess.workspace_name.trim().is_empty() {
-                            Path::new(&norm_dir)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "workspace".to_string())
+                            tmate_domain::compute_local_workspace_auto_name(&norm_dir)
                         } else {
                             sess.workspace_name.clone()
                         },

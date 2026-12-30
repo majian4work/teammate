@@ -1040,6 +1040,7 @@ impl TmatedEngine {
             return;
         };
         let mut dirty = false;
+        let mut cwd_changed = false;
         let mut exited_now = false;
         if let Some(dir) = working_dir
             && !dir.is_empty()
@@ -1047,6 +1048,7 @@ impl TmatedEngine {
         {
             sess.working_dir = dir;
             dirty = true;
+            cwd_changed = true;
         }
         if detected_agent_checked && detected_agent != sess.detected_agent {
             sess.detected_agent = detected_agent;
@@ -1091,6 +1093,16 @@ impl TmatedEngine {
             );
             if exited_now {
                 self.prune_closed_pane_from_teams(&sess.id);
+            }
+            if (cwd_changed || exited_now) && !sess.workspace_id.is_empty() {
+                self.sync_workspace_auto_name_on_owner(
+                    &sess.workspace_id,
+                    if exited_now {
+                        "lead_exited"
+                    } else {
+                        "cwd_changed"
+                    },
+                );
             }
         }
     }
@@ -1248,6 +1260,7 @@ impl TmatedEngine {
                 "migrated legacy 'local' server_id records to canonical node_id"
             );
         }
+        self.backfill_local_workspace_auto_names();
 
         // Read-only discovery from ~/.ssh/config (never overwrites online Mesh peers).
         self.sync_ssh_config_servers()?;
@@ -2825,6 +2838,10 @@ impl TmatedEngine {
                         is_forwarded,
                     )
                     .await
+                }
+                ClientRequest::RenameWorkspace { workspace_id, name } => {
+                    self.handle_rename_workspace(workspace_id, name, is_forwarded)
+                        .await
                 }
                 ClientRequest::SyncRemoteDotenv {
                     enabled,
