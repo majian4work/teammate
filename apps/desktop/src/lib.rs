@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 pub mod ansi;
 mod app;
+pub(crate) mod keymap;
 mod modals;
 mod team_chat;
 pub mod theme;
@@ -79,6 +80,7 @@ pub enum SelfImproveSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSubTab {
     General,
+    Shortcuts,
     Labs,
 }
 
@@ -127,6 +129,11 @@ pub(crate) enum QuickSwitcherAction {
     SelectSession(String),
     NewTerminalTab,
     CloseActiveTab,
+    SplitPaneRight,
+    SplitPaneDown,
+    FocusNextPane,
+    TogglePaneZoom,
+    CloseActivePane,
     SearchTerminal,
     ZoomInTerminal,
     ZoomOutTerminal,
@@ -223,6 +230,12 @@ pub(crate) fn rank_quick_switcher_items(
 #[derive(Debug, Clone)]
 pub(crate) struct PaneContextMenu {
     pub(crate) group_id: String,
+    pub(crate) position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TerminalPaneContextMenu {
+    pub(crate) pane_id: String,
     pub(crate) position: Point<Pixels>,
 }
 
@@ -918,6 +931,14 @@ pub(crate) fn classify_local_protocol_mismatch_action(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpgradeRollbackNotice {
+    pub(crate) previous_version: Option<String>,
+    pub(crate) target_version: Option<String>,
+    pub(crate) message: String,
+    pub(crate) completed_at: Option<String>,
+}
+
 pub struct TmateApp {
     pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
@@ -952,6 +973,18 @@ pub struct TmateApp {
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
     pub(crate) session_context_menu: Option<PaneContextMenu>,
+    pub(crate) terminal_pane_context_menu: Option<TerminalPaneContextMenu>,
+    /// Client-local desktop keyboard shortcuts registry (persisted to `keymap.toml`).
+    pub(crate) keymap: crate::keymap::Keymap,
+    pub(crate) keymap_saver: std::sync::Arc<crate::keymap::KeymapSaver>,
+    pub(crate) shortcuts_search_input: Entity<InputState>,
+    pub(crate) recording_shortcut_action: Option<crate::keymap::ActionId>,
+    pub(crate) pending_shortcut_conflict: Option<(
+        crate::keymap::ActionId,
+        crate::keymap::KeyChord,
+        crate::keymap::ActionId,
+    )>,
+    pub(crate) confirming_reset_all_shortcuts: bool,
     /// Client-local pane zoom (never synced across Mesh).
     pub(crate) zoomed_pane_id: Option<String>,
     /// Active divider drag state for the current Tab's split layout.
@@ -1004,6 +1037,8 @@ pub struct TmateApp {
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
     pub(crate) bootstrap_progress: BTreeMap<String, BootstrapProgressUi>,
     pub(crate) update_check: Option<tmate_protocol::UpdateCheckReport>,
+    pub(crate) upgrade_rollback_notice: Option<UpgradeRollbackNotice>,
+    pub(crate) upgrade_rollback_dismissed: bool,
     pub(crate) checking_updates: bool,
 
     // Interactive inputs
@@ -1387,34 +1422,109 @@ impl TmateApp {
             },
         );
 
+        let shortcuts_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(initial_locale, TextKey::ShortcutsSearchPlaceholder))
+        });
+        let shortcuts_search_sub = cx.subscribe_in(
+            &shortcuts_search_input,
+            window,
+            |_this, _entity, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
         let weak_self = cx.entity().downgrade();
         let keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
             let key = event.keystroke.key.as_str();
             let mods = &event.keystroke.modifiers;
 
-            // Global Ctrl+K / Cmd+K Quick Switcher (panes/workspaces).
-            if key.eq_ignore_ascii_case("k")
-                && (mods.control || mods.platform)
-                && !mods.alt
-                && !mods.shift
-            {
-                let _ = weak_self.update(cx, |this, cx| {
-                    this.toggle_quick_switcher(false, window, cx);
-                });
+            // Highest priority: capture keystrokes while recording a shortcut in
+            // Settings -> Keyboard Shortcuts. Esc cancels recording only (never closes modals).
+            let captured_recording = weak_self
+                .update(cx, |this, cx| {
+                    if this.active_view != ActiveView::Settings
+                        || this.settings_sub_tab != SettingsSubTab::Shortcuts
+                    {
+                        if this.recording_shortcut_action.is_some() {
+                            this.recording_shortcut_action = None;
+                            this.pending_shortcut_conflict = None;
+                        }
+                        return false;
+                    }
+                    let Some(action) = this.recording_shortcut_action else {
+                        return false;
+                    };
+                    if key == "escape"
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.platform
+                        && !mods.shift
+                    {
+                        this.recording_shortcut_action = None;
+                        this.pending_shortcut_conflict = None;
+                        cx.notify();
+                        return true;
+                    }
+                    if matches!(key, "backspace" | "delete")
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.platform
+                        && !mods.shift
+                    {
+                        this.keymap.set_binding(action, None);
+                        this.recording_shortcut_action = None;
+                        this.pending_shortcut_conflict = None;
+                        this.confirming_reset_all_shortcuts = false;
+                        this.persist_keymap_async(cx);
+                        cx.notify();
+                        return true;
+                    }
+                    if let Some(chord) =
+                        crate::keymap::KeyChord::from_gpui_keystroke(&event.keystroke)
+                    {
+                        this.recording_shortcut_action = None;
+                        this.confirming_reset_all_shortcuts = false;
+                        if let Some(conflict) = this.keymap.find_conflict(action, &chord) {
+                            this.pending_shortcut_conflict = Some((action, chord, conflict));
+                        } else {
+                            this.pending_shortcut_conflict = None;
+                            this.keymap.set_binding(action, Some(chord));
+                            this.persist_keymap_async(cx);
+                        }
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if captured_recording {
                 cx.stop_propagation();
                 window.prevent_default();
                 return;
             }
 
-            // Global Ctrl+Shift+P / Cmd+Shift+P Command Palette (all Teammate commands).
-            if key.eq_ignore_ascii_case("p")
-                && (mods.control || mods.platform)
-                && mods.shift
-                && !mods.alt
-            {
-                let _ = weak_self.update(cx, |this, cx| {
-                    this.toggle_quick_switcher(true, window, cx);
-                });
+            // Global registered shortcuts (Quick Switcher, Command Palette).
+            let handled_global = weak_self
+                .update(cx, |this, cx| {
+                    match this
+                        .keymap
+                        .match_scope(crate::keymap::ActionScope::Global, key, mods)
+                    {
+                        Some(crate::keymap::ActionId::QuickSwitcherOpen) => {
+                            this.toggle_quick_switcher(false, window, cx);
+                            true
+                        }
+                        Some(crate::keymap::ActionId::PaletteOpen) => {
+                            this.toggle_quick_switcher(true, window, cx);
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .unwrap_or(false);
+            if handled_global {
                 cx.stop_propagation();
                 window.prevent_default();
                 return;
@@ -1439,24 +1549,82 @@ impl TmateApp {
                 }
             }
 
-            // Intercept Ctrl+Tab / Ctrl+Shift+Tab to cycle tabs within the active Workspace.
-            if key == "tab" && mods.control && !mods.alt && !mods.platform {
-                let cycled = weak_self
-                    .update(cx, |this, cx| {
-                        if this.active_view == ActiveView::Sessions && this.active_modal.is_none() {
-                            let delta = if mods.shift { -1 } else { 1 };
-                            this.cycle_active_workspace_tab(delta, cx);
+            // Sessions-scoped registered shortcuts (Tab cycling, Split Pane, Focus Neighbor, Zoom).
+            let handled_sessions = weak_self
+                .update(cx, |this, cx| {
+                    if this.active_view != ActiveView::Sessions || this.active_modal.is_some() {
+                        return false;
+                    }
+                    let term_focused = this.term_focus_handle.is_focused(window);
+                    let Some(action) = this
+                        .keymap
+                        .match_scope(crate::keymap::ActionScope::Sessions, key, mods)
+                        .filter(|a| {
+                            crate::keymap::should_dispatch_sessions_action(*a, term_focused)
+                        })
+                    else {
+                        return false;
+                    };
+                    match action {
+                        crate::keymap::ActionId::TabNext => {
+                            this.cycle_active_workspace_tab(1, cx);
                             window.focus(&this.term_focus_handle, cx);
-                            return true;
+                            true
                         }
-                        false
-                    })
-                    .unwrap_or(false);
-                if cycled {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    return;
-                }
+                        crate::keymap::ActionId::TabPrev => {
+                            this.cycle_active_workspace_tab(-1, cx);
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneSplitRight => {
+                            this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneSplitDown => {
+                            this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneFocusLeft
+                            if this
+                                .focus_neighbor_pane(tmate_domain::PaneNavDirection::Left, cx) =>
+                        {
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneFocusRight
+                            if this
+                                .focus_neighbor_pane(tmate_domain::PaneNavDirection::Right, cx) =>
+                        {
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneFocusUp
+                            if this.focus_neighbor_pane(tmate_domain::PaneNavDirection::Up, cx) =>
+                        {
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneFocusDown
+                            if this
+                                .focus_neighbor_pane(tmate_domain::PaneNavDirection::Down, cx) =>
+                        {
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        crate::keymap::ActionId::PaneZoom if this.toggle_zoom_selected_pane(cx) => {
+                            window.focus(&this.term_focus_handle, cx);
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .unwrap_or(false);
+            if handled_sessions {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
             }
 
             // Intercept Tab / Shift+Tab before `gpui-base` Root's global focus-traversal
@@ -1546,7 +1714,11 @@ impl TmateApp {
             }
             let closed = weak_self
                 .update(cx, |this, cx| {
-                    if this.session_context_menu.is_some() {
+                    if this.terminal_pane_context_menu.is_some() {
+                        this.terminal_pane_context_menu = None;
+                        cx.notify();
+                        true
+                    } else if this.session_context_menu.is_some() {
                         this.session_context_menu = None;
                         cx.notify();
                         true
@@ -1631,6 +1803,17 @@ impl TmateApp {
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,
             session_context_menu: None,
+            terminal_pane_context_menu: None,
+            keymap: crate::keymap::keymap_path()
+                .map(|p| {
+                    crate::keymap::Keymap::load_from_path(&p, crate::keymap::KeymapOs::current())
+                })
+                .unwrap_or_default(),
+            keymap_saver: std::sync::Arc::new(crate::keymap::KeymapSaver::new()),
+            shortcuts_search_input,
+            recording_shortcut_action: None,
+            pending_shortcut_conflict: None,
+            confirming_reset_all_shortcuts: false,
             zoomed_pane_id: None,
             active_split_drag: None,
             pending_split_root: None,
@@ -1674,6 +1857,8 @@ impl TmateApp {
             node_update_status: BTreeMap::new(),
             bootstrap_progress: BTreeMap::new(),
             update_check: None,
+            upgrade_rollback_notice: None,
+            upgrade_rollback_dismissed: false,
             checking_updates: false,
             diff_comment_input,
             ns_server_id: "local".to_string(),
@@ -1751,6 +1936,7 @@ impl TmateApp {
                 team_new_member_filter_sub,
                 terminal_font_size_sub,
                 files_filter_sub,
+                shortcuts_search_sub,
                 quick_switcher_sub,
                 window_bounds_sub,
             ],
@@ -1886,6 +2072,7 @@ impl Render for TmateApp {
         let modal = self.render_active_modal(cx);
         let connect_toast = self.render_connect_toast(cx);
         let session_ctx_menu = self.render_pane_context_menu(cx);
+        let terminal_pane_ctx_menu = self.render_terminal_pane_context_menu(cx);
         let team_ctx_menu = self.render_team_context_menu(cx);
         let server_ctx_menu = self.render_row_overflow_menu(cx);
         let notifications_popover = self.render_notifications_popover(cx);
@@ -1924,6 +2111,7 @@ impl Render for TmateApp {
             .children(connect_toast)
             .children(notifications_popover)
             .children(session_ctx_menu)
+            .children(terminal_pane_ctx_menu)
             .children(team_ctx_menu)
             .children(server_ctx_menu)
             .children(modal)

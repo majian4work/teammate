@@ -220,6 +220,9 @@ pub enum TextKey {
     UpdatesReleaseSectionTitle,
     UpdatesLatestReleaseLabel,
     UpdatesCheckNowAction,
+    UpgradeRollbackBannerTitle,
+    UpgradeRollbackBannerDetail,
+    UpgradeRollbackBannerDismissTooltip,
     UpdatesCheckingStatus,
     UpdatesCheckFailedStatus,
     UpdatesRateLimitedStatus,
@@ -258,6 +261,7 @@ pub enum TextKey {
     SplitPaneRight,
     SplitPaneDown,
     PaneZoomToggle,
+    PaneZoomRestore,
     ActionRemoveServer,
     ServerGroupOnline,
     ServerGroupOther,
@@ -267,6 +271,7 @@ pub enum TextKey {
     ActionCancel,
     ActionCreate,
     ActionCopy,
+    ActionPaste,
     ActionRefresh,
     ActionRunNow,
     ActionApprove,
@@ -299,6 +304,30 @@ pub enum TextKey {
     TabMemory,
     TabSync,
     TabSettingsGeneral,
+    TabSettingsShortcuts,
+    ClosePane,
+    FocusNextPane,
+    FocusPaneLeft,
+    FocusPaneRight,
+    FocusPaneUp,
+    FocusPaneDown,
+    QuickSwitcherOpen,
+    CommandPaletteOpen,
+    ShortcutsCategoryNavigation,
+    ShortcutsCategoryTabs,
+    ShortcutsCategoryPanes,
+    ShortcutsCategoryTerminal,
+    ShortcutsSearchPlaceholder,
+    ShortcutsPressKeys,
+    ShortcutsUnbound,
+    ShortcutsModified,
+    ShortcutsResetRowTooltip,
+    ShortcutsResetAll,
+    ShortcutsConfirmResetAll,
+    ShortcutsConflictPrefix,
+    ShortcutsConflictReplace,
+    ShortcutsTerminalReservedWarn,
+    ShortcutsNoMatches,
     PrStateOpen,
     PrStateDraft,
     PrStateMerged,
@@ -1060,6 +1089,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::UpdatesLatestReleaseLabel) => "GitHub 最新正式版",
         (Locale::En, TextKey::UpdatesCheckNowAction) => "Check for Updates",
         (Locale::ZhCn, TextKey::UpdatesCheckNowAction) => "检查更新",
+        (Locale::En, TextKey::UpgradeRollbackBannerTitle) => {
+            "Previous upgrade was automatically rolled back"
+        }
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerTitle) => "上次升级已自动回滚",
+        (Locale::En, TextKey::UpgradeRollbackBannerDetail) => {
+            "The local daemon restored the previous binary and database backup after startup health checks failed."
+        }
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerDetail) => {
+            "由于新版本启动健康检查未通过，本机守护进程已自动恢复旧版本二进制与数据库备份。"
+        }
+        (Locale::En, TextKey::UpgradeRollbackBannerDismissTooltip) => "Dismiss rollback notice",
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerDismissTooltip) => "关闭回滚提示",
         (Locale::En, TextKey::UpdatesCheckingStatus) => "Checking…",
         (Locale::ZhCn, TextKey::UpdatesCheckingStatus) => "检查中…",
         (Locale::En, TextKey::UpdatesCheckFailedStatus) => "Couldn't check for updates",
@@ -1186,6 +1227,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::PaneZoomToggle) => "Toggle pane zoom",
         (Locale::ZhCn, TextKey::PaneZoomToggle) => "缩放当前分屏",
+        (Locale::En, TextKey::PaneZoomRestore) => "Unzoom pane",
+        (Locale::ZhCn, TextKey::PaneZoomRestore) => "还原分屏缩放",
 
         (Locale::En, TextKey::ActionRemoveServer) => "Remove",
         (Locale::ZhCn, TextKey::ActionRemoveServer) => "移除",
@@ -1212,6 +1255,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::ActionCopy) => "Copy",
         (Locale::ZhCn, TextKey::ActionCopy) => "复制",
+        (Locale::En, TextKey::ActionPaste) => "Paste",
+        (Locale::ZhCn, TextKey::ActionPaste) => "粘贴",
 
         (Locale::En, TextKey::ActionRefresh) => "Refresh",
         (Locale::ZhCn, TextKey::ActionRefresh) => "刷新",
@@ -1318,6 +1363,78 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TabSettingsGeneral) => "General",
         (Locale::ZhCn, TextKey::TabSettingsGeneral) => "常规",
+
+        (Locale::En, TextKey::TabSettingsShortcuts) => "Keyboard Shortcuts",
+        (Locale::ZhCn, TextKey::TabSettingsShortcuts) => "快捷键",
+
+        (Locale::En, TextKey::ClosePane) => "Close pane",
+        (Locale::ZhCn, TextKey::ClosePane) => "关闭窗格",
+
+        (Locale::En, TextKey::FocusNextPane) => "Focus next pane",
+        (Locale::ZhCn, TextKey::FocusNextPane) => "切换到下一个窗格",
+
+        (Locale::En, TextKey::FocusPaneLeft) => "Focus pane left",
+        (Locale::ZhCn, TextKey::FocusPaneLeft) => "切换到左侧窗格",
+
+        (Locale::En, TextKey::FocusPaneRight) => "Focus pane right",
+        (Locale::ZhCn, TextKey::FocusPaneRight) => "切换到右侧窗格",
+
+        (Locale::En, TextKey::FocusPaneUp) => "Focus pane up",
+        (Locale::ZhCn, TextKey::FocusPaneUp) => "切换到上方窗格",
+
+        (Locale::En, TextKey::FocusPaneDown) => "Focus pane down",
+        (Locale::ZhCn, TextKey::FocusPaneDown) => "切换到下方窗格",
+
+        (Locale::En, TextKey::QuickSwitcherOpen) => "Quick switcher",
+        (Locale::ZhCn, TextKey::QuickSwitcherOpen) => "快速切换",
+
+        (Locale::En, TextKey::CommandPaletteOpen) => "Command palette",
+        (Locale::ZhCn, TextKey::CommandPaletteOpen) => "命令面板",
+
+        (Locale::En, TextKey::ShortcutsCategoryNavigation) => "Navigation",
+        (Locale::ZhCn, TextKey::ShortcutsCategoryNavigation) => "导航",
+
+        (Locale::En, TextKey::ShortcutsCategoryTabs) => "Tabs",
+        (Locale::ZhCn, TextKey::ShortcutsCategoryTabs) => "标签页",
+
+        (Locale::En, TextKey::ShortcutsCategoryPanes) => "Panes",
+        (Locale::ZhCn, TextKey::ShortcutsCategoryPanes) => "窗格",
+
+        (Locale::En, TextKey::ShortcutsCategoryTerminal) => "Terminal",
+        (Locale::ZhCn, TextKey::ShortcutsCategoryTerminal) => "终端",
+
+        (Locale::En, TextKey::ShortcutsSearchPlaceholder) => "Search shortcuts…",
+        (Locale::ZhCn, TextKey::ShortcutsSearchPlaceholder) => "搜索快捷键…",
+
+        (Locale::En, TextKey::ShortcutsPressKeys) => "Press keys…",
+        (Locale::ZhCn, TextKey::ShortcutsPressKeys) => "请按下快捷键…",
+
+        (Locale::En, TextKey::ShortcutsUnbound) => "Unbound",
+        (Locale::ZhCn, TextKey::ShortcutsUnbound) => "未绑定",
+
+        (Locale::En, TextKey::ShortcutsModified) => "Modified",
+        (Locale::ZhCn, TextKey::ShortcutsModified) => "已修改",
+
+        (Locale::En, TextKey::ShortcutsResetRowTooltip) => "Reset to default",
+        (Locale::ZhCn, TextKey::ShortcutsResetRowTooltip) => "恢复默认",
+
+        (Locale::En, TextKey::ShortcutsResetAll) => "Reset all",
+        (Locale::ZhCn, TextKey::ShortcutsResetAll) => "全部重置",
+
+        (Locale::En, TextKey::ShortcutsConfirmResetAll) => "Confirm reset",
+        (Locale::ZhCn, TextKey::ShortcutsConfirmResetAll) => "确认重置",
+
+        (Locale::En, TextKey::ShortcutsConflictPrefix) => "Conflicts with",
+        (Locale::ZhCn, TextKey::ShortcutsConflictPrefix) => "与以下动作冲突：",
+
+        (Locale::En, TextKey::ShortcutsConflictReplace) => "Replace",
+        (Locale::ZhCn, TextKey::ShortcutsConflictReplace) => "替换",
+
+        (Locale::En, TextKey::ShortcutsTerminalReservedWarn) => "Terminal reserved:",
+        (Locale::ZhCn, TextKey::ShortcutsTerminalReservedWarn) => "终端常用键提示：",
+
+        (Locale::En, TextKey::ShortcutsNoMatches) => "No matching shortcuts",
+        (Locale::ZhCn, TextKey::ShortcutsNoMatches) => "没有匹配的快捷键",
 
         (Locale::En, TextKey::PrStateOpen) => "Open",
         (Locale::ZhCn, TextKey::PrStateOpen) => "开放",

@@ -244,6 +244,79 @@ impl TmateApp {
         let mut child_idx: usize = 0;
         let mut highlighted_child_idx: Option<usize> = None;
 
+        if !self.upgrade_rollback_dismissed
+            && let Some(notice) = self.upgrade_rollback_notice.clone()
+        {
+            let transition = match (
+                notice.target_version.as_deref(),
+                notice.previous_version.as_deref(),
+            ) {
+                (Some(t), Some(p)) if !t.is_empty() && !p.is_empty() => {
+                    format!(" ({t} → {p})")
+                }
+                (None, Some(p)) if !p.is_empty() => format!(" ({p})"),
+                _ => String::new(),
+            };
+            let detail = if notice.message.trim().is_empty() {
+                t(loc, TextKey::UpgradeRollbackBannerDetail).to_string()
+            } else {
+                format!(
+                    "{} — {}",
+                    t(loc, TextKey::UpgradeRollbackBannerDetail),
+                    notice.message.trim()
+                )
+            };
+            col = col.child(
+                h_flex()
+                    .id("srv-upgrade-rollback-banner")
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_start()
+                    .justify_between()
+                    .rounded(px(6.0))
+                    .bg(cx.theme().warning.opacity(0.10))
+                    .border_1()
+                    .border_color(cx.theme().warning.opacity(0.35))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().warning)
+                                    .child(format!(
+                                        "{}{}",
+                                        t(loc, TextKey::UpgradeRollbackBannerTitle),
+                                        transition
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        Button::new("srv-rollback-banner-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(t(loc, TextKey::UpgradeRollbackBannerDismissTooltip))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.upgrade_rollback_dismissed = true;
+                                cx.notify();
+                            })),
+                    ),
+            );
+            child_idx += 1;
+        }
+
         match self.server_sub_tab {
             ServerSubTab::Environment => {}
             ServerSubTab::Nodes => {

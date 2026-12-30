@@ -8,12 +8,13 @@
 
 pub mod agent_control;
 mod artifacts;
+pub mod boot_guard;
 mod handlers;
 mod platform;
 mod release;
 pub(crate) use artifacts::*;
-pub use release::UpgradeResultRecord;
 pub(crate) use release::*;
+pub use release::{UpgradeResultRecord, check_storage_schema_downgrade};
 pub mod team;
 pub use platform::{
     ShellEnvHookPaths, ensure_shell_env_hooks, join_windows_cmdline_args, quote_windows_cmdline_arg,
@@ -3551,8 +3552,30 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
         });
     }
 
-    // 3. Run Local IPC listener (Unix Domain Socket on Unix / Named Pipe on Windows).
-    run_local_ipc_server(engine).await
+    // 3b. Clear any armed post-upgrade boot-loop guard once the daemon stays healthy past
+    //     the stability window (`stable_uptime_secs`).
+    {
+        let bg_data_dir = engine.config.data_dir.clone();
+        let mut bg_shutdown = engine.subscribe_shutdown();
+        let boot_cfg = boot_guard::BootGuardConfig::from_env();
+        let pid = std::process::id();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(boot_cfg.stable_secs)) => {
+                    boot_guard::clear_pending_if_stable(&bg_data_dir, pid, &boot_cfg);
+                }
+                _ = bg_shutdown.changed() => {}
+            }
+        });
+    }
+
+    // 4. Run Local IPC listener (Unix Domain Socket on Unix / Named Pipe on Windows).
+    let bg_data_dir = engine.config.data_dir.clone();
+    let res = run_local_ipc_server(engine).await;
+    if res.is_ok() {
+        boot_guard::mark_clean_shutdown(&bg_data_dir, std::process::id());
+    }
+    res
 }
 
 #[cfg(unix)]

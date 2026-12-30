@@ -327,9 +327,24 @@ impl TmateApp {
         col
     }
 
+    pub(crate) fn persist_keymap_async(&self, cx: &mut Context<Self>) {
+        let Some(path) = crate::keymap::keymap_path() else {
+            return;
+        };
+        if self.keymap_saver.enqueue(path, self.keymap.clone()) {
+            let saver = std::sync::Arc::clone(&self.keymap_saver);
+            cx.background_executor()
+                .spawn(async move {
+                    saver.drain_blocking();
+                })
+                .detach();
+        }
+    }
+
     pub(crate) fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
         let is_general = self.settings_sub_tab == crate::SettingsSubTab::General;
+        let is_shortcuts = self.settings_sub_tab == crate::SettingsSubTab::Shortcuts;
         let is_labs = self.settings_sub_tab == crate::SettingsSubTab::Labs;
 
         let general_tab = h_flex()
@@ -354,10 +369,41 @@ impl TmateApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.settings_sub_tab = crate::SettingsSubTab::General;
+                    this.recording_shortcut_action = None;
+                    this.pending_shortcut_conflict = None;
+                    this.confirming_reset_all_shortcuts = false;
                     cx.notify();
                 }),
             )
             .child(t(loc, TextKey::TabSettingsGeneral))
+            .into_any_element();
+
+        let shortcuts_tab = h_flex()
+            .id("settings-tab-shortcuts")
+            .h_full()
+            .px_4()
+            .items_center()
+            .text_xs()
+            .border_b_2()
+            .when(is_shortcuts, |el| {
+                el.bg(cx.theme().background)
+                    .border_color(cx.theme().primary)
+                    .text_color(cx.theme().foreground)
+                    .font_semibold()
+            })
+            .when(!is_shortcuts, |el| {
+                el.border_color(gpui::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings_sub_tab = crate::SettingsSubTab::Shortcuts;
+                    cx.notify();
+                }),
+            )
+            .child(t(loc, TextKey::TabSettingsShortcuts))
             .into_any_element();
 
         let labs_tab = h_flex()
@@ -382,6 +428,9 @@ impl TmateApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.settings_sub_tab = crate::SettingsSubTab::Labs;
+                    this.recording_shortcut_action = None;
+                    this.pending_shortcut_conflict = None;
+                    this.confirming_reset_all_shortcuts = false;
                     cx.notify();
                 }),
             )
@@ -389,7 +438,7 @@ impl TmateApp {
             .into_any_element();
 
         let header = self.render_page_header(
-            PageHeaderLeft::Tabs(vec![general_tab, labs_tab]),
+            PageHeaderLeft::Tabs(vec![general_tab, shortcuts_tab, labs_tab]),
             vec![],
             cx,
         );
@@ -537,6 +586,282 @@ impl TmateApp {
                 )],
                 cx,
             ));
+        } else if is_shortcuts {
+            let query = self
+                .shortcuts_search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_ascii_lowercase();
+            let os = self.keymap.os();
+
+            // Top bar: search input on the left, Reset all (with two-step confirm) on the right
+            // only when at least one override exists.
+            let mut top_bar = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().flex_1().max_w(px(360.0)).child(
+                    gpui_kit::component::input::Input::new(&self.shortcuts_search_input).small(),
+                ));
+            if self.keymap.has_any_overrides() {
+                if self.confirming_reset_all_shortcuts {
+                    top_bar = top_bar.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("shortcuts-reset-all-confirm")
+                                    .danger()
+                                    .small()
+                                    .label(t(loc, TextKey::ShortcutsConfirmResetAll))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.keymap.reset_all();
+                                        this.recording_shortcut_action = None;
+                                        this.pending_shortcut_conflict = None;
+                                        this.confirming_reset_all_shortcuts = false;
+                                        this.persist_keymap_async(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("shortcuts-reset-all-cancel")
+                                    .outline()
+                                    .small()
+                                    .label(t(loc, TextKey::ActionCancel))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirming_reset_all_shortcuts = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                } else {
+                    top_bar = top_bar.child(
+                        div().flex_shrink_0().child(
+                            Button::new("shortcuts-reset-all")
+                                .outline()
+                                .small()
+                                .label(t(loc, TextKey::ShortcutsResetAll))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_reset_all_shortcuts = true;
+                                    this.recording_shortcut_action = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                }
+            }
+            col = col.child(top_bar);
+
+            let mut matched_any = false;
+            for category in crate::keymap::ActionCategory::ALL {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for spec in crate::keymap::ACTION_SPECS {
+                    if spec.category != category {
+                        continue;
+                    }
+                    let label = t(loc, spec.label_key);
+                    let chord = self.keymap.chord_for(spec.id);
+                    let chord_display = chord
+                        .as_ref()
+                        .map(|c| c.format_display(os))
+                        .unwrap_or_else(|| t(loc, TextKey::ShortcutsUnbound).to_string());
+
+                    if !query.is_empty() {
+                        let hay = format!(
+                            "{} {} {}",
+                            label.to_ascii_lowercase(),
+                            spec.stable_id,
+                            chord_display.to_ascii_lowercase()
+                        );
+                        if !hay.contains(&query) {
+                            continue;
+                        }
+                    }
+
+                    matched_any = true;
+                    let action_id = spec.id;
+                    let is_recording = self.recording_shortcut_action == Some(action_id);
+                    let is_modified = self.keymap.is_modified(action_id);
+                    // Only surface terminal-reserved warnings on user-customized bindings so
+                    // default rows stay visually calm (built-in trade-offs live in USER_GUIDE).
+                    let reserved_warn = if is_modified {
+                        chord.as_ref().and_then(|c| c.terminal_reserved_warning())
+                    } else {
+                        None
+                    };
+                    let conflict_for_row = self
+                        .pending_shortcut_conflict
+                        .as_ref()
+                        .filter(|(target, _, _)| *target == action_id)
+                        .cloned();
+
+                    let mut left_col = v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().text_sm().font_medium().child(label));
+
+                    if let Some(warn_key) = reserved_warn {
+                        left_col =
+                            left_col.child(div().text_xs().text_color(cx.theme().warning).child(
+                                format!(
+                                    "{} {}",
+                                    t(loc, TextKey::ShortcutsTerminalReservedWarn),
+                                    warn_key
+                                ),
+                            ));
+                    }
+
+                    if let Some((target_action, new_chord, conflicting_action)) = conflict_for_row {
+                        let conflict_label = t(loc, conflicting_action.spec().label_key);
+                        let new_chord_str = new_chord.format_display(os);
+                        let replace_chord = new_chord.clone();
+                        left_col = left_col.child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .pt_1()
+                                .child(div().text_xs().text_color(cx.theme().warning).child(
+                                    format!(
+                                        "{new_chord_str}: {} {conflict_label}",
+                                        t(loc, TextKey::ShortcutsConflictPrefix)
+                                    ),
+                                ))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "shortcut-conflict-replace-{}",
+                                        spec.stable_id
+                                    )))
+                                    .primary()
+                                    .small()
+                                    .label(t(loc, TextKey::ShortcutsConflictReplace))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.keymap.set_binding(conflicting_action, None);
+                                        this.keymap.set_binding(
+                                            target_action,
+                                            Some(replace_chord.clone()),
+                                        );
+                                        this.pending_shortcut_conflict = None;
+                                        this.persist_keymap_async(cx);
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "shortcut-conflict-cancel-{}",
+                                        spec.stable_id
+                                    )))
+                                    .outline()
+                                    .small()
+                                    .label(t(loc, TextKey::ActionCancel))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_shortcut_conflict = None;
+                                        cx.notify();
+                                    })),
+                                ),
+                        );
+                    }
+
+                    let key_btn_id =
+                        SharedString::from(format!("shortcut-bind-{}", spec.stable_id));
+                    let key_btn = if is_recording {
+                        Button::new(key_btn_id)
+                            .primary()
+                            .small()
+                            .min_w(px(148.0))
+                            .label(t(loc, TextKey::ShortcutsPressKeys))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.recording_shortcut_action = None;
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new(key_btn_id)
+                            .outline()
+                            .small()
+                            .min_w(px(148.0))
+                            .label(chord_display)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.recording_shortcut_action = Some(action_id);
+                                this.pending_shortcut_conflict = None;
+                                this.confirming_reset_all_shortcuts = false;
+                                cx.notify();
+                            }))
+                    };
+
+                    // Always-present binding button anchored on the right edge; optional
+                    // Reset icon button sits to its left so the right column never jitters.
+                    let mut right_controls = h_flex().items_center().gap_2().flex_shrink_0();
+                    if is_modified {
+                        right_controls = right_controls.child(
+                            Button::new(SharedString::from(format!(
+                                "shortcut-reset-{}",
+                                spec.stable_id
+                            )))
+                            .ghost()
+                            .small()
+                            .icon(gpui_kit::assets::IconName::RotateCcw)
+                            .tooltip(t(loc, TextKey::ShortcutsResetRowTooltip))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.keymap.reset_action(action_id);
+                                    if this.recording_shortcut_action == Some(action_id) {
+                                        this.recording_shortcut_action = None;
+                                    }
+                                    if this
+                                        .pending_shortcut_conflict
+                                        .as_ref()
+                                        .is_some_and(|(a, _, _)| *a == action_id)
+                                    {
+                                        this.pending_shortcut_conflict = None;
+                                    }
+                                    this.persist_keymap_async(cx);
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    right_controls = right_controls.child(key_btn);
+
+                    rows.push(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(left_col)
+                            .child(right_controls)
+                            .into_any_element(),
+                    );
+                }
+
+                if !rows.is_empty() {
+                    col = col
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .pt_1()
+                                .child(t(loc, category.label_key())),
+                        )
+                        .child(Self::section_group(rows, cx));
+                }
+            }
+
+            if !matched_any {
+                col = col.child(
+                    div()
+                        .py_6()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::ShortcutsNoMatches)),
+                );
+            }
         } else {
             col = col.child(Self::section_group(
                 vec![

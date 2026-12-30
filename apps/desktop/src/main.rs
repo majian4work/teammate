@@ -10,7 +10,16 @@ use tmate_desktop::TmateApp;
 
 icon_assets!(
     ExtraIcons,
-    [House, Laptop, Lock, RotateCcw, Server, Terminal]
+    [
+        House,
+        Laptop,
+        Lock,
+        RotateCcw,
+        Server,
+        SquareSplitHorizontal,
+        SquareSplitVertical,
+        Terminal
+    ]
 );
 
 const TEAMMATE_APP_ID: &str = "dev.tmate.desktop";

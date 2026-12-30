@@ -7,7 +7,7 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         let loc = self.locale;
-        let inputs: [(&Entity<InputState>, TextKey); 23] = [
+        let inputs: &[(&Entity<InputState>, TextKey)] = &[
             (&self.diff_comment_input, TextKey::ReviewCommentPlaceholder),
             (&self.ns_title_input, TextKey::WorkspaceTitlePlaceholder),
             (&self.add_srv_ssh_cmd_input, TextKey::SshInputPlaceholder),
@@ -40,11 +40,15 @@ impl TmateApp {
             ),
             (&self.files_filter_input, TextKey::FilesFilterPlaceholder),
             (
+                &self.shortcuts_search_input,
+                TextKey::ShortcutsSearchPlaceholder,
+            ),
+            (
                 &self.quick_switcher_input,
                 TextKey::QuickSwitcherPlaceholder,
             ),
         ];
-        for (input, key) in inputs {
+        for &(input, key) in inputs {
             input.update(cx, |st, cx| {
                 st.set_placeholder(t(loc, key), window, cx);
             });

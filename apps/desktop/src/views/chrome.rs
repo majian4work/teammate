@@ -126,6 +126,305 @@ impl TmateApp {
         )
     }
 
+    pub(crate) fn render_terminal_pane_context_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.terminal_pane_context_menu.clone()?;
+        let loc = self.locale;
+        let pane_id = menu.pane_id.clone();
+        let is_zoomed = self.zoomed_pane_id.as_deref() == Some(pane_id.as_str());
+        let can_zoom = is_zoomed || self.tab_live_pane_ids(&pane_id).len() > 1;
+        let has_selection = self
+            .terminal_buffers
+            .get(&pane_id)
+            .and_then(|b| b.selection.as_ref())
+            .is_some();
+
+        let split_right_hint = self
+            .keymap
+            .hint_for(crate::keymap::ActionId::PaneSplitRight);
+        let split_down_hint = self.keymap.hint_for(crate::keymap::ActionId::PaneSplitDown);
+        let zoom_hint = self.keymap.hint_for(crate::keymap::ActionId::PaneZoom);
+        let close_hint = self.keymap.hint_for(crate::keymap::ActionId::TabClose);
+
+        let copy_pid = pane_id.clone();
+        let paste_pid = pane_id.clone();
+        let close_pid = pane_id.clone();
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let hover_bg = cx.theme().list_hover;
+
+        Some(
+            div()
+                .id("term-pane-ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.terminal_pane_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.terminal_pane_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("term-pane-ctx-menu")
+                        .absolute()
+                        .left(menu.position.x)
+                        .top(menu.position.y)
+                        .w(px(236.0))
+                        .p_1()
+                        .gap(px(2.0))
+                        .bg(cx.theme().popover)
+                        .text_color(cx.theme().popover_foreground)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .id("ctx-term-split-right")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(
+                                                gpui_kit::assets::IconName::SquareSplitHorizontal,
+                                            )
+                                            .size(px(13.0))
+                                            .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::SplitPaneRight)),
+                                )
+                                .when(!split_right_hint.is_empty(), |el| {
+                                    el.child(
+                                        div().text_xs().text_color(muted).child(split_right_hint),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-term-split-down")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    this.split_selected_pane(
+                                        tmate_domain::SplitDirection::Column,
+                                        cx,
+                                    );
+                                    window.focus(&this.term_focus_handle, cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(
+                                                gpui_kit::assets::IconName::SquareSplitVertical,
+                                            )
+                                            .size(px(13.0))
+                                            .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::SplitPaneDown)),
+                                )
+                                .when(!split_down_hint.is_empty(), |el| {
+                                    el.child(
+                                        div().text_xs().text_color(muted).child(split_down_hint),
+                                    )
+                                }),
+                        )
+                        .when(can_zoom, |el| {
+                            let label = if is_zoomed {
+                                t(loc, TextKey::PaneZoomRestore)
+                            } else {
+                                t(loc, TextKey::PaneZoomToggle)
+                            };
+                            let icon = if is_zoomed {
+                                IconName::Minimize
+                            } else {
+                                IconName::Maximize
+                            };
+                            el.child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                                .child(
+                                    h_flex()
+                                        .id("ctx-term-zoom")
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .hover(move |h| h.bg(hover_bg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.terminal_pane_context_menu = None;
+                                            let _ = this.toggle_zoom_selected_pane(cx);
+                                            window.focus(&this.term_focus_handle, cx);
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .size(px(13.0))
+                                                        .text_color(muted),
+                                                )
+                                                .child(label),
+                                        )
+                                        .when(!zoom_hint.is_empty(), |el| {
+                                            el.child(
+                                                div().text_xs().text_color(muted).child(zoom_hint),
+                                            )
+                                        }),
+                                )
+                        })
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-term-copy")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(if has_selection { fg } else { muted })
+                                .when(has_selection, |el| el.hover(move |h| h.bg(hover_bg)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    let _ = this.copy_terminal_selection(&copy_pid, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Copy)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::ActionCopy)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-term-paste")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(fg)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminal_pane_context_menu = None;
+                                    if let Some(buf) = this.terminal_buffers.get_mut(&paste_pid) {
+                                        buf.selection = None;
+                                        buf.grid.scroll_to_bottom();
+                                    }
+                                    this.paste_clipboard_to_terminal(&paste_pid, cx);
+                                    window.focus(&this.term_focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(13.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(t(loc, TextKey::ActionPaste)),
+                                ),
+                        )
+                        .child(div().h(px(1.0)).w_full().my_0p5().bg(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id("ctx-term-close-pane")
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(danger)
+                                .hover(move |h| h.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_terminal_tab(close_pid.clone(), cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::Close)
+                                                .size(px(13.0))
+                                                .text_color(danger),
+                                        )
+                                        .child(t(loc, TextKey::ClosePane)),
+                                )
+                                .when(!close_hint.is_empty(), |el| {
+                                    el.child(div().text_xs().text_color(muted).child(close_hint))
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_title_bar(
         &self,
         window: &Window,
@@ -177,19 +476,28 @@ impl TmateApp {
         let mut bar = TitleBar::new().h(px(36.0)).child(brand_slot);
 
         if self.active_view == ActiveView::Sessions {
+            let active_pane_count = self
+                .selected_pane_id
+                .as_deref()
+                .map(|sid| self.tab_live_pane_ids(sid).len())
+                .unwrap_or(0);
+            let header_action_spec = TitlebarHeaderActions::for_sessions(
+                self.selected_pane_id.is_some(),
+                active_pane_count,
+            );
+
             // Compute an explicit pixel ceiling for the tab region because `gpui-component`'s
             // `TitleBar` wraps its children in a `flex_shrink_0()` container without `min_w_0()`.
-            // Reserving brand slot (304px = activity bar 48 + sidebar 256) + inspector toggle (40px)
-            // + OS window controls (108px on Windows/Linux) + 24px draggable breathing room
-            // guarantees Minimize/Maximize/Close can never be pushed off-screen.
+            // Reserving brand slot + exact rendered header_actions width + OS window controls
+            // + draggable breathing room guarantees Minimize/Maximize/Close stay visible.
             let viewport_w = f32::from(window.viewport_size().width);
             let os_controls_w = if cfg!(target_os = "macos") {
                 0.0
             } else {
-                108.0
+                OS_WINDOW_CONTROLS_W
             };
             let avail_tabs_w =
-                (viewport_w - (48.0 + 256.0) - 40.0 - os_controls_w - 24.0).max(160.0);
+                compute_sessions_tabs_width(viewport_w, os_controls_w, header_action_spec);
 
             let max_scroll_x = f32::from(self.tab_scroll_handle.max_offset().x).max(0.0);
             let cur_scroll_x = f32::from(self.tab_scroll_handle.offset().x);
@@ -197,7 +505,7 @@ impl TmateApp {
             let can_scroll_left = cur_scroll_x < -1.0;
             let can_scroll_right = -cur_scroll_x < max_scroll_x - 1.0;
             let scroll_btns_w = if is_tabs_overflowing { 52.0 } else { 0.0 };
-            let max_strip_w = (avail_tabs_w - 36.0 - scroll_btns_w).max(112.0);
+            let max_strip_w = (avail_tabs_w - 36.0 - scroll_btns_w).max(0.0);
 
             let mut terminal_tabs = h_flex()
                 .id("term-tabs-strip")
@@ -560,29 +868,45 @@ impl TmateApp {
                 .child(new_tab_btn)
                 .child(div().flex_1().min_w_0());
 
-            let active_pane_count = self
-                .selected_pane_id
-                .as_deref()
-                .map(|sid| self.tab_live_pane_ids(sid).len())
-                .unwrap_or(0);
             let is_zoomed =
                 self.selected_pane_id.is_some() && self.zoomed_pane_id == self.selected_pane_id;
 
+            let tooltip_with_hint = |label: &str, action: crate::keymap::ActionId| -> String {
+                let hint = self.keymap.hint_for(action);
+                if hint.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label} ({hint})")
+                }
+            };
+            let split_right_tooltip = tooltip_with_hint(
+                t(loc, TextKey::SplitPaneRight),
+                crate::keymap::ActionId::PaneSplitRight,
+            );
+            let split_down_tooltip = tooltip_with_hint(
+                t(loc, TextKey::SplitPaneDown),
+                crate::keymap::ActionId::PaneSplitDown,
+            );
+            let zoom_tooltip = tooltip_with_hint(
+                t(loc, TextKey::PaneZoomToggle),
+                crate::keymap::ActionId::PaneZoom,
+            );
+
             let header_actions = h_flex()
                 .flex_shrink_0()
-                .pr(px(6.0))
-                .gap(px(4.0))
+                .pr(px(TitlebarHeaderActions::RIGHT_PAD))
+                .gap(px(TitlebarHeaderActions::BUTTON_GAP))
                 .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .when(self.selected_pane_id.is_some(), |el| {
+                .when(header_action_spec.show_split_buttons, |el| {
                     el.child(
                         Button::new("btn-split-row")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::PanelRight)
-                            .tooltip(t(loc, TextKey::SplitPaneRight))
+                            .icon(gpui_kit::assets::IconName::SquareSplitHorizontal)
+                            .tooltip(split_right_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
                                 window.focus(&this.term_focus_handle, cx);
@@ -592,15 +916,15 @@ impl TmateApp {
                         Button::new("btn-split-col")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::PanelBottom)
-                            .tooltip(t(loc, TextKey::SplitPaneDown))
+                            .icon(gpui_kit::assets::IconName::SquareSplitVertical)
+                            .tooltip(split_down_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
                                 window.focus(&this.term_focus_handle, cx);
                             })),
                     )
                 })
-                .when(active_pane_count > 1, |el| {
+                .when(header_action_spec.show_zoom_button, |el| {
                     el.child(
                         Button::new("btn-pane-zoom")
                             .ghost()
@@ -611,7 +935,7 @@ impl TmateApp {
                             } else {
                                 IconName::Maximize
                             })
-                            .tooltip(t(loc, TextKey::PaneZoomToggle))
+                            .tooltip(zoom_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_zoom_selected_pane(cx);
                                 window.focus(&this.term_focus_handle, cx);
@@ -1243,5 +1567,118 @@ impl TmateApp {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// Total width reserved by the left activity bar (48px) + Sessions sidebar (256px),
+/// matching `TitleBar`'s left padding + `brand_slot` width.
+pub(crate) const SESSIONS_BRAND_TOTAL_W: f32 = 48.0 + 256.0;
+/// Draggable breathing room between the tabs strip and right-side header actions.
+pub(crate) const TITLEBAR_DRAG_BREATHING_W: f32 = 16.0;
+/// Width of the 3 OS window controls (3 * 34px = 102px + 6px buffer) on Linux/Windows.
+pub(crate) const OS_WINDOW_CONTROLS_W: f32 = 108.0;
+
+/// Exact set of right-side header buttons rendered in the Sessions titlebar.
+/// Shared by both the width budget (`compute_sessions_tabs_width`) and the
+/// element renderer so the two cannot drift and push OS window controls off-screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TitlebarHeaderActions {
+    pub(crate) show_split_buttons: bool,
+    pub(crate) show_zoom_button: bool,
+}
+
+impl TitlebarHeaderActions {
+    pub(crate) const BUTTON_W: f32 = 24.0;
+    pub(crate) const BUTTON_GAP: f32 = 4.0;
+    pub(crate) const RIGHT_PAD: f32 = 6.0;
+    pub(crate) const SAFETY_MARGIN: f32 = 8.0;
+
+    pub(crate) fn for_sessions(has_selected_pane: bool, active_pane_count: usize) -> Self {
+        Self {
+            show_split_buttons: has_selected_pane,
+            show_zoom_button: has_selected_pane && active_pane_count > 1,
+        }
+    }
+
+    pub(crate) fn button_count(self) -> usize {
+        // Inspector toggle is always rendered.
+        1 + if self.show_split_buttons { 2 } else { 0 } + usize::from(self.show_zoom_button)
+    }
+
+    pub(crate) fn reserved_width(self) -> f32 {
+        let count = self.button_count() as f32;
+        let gaps = (count - 1.0).max(0.0) * Self::BUTTON_GAP;
+        count * Self::BUTTON_W + gaps + Self::RIGHT_PAD + Self::SAFETY_MARGIN
+    }
+}
+
+pub(crate) fn compute_sessions_tabs_width(
+    viewport_w: f32,
+    os_controls_w: f32,
+    actions: TitlebarHeaderActions,
+) -> f32 {
+    let remaining = viewport_w
+        - SESSIONS_BRAND_TOTAL_W
+        - actions.reserved_width()
+        - os_controls_w
+        - TITLEBAR_DRAG_BREATHING_W;
+    remaining.max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OS_WINDOW_CONTROLS_W, SESSIONS_BRAND_TOTAL_W, TitlebarHeaderActions,
+        compute_sessions_tabs_width,
+    };
+
+    #[test]
+    fn titlebar_width_budget_keeps_os_controls_visible_for_all_button_combos() {
+        let combos = [
+            TitlebarHeaderActions::for_sessions(false, 0), // 1 button (inspector only)
+            TitlebarHeaderActions::for_sessions(true, 1),  // 3 buttons (split x2 + inspector)
+            TitlebarHeaderActions::for_sessions(true, 2), // 4 buttons (split x2 + zoom + inspector)
+            TitlebarHeaderActions::for_sessions(false, 3), // defensive: no selected pane => 1 button
+        ];
+        assert_eq!(combos[0].button_count(), 1);
+        assert_eq!(combos[1].button_count(), 3);
+        assert_eq!(combos[2].button_count(), 4);
+        assert_eq!(combos[3].button_count(), 1);
+
+        // Wide, default, minimum supported width, and ultra-narrow windows on Linux/Windows.
+        let widths = [
+            1920.0,
+            crate::window_state::DEFAULT_WINDOW_WIDTH,
+            crate::window_state::MIN_WINDOW_WIDTH,
+            600.0,
+            400.0,
+        ];
+        for actions in combos {
+            for &viewport_w in &widths {
+                let tabs_w = compute_sessions_tabs_width(viewport_w, OS_WINDOW_CONTROLS_W, actions);
+                let total_used = SESSIONS_BRAND_TOTAL_W
+                    + tabs_w
+                    + actions.reserved_width()
+                    + OS_WINDOW_CONTROLS_W;
+                if viewport_w >= crate::window_state::MIN_WINDOW_WIDTH {
+                    assert!(
+                        tabs_w > 0.0,
+                        "expected positive tab width at viewport_w={viewport_w}, actions={actions:?}"
+                    );
+                    assert!(
+                        total_used <= viewport_w,
+                        "titlebar overflow at viewport_w={viewport_w}, actions={actions:?}: total_used={total_used}"
+                    );
+                } else {
+                    // Below the minimum window width, tabs_w must shrink all the way to 0 rather
+                    // than clamping at a fixed floor that pushes OS window controls off-screen.
+                    let overflow = total_used - viewport_w;
+                    assert!(
+                        tabs_w == 0.0 || overflow <= 0.0,
+                        "tabs_w ({tabs_w}) must not inflate total_used ({total_used}) past viewport_w ({viewport_w})"
+                    );
+                }
+            }
+        }
     }
 }

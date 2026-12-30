@@ -1,5 +1,5 @@
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 use tracing_subscriber::EnvFilter;
 
@@ -33,17 +33,127 @@ struct Args {
     /// Run in isolated sandbox mode (used by Self-Evolve daemon/protocol trials).
     #[arg(long, default_value_t = false)]
     sandbox: bool,
+
+    /// Print machine-readable build & storage schema metadata as JSON and exit.
+    #[arg(long, default_value_t = false, hide = true)]
+    build_info: bool,
+
+    /// Probe a running daemon's Local IPC endpoint with an L0 ControlHello and exit 0 if healthy.
+    #[arg(long, default_value_t = false, hide = true)]
+    health_probe: bool,
+
+    /// Optional expected daemon PID when running `--health-probe`.
+    #[arg(long, hide = true)]
+    expect_pid: Option<u32>,
+}
+
+async fn run_health_probe(
+    ipc_endpoint: &str,
+    sandbox: bool,
+    expect_pid: Option<u32>,
+) -> anyhow::Result<()> {
+    use tmate_protocol::{
+        DataDirKind, EPOCH, L0_SUPPORTED, L0Envelope, L0Request, L0Response,
+        MIN_COMPAT_PROTOCOL_VERSION, PROTOCOL_VERSION, default_control_capabilities, read_frame,
+        write_frame,
+    };
+
+    let req = L0Envelope::new(
+        "health-probe",
+        L0Request::ControlHello {
+            l0_supported: L0_SUPPORTED,
+            app_version: tmate_domain::FULL_VERSION.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            control_capabilities: default_control_capabilities(),
+            pid: std::process::id(),
+            data_dir_kind: if sandbox {
+                DataDirKind::Sandbox
+            } else {
+                DataDirKind::Prod
+            },
+        },
+    );
+
+    let probe_fut = async {
+        #[cfg(unix)]
+        let mut stream = tokio::net::UnixStream::connect(ipc_endpoint).await?;
+
+        #[cfg(windows)]
+        let mut stream =
+            tokio::net::windows::named_pipe::ClientOptions::new().open(ipc_endpoint)?;
+
+        write_frame(&mut stream, &req).await?;
+        let resp: L0Response = read_frame(&mut stream).await?;
+        match resp {
+            L0Response::ControlHelloAck { epoch, pid, .. } => {
+                if epoch != EPOCH {
+                    anyhow::bail!("unexpected epoch {epoch} (expected {EPOCH})");
+                }
+                if let Some(expected) = expect_pid
+                    && pid != expected
+                {
+                    anyhow::bail!("health probe connected to pid {pid}, expected {expected}");
+                }
+                Ok(())
+            }
+            other => anyhow::bail!("unexpected L0 health probe response: {other:?}"),
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), probe_fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("IPC L0 ControlHello health probe timed out"))?
+}
+
+fn reexec_restored_daemon(restored_bin: &Path) -> anyhow::Result<()> {
+    let forward_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(restored_bin)
+            .args(&forward_args)
+            .exec();
+        Err(anyhow::anyhow!(
+            "failed to re-exec restored daemon '{}': {err}",
+            restored_bin.display()
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        std::process::Command::new(restored_bin)
+            .args(&forward_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to spawn restored daemon '{}': {e}",
+                    restored_bin.display()
+                )
+            })?;
+        Ok(())
+    }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let args = Args::parse();
+
+    if args.build_info {
+        let payload = serde_json::json!({
+            "app_version": tmate_domain::FULL_VERSION,
+            "epoch": tmate_protocol::EPOCH,
+            "l0_version": tmate_protocol::L0_VERSION,
+            "protocol_version": tmate_protocol::PROTOCOL_VERSION,
+            "storage_schema": tmate_storage::SCHEMA_VERSION,
+        });
+        println!("{}", serde_json::to_string(&payload)?);
+        return Ok(());
+    }
+
     let mut cfg = DaemonConfig::default_paths(args.sandbox);
     if let Some(dir) = args.data_dir {
         cfg.data_dir = dir.clone();
@@ -63,6 +173,16 @@ async fn main() -> anyhow::Result<()> {
     if let Some(name) = args.name {
         cfg.node_name = Some(name);
     }
+
+    if args.health_probe {
+        return run_health_probe(&cfg.ipc_endpoint, args.sandbox, args.expect_pid).await;
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
 
     let prod_data_dir = DaemonConfig::default_paths(false).data_dir;
     if cfg.data_dir == prod_data_dir
@@ -93,6 +213,33 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+
+    // P0-6: Evaluate post-upgrade boot-loop guard BEFORE opening SQLite so any automatic
+    // rollback can safely replace `tmated.db` and `*.prev` binaries and re-exec the previous daemon.
+    let boot_cfg = tmated::boot_guard::BootGuardConfig::from_env();
+    if let tmated::boot_guard::StartupGuardDecision::TriggerRollback {
+        pending, reason, ..
+    } = tmated::boot_guard::evaluate_on_startup(&cfg.data_dir, std::process::id(), &boot_cfg)
+    {
+        tracing::error!(reason = %reason, "boot guard triggered automatic rollback");
+        match tmated::boot_guard::execute_startup_rollback(&cfg.data_dir, &pending, &reason) {
+            Ok(_) => {
+                let daemon_name = if cfg!(windows) {
+                    "tmated.exe"
+                } else {
+                    "tmated"
+                };
+                let restored_bin = pending.install_dir.join(daemon_name);
+                drop(lock_file);
+                reexec_restored_daemon(&restored_bin)?;
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!("boot guard automatic rollback failed: {e}");
+                return Err(anyhow::anyhow!("boot guard rollback failed: {e}"));
+            }
+        }
     }
 
     let engine = TmatedEngine::initialize(cfg).await?;

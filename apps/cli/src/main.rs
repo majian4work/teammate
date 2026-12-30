@@ -716,6 +716,26 @@ async fn main() -> anyhow::Result<()> {
                         st.incompatible_count
                     );
                 }
+                if let Ok(tmate_protocol::L0Response::UpgradeStatus {
+                    rolled_back: true,
+                    previous_version,
+                    target_version,
+                    message,
+                    ..
+                }) = client.control_upgrade_status(None).await
+                {
+                    let transition = match (target_version.as_deref(), previous_version.as_deref())
+                    {
+                        (Some(t), Some(p)) if !t.is_empty() && !p.is_empty() => {
+                            format!(" ({t} -> {p})")
+                        }
+                        (None, Some(p)) if !p.is_empty() => format!(" (restored {p})"),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  rollback:          previous upgrade{transition} was automatically rolled back: {message}"
+                    );
+                }
             }
         }
         Commands::Servers { action } => match action {
