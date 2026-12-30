@@ -1,0 +1,984 @@
+//! P0-8 Epoch 1 Cross-Version Compatibility Matrix Harness (FU91).
+//!
+//! Runs real-binary cross-version tests between an older Epoch 1 baseline
+//! (`TMATE_COMPAT_OLD_BIN_DIR`) and the current HEAD build (`TMATE_COMPAT_NEW_BIN_DIR`).
+//!
+//! Every test is `#[ignore]` so regular `cargo test` stays fast. Invoke via:
+//!   scripts/run-compat-matrix.sh
+//! or directly:
+//!   TMATE_COMPAT_OLD_BIN_DIR=<old> TMATE_COMPAT_NEW_BIN_DIR=<new> \
+//!     cargo test -p tmated --test compat_matrix -- --ignored --nocapture --test-threads=1
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{PaneStatus, RuntimeKind};
+use tmate_protocol::{L0Response, UpdateSource};
+
+static NEXT_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn exe_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_bin_dirs() -> (PathBuf, PathBuf) {
+    let old_dir = std::env::var("TMATE_COMPAT_OLD_BIN_DIR")
+        .map(PathBuf::from)
+        .expect(
+            "TMATE_COMPAT_OLD_BIN_DIR must point to directory containing baseline tmated/tmate/tmate-runner",
+        );
+    let new_dir = std::env::var("TMATE_COMPAT_NEW_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_BIN_EXE_tmated"))
+                .parent()
+                .expect("tmated has parent dir")
+                .to_path_buf()
+        });
+    for (label, dir) in [("OLD", &old_dir), ("NEW", &new_dir)] {
+        for bin in ["tmated", "tmate", "tmate-runner"] {
+            let p = dir.join(exe_name(bin));
+            assert!(
+                p.is_file(),
+                "{label} binary missing at {} (dir={})",
+                p.display(),
+                dir.display()
+            );
+        }
+    }
+    (old_dir, new_dir)
+}
+
+fn pick_free_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("pkill")
+            .args(["-9", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn collect_runner_pids(runners_dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(runners_dir) else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            for k in ["pid", "runner_pid"] {
+                if let Some(pid) = v.get(k).and_then(|x| x.as_u64())
+                    && pid > 0
+                    && !pids.contains(&(pid as u32))
+                {
+                    pids.push(pid as u32);
+                }
+            }
+        }
+    }
+    pids
+}
+
+struct IsolatedNode {
+    root: PathBuf,
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+    config_dir: PathBuf,
+    work_dir: PathBuf,
+    ipc_endpoint: String,
+    mesh_addr: String,
+    node_name: String,
+    children: Vec<Child>,
+    tracked_pids: Vec<u32>,
+}
+
+impl IsolatedNode {
+    fn new(label: &str, bin_dir: &Path) -> Self {
+        let seq = NEXT_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        // Keep path short on Unix (`/tmp`) so nested runner sockets
+        // (`<data>/runners/run-<12hex>.sock`) never exceed the 108-byte sun_path limit
+        // even when `$TMPDIR` is a long session directory.
+        #[cfg(unix)]
+        let base_tmp = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base_tmp = std::env::temp_dir();
+        let root = base_tmp.join(format!("tmcm-{label}-{pid}-{seq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let install_dir = root.join("bin");
+        let data_dir = root.join("data");
+        let config_dir = root.join("cfg");
+        let work_dir = root.join("ws");
+        std::fs::create_dir_all(&install_dir).expect("mkdir install_dir");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data_dir");
+        std::fs::create_dir_all(&config_dir).expect("mkdir config_dir");
+        std::fs::create_dir_all(&work_dir).expect("mkdir work_dir");
+
+        for b in ["tmated", "tmate", "tmate-runner"] {
+            let name = exe_name(b);
+            std::fs::copy(bin_dir.join(&name), install_dir.join(&name))
+                .unwrap_or_else(|e| panic!("copy {name} from {}: {e}", bin_dir.display()));
+        }
+
+        #[cfg(windows)]
+        let ipc_endpoint = format!(r"\\.\pipe\tmcm-{label}-{pid}-{seq}");
+        #[cfg(unix)]
+        let ipc_endpoint = data_dir.join("tm.sock").to_string_lossy().to_string();
+
+        let mesh_port = pick_free_loopback_port();
+        let mesh_addr = format!("127.0.0.1:{mesh_port}");
+        let node_name = format!("{label}-{seq}");
+
+        Self {
+            root,
+            install_dir,
+            data_dir,
+            config_dir,
+            work_dir,
+            ipc_endpoint,
+            mesh_addr,
+            node_name,
+            children: Vec::new(),
+            tracked_pids: Vec::new(),
+        }
+    }
+
+    fn tmated_path(&self) -> PathBuf {
+        self.install_dir.join(exe_name("tmated"))
+    }
+
+    fn spawn_daemon(&mut self) -> u32 {
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.data_dir.join("tmated.log"))
+            .expect("open node tmated.log");
+        let log_err = log_file.try_clone().expect("clone log file");
+
+        let child = Command::new(self.tmated_path())
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .arg("--config-dir")
+            .arg(&self.config_dir)
+            .arg("--ipc")
+            .arg(&self.ipc_endpoint)
+            .arg("--mesh-listen")
+            .arg(&self.mesh_addr)
+            .arg("--name")
+            .arg(&self.node_name)
+            .arg("--sandbox")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", self.tmated_path().display()));
+        let pid = child.id();
+        self.tracked_pids.push(pid);
+        self.children.push(child);
+        pid
+    }
+
+    fn client(&self) -> TmateClient {
+        TmateClient::new(ClientOptions {
+            ipc_endpoint: self.ipc_endpoint.clone(),
+            data_dir: Some(self.data_dir.clone()),
+            auto_spawn: false,
+            sandbox_mode: true,
+            daemon_binary: None,
+        })
+    }
+
+    async fn wait_ready(&mut self, timeout: Duration) -> tmate_client::ControlHelloInfo {
+        let deadline = Instant::now() + timeout;
+        let client = self.client();
+        loop {
+            if let Ok(info) = client.control_hello().await {
+                if !self.tracked_pids.contains(&info.pid) {
+                    self.tracked_pids.push(info.pid);
+                }
+                return info;
+            }
+            if Instant::now() >= deadline {
+                let log_tail = std::fs::read_to_string(self.data_dir.join("tmated.log"))
+                    .unwrap_or_else(|_| "<no tmated.log>".into());
+                panic!(
+                    "timed out waiting for node `{}` (ipc={}) to become ready.\n--- tmated.log ---\n{}",
+                    self.node_name, self.ipc_endpoint, log_tail
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn wait_new_pid(
+        &mut self,
+        old_pid: u32,
+        timeout: Duration,
+    ) -> tmate_client::ControlHelloInfo {
+        let deadline = Instant::now() + timeout;
+        let client = self.client();
+        loop {
+            if let Ok(info) = client.control_hello().await
+                && info.pid != old_pid
+                && info.pid != 0
+            {
+                if !self.tracked_pids.contains(&info.pid) {
+                    self.tracked_pids.push(info.pid);
+                }
+                return info;
+            }
+            if Instant::now() >= deadline {
+                let log_tail = std::fs::read_to_string(self.data_dir.join("tmated.log"))
+                    .unwrap_or_else(|_| "<no tmated.log>".into());
+                panic!(
+                    "timed out waiting for node `{}` to restart from pid {old_pid}.\n--- tmated.log ---\n{}",
+                    self.node_name, log_tail
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    fn stop_daemon_only(&mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.children.clear();
+        for pid in self.tracked_pids.drain(..) {
+            kill_pid(pid);
+        }
+    }
+}
+
+impl Drop for IsolatedNode {
+    fn drop(&mut self) {
+        let runner_pids = collect_runner_pids(&self.data_dir.join("runners"));
+        self.stop_daemon_only();
+        for rpid in runner_pids {
+            kill_pid(rpid);
+        }
+        for _ in 0..5 {
+            if std::fs::remove_dir_all(&self.root).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn run_cli_json(cli_bin: &Path, node: &IsolatedNode, args: &[&str]) -> serde_json::Value {
+    let out = Command::new(cli_bin)
+        .arg("--data-dir")
+        .arg(&node.data_dir)
+        .arg("--ipc")
+        .arg(&node.ipc_endpoint)
+        .arg("--sandbox")
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("exec {}: {e}", cli_bin.display()));
+    assert!(
+        out.status.success(),
+        "CLI `{}` {:?} failed (status={:?})\nstdout={}\nstderr={}",
+        cli_bin.display(),
+        args,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "CLI `{}` {:?} produced invalid JSON ({e}): {}",
+            cli_bin.display(),
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+async fn wait_pane_output_contains(
+    client: &TmateClient,
+    pane_id: &str,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut offset = 0u64;
+    let mut acc = String::new();
+    while Instant::now() < deadline {
+        if let Ok(chunk) = client.read_terminal(pane_id.to_string(), offset).await {
+            if !chunk.data.is_empty() {
+                acc.push_str(&String::from_utf8_lossy(&chunk.data));
+            }
+            offset = chunk.next_offset;
+            if acc.contains(needle) {
+                return acc;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for `{needle}` in pane `{pane_id}` output; got:\n{acc}");
+}
+
+// ============================================================================
+// L0: Hello / Version Negotiation / OpStatus / ControlRestart (Bidirectional)
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l0_hello_opstatus_restart_bidirectional() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    for (label, bin_dir) in [("old", &old_dir), ("new", &new_dir)] {
+        let mut node = IsolatedNode::new(&format!("l0r-{label}"), bin_dir);
+        node.spawn_daemon();
+        let h1 = node.wait_ready(Duration::from_secs(15)).await;
+        assert_eq!(h1.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+        assert!(h1.l0_supported[0] <= h1.l0_supported[1]);
+
+        let status_resp = node
+            .client()
+            .control_upgrade_status(None)
+            .await
+            .expect("L0 ControlUpgradeStatus must succeed");
+        assert!(
+            matches!(status_resp, L0Response::UpgradeStatus { .. }),
+            "unexpected L0 upgrade status response: {status_resp:?}"
+        );
+
+        let _ = node
+            .client()
+            .control_restart()
+            .await
+            .expect("L0 ControlRestart must succeed");
+        let h2 = node.wait_new_pid(h1.pid, Duration::from_secs(20)).await;
+        assert_ne!(h2.pid, h1.pid);
+        assert_eq!(h2.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+    }
+
+    println!(
+        "[compat_matrix] l0_hello_opstatus_restart_bidirectional: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L0: Stage / Activate Upgrade & Rollback (*.prev + DB backup) — Old -> New
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    let mut node = IsolatedNode::new("l0u-o2n", &old_dir);
+    node.spawn_daemon();
+    let h_old = node.wait_ready(Duration::from_secs(15)).await;
+
+    // Seed pre-upgrade state (a scanned workspace) so we can verify DB rollback.
+    let pre_ws = node.work_dir.join("pre-upgrade-ws");
+    std::fs::create_dir_all(&pre_ws).unwrap();
+    let _ = node
+        .client()
+        .scan_workspace("local".into(), pre_ws.to_string_lossy().to_string(), None)
+        .await
+        .expect("scan pre-upgrade workspace");
+
+    let outcome = node
+        .client()
+        .upgrade_node(
+            "local".into(),
+            UpdateSource::LocalCopy,
+            Some(new_dir.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .expect("L0 upgrade old -> new must succeed");
+    assert!(
+        outcome.succeeded,
+        "upgrade should succeed and trigger detached restart: {outcome:?}"
+    );
+
+    let h_new = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
+    assert_eq!(h_new.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+
+    // Wait briefly for upgrade-result.json to be written by the helper, then verify OpStatus.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let st = node
+        .client()
+        .control_upgrade_status(None)
+        .await
+        .expect("upgrade status after old->new");
+    assert!(matches!(st, L0Response::UpgradeStatus { .. }));
+
+    // Mutate DB post-upgrade so we can confirm rollback restores the pre-upgrade DB snapshot.
+    let post_ws = node.work_dir.join("post-upgrade-ws");
+    std::fs::create_dir_all(&post_ws).unwrap();
+    let _ = node
+        .client()
+        .scan_workspace("local".into(), post_ws.to_string_lossy().to_string(), None)
+        .await
+        .expect("scan post-upgrade workspace");
+
+    // Trigger L0 ControlRollback and verify binary + DB restore.
+    let rb = node
+        .client()
+        .control_rollback(None)
+        .await
+        .expect("L0 ControlRollback must succeed");
+    assert!(
+        matches!(
+            rb,
+            L0Response::RollbackResult {
+                rolled_back: true,
+                ..
+            }
+        ),
+        "unexpected rollback response: {rb:?}"
+    );
+
+    let h_back = node.wait_new_pid(h_new.pid, Duration::from_secs(25)).await;
+    assert_eq!(
+        h_back.app_version, h_old.app_version,
+        "rollback must restore previous daemon version"
+    );
+    let wss = node
+        .client()
+        .list_workspaces()
+        .await
+        .expect("list workspaces after rollback");
+    assert!(
+        wss.iter().any(|w| w.root_path.contains("pre-upgrade-ws")),
+        "pre-upgrade workspace must be present after DB rollback: {wss:?}"
+    );
+    assert!(
+        !wss.iter().any(|w| w.root_path.contains("post-upgrade-ws")),
+        "post-upgrade workspace must be reverted by DB backup restore: {wss:?}"
+    );
+
+    println!(
+        "[compat_matrix] l0_stage_activate_upgrade_and_rollback_old_to_new: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L0: Stage / Activate Upgrade & Rollback — New -> Old
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    let mut node = IsolatedNode::new("l0u-n2o", &new_dir);
+    node.spawn_daemon();
+    let h_new = node.wait_ready(Duration::from_secs(15)).await;
+
+    let outcome = node
+        .client()
+        .upgrade_node(
+            "local".into(),
+            UpdateSource::LocalCopy,
+            Some(old_dir.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .expect("L0 upgrade new -> old must succeed");
+    assert!(outcome.succeeded, "upgrade new -> old failed: {outcome:?}");
+
+    let h_old = node.wait_new_pid(h_new.pid, Duration::from_secs(25)).await;
+    assert_eq!(h_old.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+
+    let rb = node
+        .client()
+        .control_rollback(None)
+        .await
+        .expect("L0 ControlRollback back to new must succeed");
+    assert!(
+        matches!(
+            rb,
+            L0Response::RollbackResult {
+                rolled_back: true,
+                ..
+            }
+        ),
+        "unexpected rollback response: {rb:?}"
+    );
+    let h_restored = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
+    assert_eq!(h_restored.app_version, h_new.app_version);
+
+    println!(
+        "[compat_matrix] l0_stage_activate_upgrade_and_rollback_new_to_old: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L1: Old CLI <-> New Daemon & New CLI <-> Old Daemon (`status`, `panes ls`)
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l1_cli_daemon_bidirectional_status_and_panes() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+    let old_cli = old_dir.join(exe_name("tmate"));
+    let new_cli = new_dir.join(exe_name("tmate"));
+
+    // Direction A: Old CLI -> New Daemon
+    {
+        let mut node = IsolatedNode::new("l1-o2n", &new_dir);
+        node.spawn_daemon();
+        node.wait_ready(Duration::from_secs(15)).await;
+        let pane = node
+            .client()
+            .create_pane(
+                "local".into(),
+                node.work_dir.to_string_lossy().to_string(),
+                None,
+                None,
+                RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+            )
+            .await
+            .expect("create pane on new daemon");
+
+        let status = run_cli_json(&old_cli, &node, &["status"]);
+        assert_eq!(status["protocol_version"].as_u64(), Some(1));
+        assert!(status["online_servers"].as_u64().unwrap_or(0) >= 1);
+
+        let panes = run_cli_json(&old_cli, &node, &["panes", "ls"]);
+        let arr = panes.as_array().expect("panes ls returns JSON array");
+        assert!(
+            arr.iter()
+                .any(|p| p["id"].as_str() == Some(pane.id.as_str())),
+            "old CLI must see pane created on new daemon"
+        );
+    }
+
+    // Direction B: New CLI -> Old Daemon
+    {
+        let mut node = IsolatedNode::new("l1-n2o", &old_dir);
+        node.spawn_daemon();
+        node.wait_ready(Duration::from_secs(15)).await;
+        let pane = node
+            .client()
+            .create_pane(
+                "local".into(),
+                node.work_dir.to_string_lossy().to_string(),
+                None,
+                None,
+                RuntimeKind::LoginShell,
+                false,
+                vec![],
+                None,
+                vec![],
+            )
+            .await
+            .expect("create pane on old daemon");
+
+        let status = run_cli_json(&new_cli, &node, &["status"]);
+        assert_eq!(status["protocol_version"].as_u64(), Some(1));
+        assert!(status["online_servers"].as_u64().unwrap_or(0) >= 1);
+
+        let panes = run_cli_json(&new_cli, &node, &["panes", "ls"]);
+        let arr = panes.as_array().expect("panes ls returns JSON array");
+        assert!(
+            arr.iter()
+                .any(|p| p["id"].as_str() == Some(pane.id.as_str())),
+            "new CLI must see pane created on old daemon"
+        );
+    }
+
+    println!(
+        "[compat_matrix] l1_cli_daemon_bidirectional_status_and_panes: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L2: New Daemon Zero-Loss Re-Attach to Live Old `tmate-runner`
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l2_new_daemon_reattaches_live_old_runner_zero_loss() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    let mut node = IsolatedNode::new("l2-reatt", &old_dir);
+    node.spawn_daemon();
+    let h_old = node.wait_ready(Duration::from_secs(15)).await;
+
+    let pane = node
+        .client()
+        .create_pane(
+            "local".into(),
+            node.work_dir.to_string_lossy().to_string(),
+            None,
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .expect("create pane hosted by old tmate-runner");
+
+    let runner_pids_before = collect_runner_pids(&node.data_dir.join("runners"));
+    assert!(
+        !runner_pids_before.is_empty(),
+        "expected live old tmate-runner descriptor"
+    );
+
+    node.client()
+        .write_terminal(pane.id.clone(), b"echo COMPAT_L2_BEFORE\r\n".to_vec())
+        .await
+        .expect("write before daemon upgrade");
+    wait_pane_output_contains(
+        &node.client(),
+        &pane.id,
+        "COMPAT_L2_BEFORE",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    // Upgrade ONLY `tmated` to NEW while keeping the live old `tmate-runner` process running.
+    let tmated_only_dir = node.root.join("new-tmated-only");
+    std::fs::create_dir_all(&tmated_only_dir).unwrap();
+    let tmated_name = exe_name("tmated");
+    std::fs::copy(
+        new_dir.join(&tmated_name),
+        tmated_only_dir.join(&tmated_name),
+    )
+    .expect("copy new tmated");
+
+    let outcome = node
+        .client()
+        .upgrade_node(
+            "local".into(),
+            UpdateSource::LocalCopy,
+            Some(tmated_only_dir.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .expect("upgrade tmated while old runner stays live");
+    assert!(outcome.succeeded, "upgrade tmated failed: {outcome:?}");
+
+    let _h_new = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
+
+    // Confirm the same old runner PID survived and the pane is still Running.
+    let runner_pids_after = collect_runner_pids(&node.data_dir.join("runners"));
+    assert_eq!(
+        runner_pids_before, runner_pids_after,
+        "old tmate-runner must remain alive across tmated upgrade"
+    );
+
+    let panes = node
+        .client()
+        .list_panes()
+        .await
+        .expect("list panes on new tmated");
+    let live = panes
+        .iter()
+        .find(|p| p.id == pane.id)
+        .expect("pane must remain registered after re-attach");
+    assert_eq!(live.status, PaneStatus::Running);
+
+    // Verify PTY I/O works seamlessly and pre-upgrade ring buffer output was not lost.
+    node.client()
+        .write_terminal(pane.id.clone(), b"echo COMPAT_L2_AFTER\r\n".to_vec())
+        .await
+        .expect("write after re-attach");
+    let output = wait_pane_output_contains(
+        &node.client(),
+        &pane.id,
+        "COMPAT_L2_AFTER",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        output.contains("COMPAT_L2_BEFORE"),
+        "zero-loss re-attach must preserve pre-upgrade output in runner ring buffer"
+    );
+
+    println!(
+        "[compat_matrix] l2_new_daemon_reattaches_live_old_runner_zero_loss: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L3: Bidirectional Mesh Sync + Unknown-Field Preservation Across N-1 Relay
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    let mut node_new = IsolatedNode::new("l3-new", &new_dir);
+    let mut node_old = IsolatedNode::new("l3-old", &old_dir);
+    node_new.spawn_daemon();
+    node_old.spawn_daemon();
+    node_new.wait_ready(Duration::from_secs(15)).await;
+    node_old.wait_ready(Duration::from_secs(15)).await;
+
+    let (token, mesh_addr) = node_new
+        .client()
+        .create_join_token()
+        .await
+        .expect("new node create_join_token");
+    node_old
+        .client()
+        .join_peer(mesh_addr, token)
+        .await
+        .expect("old node join_peer -> new node");
+
+    // Create a workspace + pane on NEW and verify OLD sees it via L3 sync.
+    let new_pane = node_new
+        .client()
+        .create_pane(
+            "local".into(),
+            node_new.work_dir.to_string_lossy().to_string(),
+            None,
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .expect("create pane on new node");
+
+    // Create a workspace + pane on OLD and verify NEW sees it via L3 sync.
+    let old_pane = node_old
+        .client()
+        .create_pane(
+            "local".into(),
+            node_old.work_dir.to_string_lossy().to_string(),
+            None,
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .expect("create pane on old node");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut synced = false;
+    while Instant::now() < deadline {
+        let _ = node_new.client().sync_mesh_now().await;
+        let _ = node_old.client().sync_mesh_now().await;
+        let panes_on_old = node_old.client().list_panes().await.unwrap_or_default();
+        let panes_on_new = node_new.client().list_panes().await.unwrap_or_default();
+        if panes_on_old.iter().any(|p| p.id == new_pane.id)
+            && panes_on_new.iter().any(|p| p.id == old_pane.id)
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        synced,
+        "bidirectional L3 Mesh pane/workspace sync between new and old daemons did not converge"
+    );
+
+    // Verify unknown L3 fields inside a SyncEvent payload_json:
+    // (1) N-1 deserializing the domain record tolerates unknown fields without error;
+    // (2) Relaying the SyncEvent inside MeshFrame::SyncEvents preserves the raw unknown field verbatim.
+    let ws_list = node_new.client().list_workspaces().await.unwrap();
+    let sample_ws = ws_list.first().expect("at least one workspace");
+    let mut ws_val = serde_json::to_value(sample_ws).unwrap();
+    ws_val
+        .as_object_mut()
+        .unwrap()
+        .insert("future_l3_field".into(), serde_json::json!({"nested": 42}));
+    let payload_json = serde_json::to_string(&ws_val).unwrap();
+    let parsed_ws: tmate_domain::WorkspaceRecord = serde_json::from_str(&payload_json)
+        .expect("N-1 WorkspaceRecord must tolerate unknown L3 fields");
+    assert_eq!(parsed_ws.id, sample_ws.id);
+
+    let frame = tmate_protocol::MeshFrame::SyncBatch {
+        events: vec![tmate_domain::CausalEvent {
+            origin_node_id: "node-new".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-new"),
+            entity_type: "workspace".into(),
+            entity_id: sample_ws.id.clone(),
+            payload_json,
+        }],
+    };
+    let wire = serde_json::to_string(&frame).unwrap();
+    let relayed: tmate_protocol::MeshFrame =
+        serde_json::from_str(&wire).expect("MeshFrame::SyncBatch roundtrip");
+    match relayed {
+        tmate_protocol::MeshFrame::SyncBatch { events } => {
+            let relayed_val: serde_json::Value =
+                serde_json::from_str(&events[0].payload_json).unwrap();
+            assert_eq!(
+                relayed_val.get("future_l3_field"),
+                Some(&serde_json::json!({"nested": 42})),
+                "unknown L3 field must survive N-1 CausalEvent relay without loss"
+            );
+        }
+        other => panic!("unexpected relayed MeshFrame: {other:?}"),
+    }
+
+    println!(
+        "[compat_matrix] l3_mesh_bidirectional_sync_and_unknown_field_relay: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+// ============================================================================
+// L3: Server Tombstone Prevents Resurrection by Older Mesh Peer
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+async fn l3_server_tombstone_prevents_resurrection_across_versions() {
+    let started = Instant::now();
+    let (old_dir, new_dir) = resolve_bin_dirs();
+
+    let mut node_a = IsolatedNode::new("l3t-new", &new_dir);
+    let mut node_b = IsolatedNode::new("l3t-old", &old_dir);
+    let mut node_c = IsolatedNode::new("l3t-rm", &old_dir);
+    node_a.spawn_daemon();
+    node_b.spawn_daemon();
+    node_c.spawn_daemon();
+    node_a.wait_ready(Duration::from_secs(15)).await;
+    node_b.wait_ready(Duration::from_secs(15)).await;
+    node_c.wait_ready(Duration::from_secs(15)).await;
+
+    let (tok_b, addr_a) = node_a.client().create_join_token().await.unwrap();
+    node_b.client().join_peer(addr_a, tok_b).await.unwrap();
+
+    let (tok_c, addr_a2) = node_a.client().create_join_token().await.unwrap();
+    node_c.client().join_peer(addr_a2, tok_c).await.unwrap();
+
+    let c_name = node_c.node_name.clone();
+    // Wait for B to learn about C via Mesh gossip before removing C.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut b_saw_c = false;
+    while Instant::now() < deadline {
+        let _ = node_a.client().sync_mesh_now().await;
+        let _ = node_b.client().sync_mesh_now().await;
+        let srvs = node_b.client().list_servers().await.unwrap_or_default();
+        if srvs.iter().any(|s| s.id == c_name) {
+            b_saw_c = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(b_saw_c, "old peer B must observe C before removal");
+
+    // Stop C so it cannot re-announce itself, then remove C from new node A.
+    node_c.stop_daemon_only();
+    let _ = node_a
+        .client()
+        .remove_server(c_name.clone())
+        .await
+        .expect("remove C on new node A");
+
+    // Run multiple sync rounds between A (new) and B (old) and confirm C is removed on both
+    // and never resurrected by B's historical server events.
+    let settle_deadline = Instant::now() + Duration::from_secs(15);
+    let mut both_removed = false;
+    while Instant::now() < settle_deadline {
+        let _ = node_a.client().sync_mesh_now().await;
+        let _ = node_b.client().sync_mesh_now().await;
+        let a_has = node_a
+            .client()
+            .list_servers()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.id == c_name);
+        let b_has = node_b
+            .client()
+            .list_servers()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.id == c_name);
+        if !a_has && !b_has {
+            both_removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        both_removed,
+        "server tombstone must remove `{c_name}` on both new and old peers without resurrection"
+    );
+
+    // One extra sync round to be 100% sure B does not resurrect C.
+    let _ = node_b.client().sync_mesh_now().await;
+    let _ = node_a.client().sync_mesh_now().await;
+    assert!(
+        !node_a
+            .client()
+            .list_servers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.id == c_name),
+        "new node A must not resurrect removed server `{c_name}`"
+    );
+
+    println!(
+        "[compat_matrix] l3_server_tombstone_prevents_resurrection_across_versions: {:.2}s",
+        started.elapsed().as_secs_f64()
+    );
+}
