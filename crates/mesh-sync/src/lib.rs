@@ -1399,6 +1399,9 @@ impl MeshSyncEngine {
             if !authoritative_capabilities && !capabilities_are_empty(&prev.capabilities) {
                 peer.capabilities = prev.capabilities.clone();
             }
+            if !authoritative_capabilities && peer.extra.is_empty() && !prev.extra.is_empty() {
+                peer.extra = prev.extra.clone();
+            }
             // Keep `last_seen_at` monotonic: a remote peer's stale gossip payload or historical
             // causal event must never overwrite a newer locally observed liveness timestamp.
             peer.last_seen_at = match (prev.last_seen_at, peer.last_seen_at) {
@@ -3042,6 +3045,7 @@ fn server_replicated_fields_differ(prev: &ServerRecord, next: &ServerRecord) -> 
         || prev.mesh_addr != next.mesh_addr
         || prev.daemon_version != next.daemon_version
         || prev.capabilities != next.capabilities
+        || prev.extra != next.extra
 }
 
 fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
