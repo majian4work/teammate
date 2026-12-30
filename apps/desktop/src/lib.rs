@@ -2142,10 +2142,9 @@ impl TmateApp {
         });
 
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active()
-                && this.active_view == ActiveView::Sessions
-                && this.right_panel_open
-            {
+            if !window.is_window_active() {
+                this.clear_all_scrollbar_hovers(None, cx);
+            } else if this.active_view == ActiveView::Sessions && this.right_panel_open {
                 this.refresh_workspace_inspector(cx);
             }
         });
@@ -4170,6 +4169,26 @@ mod tests {
                 assert!(
                     !trimmed.contains("refresh_sync("),
                     "{rel}:{} calls synchronous `refresh_sync(`; use `refresh_async(cx)` instead.",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_terminal_scroll_to_bottom_paths_use_helper_and_notify_scrollbar() {
+        for (rel, path) in collect_desktop_src_files() {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = strip_cfg_test_mod(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains(".scroll_to_bottom("),
+                    "{rel}:{} calls raw `.scroll_to_bottom(` bypassing scrollbar notification; use `self.scroll_terminal_to_bottom(...)` instead.",
                     idx + 1
                 );
             }

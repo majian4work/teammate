@@ -1706,6 +1706,7 @@ impl TmateApp {
     }
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
+        self.clear_all_scrollbar_hovers(None, cx);
         // Clear unread completed-turn attention dot on focus.
         if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
             && sess.unread_completed
@@ -1896,6 +1897,112 @@ impl TmateApp {
         }
     }
 
+    fn point_in_scrollbar_hit_zone(layout: &TerminalLayout, pos: Point<Pixels>) -> bool {
+        if layout.bounds_width <= px(0.0) || layout.bounds_height <= px(0.0) {
+            return false;
+        }
+        let hit_width =
+            px(tmate_term::SCROLLBAR_HOVER_ZONE_PX + tmate_term::SCROLLBAR_MARGIN_RIGHT);
+        let right = layout.bounds_x + layout.bounds_width;
+        let bottom = layout.bounds_y + layout.bounds_height;
+        pos.x >= right - hit_width && pos.x <= right && pos.y >= layout.bounds_y && pos.y <= bottom
+    }
+
+    pub(crate) fn scroll_terminal_to_bottom(
+        &mut self,
+        pane_id: &str,
+        clear_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let should_notify = if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            if clear_selection {
+                buf.selection = None;
+            }
+            let was_scrolled_or_visible =
+                buf.effective_display_offset() > 0 || buf.scrollbar.is_visible();
+            buf.set_virtual_display_offset(0);
+            was_scrolled_or_visible
+        } else {
+            false
+        };
+        if should_notify {
+            self.notify_terminal_scrollbar_activity(pane_id, cx);
+        }
+    }
+
+    pub(crate) fn set_terminal_scrollbar_hovered(
+        &mut self,
+        pane_id: &str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
+        }
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut spawn_gen: Option<u64> = None;
+        let mut changed = false;
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let (hover_changed, needs_timer) =
+                buf.scrollbar
+                    .set_hovered(hovered, buf.grid.is_alt_screen(), now, reduced);
+            changed = hover_changed;
+            if needs_timer {
+                spawn_gen = Some(buf.scrollbar.anim_generation);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn clear_all_scrollbar_hovers(
+        &mut self,
+        except_pane: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut timers: Vec<(String, u64)> = Vec::new();
+        let mut any_changed = false;
+        for (pid, buf) in &mut self.terminal_buffers {
+            if except_pane.is_some_and(|ex| ex == pid.as_str()) {
+                continue;
+            }
+            if except_pane.is_none() && buf.scrollbar.dragging {
+                buf.scrollbar.hovered = false;
+                let needs_timer = buf.scrollbar.end_drag(buf.grid.is_alt_screen(), now);
+                any_changed = true;
+                if needs_timer {
+                    timers.push((pid.clone(), buf.scrollbar.anim_generation));
+                }
+                continue;
+            }
+            if !buf.scrollbar.hovered {
+                continue;
+            }
+            let (changed, needs_timer) =
+                buf.scrollbar
+                    .set_hovered(false, buf.grid.is_alt_screen(), now, reduced);
+            if changed {
+                any_changed = true;
+            }
+            if needs_timer {
+                timers.push((pid.clone(), buf.scrollbar.anim_generation));
+            }
+        }
+        if any_changed {
+            cx.notify();
+        }
+        for (pid, gen_id) in timers {
+            self.spawn_terminal_scrollbar_driver(pid, gen_id, cx);
+        }
+    }
+
     pub(crate) fn notify_terminal_scrollbar_activity(
         &mut self,
         pane_id: &str,
@@ -1904,12 +2011,9 @@ impl TmateApp {
         let now = std::time::Instant::now();
         let reduced = tmate_term::prefers_reduced_motion();
         let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
-            let needs_timer = buf.scrollbar.on_scroll_activity(
-                buf.effective_display_offset(),
-                buf.grid.is_alt_screen(),
-                now,
-                reduced,
-            );
+            let needs_timer =
+                buf.scrollbar
+                    .on_scroll_activity(buf.grid.is_alt_screen(), now, reduced);
             needs_timer.then_some(buf.scrollbar.anim_generation)
         });
         if let Some(gen_id) = spawn_gen {
@@ -1933,7 +2037,6 @@ impl TmateApp {
                             return None;
                         }
                         let tick = buf.scrollbar.tick(
-                            buf.effective_display_offset(),
                             buf.grid.is_alt_screen(),
                             std::time::Instant::now(),
                             reduced,
@@ -1988,24 +2091,20 @@ impl TmateApp {
                 tmate_term::TrackClickAction::PageUp => {
                     buf.scroll_virtual_display(page_step);
                     did_page = true;
-                    if buf.scrollbar.on_scroll_activity(
-                        buf.effective_display_offset(),
-                        buf.grid.is_alt_screen(),
-                        now,
-                        reduced,
-                    ) {
+                    if buf
+                        .scrollbar
+                        .on_scroll_activity(buf.grid.is_alt_screen(), now, reduced)
+                    {
                         spawn_gen = Some(buf.scrollbar.anim_generation);
                     }
                 }
                 tmate_term::TrackClickAction::PageDown => {
                     buf.scroll_virtual_display(-page_step);
                     did_page = true;
-                    if buf.scrollbar.on_scroll_activity(
-                        buf.effective_display_offset(),
-                        buf.grid.is_alt_screen(),
-                        now,
-                        reduced,
-                    ) {
+                    if buf
+                        .scrollbar
+                        .on_scroll_activity(buf.grid.is_alt_screen(), now, reduced)
+                    {
                         spawn_gen = Some(buf.scrollbar.anim_generation);
                     }
                 }
@@ -2031,20 +2130,19 @@ impl TmateApp {
         let mut spawn_gen: Option<u64> = None;
         let mut changed = false;
         let mut dragged_offset = false;
+        let mut entered_hover = false;
 
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let layout = buf.layout.get();
+            let in_hit_zone = Self::point_in_scrollbar_hit_zone(&layout, ev.position);
             if buf.scrollbar.dragging {
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    if buf.scrollbar.end_drag(
-                        buf.effective_display_offset(),
-                        buf.grid.is_alt_screen(),
-                        now,
-                    ) {
+                    buf.scrollbar.hovered = in_hit_zone;
+                    if buf.scrollbar.end_drag(buf.grid.is_alt_screen(), now) {
                         spawn_gen = Some(buf.scrollbar.anim_generation);
                     }
                     changed = true;
                 } else if let Some(metrics) = buf.scrollbar_metrics() {
-                    let layout = buf.layout.get();
                     let track_y = f32::from(ev.position.y - layout.bounds_y)
                         - tmate_term::SCROLLBAR_MARGIN_Y
                         - buf.scrollbar.drag_grab_offset;
@@ -2056,20 +2154,22 @@ impl TmateApp {
                     }
                 }
             } else {
-                let (hover_changed, needs_timer) = buf.scrollbar.set_hovered(
-                    true,
-                    buf.effective_display_offset(),
-                    buf.grid.is_alt_screen(),
-                    now,
-                    reduced,
-                );
+                let (hover_changed, needs_timer) =
+                    buf.scrollbar
+                        .set_hovered(in_hit_zone, buf.grid.is_alt_screen(), now, reduced);
                 if hover_changed {
                     changed = true;
+                    if in_hit_zone {
+                        entered_hover = true;
+                    }
                 }
                 if needs_timer {
                     spawn_gen = Some(buf.scrollbar.anim_generation);
                 }
             }
+        }
+        if entered_hover {
+            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
         }
         if dragged_offset {
             self.schedule_drag_history_fetch(pane_id, cx);
@@ -2096,11 +2196,9 @@ impl TmateApp {
         let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
             if buf.scrollbar.dragging {
                 ended_drag = true;
-                let needs_timer = buf.scrollbar.end_drag(
-                    buf.effective_display_offset(),
-                    buf.grid.is_alt_screen(),
-                    now,
-                );
+                let layout = buf.layout.get();
+                buf.scrollbar.hovered = Self::point_in_scrollbar_hit_zone(&layout, ev.position);
+                let needs_timer = buf.scrollbar.end_drag(buf.grid.is_alt_screen(), now);
                 cx.notify();
                 needs_timer.then_some(buf.scrollbar.anim_generation)
             } else {
@@ -2167,10 +2265,7 @@ impl TmateApp {
         if formatted.is_empty() {
             return;
         }
-        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-            buf.selection = None;
-            buf.grid.scroll_to_bottom();
-        }
+        self.scroll_terminal_to_bottom(pane_id, true, cx);
         self.paste_text_to_terminal(pane_id, &formatted, cx);
         window.focus(&self.term_focus_handle, cx);
         cx.notify();
@@ -2613,8 +2708,7 @@ impl TmateApp {
 
         // Middle-click paste (classic Unix/X11 terminal ergonomics).
         if ev.button == MouseButton::Middle {
-            buf.selection = None;
-            buf.grid.scroll_to_bottom();
+            self.scroll_terminal_to_bottom(pane_id, true, cx);
             self.paste_clipboard_to_terminal(pane_id, cx);
             return;
         }
@@ -2723,24 +2817,26 @@ impl TmateApp {
         // Update right-edge hover zone (~12px) for the overlay scrollbar.
         let mut hover_spawn_gen: Option<u64> = None;
         let mut hover_changed = false;
+        let mut entered_hover = false;
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             let layout = buf.layout.get();
-            let near_right_edge = layout.bounds_width > px(0.0)
-                && ev.position.x
-                    >= layout.bounds_x + layout.bounds_width
-                        - px(tmate_term::SCROLLBAR_HOVER_ZONE_PX
-                            + tmate_term::SCROLLBAR_MARGIN_RIGHT);
+            let near_right_edge = Self::point_in_scrollbar_hit_zone(&layout, ev.position);
             let (changed, needs_timer) = buf.scrollbar.set_hovered(
                 near_right_edge,
-                buf.effective_display_offset(),
                 buf.grid.is_alt_screen(),
                 std::time::Instant::now(),
                 tmate_term::prefers_reduced_motion(),
             );
             hover_changed = changed;
+            if changed && near_right_edge {
+                entered_hover = true;
+            }
             if needs_timer {
                 hover_spawn_gen = Some(buf.scrollbar.anim_generation);
             }
+        }
+        if entered_hover {
+            self.clear_all_scrollbar_hovers(Some(pane_id), cx);
         }
         if let Some(gen_id) = hover_spawn_gen {
             self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
@@ -2906,9 +3002,9 @@ impl TmateApp {
             .find(|s| s.id == pane_id)
             .is_some_and(|s| !self.is_local_server_id(&s.server_id));
 
+        self.scroll_terminal_to_bottom(pane_id, false, cx);
         let mut scheduled_prediction = false;
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-            buf.grid.scroll_to_bottom();
             // Mosh-style speculative local echo on remote sessions (safe: primary screen only,
             // auto-reconciles on PTY echo and auto-clears on mismatch/password/alt-screen).
             if is_remote {
