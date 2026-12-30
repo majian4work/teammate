@@ -838,7 +838,8 @@ impl TmatedEngine {
     }
 
     /// Resolve the live Lead pane's `working_dir` for `workspace_id` (lowest `(tab_num, pane_num, id)`
-    /// among live `Running`/`Starting` panes).
+    /// among all live non-terminal panes, including `Idle`, `NeedsApproval`, and `WaitingCredential`
+    /// agent panes).
     fn lead_pane_cwd_for_workspace(&self, workspace_id: &str) -> Option<String> {
         let mut live: Vec<_> = self
             .store
@@ -847,7 +848,7 @@ impl TmatedEngine {
             .into_iter()
             .filter(|p| {
                 p.workspace_id == workspace_id
-                    && matches!(p.status, PaneStatus::Running | PaneStatus::Starting)
+                    && !matches!(p.status, PaneStatus::Completed | PaneStatus::Failed)
                     && !p.working_dir.trim().is_empty()
             })
             .collect();
@@ -1082,6 +1083,31 @@ mod tests {
         let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
         assert_eq!(ws.name, "beta");
         assert!(!ws.name_pinned);
+        assert_eq!(ws.root_path, "/tmp/beta");
+
+        // 1b. Idle Lead agent pane retains leadership over a secondary Running pane.
+        let mut lead_idle = engine.store.get_pane("pane-lead").unwrap().unwrap();
+        lead_idle.status = PaneStatus::Idle;
+        engine.store.upsert_pane(&lead_idle).unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-second".into(),
+                title: "shell2".into(),
+                workspace_id: "ws-name-1".into(),
+                workspace_name: "beta".into(),
+                workspace_num: 1,
+                tab_num: 2,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/secondary".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.sync_workspace_auto_name_on_owner("ws-name-1", "test_idle_lead");
+        let ws = engine.store.get_workspace("ws-name-1").unwrap().unwrap();
+        assert_eq!(ws.name, "beta");
         assert_eq!(ws.root_path, "/tmp/beta");
 
         // 2. Pinning via RenameWorkspace locks the name across Lead CWD changes.

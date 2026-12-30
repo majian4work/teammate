@@ -131,15 +131,20 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(updated) => {
+                        let updated_id = updated.id.clone();
                         if let Some(existing) = this
                             .snapshot
                             .workspaces
                             .iter_mut()
-                            .find(|w| w.id == updated.id)
+                            .find(|w| w.id == updated_id)
                         {
                             *existing = updated;
                         } else {
                             this.snapshot.workspaces.push(updated);
+                        }
+                        this.alias_migration_retry_after.remove(&updated_id);
+                        if this.session_group_aliases.remove(&updated_id).is_some() {
+                            this.persist_ui_prefs();
                         }
                     }
                     Err(e) => {
@@ -168,22 +173,45 @@ impl TmateApp {
         if self.session_group_aliases.is_empty() {
             return;
         }
-        let candidates: Vec<(String, String)> = self
-            .session_group_aliases
-            .iter()
-            .filter_map(|(ws_id, alias)| {
-                let trimmed = alias.trim();
-                if trimmed.is_empty() || self.alias_migration_in_flight.contains(ws_id) {
-                    return None;
-                }
-                let ws = self.workspace_record_for_key(ws_id)?;
-                let owner_online = self.is_local_server_id(&ws.primary_server_id)
-                    || self
-                        .server_record_for_id(&ws.primary_server_id)
-                        .is_some_and(|s| s.status == tmate_domain::ServerStatus::Online);
-                owner_online.then(|| (ws_id.clone(), trimmed.to_string()))
-            })
-            .collect();
+        let now = std::time::Instant::now();
+        let mut already_pinned = Vec::new();
+        let mut candidates = Vec::new();
+        for (ws_id, alias) in &self.session_group_aliases {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() || self.alias_migration_in_flight.contains(ws_id) {
+                continue;
+            }
+            if self
+                .alias_migration_retry_after
+                .get(ws_id)
+                .is_some_and(|until| *until > now)
+            {
+                continue;
+            }
+            let Some(ws) = self.workspace_record_for_key(ws_id) else {
+                continue;
+            };
+            // Another client (or a newer explicit rename) already pinned this workspace on the
+            // owner — never overwrite it with a stale local alias; drop the superseded local entry.
+            if ws.name_pinned {
+                already_pinned.push(ws_id.clone());
+                continue;
+            }
+            let owner_online = self.is_local_server_id(&ws.primary_server_id)
+                || self
+                    .server_record_for_id(&ws.primary_server_id)
+                    .is_some_and(|s| s.status == tmate_domain::ServerStatus::Online);
+            if owner_online {
+                candidates.push((ws_id.clone(), trimmed.to_string()));
+            }
+        }
+        if !already_pinned.is_empty() {
+            for ws_id in already_pinned {
+                self.session_group_aliases.remove(&ws_id);
+                self.alias_migration_retry_after.remove(&ws_id);
+            }
+            self.persist_ui_prefs();
+        }
 
         for (ws_id, alias) in candidates {
             self.alias_migration_in_flight.insert(ws_id.clone());
@@ -201,21 +229,32 @@ impl TmateApp {
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.alias_migration_in_flight.remove(&ws_id);
-                    if let Ok(updated) = res {
-                        if let Some(existing) = this
-                            .snapshot
-                            .workspaces
-                            .iter_mut()
-                            .find(|w| w.id == updated.id)
-                        {
-                            *existing = updated;
-                        } else {
-                            this.snapshot.workspaces.push(updated);
+                    match res {
+                        Ok(updated) => {
+                            if let Some(existing) = this
+                                .snapshot
+                                .workspaces
+                                .iter_mut()
+                                .find(|w| w.id == updated.id)
+                            {
+                                *existing = updated;
+                            } else {
+                                this.snapshot.workspaces.push(updated);
+                            }
+                            this.alias_migration_retry_after.remove(&ws_id);
+                            if this.session_group_aliases.remove(&ws_id).is_some() {
+                                this.persist_ui_prefs();
+                            }
+                            cx.notify();
                         }
-                        if this.session_group_aliases.remove(&ws_id).is_some() {
-                            this.persist_ui_prefs();
+                        Err(_) => {
+                            // Keep local entry on disk and back off 60s so N-1 or failing owners
+                            // are not hammered on every L1 snapshot refresh.
+                            this.alias_migration_retry_after.insert(
+                                ws_id,
+                                std::time::Instant::now() + std::time::Duration::from_secs(60),
+                            );
                         }
-                        cx.notify();
                     }
                 });
             })
