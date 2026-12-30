@@ -2093,6 +2093,7 @@ mod tests {
                             agent_token: None,
                             scrollback_limit: 0,
                             total_history_lines: 0,
+                            history_oldest_seq: 0,
                             history_generation: 0,
                         })
                     }
@@ -2121,6 +2122,7 @@ mod tests {
                                 detected_agent_checked: true,
                                 last_command_exit_code: exit_code,
                                 total_history_lines: None,
+                                history_oldest_seq: None,
                                 history_generation: None,
                             }
                         } else {
@@ -2136,6 +2138,7 @@ mod tests {
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
                                 total_history_lines: None,
+                                history_oldest_seq: None,
                                 history_generation: None,
                             }
                         }

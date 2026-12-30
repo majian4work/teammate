@@ -1484,8 +1484,15 @@ impl TmateApp {
                     sync_panes.push(chunk.pane_id.clone());
                 }
             }
-            if chunk.total_history_lines.is_some() || chunk.history_generation.is_some() {
-                buf.apply_history_metadata(chunk.total_history_lines, chunk.history_generation);
+            if chunk.total_history_lines.is_some()
+                || chunk.history_oldest_seq.is_some()
+                || chunk.history_generation.is_some()
+            {
+                buf.apply_history_metadata(
+                    chunk.total_history_lines,
+                    chunk.history_oldest_seq,
+                    chunk.history_generation,
+                );
             }
             buf.exited = chunk.exited;
             if chunk.exited {
@@ -1824,8 +1831,8 @@ impl TmateApp {
                 if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
                     buf.history_fetch_in_flight = false;
                     match result {
-                        Ok((lines, total, generation, _has_more)) => {
-                            buf.insert_history_page(&lines, total, generation);
+                        Ok((lines, total, oldest_seq, generation, _has_more)) => {
+                            buf.insert_history_page(&lines, total, oldest_seq, generation);
                             // If a newer scroll arrived while in-flight, coalesce and dispatch it now.
                             if let Some(pending_before) = buf.history_pending_before_seq.take() {
                                 buf.history_fetch_in_flight = true;
@@ -2339,15 +2346,20 @@ impl TmateApp {
                         return;
                     }
                     match res {
-                        Ok((matches, total, generation, _truncated)) => {
+                        Ok((matches, total, oldest_seq, generation, _truncated)) => {
                             let Some(buf) = this.terminal_buffers.get_mut(&sid) else {
                                 return;
                             };
-                            buf.apply_history_metadata(Some(total), Some(generation));
+                            buf.apply_history_metadata(
+                                Some(total),
+                                Some(oldest_seq),
+                                Some(generation),
+                            );
+                            let end_seq = oldest_seq.saturating_add(total);
                             let mut combined: Vec<SearchMatch> = matches
                                 .into_iter()
                                 .map(|m| SearchMatch {
-                                    line: (m.seq as i32) - (total as i32),
+                                    line: (m.seq as i64 - end_seq as i64) as i32,
                                     start_col: m.col_start as usize,
                                     end_col: m.col_end as usize,
                                 })

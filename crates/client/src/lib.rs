@@ -1058,7 +1058,7 @@ impl TmateClient {
         before_seq: Option<u64>,
         limit: u32,
         generation: Option<u64>,
-    ) -> Result<(Vec<TerminalHistoryLine>, u64, u64, bool), ClientError> {
+    ) -> Result<(Vec<TerminalHistoryLine>, u64, u64, u64, bool), ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::ReadTerminalHistory {
@@ -1072,10 +1072,17 @@ impl TmateClient {
             ClientResponse::TerminalHistoryPage {
                 lines,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 has_more,
                 ..
-            } => Ok((lines, total_history_lines, history_generation, has_more)),
+            } => Ok((
+                lines,
+                total_history_lines,
+                oldest_seq,
+                history_generation,
+                has_more,
+            )),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1086,7 +1093,7 @@ impl TmateClient {
         query: String,
         case_sensitive: bool,
         max_matches: Option<u32>,
-    ) -> Result<(Vec<TerminalHistoryMatch>, u64, u64, bool), ClientError> {
+    ) -> Result<(Vec<TerminalHistoryMatch>, u64, u64, u64, bool), ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::SearchTerminalHistory {
@@ -1100,10 +1107,17 @@ impl TmateClient {
             ClientResponse::TerminalHistorySearchMatches {
                 matches,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 truncated,
                 ..
-            } => Ok((matches, total_history_lines, history_generation, truncated)),
+            } => Ok((
+                matches,
+                total_history_lines,
+                oldest_seq,
+                history_generation,
+                truncated,
+            )),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

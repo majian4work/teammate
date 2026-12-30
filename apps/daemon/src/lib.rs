@@ -854,6 +854,7 @@ impl TmatedEngine {
                             || chunk.next_offset != cursor
                             || chunk.exited
                             || chunk.total_history_lines.is_some()
+                            || chunk.history_oldest_seq.is_some()
                             || chunk.history_generation.is_some();
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
@@ -4551,6 +4552,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
@@ -4561,6 +4563,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
@@ -4571,6 +4574,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
@@ -4581,6 +4585,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
 
@@ -4636,6 +4641,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
@@ -4646,6 +4652,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
 
@@ -4722,6 +4729,7 @@ mod env_sync_tests {
             exit_code: None,
             last_command_exit_code: None,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         });
         let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
@@ -5216,6 +5224,7 @@ mod env_sync_tests {
             agent_http_addr: None,
             agent_token: None,
             total_history_lines: 0,
+            history_oldest_seq: 0,
             history_generation: 0,
             scrollback_limit: DEFAULT_SCROLLBACK_LINES,
         }
@@ -5277,6 +5286,7 @@ mod env_sync_tests {
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
                                 total_history_lines: None,
+                                history_oldest_seq: None,
                                 history_generation: None,
                             }
                         } else {
@@ -5291,6 +5301,7 @@ mod env_sync_tests {
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
                                 total_history_lines: None,
+                                history_oldest_seq: None,
                                 history_generation: None,
                             }
                         }
@@ -5487,6 +5498,7 @@ mod env_sync_tests {
                             detected_agent_checked: false,
                             last_command_exit_code: None,
                             total_history_lines: None,
+                            history_oldest_seq: None,
                             history_generation: None,
                         };
                         let _ = write_frame(&mut stream, &resp).await;
