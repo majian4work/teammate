@@ -772,7 +772,9 @@ pub struct PaneTerminalBuffer {
     pub scrollbar: tmate_term::ScrollbarState,
     /// Runner-authoritative total scrollback lines (reported on change via `TerminalChunk` / `HistoryPage`).
     pub runner_total_history_lines: u64,
-    /// Runner-authoritative generation; any change invalidates `history_pages`.
+    /// Runner-authoritative absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+    pub runner_history_oldest_seq: u64,
+    /// Runner-authoritative generation; any bump invalidates `history_pages`.
     pub history_generation: u64,
     /// Virtual scroll offset (`0` = live bottom, up to `effective_total_history_lines()`).
     pub virtual_display_offset: usize,
@@ -803,6 +805,7 @@ impl PaneTerminalBuffer {
             hovered_link: None,
             scrollbar: tmate_term::ScrollbarState::new(),
             runner_total_history_lines: 0,
+            runner_history_oldest_seq: 0,
             history_generation: 0,
             virtual_display_offset: 0,
             history_pages: Vec::new(),
@@ -830,6 +833,7 @@ impl PaneTerminalBuffer {
             hovered_link: None,
             scrollbar: tmate_term::ScrollbarState::new(),
             runner_total_history_lines: 0,
+            runner_history_oldest_seq: 0,
             history_generation: 0,
             virtual_display_offset: 0,
             history_pages: Vec::new(),
@@ -891,16 +895,30 @@ impl PaneTerminalBuffer {
         self.set_virtual_display_offset(desired);
     }
 
-    pub(crate) fn apply_history_metadata(&mut self, total: Option<u64>, generation: Option<u64>) {
-        if let Some(gen_id) = generation
-            && gen_id != self.history_generation
-        {
-            self.history_generation = gen_id;
-            self.history_pages.clear();
-            self.history_pending_before_seq = None;
+    pub(crate) fn apply_history_metadata(
+        &mut self,
+        total: Option<u64>,
+        oldest_seq: Option<u64>,
+        generation: Option<u64>,
+    ) {
+        if let Some(gen_id) = generation {
+            if gen_id < self.history_generation {
+                return;
+            }
+            if gen_id > self.history_generation {
+                self.history_generation = gen_id;
+                self.runner_history_oldest_seq = 0;
+                self.history_pages.clear();
+                self.history_pending_before_seq = None;
+            }
         }
         if let Some(tot) = total {
             self.runner_total_history_lines = tot;
+        }
+        if let Some(oldest) = oldest_seq {
+            self.runner_history_oldest_seq = self.runner_history_oldest_seq.max(oldest);
+            self.history_pages
+                .retain(|p| p.end_seq > self.runner_history_oldest_seq);
         }
         let clamped = self.effective_display_offset();
         self.virtual_display_offset = clamped;
@@ -912,18 +930,31 @@ impl PaneTerminalBuffer {
         &mut self,
         lines: &[tmate_protocol::TerminalHistoryLine],
         total: u64,
+        oldest_seq: u64,
         generation: u64,
     ) {
-        if generation != self.history_generation {
+        if generation < self.history_generation {
+            // Discard stale in-flight replies from an older generation so they cannot roll back
+            // the cache or overwrite newer history metadata.
+            return;
+        }
+        if generation > self.history_generation {
             self.history_generation = generation;
+            self.runner_history_oldest_seq = 0;
             self.history_pages.clear();
         }
         self.runner_total_history_lines = total;
+        self.runner_history_oldest_seq = self.runner_history_oldest_seq.max(oldest_seq);
+        self.history_pages
+            .retain(|p| p.end_seq > self.runner_history_oldest_seq);
         if lines.is_empty() {
             return;
         }
         let start_seq = lines[0].seq;
         let end_seq = lines[lines.len() - 1].seq.saturating_add(1);
+        if end_seq <= self.runner_history_oldest_seq {
+            return;
+        }
         let ansi_refs: Vec<&str> = lines.iter().map(|l| l.ansi.as_str()).collect();
         let rows = tmate_term::parse_ansi_lines_to_render_rows(&ansi_refs, self.grid.cols());
         self.history_pages
@@ -962,47 +993,46 @@ impl PaneTerminalBuffer {
         if !self.history_paging_supported || self.grid.is_alt_screen() {
             return None;
         }
-        let total = self.runner_total_history_lines as usize;
-        let local_hist = self.grid.history_size();
+        let total = self.runner_total_history_lines;
+        let local_hist = self.grid.history_size() as u64;
         if total <= local_hist {
             return None;
         }
-        let local_start = total - local_hist;
-        let v = self.effective_display_offset();
-        let visible_rows = self.grid.rows();
+        let oldest = self.runner_history_oldest_seq;
+        let end_seq = oldest.saturating_add(total);
+        let local_start = end_seq.saturating_sub(local_hist);
+        let v = self.effective_display_offset() as u64;
+        let visible_rows = self.grid.rows() as u64;
         let threshold = if is_remote {
-            PREFETCH_THRESHOLD_REMOTE_LINES
+            PREFETCH_THRESHOLD_REMOTE_LINES as u64
         } else {
-            PREFETCH_THRESHOLD_LOCAL_LINES
+            PREFETCH_THRESHOLD_LOCAL_LINES as u64
         };
-        let top_idx = total.saturating_sub(v);
+        let top_seq = end_seq.saturating_sub(v);
 
         if v > local_hist {
             // Check visible rows above the local window for any cache miss first.
-            let vis_end = (top_idx + visible_rows).min(local_start);
-            for seq in top_idx..vis_end {
-                if self.lookup_cached_history_row(seq as u64).is_none() {
-                    let half = (HISTORY_PAGE_SIZE as usize) / 2;
-                    let target_before = (seq + half).min(local_start).max(seq + 1);
-                    return Some(target_before as u64);
+            let vis_end = top_seq.saturating_add(visible_rows).min(local_start);
+            for seq in top_seq..vis_end {
+                if self.lookup_cached_history_row(seq).is_none() {
+                    let half = (HISTORY_PAGE_SIZE as u64) / 2;
+                    let target_before = seq.saturating_add(half).min(local_start).max(seq + 1);
+                    return Some(target_before);
                 }
             }
             // All visible rows are cached: prefetch one page ahead when approaching older boundary.
-            if top_idx > 0 {
-                let lookahead_seq = top_idx.saturating_sub(threshold);
-                if self
-                    .lookup_cached_history_row(lookahead_seq as u64)
-                    .is_none()
-                {
-                    return Some(top_idx as u64);
+            if top_seq > oldest {
+                let lookahead_seq = top_seq.saturating_sub(threshold).max(oldest);
+                if self.lookup_cached_history_row(lookahead_seq).is_none() {
+                    return Some(top_seq);
                 }
             }
             None
-        } else if v + threshold >= local_hist {
+        } else if v.saturating_add(threshold) >= local_hist && local_start > oldest {
             // Approaching top of local 2,000-line window: warm the page just above `local_start`.
-            let probe_seq = local_start.saturating_sub(1) as u64;
+            let probe_seq = local_start.saturating_sub(1);
             if self.lookup_cached_history_row(probe_seq).is_none() {
-                return Some(local_start as u64);
+                return Some(local_start);
             }
             None
         } else {
@@ -1019,21 +1049,23 @@ impl PaneTerminalBuffer {
         if v <= local_hist {
             return None;
         }
-        let total = self.effective_total_history_lines();
-        let local_start = total.saturating_sub(local_hist);
+        let total = self.effective_total_history_lines() as u64;
+        let oldest = self.runner_history_oldest_seq;
+        let end_seq = oldest.saturating_add(total);
+        let local_start = end_seq.saturating_sub(local_hist as u64);
         let visible_rows = self.grid.rows();
-        let top_idx = total.saturating_sub(v);
+        let top_seq = end_seq.saturating_sub(v as u64);
         let mut rows = Vec::with_capacity(visible_rows);
         for r in 0..visible_rows {
-            let idx = top_idx + r;
-            if idx < local_start {
-                if let Some(cached) = self.lookup_cached_history_row(idx as u64) {
+            let seq = top_seq.saturating_add(r as u64);
+            if seq < local_start {
+                if let Some(cached) = self.lookup_cached_history_row(seq) {
                     rows.push(cached.clone());
                 } else {
                     rows.push(tmate_term::placeholder_render_row(r));
                 }
             } else {
-                let grid_line = (idx as i32) - (total as i32);
+                let grid_line = (seq as i64 - end_seq as i64) as i32;
                 rows.push(self.grid.snapshot_grid_line(grid_line));
             }
         }
@@ -3457,7 +3489,7 @@ mod tests {
             tmate_term::DESKTOP_LOCAL_SCROLLBACK_LINES
         );
 
-        buf.apply_history_metadata(Some(10_000), Some(1));
+        buf.apply_history_metadata(Some(10_000), Some(0), Some(1));
         assert_eq!(buf.effective_total_history_lines(), 10_000);
 
         buf.set_virtual_display_offset(1_800);
@@ -3473,10 +3505,10 @@ mod tests {
                 })
                 .collect()
         };
-        buf.insert_history_page(&make_page(7500), 10_000, 1);
-        buf.insert_history_page(&make_page(7000), 10_000, 1);
-        buf.insert_history_page(&make_page(6500), 10_000, 1);
-        buf.insert_history_page(&make_page(6000), 10_000, 1);
+        buf.insert_history_page(&make_page(7500), 10_000, 0, 1);
+        buf.insert_history_page(&make_page(7000), 10_000, 0, 1);
+        buf.insert_history_page(&make_page(6500), 10_000, 0, 1);
+        buf.insert_history_page(&make_page(6000), 10_000, 0, 1);
         assert_eq!(buf.history_pages.len(), super::MAX_CACHED_HISTORY_PAGES);
         assert!(buf.lookup_cached_history_row(7500).is_none());
         assert!(buf.lookup_cached_history_row(6000).is_some());
@@ -3488,10 +3520,37 @@ mod tests {
         assert_eq!(v_off, 3_995);
         assert_eq!(rows.len(), 10);
 
-        buf.apply_history_metadata(Some(5_000), Some(2));
+        // Normal eviction advances oldest_seq without bumping generation; cached absolute-seq
+        // pages above oldest_seq stay valid and address the exact same line.
+        buf.apply_history_metadata(Some(10_000), Some(300), Some(1));
+        assert_eq!(buf.history_generation, 1);
+        assert_eq!(buf.runner_history_oldest_seq, 300);
+        assert!(buf.lookup_cached_history_row(6000).is_some());
+        // With end_seq = 10_300, local_start = 8_300; approaching local top requests before 8_300.
+        buf.set_virtual_display_offset(1_800);
+        assert_eq!(buf.desired_prefetch_before_seq(false), Some(8_300));
+
+        buf.apply_history_metadata(Some(5_000), Some(0), Some(2));
         assert!(buf.history_pages.is_empty());
         assert_eq!(buf.history_generation, 2);
         assert_eq!(buf.effective_total_history_lines(), 5_000);
+
+        // Stale older-generation page reply must be discarded and must not roll back cache/metadata.
+        buf.insert_history_page(&make_page(1000), 10_000, 300, 1);
+        assert_eq!(buf.history_generation, 2);
+        assert_eq!(buf.runner_total_history_lines, 5_000);
+        assert_eq!(buf.runner_history_oldest_seq, 0);
+        assert!(buf.history_pages.is_empty());
+
+        // Newer page in current generation is accepted, then an older-generation reply still cannot overwrite it.
+        buf.insert_history_page(&make_page(2000), 5_000, 0, 2);
+        assert_eq!(buf.history_pages.len(), 1);
+        buf.insert_history_page(&make_page(1500), 9_000, 100, 1);
+        assert_eq!(buf.history_generation, 2);
+        assert_eq!(buf.runner_total_history_lines, 5_000);
+        assert_eq!(buf.history_pages.len(), 1);
+        assert!(buf.lookup_cached_history_row(2000).is_some());
+        assert!(buf.lookup_cached_history_row(1500).is_none());
 
         buf.history_paging_supported = false;
         assert_eq!(

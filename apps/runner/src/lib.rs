@@ -242,7 +242,7 @@ struct SharedPtyState {
     trailing_probe_due: Option<std::time::Instant>,
     running: bool,
     exit_code: Option<i32>,
-    last_reported_history: Option<(u64, u64)>,
+    last_reported_history: Option<(u64, u64, u64)>,
 }
 
 pub struct PtyPaneHost {
@@ -490,6 +490,7 @@ impl PtyPaneHost {
             agent_http_addr: Some(self.agent_bridge.addr().to_string()),
             agent_token: Some(self.agent_bridge.token().to_string()),
             total_history_lines: st.vt.total_history_lines(),
+            history_oldest_seq: st.vt.history_oldest_seq(),
             history_generation: st.vt.history_generation(),
             scrollback_limit: st.vt.scrollback_limit(),
         }
@@ -510,29 +511,32 @@ impl PtyPaneHost {
             st.ring.read_since(since_offset)
         };
         let cur_total = st.vt.total_history_lines();
+        let cur_oldest = st.vt.history_oldest_seq();
         let cur_gen = st.vt.history_generation();
-        let (total_history_lines, history_generation) = match st.last_reported_history {
-            _ if is_snapshot => {
-                st.last_reported_history = Some((cur_total, cur_gen));
-                (Some(cur_total), Some(cur_gen))
-            }
-            None => {
-                if cur_total > 0 || !data.is_empty() {
-                    st.last_reported_history = Some((cur_total, cur_gen));
-                    (Some(cur_total), Some(cur_gen))
-                } else {
-                    (None, None)
+        let (total_history_lines, history_oldest_seq, history_generation) =
+            match st.last_reported_history {
+                _ if is_snapshot => {
+                    st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
+                    (Some(cur_total), Some(cur_oldest), Some(cur_gen))
                 }
-            }
-            Some((prev_total, prev_gen)) => {
-                let total_opt = (cur_total != prev_total).then_some(cur_total);
-                let gen_opt = (cur_gen != prev_gen).then_some(cur_gen);
-                if total_opt.is_some() || gen_opt.is_some() {
-                    st.last_reported_history = Some((cur_total, cur_gen));
+                None => {
+                    if cur_total > 0 || cur_oldest > 0 || !data.is_empty() {
+                        st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
+                        (Some(cur_total), Some(cur_oldest), Some(cur_gen))
+                    } else {
+                        (None, None, None)
+                    }
                 }
-                (total_opt, gen_opt)
-            }
-        };
+                Some((prev_total, prev_oldest, prev_gen)) => {
+                    let total_opt = (cur_total != prev_total).then_some(cur_total);
+                    let oldest_opt = (cur_oldest != prev_oldest).then_some(cur_oldest);
+                    let gen_opt = (cur_gen != prev_gen).then_some(cur_gen);
+                    if total_opt.is_some() || oldest_opt.is_some() || gen_opt.is_some() {
+                        st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
+                    }
+                    (total_opt, oldest_opt, gen_opt)
+                }
+            };
         let exited = !st.running;
         let now = std::time::Instant::now();
         let trailing_due_now = st.trailing_probe_due.is_some_and(|due| now >= due);
@@ -581,6 +585,7 @@ impl PtyPaneHost {
             detected_agent,
             detected_agent_checked,
             total_history_lines,
+            history_oldest_seq,
             history_generation,
         }
     }
@@ -592,11 +597,12 @@ impl PtyPaneHost {
         generation: Option<u64>,
     ) -> RunnerResponse {
         let st = self.state.lock().expect("pty state lock");
-        let (lines, total_history_lines, history_generation, has_more) =
+        let (lines, total_history_lines, oldest_seq, history_generation, has_more) =
             st.vt.read_history_page(before_seq, limit, generation);
         RunnerResponse::HistoryPage {
             lines,
             total_history_lines,
+            oldest_seq,
             history_generation,
             has_more,
         }
@@ -609,11 +615,12 @@ impl PtyPaneHost {
         max_matches: Option<u32>,
     ) -> RunnerResponse {
         let st = self.state.lock().expect("pty state lock");
-        let (matches, total_history_lines, history_generation, truncated) =
+        let (matches, total_history_lines, oldest_seq, history_generation, truncated) =
             st.vt.search_history(query, case_sensitive, max_matches);
         RunnerResponse::SearchMatches {
             matches,
             total_history_lines,
+            oldest_seq,
             history_generation,
             truncated,
         }

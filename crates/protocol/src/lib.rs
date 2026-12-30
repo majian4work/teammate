@@ -383,9 +383,11 @@ pub enum ClientRequest {
         rows: u16,
     },
     /// Paginated read of runner-authoritative terminal scrollback history (newest-first bounded
-    /// by `before_seq`; oldest-to-newest order inside the returned page).
+    /// by absolute `before_seq`; oldest-to-newest order inside the returned page).
     ReadTerminalHistory {
         pane_id: PaneId,
+        /// Exclusive upper bound using the runner's absolute monotonic line `seq`
+        /// (`evicted_lines + index`). Omit to read the newest page.
         #[serde(default)]
         before_seq: Option<u64>,
         limit: u32,
@@ -1000,8 +1002,10 @@ pub fn default_runner_control_capabilities() -> Vec<String> {
 /// (`ClientResponse::TerminalHistoryPage`). Neutral naming shared across both layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalHistoryLine {
-    /// Monotonic 0-based line sequence within the current `history_generation` (0 = oldest
-    /// retained line at the time of generation start, increasing toward newer lines).
+    /// Absolute monotonic 0-based line sequence within the current `history_generation`
+    /// (`evicted_lines + index`, increasing toward newer lines). Normal ring eviction at the
+    /// scrollback limit advances `oldest_seq` without shifting existing `seq` values or bumping
+    /// `history_generation`.
     pub seq: u64,
     /// Self-contained ANSI SGR-encoded line text (no trailing CR/LF).
     pub ansi: String,
@@ -1013,7 +1017,7 @@ pub struct TerminalHistoryLine {
 /// A single match location within runner-authoritative scrollback history, shared across L1/L2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalHistoryMatch {
-    /// Line sequence number matching [`TerminalHistoryLine::seq`].
+    /// Absolute line sequence number matching [`TerminalHistoryLine::seq`].
     pub seq: u64,
     /// Inclusive 0-based start column.
     pub col_start: u16,
@@ -1031,6 +1035,9 @@ pub struct TerminalChunk {
     /// Present only when runner's `total_history_lines` changed since the previous frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_history_lines: Option<u64>,
+    /// Present only when runner's `history_oldest_seq` (`evicted_lines`) changed since the previous frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_oldest_seq: Option<u64>,
     /// Present only when runner's `history_generation` changed since the previous frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_generation: Option<u64>,
@@ -1162,12 +1169,18 @@ pub enum ClientResponse {
     TerminalHistoryPage {
         lines: Vec<TerminalHistoryLine>,
         total_history_lines: u64,
+        /// Absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+        #[serde(default)]
+        oldest_seq: u64,
         history_generation: u64,
         has_more: bool,
     },
     TerminalHistorySearchMatches {
         matches: Vec<TerminalHistoryMatch>,
         total_history_lines: u64,
+        /// Absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+        #[serde(default)]
+        oldest_seq: u64,
         history_generation: u64,
         truncated: bool,
     },
@@ -1720,6 +1733,8 @@ pub enum RunnerRequest {
     },
     /// Paginated read of runner-authoritative primary-screen scrollback history.
     ReadHistory {
+        /// Exclusive upper bound using the runner's absolute monotonic line `seq`
+        /// (`evicted_lines + index`). Omit to read the newest page.
         #[serde(default)]
         before_seq: Option<u64>,
         limit: u32,
@@ -1861,6 +1876,9 @@ pub struct RunnerInfo {
     /// Current primary-screen scrollback line count retained by this runner.
     #[serde(default)]
     pub total_history_lines: u64,
+    /// Absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+    #[serde(default)]
+    pub history_oldest_seq: u64,
     /// Monotonic generation incremented on resize reflow, ED3 clear (`\e[3J`), or scrollback shrink.
     #[serde(default)]
     pub history_generation: u64,
@@ -1909,6 +1927,9 @@ pub enum RunnerResponse {
         /// Present only when `total_history_lines` changed since the previous frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_history_lines: Option<u64>,
+        /// Present only when `history_oldest_seq` (`evicted_lines`) changed since the previous frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_oldest_seq: Option<u64>,
         /// Present only when `history_generation` changed since the previous frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         history_generation: Option<u64>,
@@ -1916,12 +1937,18 @@ pub enum RunnerResponse {
     HistoryPage {
         lines: Vec<TerminalHistoryLine>,
         total_history_lines: u64,
+        /// Absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+        #[serde(default)]
+        oldest_seq: u64,
         history_generation: u64,
         has_more: bool,
     },
     SearchMatches {
         matches: Vec<TerminalHistoryMatch>,
         total_history_lines: u64,
+        /// Absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
+        #[serde(default)]
+        oldest_seq: u64,
         history_generation: u64,
         truncated: bool,
     },

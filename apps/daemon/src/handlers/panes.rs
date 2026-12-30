@@ -863,6 +863,7 @@ impl TmatedEngine {
                         detected_agent,
                         detected_agent_checked,
                         total_history_lines,
+                        history_oldest_seq,
                         history_generation,
                     }) => {
                         if data.is_empty()
@@ -870,6 +871,7 @@ impl TmatedEngine {
                             && !detected_agent_checked
                             && working_dir.is_none()
                             && total_history_lines.is_none()
+                            && history_oldest_seq.is_none()
                             && history_generation.is_none()
                             && let Some(deadline) = wait_deadline
                         {
@@ -912,6 +914,7 @@ impl TmatedEngine {
                             exited,
                             exit_code,
                             total_history_lines,
+                            history_oldest_seq,
                             history_generation,
                         });
                     }
@@ -1080,11 +1083,13 @@ impl TmatedEngine {
             Ok(RunnerResponse::HistoryPage {
                 lines,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 has_more,
             }) => ClientResponse::TerminalHistoryPage {
                 lines,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 has_more,
             },
@@ -1153,11 +1158,13 @@ impl TmatedEngine {
             Ok(RunnerResponse::SearchMatches {
                 matches,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 truncated,
             }) => ClientResponse::TerminalHistorySearchMatches {
                 matches,
                 total_history_lines,
+                oldest_seq,
                 history_generation,
                 truncated,
             },

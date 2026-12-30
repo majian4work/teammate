@@ -9,11 +9,15 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{
+    self, Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, Hyperlink,
+    KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode, NamedColor, PrivateMode,
+    Processor, Rgb, StandardCharset, TabulationClearMode,
+};
 
 /// Maximum primary-screen scrollback lines included in a reconnect snapshot.
 pub const MAX_SNAPSHOT_HISTORY_LINES: usize = 500;
@@ -103,6 +107,13 @@ pub struct RunnerVtScreen {
     parser: Processor,
     sink: RunnerEventSink,
     scrollback_limit: u32,
+    /// Monotonic count of primary-screen scrollback lines evicted at the scrollback limit
+    /// within the current `history_generation`. Every retained scrollback line at 0-based
+    /// oldest-first index `idx` has absolute sequence number `seq = evicted_lines + idx`.
+    evicted_lines: u64,
+    /// Top row (0-based) of the active DECSTBM scroll region; tracked so eviction accounting
+    /// only counts rotations that push lines into scrollback (`region.start == 0`).
+    scroll_region_top: usize,
     history_generation: u64,
 }
 
@@ -128,6 +139,8 @@ impl RunnerVtScreen {
             parser: Processor::new(),
             sink,
             scrollback_limit: clamped,
+            evicted_lines: 0,
+            scroll_region_top: 0,
             history_generation: 1,
         }
     }
@@ -141,6 +154,15 @@ impl RunnerVtScreen {
             0
         } else {
             self.term.grid().history_size() as u64
+        }
+    }
+
+    /// Absolute `seq` of the oldest retained primary-screen scrollback line (`evicted_lines`).
+    pub fn history_oldest_seq(&self) -> u64 {
+        if self.is_alt_screen() {
+            0
+        } else {
+            self.evicted_lines
         }
     }
 
@@ -170,38 +192,19 @@ impl RunnerVtScreen {
         });
         if !was_alt && self.term.grid().history_size() < prev_h {
             self.history_generation = self.history_generation.saturating_add(1);
+            self.evicted_lines = 0;
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let was_alt = self.is_alt_screen();
-        let prev_h = if was_alt {
-            0
-        } else {
-            self.term.grid().history_size()
+        let mut tracker = TrackingHandler {
+            term: &mut self.term,
+            scrollback_limit: self.scrollback_limit,
+            evicted_lines: &mut self.evicted_lines,
+            scroll_region_top: &mut self.scroll_region_top,
+            history_generation: &mut self.history_generation,
         };
-        let prev_oldest_fp = if !was_alt && prev_h > 0 && prev_h >= self.scrollback_limit as usize {
-            Some(row_fingerprint(self.term.grid(), Line(-(prev_h as i32))))
-        } else {
-            None
-        };
-
-        self.parser.advance(&mut self.term, bytes);
-
-        if !was_alt && !self.is_alt_screen() {
-            let next_h = self.term.grid().history_size();
-            if next_h < prev_h {
-                // ED3 (`\x1b[3J` / clear) or similar history reset.
-                self.history_generation = self.history_generation.saturating_add(1);
-            } else if let Some(old_fp) = prev_oldest_fp
-                && next_h == prev_h
-                && next_h > 0
-                && row_fingerprint(self.term.grid(), Line(-(next_h as i32))) != old_fp
-            {
-                // Ring eviction at scrollback capacity shifted line sequence numbers.
-                self.history_generation = self.history_generation.saturating_add(1);
-            }
-        }
+        self.parser.advance(&mut tracker, bytes);
     }
 
     pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
@@ -227,16 +230,18 @@ impl RunnerVtScreen {
             rows: new_rows,
         };
         self.term.resize(size);
+        self.scroll_region_top = 0;
         if !was_alt
             && !self.is_alt_screen()
             && (new_cols != prev_cols || self.term.grid().history_size() != prev_h)
         {
             self.history_generation = self.history_generation.saturating_add(1);
+            self.evicted_lines = 0;
         }
     }
 
-    /// Read a page of primary-screen scrollback history ending before `before_seq` (exclusive),
-    /// returned in oldest-to-newest order (`seq` ascending).
+    /// Read a page of primary-screen scrollback history ending before absolute `before_seq`
+    /// (exclusive), returned in oldest-to-newest order (`seq` ascending).
     ///
     /// Enforces server-side caps (`limit <= MAX_HISTORY_PAGE_LIMIT`, serialized payload <= ~1 MB).
     /// When `generation` mismatches the current `history_generation`, ignores `before_seq` and
@@ -246,36 +251,45 @@ impl RunnerVtScreen {
         before_seq: Option<u64>,
         limit: u32,
         generation: Option<u64>,
-    ) -> (Vec<tmate_protocol::TerminalHistoryLine>, u64, u64, bool) {
+    ) -> (
+        Vec<tmate_protocol::TerminalHistoryLine>,
+        u64,
+        u64,
+        u64,
+        bool,
+    ) {
         let cur_gen = self.history_generation;
         if self.is_alt_screen() {
-            return (Vec::new(), 0, cur_gen, false);
+            return (Vec::new(), 0, 0, cur_gen, false);
         }
         let grid = self.term.grid();
         let total = grid.history_size() as u64;
+        let oldest_seq = self.evicted_lines;
         if total == 0 {
-            return (Vec::new(), 0, cur_gen, false);
+            return (Vec::new(), 0, oldest_seq, cur_gen, false);
         }
+        let newest_exclusive = oldest_seq.saturating_add(total);
         let cols = grid.columns();
         let gen_mismatch = generation.is_some_and(|g| g != cur_gen);
         let end_seq = if gen_mismatch {
-            total
+            newest_exclusive
         } else {
-            before_seq.unwrap_or(total).min(total)
+            before_seq.unwrap_or(newest_exclusive).min(newest_exclusive)
         };
-        if end_seq == 0 {
-            return (Vec::new(), total, cur_gen, false);
+        if end_seq <= oldest_seq {
+            return (Vec::new(), total, oldest_seq, cur_gen, false);
         }
 
         let eff_limit = limit.clamp(1, tmate_protocol::MAX_HISTORY_PAGE_LIMIT) as u64;
-        let target_start = end_seq.saturating_sub(eff_limit);
+        let target_start = end_seq.saturating_sub(eff_limit).max(oldest_seq);
 
         let mut rev_lines = Vec::with_capacity((end_seq - target_start) as usize);
         let mut approx_bytes: usize = 0;
         let mut actual_start = end_seq;
 
         for seq in (target_start..end_seq).rev() {
-            let line = Line(-((total - seq) as i32));
+            let idx = seq - oldest_seq;
+            let line = Line(-((total - idx) as i32));
             let mut ansi = String::new();
             let mut cur_style = CellStyle::default();
             write_row(&mut ansi, &mut cur_style, grid, line, cols);
@@ -295,8 +309,8 @@ impl RunnerVtScreen {
         }
 
         rev_lines.reverse();
-        let has_more = actual_start > 0;
-        (rev_lines, total, cur_gen, has_more)
+        let has_more = actual_start > oldest_seq;
+        (rev_lines, total, oldest_seq, cur_gen, has_more)
     }
 
     /// Search primary-screen scrollback history (excludes alternate screen).
@@ -305,14 +319,32 @@ impl RunnerVtScreen {
         query: &str,
         case_sensitive: bool,
         max_matches: Option<u32>,
-    ) -> (Vec<tmate_protocol::TerminalHistoryMatch>, u64, u64, bool) {
+    ) -> (
+        Vec<tmate_protocol::TerminalHistoryMatch>,
+        u64,
+        u64,
+        u64,
+        bool,
+    ) {
         let cur_gen = self.history_generation;
         if self.is_alt_screen() || query.is_empty() {
-            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+            return (
+                Vec::new(),
+                self.total_history_lines(),
+                self.history_oldest_seq(),
+                cur_gen,
+                false,
+            );
         }
         let query = truncate_utf8_bytes(query, tmate_protocol::MAX_HISTORY_SEARCH_QUERY_LEN);
         if query.is_empty() {
-            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+            return (
+                Vec::new(),
+                self.total_history_lines(),
+                self.history_oldest_seq(),
+                cur_gen,
+                false,
+            );
         }
         let cap = max_matches
             .unwrap_or(tmate_protocol::DEFAULT_HISTORY_SEARCH_MAX_MATCHES)
@@ -324,17 +356,25 @@ impl RunnerVtScreen {
             query.to_lowercase()
         };
         if needle.is_empty() {
-            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+            return (
+                Vec::new(),
+                self.total_history_lines(),
+                self.history_oldest_seq(),
+                cur_gen,
+                false,
+            );
         }
 
         let grid = self.term.grid();
         let total = grid.history_size() as u64;
+        let oldest_seq = self.evicted_lines;
         let cols = grid.columns();
         let mut matches = Vec::new();
         let mut truncated = false;
 
-        'outer: for seq in 0..total {
-            let line = Line(-((total - seq) as i32));
+        'outer: for idx in 0..total {
+            let seq = oldest_seq.saturating_add(idx);
+            let line = Line(-((total - idx) as i32));
             let row = &grid[line];
             let mut text = String::with_capacity(cols);
             let mut byte_to_col: Vec<u16> = Vec::with_capacity(cols);
@@ -407,7 +447,7 @@ impl RunnerVtScreen {
             }
         }
 
-        (matches, total, cur_gen, truncated)
+        (matches, total, oldest_seq, cur_gen, truncated)
     }
 
     /// Serialize the exact current terminal state (primary or alternate screen, scrollback,
@@ -638,18 +678,308 @@ fn named_color_sgr_code(named: NamedColor, is_bg: bool) -> Option<u8> {
     Some(if is_bg { base + 10 } else { base })
 }
 
-fn row_fingerprint(
-    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
-    line: Line,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let row = &grid[line];
-    let cols = grid.columns();
-    for c in 0..cols {
-        row[Column(c)].c.hash(&mut hasher);
+/// Thin `vte::ansi::Handler` wrapper around `alacritty_terminal::Term` that counts exact
+/// primary-screen scrollback ring evictions without content hashing, so `seq = evicted_lines + idx`
+/// stays strictly monotonic even for blank or identical repeated lines.
+struct TrackingHandler<'a> {
+    term: &'a mut Term<RunnerEventSink>,
+    scrollback_limit: u32,
+    evicted_lines: &'a mut u64,
+    scroll_region_top: &'a mut usize,
+    history_generation: &'a mut u64,
+}
+
+impl TrackingHandler<'_> {
+    #[inline]
+    fn run_with_eviction_tracking(
+        &mut self,
+        may_push_history: bool,
+        max_push: usize,
+        f: impl FnOnce(&mut Term<RunnerEventSink>),
+    ) {
+        if !may_push_history || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            f(self.term);
+            return;
+        }
+        let prev_h = self.term.grid().history_size();
+        let limit = self.scrollback_limit as usize;
+        if prev_h == 0 || limit == 0 || prev_h.saturating_add(max_push) <= limit {
+            f(self.term);
+            return;
+        }
+        // `alacritty_terminal::grid::Grid::scroll_up` increments `display_offset` by the exact
+        // `positions` rotated whenever `display_offset != 0` (capped at `max_scroll_limit`).
+        self.term.scroll_display(Scroll::Delta(1));
+        let armed_offset = self.term.grid().display_offset();
+        f(self.term);
+        let after_offset = self.term.grid().display_offset();
+        if after_offset != 0 {
+            self.term.scroll_display(Scroll::Bottom);
+        }
+        let next_h = self.term.grid().history_size();
+        let pushed = after_offset.saturating_sub(armed_offset);
+        let grew = next_h.saturating_sub(prev_h);
+        let evicted = pushed.saturating_sub(grew);
+        if evicted > 0 {
+            *self.evicted_lines = self.evicted_lines.saturating_add(evicted as u64);
+        }
     }
-    hasher.finish()
+}
+
+impl Handler for TrackingHandler<'_> {
+    fn set_title(&mut self, title: Option<String>) {
+        self.term.set_title(title);
+    }
+    fn set_cursor_style(&mut self, style: Option<CursorStyle>) {
+        self.term.set_cursor_style(style);
+    }
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        self.term.set_cursor_shape(shape);
+    }
+    fn input(&mut self, c: char) {
+        let may_push = *self.scroll_region_top == 0;
+        self.run_with_eviction_tracking(may_push, 1, |t| t.input(c));
+    }
+    fn goto(&mut self, line: i32, col: usize) {
+        self.term.goto(line, col);
+    }
+    fn goto_line(&mut self, line: i32) {
+        self.term.goto_line(line);
+    }
+    fn goto_col(&mut self, col: usize) {
+        self.term.goto_col(col);
+    }
+    fn insert_blank(&mut self, count: usize) {
+        self.term.insert_blank(count);
+    }
+    fn move_up(&mut self, lines: usize) {
+        self.term.move_up(lines);
+    }
+    fn move_down(&mut self, lines: usize) {
+        self.term.move_down(lines);
+    }
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        self.term.identify_terminal(intermediate);
+    }
+    fn device_status(&mut self, arg: usize) {
+        self.term.device_status(arg);
+    }
+    fn move_forward(&mut self, col: usize) {
+        self.term.move_forward(col);
+    }
+    fn move_backward(&mut self, col: usize) {
+        self.term.move_backward(col);
+    }
+    fn move_down_and_cr(&mut self, row: usize) {
+        self.term.move_down_and_cr(row);
+    }
+    fn move_up_and_cr(&mut self, row: usize) {
+        self.term.move_up_and_cr(row);
+    }
+    fn put_tab(&mut self, count: u16) {
+        self.term.put_tab(count);
+    }
+    fn backspace(&mut self) {
+        self.term.backspace();
+    }
+    fn carriage_return(&mut self) {
+        self.term.carriage_return();
+    }
+    fn linefeed(&mut self) {
+        let may_push = *self.scroll_region_top == 0;
+        self.run_with_eviction_tracking(may_push, 1, |t| t.linefeed());
+    }
+    fn bell(&mut self) {
+        self.term.bell();
+    }
+    fn substitute(&mut self) {
+        self.term.substitute();
+    }
+    fn newline(&mut self) {
+        let may_push = *self.scroll_region_top == 0;
+        self.run_with_eviction_tracking(may_push, 1, |t| t.newline());
+    }
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop();
+    }
+    fn scroll_up(&mut self, lines: usize) {
+        let may_push = *self.scroll_region_top == 0;
+        let max_push = lines.min(self.term.screen_lines());
+        self.run_with_eviction_tracking(may_push, max_push, |t| t.scroll_up(lines));
+    }
+    fn scroll_down(&mut self, lines: usize) {
+        self.term.scroll_down(lines);
+    }
+    fn insert_blank_lines(&mut self, lines: usize) {
+        self.term.insert_blank_lines(lines);
+    }
+    fn delete_lines(&mut self, lines: usize) {
+        let may_push = self.term.grid().cursor.point.line == Line(0);
+        let max_push = lines.min(self.term.screen_lines());
+        self.run_with_eviction_tracking(may_push, max_push, |t| t.delete_lines(lines));
+    }
+    fn erase_chars(&mut self, count: usize) {
+        self.term.erase_chars(count);
+    }
+    fn delete_chars(&mut self, count: usize) {
+        self.term.delete_chars(count);
+    }
+    fn move_backward_tabs(&mut self, count: u16) {
+        self.term.move_backward_tabs(count);
+    }
+    fn move_forward_tabs(&mut self, count: u16) {
+        self.term.move_forward_tabs(count);
+    }
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position();
+    }
+    fn restore_cursor_position(&mut self) {
+        self.term.restore_cursor_position();
+    }
+    fn clear_line(&mut self, mode: LineClearMode) {
+        self.term.clear_line(mode);
+    }
+    fn clear_screen(&mut self, mode: ClearMode) {
+        match mode {
+            ClearMode::All => {
+                let max_push = self.term.screen_lines();
+                self.run_with_eviction_tracking(true, max_push, |t| t.clear_screen(mode));
+            }
+            ClearMode::Saved => {
+                let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+                let prev_h = self.term.grid().history_size();
+                self.term.clear_screen(mode);
+                if !was_alt && (prev_h > 0 || *self.evicted_lines > 0) {
+                    *self.history_generation = self.history_generation.saturating_add(1);
+                    *self.evicted_lines = 0;
+                }
+            }
+            _ => {
+                self.term.clear_screen(mode);
+            }
+        }
+    }
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        self.term.clear_tabs(mode);
+    }
+    fn set_tabs(&mut self, interval: u16) {
+        self.term.set_tabs(interval);
+    }
+    fn reset_state(&mut self) {
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let prev_h = self.term.grid().history_size();
+        self.term.reset_state();
+        *self.scroll_region_top = 0;
+        if !was_alt && (prev_h > 0 || *self.evicted_lines > 0) {
+            *self.history_generation = self.history_generation.saturating_add(1);
+            *self.evicted_lines = 0;
+        }
+    }
+    fn reverse_index(&mut self) {
+        self.term.reverse_index();
+    }
+    fn terminal_attribute(&mut self, attr: Attr) {
+        self.term.terminal_attribute(attr);
+    }
+    fn set_mode(&mut self, mode: Mode) {
+        self.term.set_mode(mode);
+    }
+    fn unset_mode(&mut self, mode: Mode) {
+        self.term.unset_mode(mode);
+    }
+    fn report_mode(&mut self, mode: Mode) {
+        self.term.report_mode(mode);
+    }
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.term.set_private_mode(mode);
+        if was_alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            *self.scroll_region_top = 0;
+        }
+    }
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.term.unset_private_mode(mode);
+        if was_alt != self.term.mode().contains(TermMode::ALT_SCREEN) {
+            *self.scroll_region_top = 0;
+        }
+    }
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        self.term.report_private_mode(mode);
+    }
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let eff_bottom = bottom.unwrap_or_else(|| self.term.screen_lines());
+        if top < eff_bottom {
+            *self.scroll_region_top = top.saturating_sub(1).min(self.term.screen_lines());
+        }
+        self.term.set_scrolling_region(top, bottom);
+    }
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode();
+    }
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode();
+    }
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.term.set_active_charset(index);
+    }
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.term.configure_charset(index, charset);
+    }
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        self.term.set_color(index, color);
+    }
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        self.term.dynamic_color_sequence(prefix, index, terminator);
+    }
+    fn reset_color(&mut self, index: usize) {
+        self.term.reset_color(index);
+    }
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        self.term.clipboard_store(clipboard, base64);
+    }
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        self.term.clipboard_load(clipboard, terminator);
+    }
+    fn decaln(&mut self) {
+        self.term.decaln();
+    }
+    fn push_title(&mut self) {
+        self.term.push_title();
+    }
+    fn pop_title(&mut self) {
+        self.term.pop_title();
+    }
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels();
+    }
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars();
+    }
+    fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
+        self.term.set_hyperlink(hyperlink);
+    }
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode();
+    }
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        self.term.push_keyboard_mode(mode);
+    }
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        self.term.pop_keyboard_modes(to_pop);
+    }
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(mode, behavior);
+    }
+    fn set_modify_other_keys(&mut self, mode: ansi::ModifyOtherKeys) {
+        self.term.set_modify_other_keys(mode);
+    }
+    fn report_modify_other_keys(&mut self) {
+        self.term.report_modify_other_keys();
+    }
+    fn set_scp(&mut self, char_path: ansi::ScpCharPath, update_mode: ansi::ScpUpdateMode) {
+        self.term.set_scp(char_path, update_mode);
+    }
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -738,23 +1068,24 @@ mod tests {
         let gen1 = vt.history_generation();
 
         // First page (newest, limit capped at 500 even if caller asks for 999).
-        let (p1, t1, g1, has_more1) = vt.read_history_page(None, 999, Some(gen1));
+        let (p1, t1, oldest1, g1, has_more1) = vt.read_history_page(None, 999, Some(gen1));
         assert_eq!(p1.len(), 500);
         assert_eq!(t1, total);
+        assert_eq!(oldest1, 0);
         assert_eq!(g1, gen1);
         assert!(has_more1);
         assert_eq!(p1.last().unwrap().seq, total - 1);
         assert_eq!(p1.first().unwrap().seq, total - 500);
 
         // Second page before p1.first.
-        let (p2, _, _, has_more2) =
+        let (p2, _, _, _, has_more2) =
             vt.read_history_page(Some(p1.first().unwrap().seq), 500, Some(gen1));
         assert_eq!(p2.len(), 500);
         assert!(has_more2);
         assert_eq!(p2.last().unwrap().seq + 1, p1.first().unwrap().seq);
 
         // Last page reaches seq 0 with has_more == false.
-        let (p3, _, _, has_more3) =
+        let (p3, _, _, _, has_more3) =
             vt.read_history_page(Some(p2.first().unwrap().seq), 500, Some(gen1));
         assert!(!p3.is_empty());
         assert!(!has_more3);
@@ -762,7 +1093,7 @@ mod tests {
         assert!(p3.first().unwrap().ansi.contains("line-0000"));
 
         // Generation mismatch ignores stale before_seq and resets to newest page.
-        let (pm, _, gm, _) = vt.read_history_page(Some(10), 100, Some(gen1 + 99));
+        let (pm, _, _, gm, _) = vt.read_history_page(Some(10), 100, Some(gen1 + 99));
         assert_eq!(gm, gen1);
         assert_eq!(pm.len(), 100);
         assert_eq!(pm.last().unwrap().seq, total - 1);
@@ -781,9 +1112,9 @@ mod tests {
         assert!(vt.is_alt_screen());
         assert_eq!(vt.history_generation(), g0);
         assert_eq!(vt.total_history_lines(), 0);
-        let (alt_lines, _, _, _) = vt.read_history_page(None, 50, None);
+        let (alt_lines, _, _, _, _) = vt.read_history_page(None, 50, None);
         assert!(alt_lines.is_empty());
-        let (alt_matches, _, _, _) = vt.search_history("alt", false, None);
+        let (alt_matches, _, _, _, _) = vt.search_history("alt", false, None);
         assert!(alt_matches.is_empty());
         vt.feed(b"\x1b[?1049l");
         assert!(!vt.is_alt_screen());
@@ -816,16 +1147,92 @@ mod tests {
                 vt.feed(format!("ok-{i}\r\n").as_bytes());
             }
         }
-        let (matches, total, _, truncated) = vt.search_history("error", false, Some(100));
+        let (matches, total, oldest, _, truncated) = vt.search_history("error", false, Some(100));
         assert!(total >= 110);
+        assert_eq!(oldest, 0);
         assert!(!truncated);
         assert!(matches.len() >= 10);
 
-        let (cs_matches, _, _, _) = vt.search_history("error", true, Some(100));
+        let (cs_matches, _, _, _, _) = vt.search_history("error", true, Some(100));
         assert!(cs_matches.is_empty());
 
-        let (capped, _, _, was_truncated) = vt.search_history("ERROR", true, Some(3));
+        let (capped, _, _, _, was_truncated) = vt.search_history("ERROR", true, Some(3));
         assert_eq!(capped.len(), 3);
         assert!(was_truncated);
+    }
+
+    #[test]
+    fn absolute_seq_stays_stable_across_blank_and_repeated_line_evictions() {
+        let mut vt = RunnerVtScreen::new_with_scrollback(60, 8, 1000);
+        let gen0 = vt.history_generation();
+
+        // Fill past the 1,000-line scrollback limit with identical blank lines, then identical
+        // repeated lines, then a unique marker line, then more lines so the marker sits in history.
+        for _ in 0..1050 {
+            vt.feed(b"\r\n");
+        }
+        for _ in 0..120 {
+            vt.feed(b"identical-repeated-line\r\n");
+        }
+        vt.feed(b"FU71-ANCHOR-MARKER\r\n");
+        for _ in 0..50 {
+            vt.feed(b"identical-repeated-line\r\n");
+        }
+
+        assert_eq!(vt.total_history_lines(), 1000);
+        assert_eq!(
+            vt.history_generation(),
+            gen0,
+            "normal ring eviction must not bump history_generation"
+        );
+        let oldest_before = vt.history_oldest_seq();
+        assert!(
+            oldest_before > 200,
+            "expected >200 evicted lines, got {oldest_before}"
+        );
+
+        // Locate the marker's absolute seq via search and verify read_history_page returns it at
+        // the exact same seq.
+        let (m_before, _, o1, g1, _) = vt.search_history("FU71-ANCHOR-MARKER", true, Some(10));
+        assert_eq!(g1, gen0);
+        assert_eq!(o1, oldest_before);
+        assert_eq!(m_before.len(), 1);
+        let anchor_seq = m_before[0].seq;
+        let (page_before, _, _, _, _) = vt.read_history_page(Some(anchor_seq + 1), 1, Some(gen0));
+        assert_eq!(page_before.len(), 1);
+        assert_eq!(page_before[0].seq, anchor_seq);
+        assert!(page_before[0].ansi.contains("FU71-ANCHOR-MARKER"));
+
+        // Push 150 more identical blank lines and 150 more identical repeated lines over the limit.
+        // Previously, oldest-line hashing missed identical lines and shifted all seqs silently.
+        for _ in 0..150 {
+            vt.feed(b"\r\n");
+        }
+        for _ in 0..150 {
+            vt.feed(b"identical-repeated-line\r\n");
+        }
+
+        assert_eq!(vt.total_history_lines(), 1000);
+        assert_eq!(vt.history_generation(), gen0);
+        assert_eq!(vt.history_oldest_seq(), oldest_before + 300);
+
+        // The anchor line must still live at the exact same absolute `anchor_seq`.
+        let (m_after, _, o2, g2, _) = vt.search_history("FU71-ANCHOR-MARKER", true, Some(10));
+        assert_eq!(g2, gen0);
+        assert_eq!(o2, oldest_before + 300);
+        assert_eq!(m_after.len(), 1);
+        assert_eq!(m_after[0].seq, anchor_seq);
+
+        let (page_after, _, _, _, has_more) =
+            vt.read_history_page(Some(anchor_seq + 1), 1, Some(gen0));
+        assert_eq!(page_after.len(), 1);
+        assert_eq!(page_after[0].seq, anchor_seq);
+        assert!(page_after[0].ansi.contains("FU71-ANCHOR-MARKER"));
+        assert!(has_more);
+
+        // Requesting strictly before oldest_seq returns empty with has_more == false.
+        let (empty, _, _, _, more_before_oldest) = vt.read_history_page(Some(o2), 50, Some(gen0));
+        assert!(empty.is_empty());
+        assert!(!more_before_oldest);
     }
 }

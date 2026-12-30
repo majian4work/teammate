@@ -635,6 +635,7 @@ fn l0_runner_golden_snapshots_match() {
             detected_agent: None,
             detected_agent_checked: false,
             total_history_lines: None,
+            history_oldest_seq: None,
             history_generation: None,
         },
     );
