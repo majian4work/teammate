@@ -190,4 +190,7 @@ Every contributor and agent MUST check these concrete anti-patterns before marki
    - Never import or embed L1/L2 business types (`tmate_domain::*`, `DaemonStatus`, `ServerRecord`, `ServerCapabilities`, `VersionVector`, `ClientRequest`, etc.) in `protocol::l0`, and never rename/remove/retype L0 wire fields inside the ≥ 12-month / ≥ 2-minor compatibility window.
    - Always treat L1/L2 `ProtocolMismatch` distinctly from transport errors: never auto-spawn retry loops when a daemon is already running on an incompatible version.
    - Any L0 wire change MUST update golden JSON snapshots and pass cross-version tests.
+9. **Never Drop L3 `extra` Unknown Fields (`crates/domain`, `crates/mesh-sync`, `apps/daemon`)**:
+   - Every replicated/persisted L3 struct in `crates/domain` MUST carry `#[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")] pub extra: serde_json::Map<String, serde_json::Value>` (enforced by `l3_structs_static_guard_all_carry_serde_flatten_extra`).
+   - When updating, sanitizing, or merging an existing L3 record in `crates/mesh-sync` or `apps/daemon`, mutate the loaded record in-place or explicitly copy `existing.extra`; never wipe unknown fields with a fresh `..Default::default()` reconstruction.
 
