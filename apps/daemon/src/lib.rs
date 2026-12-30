@@ -2567,7 +2567,7 @@ impl TmatedEngine {
                             .await;
                         if let ClientResponse::Workspace(mut ws) = resp {
                             ws.primary_server_id = server_id;
-                            let _ = self.store.upsert_workspace(&ws);
+                            let _ = self.persist_remote_workspace_mirror(&ws);
                             return ClientResponse::Workspace(ws);
                         }
                         return resp;

@@ -1,6 +1,53 @@
 use crate::*;
 
 impl TmatedEngine {
+    /// Persist an owner-local workspace record and append a `"workspace"` causal event.
+    pub(crate) fn persist_local_workspace(
+        &self,
+        ws: &tmate_domain::WorkspaceRecord,
+    ) -> Result<(), tmate_storage::StorageError> {
+        self.store.upsert_workspace(ws)?;
+        if self.is_local_server_id(&ws.primary_server_id)
+            && let Ok(payload) = serde_json::to_string(ws)
+        {
+            let _ =
+                self.store
+                    .append_local_causal_event(&self.node_id, "workspace", &ws.id, &payload);
+        }
+        Ok(())
+    }
+
+    /// Persist a mirrored workspace belonging to a remote peer without emitting a causal event.
+    pub(crate) fn persist_remote_workspace_mirror(
+        &self,
+        ws: &tmate_domain::WorkspaceRecord,
+    ) -> Result<(), tmate_storage::StorageError> {
+        self.store.upsert_workspace(ws)
+    }
+
+    /// Delete an owner-local workspace and its panes and emit a `"workspace_deleted"` tombstone.
+    pub(crate) fn delete_local_workspace_and_panes(
+        &self,
+        workspace_id: &str,
+    ) -> Result<usize, tmate_storage::StorageError> {
+        let is_owner = self
+            .store
+            .get_workspace(workspace_id)
+            .ok()
+            .flatten()
+            .is_none_or(|ws| self.is_local_server_id(&ws.primary_server_id));
+        let deleted = self.store.delete_workspace_and_panes(workspace_id)?;
+        if is_owner {
+            let _ = self.store.append_local_causal_event(
+                &self.node_id,
+                "workspace_deleted",
+                workspace_id,
+                "{}",
+            );
+        }
+        Ok(deleted)
+    }
+
     pub(crate) async fn handle_list_workspace_files(
         &self,
         working_dir: String,
@@ -338,15 +385,9 @@ impl TmatedEngine {
                 } else {
                     ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
                 }
-                if let Err(e) = self.store.upsert_workspace(&ws) {
+                if let Err(e) = self.persist_local_workspace(&ws) {
                     return err_resp("storage", e);
                 }
-                let _ = self.store.append_local_causal_event(
-                    &self.node_id,
-                    "workspace",
-                    &ws.id,
-                    &serde_json::to_string(&ws).unwrap_or_default(),
-                );
                 self.emit_event(
                     "workspace.scanned",
                     &ws.id,
@@ -383,22 +424,16 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.store.upsert_workspace(&updated);
+                let _ = self.persist_remote_workspace_mirror(&updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;
         }
         ws.auto_checkpoint_enabled = enabled;
         ws.updated_at = Utc::now();
-        if let Err(e) = self.store.upsert_workspace(&ws) {
+        if let Err(e) = self.persist_local_workspace(&ws) {
             return err_resp("storage", e);
         }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "workspace",
-            &ws.id,
-            &serde_json::to_string(&ws).unwrap_or_default(),
-        );
         self.emit_event(
             "workspace.checkpoint_policy",
             &ws.id,
@@ -525,7 +560,7 @@ impl TmatedEngine {
                     }) => {
                         if let Some(mut remote_ws) = workspace {
                             remote_ws.primary_server_id = target_server_id.clone();
-                            let _ = self.store.upsert_workspace(&remote_ws);
+                            let _ = self.persist_remote_workspace_mirror(&remote_ws);
                         }
                         (target_path, patches_applied)
                     }
@@ -577,7 +612,7 @@ impl TmatedEngine {
                 if let Ok(new_ws) =
                     scan_workspace(&target_server_id, &target_dir, Some(ws.name.clone()))
                 {
-                    let _ = self.store.upsert_workspace(&new_ws);
+                    let _ = self.persist_local_workspace(&new_ws);
                 }
                 (target_dir.to_string_lossy().to_string(), patches)
             };
@@ -586,7 +621,7 @@ impl TmatedEngine {
         let target_server_label = self.display_server_slug(&target_server_id);
         ws.ownership = WorkspaceOwnership::HandedOffReadOnly;
         ws.updated_at = Utc::now();
-        let _ = self.store.upsert_workspace(&ws);
+        let _ = self.persist_local_workspace(&ws);
 
         let report = HandoffReport {
             workspace_id: ws.id.clone(),
@@ -962,7 +997,7 @@ impl TmatedEngine {
             Err(e) => return err_resp("self_evolve_join", e),
         }
 
-        if let Err(e) = self.store.delete_workspace_and_panes(&workspace_id) {
+        if let Err(e) = self.delete_local_workspace_and_panes(&workspace_id) {
             return err_resp("store_error", e);
         }
 
@@ -1035,16 +1070,10 @@ impl TmatedEngine {
         }
         ws.name = auto_name;
         ws.updated_at = Utc::now();
-        if let Err(e) = self.store.upsert_workspace(&ws) {
+        if let Err(e) = self.persist_local_workspace(&ws) {
             tracing::warn!(workspace_id = %ws.id, "failed to persist workspace auto-name: {e}");
             return;
         }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "workspace",
-            &ws.id,
-            &serde_json::to_string(&ws).unwrap_or_default(),
-        );
         self.emit_event(
             "workspace.updated",
             &ws.id,
@@ -1113,7 +1142,7 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.store.upsert_workspace(&updated);
+                let _ = self.persist_remote_workspace_mirror(&updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;
@@ -1149,15 +1178,9 @@ impl TmatedEngine {
         }
         ws.updated_at = Utc::now();
 
-        if let Err(e) = self.store.upsert_workspace(&ws) {
+        if let Err(e) = self.persist_local_workspace(&ws) {
             return err_resp("storage", e);
         }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "workspace",
-            &ws.id,
-            &serde_json::to_string(&ws).unwrap_or_default(),
-        );
         self.emit_event(
             "workspace.renamed",
             &ws.id,

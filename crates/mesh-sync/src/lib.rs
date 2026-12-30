@@ -2503,6 +2503,19 @@ impl MeshSyncEngine {
         })
     }
 
+    fn is_origin_owner(&self, origin_node_id: &str, owning_server_id: &str) -> bool {
+        if origin_node_id == self.local_node_id {
+            owning_server_id == "local" || owning_server_id == self.local_node_id
+        } else {
+            if owning_server_id == "local" || owning_server_id == self.local_node_id {
+                return false;
+            }
+            owning_server_id == origin_node_id
+                || self.resolve_origin_server_id(origin_node_id).as_deref()
+                    == Some(owning_server_id)
+        }
+    }
+
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         // Apply `"server"` events first so remote `origin_node_id -> server_id` mappings are
@@ -2675,6 +2688,20 @@ impl MeshSyncEngine {
                     }
                     "team_deleted" => {
                         let _ = self.store.delete_team(&ev.entity_id);
+                    }
+                    "workspace_deleted" => {
+                        if let Ok(Some(ws)) = self.store.get_workspace(&ev.entity_id)
+                            && self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id)
+                        {
+                            let _ = self.store.delete_workspace_and_panes(&ev.entity_id);
+                        }
+                    }
+                    "pane_deleted" => {
+                        if let Ok(Some(pane)) = self.store.get_pane(&ev.entity_id)
+                            && self.is_origin_owner(&ev.origin_node_id, &pane.server_id)
+                        {
+                            let _ = self.store.delete_pane(&ev.entity_id);
+                        }
                     }
                     "team_message" => {
                         if let Ok(msg) =
@@ -4169,6 +4196,124 @@ mod tests {
         };
         engine.handle_incoming(gossip2).unwrap();
         assert!(store.get_server("dvt02").unwrap().is_some());
+    }
+
+    #[test]
+    fn workspace_and_pane_tombstones_require_owner_and_unknown_types_are_ignored() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let owner_node = "node-peer-a";
+        let impostor_node = "node-peer-b";
+        store
+            .upsert_server(&ServerRecord {
+                id: "peer-a".into(),
+                node_id: Some(owner_node.into()),
+                display_name: "peer-a".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let now = Utc::now();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-peer-a".into(),
+                name: "repo".into(),
+                primary_server_id: "peer-a".into(),
+                root_path: "/home/u/repo".into(),
+                workspace_num: 1,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pane(&tmate_domain::PaneRecord {
+                id: "pane-peer-a".into(),
+                server_id: "peer-a".into(),
+                workspace_id: "ws-peer-a".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                status: tmate_domain::PaneStatus::Running,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pane(&tmate_domain::PaneRecord {
+                id: "pane-standalone".into(),
+                server_id: "peer-a".into(),
+                workspace_id: "ws-other".into(),
+                workspace_num: 2,
+                tab_num: 1,
+                pane_num: 1,
+                status: tmate_domain::PaneStatus::Running,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Impostor tombstones MUST be ignored.
+        let forged_ws = CausalEvent {
+            origin_node_id: impostor_node.into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now(impostor_node),
+            entity_type: "workspace_deleted".into(),
+            entity_id: "ws-peer-a".into(),
+            payload_json: "{}".into(),
+        };
+        let forged_pane = CausalEvent {
+            origin_node_id: impostor_node.into(),
+            origin_seq: 2,
+            hlc: tmate_domain::HlcTimestamp::now(impostor_node),
+            entity_type: "pane_deleted".into(),
+            entity_id: "pane-standalone".into(),
+            payload_json: "{}".into(),
+        };
+        // Unknown future entity_type (N-1 forward-compat) MUST succeed cleanly as a no-op.
+        let unknown_future = CausalEvent {
+            origin_node_id: owner_node.into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now(owner_node),
+            entity_type: "future_tombstone_v99".into(),
+            entity_id: "id-1".into(),
+            payload_json: "{}".into(),
+        };
+        engine
+            .apply_causal_batch(&[forged_ws, forged_pane, unknown_future])
+            .unwrap();
+        assert!(store.get_workspace("ws-peer-a").unwrap().is_some());
+        assert!(store.get_pane("pane-peer-a").unwrap().is_some());
+        assert!(store.get_pane("pane-standalone").unwrap().is_some());
+
+        // Authentic owner tombstones MUST delete workspace (+ its panes) and standalone pane.
+        let owner_ws_del = CausalEvent {
+            origin_node_id: owner_node.into(),
+            origin_seq: 2,
+            hlc: tmate_domain::HlcTimestamp::now(owner_node),
+            entity_type: "workspace_deleted".into(),
+            entity_id: "ws-peer-a".into(),
+            payload_json: "{}".into(),
+        };
+        let owner_pane_del = CausalEvent {
+            origin_node_id: owner_node.into(),
+            origin_seq: 3,
+            hlc: tmate_domain::HlcTimestamp::now(owner_node),
+            entity_type: "pane_deleted".into(),
+            entity_id: "pane-standalone".into(),
+            payload_json: "{}".into(),
+        };
+        engine
+            .apply_causal_batch(&[owner_ws_del, owner_pane_del])
+            .unwrap();
+        assert!(store.get_workspace("ws-peer-a").unwrap().is_none());
+        assert!(store.get_pane("pane-peer-a").unwrap().is_none());
+        assert!(store.get_pane("pane-standalone").unwrap().is_none());
     }
 
     #[test]

@@ -1133,7 +1133,7 @@ impl TmatedEngine {
             scan_workspace(&self.node_id, &target_dir, Some(workspace_name.clone()))
                 .ok()
                 .inspect(|ws| {
-                    let _ = self.store.upsert_workspace(ws);
+                    let _ = self.persist_local_workspace(ws);
                 })
         };
         self.emit_event(

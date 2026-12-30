@@ -1447,6 +1447,29 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_pane(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing = conn
+            .query_row(
+                "SELECT payload_json FROM panes WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<PaneRecord>(&raw).ok());
+        let deleted = conn.execute("DELETE FROM panes WHERE id = ?1", params![id])? > 0;
+        drop(conn);
+        if deleted && let Some(pane) = existing {
+            self.release_recent_alloc(&format!("t:{}", pane.workspace_id), pane.tab_num);
+            self.release_recent_alloc(
+                &format!("p:{}:{}", pane.workspace_id, pane.tab_num),
+                pane.pane_num,
+            );
+            self.release_recent_alloc(&format!("w:{}", pane.server_id), pane.workspace_num);
+        }
+        Ok(deleted)
+    }
+
     pub fn get_pane(&self, id: &str) -> Result<Option<PaneRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let raw: Option<String> = conn

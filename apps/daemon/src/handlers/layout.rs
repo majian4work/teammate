@@ -32,16 +32,10 @@ impl TmatedEngine {
     }
 
     fn persist_workspace_layout_change(&self, ws: &WorkspaceRecord, reason: &str) {
-        if let Err(e) = self.store.upsert_workspace(ws) {
+        if let Err(e) = self.persist_local_workspace(ws) {
             tracing::warn!(workspace_id = %ws.id, "failed to persist tab layout: {e}");
             return;
         }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "workspace",
-            &ws.id,
-            &serde_json::to_string(ws).unwrap_or_default(),
-        );
         self.emit_event(
             "workspace.layout_updated",
             &ws.id,
@@ -261,7 +255,7 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.store.upsert_workspace(&updated);
+                let _ = self.persist_remote_workspace_mirror(&updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;
@@ -312,15 +306,9 @@ impl TmatedEngine {
             }
         }
         ws.updated_at = now;
-        if let Err(e) = self.store.upsert_workspace(&ws) {
+        if let Err(e) = self.persist_local_workspace(&ws) {
             return err_resp("storage", e);
         }
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "workspace",
-            &ws.id,
-            &serde_json::to_string(&ws).unwrap_or_default(),
-        );
         self.emit_event(
             "workspace.layout_updated",
             &ws.id,
