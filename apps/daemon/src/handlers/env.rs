@@ -551,9 +551,7 @@ impl TmatedEngine {
 
         match doc_setting {
             Some(setting) => {
-                setting.enabled
-                    && setting.source_node_id.as_deref() == Some(self.node_id.as_str())
-                    && local_detected.1
+                setting.enabled && setting.source_node_id.as_deref() == Some(self.node_id.as_str())
             }
             None => local_detected.0 && local_detected.1,
         }
@@ -569,7 +567,37 @@ impl TmatedEngine {
         if *guard == vars {
             return (false, self.remote_env_generation.load(Ordering::SeqCst));
         }
+        let has_gh_token = vars.contains_key("GH_TOKEN");
         *guard = vars;
+        drop(guard);
+
+        // If this node is actively providing an ephemeral `GH_TOKEN` and no explicit
+        // `GithubCli` source is recorded yet in the in-memory `SharedUserSettingsDoc`,
+        // bind this node as the source (without marking `is_holder` / writing disk) so
+        // receiving peers can authorize `SyncDynamicVars` under the A2 mTLS check.
+        if has_gh_token {
+            let editor_label = self.local_editor_label();
+            let mut us = self.user_settings.write().expect("user_settings lock");
+            if us
+                .doc
+                .dynamic_cred(tmate_domain::DynamicCredentialKind::GithubCli)
+                .is_none()
+            {
+                let stamp = us.next_stamp(&self.node_id, &editor_label);
+                let mut patch = tmate_domain::SharedUserSettingsPatch::default();
+                patch.dynamic_creds.insert(
+                    tmate_domain::DynamicCredentialKind::GithubCli,
+                    tmate_domain::DynamicCredSetting {
+                        enabled: true,
+                        source_node_id: Some(self.node_id.clone()),
+                        source_label: Some(editor_label),
+                    },
+                );
+                us.doc.apply_patch(patch, stamp);
+                us.hydrated = true;
+            }
+        }
+
         let next_gen = self
             .remote_env_generation
             .fetch_add(1, Ordering::SeqCst)
