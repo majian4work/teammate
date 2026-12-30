@@ -867,14 +867,19 @@ pub(crate) fn build_ssh_probe_remote_cmd() -> String {
     )
 }
 
-/// Unescape octal byte sequences (`\200`..`\377`) emitted by OpenSSH's `vis()`/`strnvis()`
-/// when formatting non-ASCII OS error messages on stderr. Only high-bit octal escapes
-/// (`>= 0o200`) are unescaped so Windows paths such as `C:\123\foo` stay untouched.
+/// Unescape byte sequences emitted by OpenSSH's `vis()`/`strnvis(VIS_SAFE|VIS_OCTAL)`
+/// when formatting stderr messages. Scans left-to-right: doubled `\\` produces a single
+/// literal `\`, and a fresh `\` followed by a high-bit octal sequence (`\200`..`\377`)
+/// decodes to that raw byte. Low-bit numeric components (`< 0o200`) and escaped Windows
+/// paths like `C:\\keys\\2024\\300_x\\id` are preserved intact.
 pub(crate) fn unescape_openssh_octal(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if raw[i] == b'\\'
+        if raw[i] == b'\\' && i + 1 < raw.len() && raw[i + 1] == b'\\' {
+            out.push(b'\\');
+            i += 2;
+        } else if raw[i] == b'\\'
             && i + 3 < raw.len()
             && matches!(raw[i + 1], b'2' | b'3')
             && (b'0'..=b'7').contains(&raw[i + 2])
@@ -1964,12 +1969,18 @@ Host gpu-02 gpu-03 *.internal
             ]
         );
 
-        // Windows paths with numeric directories (< 0o200) must not be corrupted.
-        let win_path = br"Load key C:\123\045\id_ed25519: Permission denied";
+        // OpenSSH strnvis doubles literal backslashes (`\\`); numeric directory components
+        // starting with 2xx/3xx (e.g. `2024`, `300_x`) must NOT be misdecoded as octal escapes.
+        let win_path = br"Load key C:\\keys\\2024\\300_x\\123\\id_ed25519: Permission denied";
         assert_eq!(
             decode_ssh_output(win_path),
-            r"Load key C:\123\045\id_ed25519: Permission denied"
+            r"Load key C:\keys\2024\300_x\123\id_ed25519: Permission denied"
         );
+
+        // A literal backslash (`\\`) immediately followed by a fresh octal escape (`\346...`)
+        // decodes both cleanly.
+        let slash_then_octal = br"path C:\\dir\\\346\234\252\347\237\245";
+        assert_eq!(decode_ssh_output(slash_then_octal), r"path C:\dir\未知");
 
         // UTF-8 octal escapes decode cleanly on all platforms.
         let utf8_octal = br"ssh: \346\234\252\347\237\245\344\270\273\346\234\272";
