@@ -344,6 +344,120 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// Wire-compatible serde helper for integer-keyed `BTreeMap<K, V>` in JSON wire types.
+///
+/// JSON object keys are always strings (e.g. `"3"`). `serde_json` parses string keys into
+/// integers when deserializing directly, but fails with `invalid type: string "3", expected u32`
+/// whenever the value is buffered through serde's internal `Content` (e.g. internally/adjacently
+/// tagged enums like `MeshFrame::ForwardResponse` / `ClientResponse`, `#[serde(flatten)]`, or
+/// `serde_json::from_value`).
+///
+/// This module always serializes keys as decimal strings (preserving exact wire compatibility)
+/// and accepts either string or integer keys during deserialization.
+pub mod serde_int_key_map {
+    use serde::de::{self, Deserializer, MapAccess, Visitor};
+    use serde::ser::{SerializeMap, Serializer};
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use std::fmt;
+    use std::marker::PhantomData;
+    use std::str::FromStr;
+
+    struct IntKey<K>(K);
+
+    impl<'de, K> Deserialize<'de> for IntKey<K>
+    where
+        K: FromStr + TryFrom<u64> + TryFrom<i64>,
+        K::Err: fmt::Display,
+    {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct KeyVisitor<K>(PhantomData<K>);
+
+            impl<'de, K> Visitor<'de> for KeyVisitor<K>
+            where
+                K: FromStr + TryFrom<u64> + TryFrom<i64>,
+                K::Err: fmt::Display,
+            {
+                type Value = IntKey<K>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an integer or decimal integer string map key")
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    v.parse::<K>().map(IntKey).map_err(E::custom)
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    K::try_from(v)
+                        .map(IntKey)
+                        .map_err(|_| E::custom(format!("integer key {v} out of range")))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    K::try_from(v)
+                        .map(IntKey)
+                        .map_err(|_| E::custom(format!("integer key {v} out of range")))
+                }
+            }
+
+            deserializer.deserialize_any(KeyVisitor(PhantomData))
+        }
+    }
+
+    pub fn serialize<S, K, V>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: fmt::Display,
+        V: Serialize,
+    {
+        let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            ser_map.serialize_entry(&k.to_string(), v)?;
+        }
+        ser_map.end()
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Ord + FromStr + TryFrom<u64> + TryFrom<i64>,
+        K::Err: fmt::Display,
+        V: Deserialize<'de>,
+    {
+        struct MapVisitor<K, V>(PhantomData<(K, V)>);
+
+        impl<'de, K, V> Visitor<'de> for MapVisitor<K, V>
+        where
+            K: Ord + FromStr + TryFrom<u64> + TryFrom<i64>,
+            K::Err: fmt::Display,
+            V: Deserialize<'de>,
+        {
+            type Value = BTreeMap<K, V>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map with integer or decimal-string keys")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut out = BTreeMap::new();
+                while let Some((IntKey(k), v)) = access.next_entry::<IntKey<K>, V>()? {
+                    out.insert(k, v);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor(PhantomData))
+    }
+}
+
 /// Multi-Repo Workspace (may be a plain non-Git parent directory containing multiple cloned repos).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -364,7 +478,11 @@ pub struct WorkspaceRecord {
     /// Opt-in background auto-checkpointing. Strictly OFF by default.
     pub auto_checkpoint_enabled: bool,
     /// Shared per-tab split layouts owned by the Workspace's owner daemon (B1/B2/B3).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_int_key_map"
+    )]
     pub tab_layouts: BTreeMap<u32, TabLayout>,
     pub updated_at: DateTime<Utc>,
 }
