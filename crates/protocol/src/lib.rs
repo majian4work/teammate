@@ -2114,44 +2114,51 @@ mod tests {
         assert!(serde_json::from_str::<WorkspaceRecord>(bad_json).is_err());
     }
 
-    #[test]
-    fn wire_int_key_maps_use_tolerant_serde_helper() {
-        let protocol_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = protocol_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root");
-        let dirs = [
-            workspace_root.join("crates/domain/src"),
-            workspace_root.join("crates/protocol/src"),
-        ];
+    fn find_unguarded_int_key_map_fields(file_label: &str, src: &str) -> Vec<String> {
         let int_types = [
             "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
         ];
+        let is_comment = |t: &str| t.starts_with("//") || t.starts_with("/*") || t.starts_with('*');
+        let is_non_field_stmt = |t: &str| {
+            t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("pub(crate) fn ")
+                || t.starts_with("async fn ")
+                || t.starts_with("pub async fn ")
+                || t.starts_with("let ")
+                || t.starts_with("const ")
+                || t.starts_with("static ")
+                || t.starts_with("type ")
+                || t.starts_with("use ")
+                || t.starts_with("impl ")
+                || t.starts_with("return ")
+                || t.starts_with("where ")
+        };
 
+        // Stop scanning at `#[cfg(test)]` so test-only structs are excluded.
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let lines: Vec<&str> = prod_src.lines().collect();
         let mut violations = Vec::new();
-        for dir in &dirs {
-            for entry in std::fs::read_dir(dir).expect("read src dir") {
-                let path = entry.expect("dir entry").path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let src = std::fs::read_to_string(&path).expect("read rs file");
-                // Stop scanning at `#[cfg(test)]` so test-only structs are excluded.
-                let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
-                let lines: Vec<&str> = prod_src.lines().collect();
-                for (idx, line) in lines.iter().enumerate() {
-                    let trimmed = line.trim();
-                    if !trimmed.starts_with("pub ") || !trimmed.contains(':') {
-                        continue;
-                    }
-                    let has_int_map = int_types.iter().any(|ty| {
-                        trimmed.contains(&format!("BTreeMap<{ty},"))
-                            || trimmed.contains(&format!("HashMap<{ty},"))
-                    });
-                    if !has_int_map {
-                        continue;
-                    }
+        let mut idx = 0;
+        while idx < lines.len() {
+            let trimmed = lines[idx].trim();
+            if trimmed.is_empty() || is_comment(trimmed) {
+                idx += 1;
+                continue;
+            }
+            // Join a line ending in `:` with the next line so multi-line field types are caught.
+            let (candidate, advance) = if trimmed.ends_with(':') && idx + 1 < lines.len() {
+                let next_trimmed = lines[idx + 1].trim();
+                (format!("{trimmed} {next_trimmed}"), 2)
+            } else {
+                (trimmed.to_string(), 1)
+            };
+            if !is_non_field_stmt(&candidate) {
+                let has_int_map = int_types.iter().any(|ty| {
+                    candidate.contains(&format!("BTreeMap<{ty},"))
+                        || candidate.contains(&format!("HashMap<{ty},"))
+                });
+                if has_int_map {
                     // Look back across contiguous attribute/comment lines above this field.
                     let mut lookback = idx;
                     let mut has_helper = false;
@@ -2163,17 +2170,96 @@ mod tests {
                             break;
                         }
                         if prev.is_empty()
-                            || prev.starts_with("pub ")
                             || prev.ends_with('{')
+                            || prev.ends_with('}')
                             || prev.ends_with(';')
+                            || (prev.ends_with(',')
+                                && prev.contains(':')
+                                && !prev.starts_with('#')
+                                && !is_comment(prev))
                         {
                             break;
                         }
                     }
                     if !has_helper {
-                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
+                        violations.push(format!("{file_label}:{}: {candidate}", idx + 1));
                     }
                 }
+            }
+            idx += advance;
+        }
+        violations
+    }
+
+    #[test]
+    fn wire_int_key_maps_use_tolerant_serde_helper() {
+        // Negative & positive self-test: enum struct-variant, private, and multi-line fields.
+        let sample_bad = r#"
+enum SampleWire {
+    VariantWithIntMap {
+        tab_map: BTreeMap<u32, String>,
+    },
+}
+struct PrivateAndMultiline {
+    priv_map: HashMap<u64, String>,
+    multiline_map:
+        BTreeMap<usize, String>,
+}
+"#;
+        let caught = find_unguarded_int_key_map_fields("<sample_bad>", sample_bad);
+        assert_eq!(
+            caught.len(),
+            3,
+            "expected enum variant, private, and multiline int-key maps to be caught, got: {caught:?}"
+        );
+        assert!(caught.iter().any(|v| v.contains("tab_map")));
+        assert!(caught.iter().any(|v| v.contains("priv_map")));
+        assert!(caught.iter().any(|v| v.contains("multiline_map")));
+
+        let sample_good = r#"
+enum SampleWireOk {
+    VariantWithIntMap {
+        #[serde(default, with = "serde_int_key_map")]
+        tab_map: BTreeMap<u32, String>,
+    },
+}
+struct MultilineOk {
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "serde_int_key_map"
+    )]
+    multiline_map:
+        BTreeMap<u32, String>,
+}
+"#;
+        assert!(
+            find_unguarded_int_key_map_fields("<sample_good>", sample_good).is_empty(),
+            "guarded int-key maps must pass static guard"
+        );
+
+        let protocol_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = protocol_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let dirs = [
+            workspace_root.join("crates/domain/src"),
+            workspace_root.join("crates/protocol/src"),
+        ];
+
+        let mut violations = Vec::new();
+        for dir in &dirs {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).expect("read rs file");
+                violations.extend(find_unguarded_int_key_map_fields(
+                    &path.display().to_string(),
+                    &src,
+                ));
             }
         }
         assert!(
