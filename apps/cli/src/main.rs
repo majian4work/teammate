@@ -1013,14 +1013,18 @@ async fn main() -> anyhow::Result<()> {
                         println!("{}", outcome.stdout);
                     }
                 } else {
+                    let friendly = tmate_i18n::format_user_facing_error(
+                        tmate_i18n::Locale::En,
+                        &outcome.stderr,
+                    );
                     println!(
-                        "Automatic GitHub Releases download failed for {} — use manual fallback below:",
+                        "Bootstrap failed for {}: {friendly}",
                         outcome.plan.server_id
                     );
                     if !outcome.stderr.is_empty() {
-                        println!("  error: {}\n", outcome.stderr);
+                        println!("  (Run with --json for raw diagnostic details.)\n");
                     }
-                    println!("Option A — Download on Desktop & SCP:");
+                    println!("Manual fallback — Option A (Download on Desktop & SCP):");
                     for line in &outcome.plan.manual_desktop_scp_commands {
                         println!("  {line}");
                     }

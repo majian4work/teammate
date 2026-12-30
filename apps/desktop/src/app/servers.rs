@@ -705,6 +705,26 @@ impl TmateApp {
         let user = parsed.user.clone();
         let port = parsed.port;
         let identity = parsed.identity_file.clone();
+        let initial_id = id.clone();
+        if open_setup {
+            let ssh_summary = Some(format!(
+                "ssh {}{}",
+                user.as_deref().map(|u| format!("{u}@")).unwrap_or_default(),
+                host
+            ));
+            self.active_modal = None;
+            self.pending_connect_servers.insert(
+                initial_id.clone(),
+                PendingConnectCard {
+                    server_id: initial_id.clone(),
+                    display_label: display_name.clone(),
+                    ssh_summary,
+                    is_update: false,
+                    state: PendingConnectState::Connecting,
+                },
+            );
+            cx.notify();
+        }
         cx.spawn_in(window, async move |weak, cx| {
             let res = bg
                 .spawn(async move {
@@ -728,6 +748,9 @@ impl TmateApp {
                             this.snapshot = snap;
                         }
                         if open_setup {
+                            if srv.id != initial_id {
+                                this.pending_connect_servers.remove(&initial_id);
+                            }
                             this.connect_server(srv.id, cx);
                             return;
                         }
@@ -735,7 +758,15 @@ impl TmateApp {
                         this.banner_message =
                             Some(format!("Saved '{}' to Teammate servers.toml", srv.id));
                     }
-                    Err(e) => this.banner_message = Some(format!("Add server failed: {e}")),
+                    Err(e) => {
+                        eprintln!("[tmate-desktop] add_custom_server failed raw={e}");
+                        let friendly = tmate_i18n::format_user_facing_error(this.locale, &e);
+                        if open_setup {
+                            this.record_pending_connect_failure(&initial_id, false, friendly, e);
+                        } else {
+                            this.banner_message = Some(friendly);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -767,11 +798,37 @@ impl TmateApp {
             .find(|s| s.id == server_id)
             .and_then(known_platform_for_foreign_update);
         let label = self.server_display_label(&server_id);
+        let ssh_summary = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .and_then(|s| s.ssh.as_ref())
+            .map(|ssh| {
+                format!(
+                    "ssh {}{}",
+                    ssh.user
+                        .as_deref()
+                        .map(|u| format!("{u}@"))
+                        .unwrap_or_default(),
+                    ssh.hostname
+                )
+            });
         let click_started = std::time::Instant::now();
         self.active_modal = None;
         self.bootstrap_probe = None;
         self.bootstrap_outcome = None;
         self.bootstrap_progress.remove(&server_id);
+        self.pending_connect_servers.insert(
+            server_id.clone(),
+            PendingConnectCard {
+                server_id: server_id.clone(),
+                display_label: label.clone(),
+                ssh_summary,
+                is_update,
+                state: PendingConnectState::Connecting,
+            },
+        );
         self.bootstrap_busy = Some(if is_update {
             format!("Updating {label}")
         } else {
@@ -907,6 +964,7 @@ impl TmateApp {
                 if became_foreign {
                     // Peer was classified as Foreign during reconnect; refresh so the
                     // card switches to the inline "Reinstall over SSH" state without a toast.
+                    this.pending_connect_servers.remove(&server_id);
                     this.refresh_async(cx);
                     this.connect_notice = None;
                     cx.notify();
@@ -915,6 +973,7 @@ impl TmateApp {
 
                 match outcome_res {
                     Ok(None) => {
+                        this.pending_connect_servers.remove(&server_id);
                         this.connect_notice = None;
                         this.refresh_async(cx);
                     }
@@ -927,52 +986,55 @@ impl TmateApp {
                             );
                         }
                         this.bootstrap_outcome = Some(outcome);
+                        this.pending_connect_servers.remove(&server_id);
                         this.connect_notice = None;
                         this.refresh_async(cx);
                     }
                     Ok(Some(outcome)) => {
-                        let first_err = outcome
-                            .stderr
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("Remote setup failed — try Manual Setup.")
-                            .trim()
-                            .to_string();
+                        let raw_err = outcome.stderr.trim().to_string();
+                        eprintln!(
+                            "[tmate-desktop] connect_server failed server={} raw={}",
+                            server_id, raw_err
+                        );
+                        let friendly =
+                            tmate_i18n::format_user_facing_error(this.locale, &raw_err);
                         this.bootstrap_outcome = Some(outcome);
                         this.refresh_async(cx);
-                        let lower_err = first_err.to_ascii_lowercase();
-                        let display_err = if lower_err.contains("unknown variant")
-                            || lower_err.contains("hello_ack")
-                        {
-                            format!(
-                                "Update ended with an outdated remote daemon — publish a v{} release or provide a local artifact.",
-                                env!("CARGO_PKG_VERSION")
-                            )
-                        } else {
-                            first_err
-                        };
+                        this.record_pending_connect_failure(
+                            &server_id,
+                            is_update,
+                            friendly.clone(),
+                            raw_err.clone(),
+                        );
                         this.connect_notice = Some(ServerConnectNotice::Failed {
                             server_id: server_id.clone(),
-                            detail: display_err,
+                            detail: friendly,
+                            raw_detail: raw_err,
+                            details_expanded: false,
+                            copied: false,
                             is_update,
                         });
                     }
-                    Err(detail) => {
+                    Err(raw_err) => {
+                        eprintln!(
+                            "[tmate-desktop] connect_server error server={} raw={}",
+                            server_id, raw_err
+                        );
+                        let friendly =
+                            tmate_i18n::format_user_facing_error(this.locale, &raw_err);
                         this.refresh_async(cx);
-                        let lower_err = detail.to_ascii_lowercase();
-                        let display_err = if lower_err.contains("unknown variant")
-                            || lower_err.contains("hello_ack")
-                        {
-                            format!(
-                                "Update ended with an outdated remote daemon — publish a v{} release or provide a local artifact.",
-                                env!("CARGO_PKG_VERSION")
-                            )
-                        } else {
-                            detail
-                        };
+                        this.record_pending_connect_failure(
+                            &server_id,
+                            is_update,
+                            friendly.clone(),
+                            raw_err.clone(),
+                        );
                         this.connect_notice = Some(ServerConnectNotice::Failed {
                             server_id: server_id.clone(),
-                            detail: display_err,
+                            detail: friendly,
+                            raw_detail: raw_err,
+                            details_expanded: false,
+                            copied: false,
                             is_update,
                         });
                     }
@@ -981,6 +1043,56 @@ impl TmateApp {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn record_pending_connect_failure(
+        &mut self,
+        server_id: &str,
+        is_update: bool,
+        friendly_error: String,
+        raw_detail: String,
+    ) {
+        let label = self.server_display_label(server_id);
+        let entry = self
+            .pending_connect_servers
+            .entry(server_id.to_string())
+            .or_insert_with(|| PendingConnectCard {
+                server_id: server_id.to_string(),
+                display_label: label,
+                ssh_summary: None,
+                is_update,
+                state: PendingConnectState::Connecting,
+            });
+        entry.state = PendingConnectState::Failed {
+            friendly_error,
+            raw_detail,
+            details_expanded: false,
+            copied: false,
+        };
+    }
+
+    pub(crate) fn dismiss_pending_connect_server(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_connect_servers.remove(&server_id);
+        if matches!(
+            &self.connect_notice,
+            Some(ServerConnectNotice::Failed { server_id: cur, .. }) if cur == &server_id
+        ) {
+            self.connect_notice = None;
+        }
+        let should_remove_uninit_custom = self.snapshot.servers.iter().any(|s| {
+            s.id == server_id
+                && s.status == tmate_domain::ServerStatus::NotInitialized
+                && s.source == tmate_domain::ServerSource::Custom
+        });
+        if should_remove_uninit_custom {
+            self.remove_server(server_id, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(crate) fn open_setup_server_modal(&mut self, server_id: String, cx: &mut Context<Self>) {

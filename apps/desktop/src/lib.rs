@@ -427,8 +427,31 @@ pub(crate) enum ServerConnectNotice {
     Failed {
         server_id: String,
         detail: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
         is_update: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingConnectState {
+    Connecting,
+    Failed {
+        friendly_error: String,
+        raw_detail: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingConnectCard {
+    pub(crate) server_id: String,
+    pub(crate) display_label: String,
+    pub(crate) ssh_summary: Option<String>,
+    pub(crate) is_update: bool,
+    pub(crate) state: PendingConnectState,
 }
 
 #[derive(Debug, Clone)]
@@ -980,6 +1003,7 @@ pub struct TmateApp {
     pub(crate) bootstrap_busy: Option<String>,
     pub(crate) bootstrap_commands_expanded: bool,
     pub(crate) connect_notice: Option<ServerConnectNotice>,
+    pub(crate) pending_connect_servers: BTreeMap<String, PendingConnectCard>,
 
     // Self-Improve & Debug panel state
     pub(crate) self_improve_tab: SelfImproveSubTab,
@@ -1639,6 +1663,7 @@ impl TmateApp {
             bootstrap_busy: None,
             bootstrap_commands_expanded: false,
             connect_notice: None,
+            pending_connect_servers: BTreeMap::new(),
             hindsight_url_input,
             hindsight_prefix_input,
             self_improve_tab: SelfImproveSubTab::SelfImprove,

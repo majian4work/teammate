@@ -16,5 +16,6 @@ serde_json.workspace = true
 tempfile.workspace = true
 tmate-client.workspace = true
 tmate-domain.workspace = true
+tmate-i18n.workspace = true
 tmate-protocol.workspace = true
 tokio.workspace = true

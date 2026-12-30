@@ -135,11 +135,22 @@ impl TmateApp {
         let ServerConnectNotice::Failed {
             server_id,
             detail,
+            raw_detail,
+            details_expanded,
+            copied,
             is_update,
         } = self.connect_notice.as_ref()?
         else {
             return None;
         };
+        // Single Representation Rule: when the user is already viewing the Servers list and the
+        // failed server has an inline placeholder card, do not duplicate the error as a toast.
+        if self.active_view == ActiveView::Servers
+            && self.server_sub_tab == ServerSubTab::Nodes
+            && self.pending_connect_servers.contains_key(server_id)
+        {
+            return None;
+        }
         let loc = self.locale;
         let label = self.server_display_label(server_id);
         let title_prefix = if *is_update {
@@ -149,11 +160,15 @@ impl TmateApp {
         };
         let sid_retry = server_id.clone();
         let sid_manual = server_id.clone();
-        let card = v_flex()
+        let has_raw = !raw_detail.trim().is_empty();
+        let raw_for_copy = raw_detail.clone();
+        let expanded = *details_expanded;
+        let is_copied = *copied;
+        let mut card = v_flex()
             .gap_2()
             .px_3()
             .py_2p5()
-            .w(px(360.0))
+            .w(px(380.0))
             .bg(cx.theme().popover)
             .border_1()
             .border_color(cx.theme().red)
@@ -203,30 +218,90 @@ impl TmateApp {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(detail.clone()),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_1p5()
-                    .child(
-                        views::row_action_button("toast-connect-retry")
-                            .outline()
-                            .label(t(loc, TextKey::RetryAction))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.connect_server(sid_retry.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        views::row_action_button("toast-connect-manual")
-                            .primary()
-                            .label(t(loc, TextKey::ManualSetupAction))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.connect_notice = None;
-                                this.open_setup_server_modal(sid_manual.clone(), cx);
-                            })),
-                    ),
-            )
-            .into_any_element();
+            );
+
+        if has_raw && expanded {
+            card = card.child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(raw_detail.clone()),
+            );
+        }
+
+        let mut actions = h_flex().items_center().justify_between().gap_1p5();
+        let mut left_actions = h_flex().items_center().gap_1p5();
+        if has_raw {
+            left_actions = left_actions.child(
+                views::row_action_button("toast-connect-toggle-details")
+                    .outline()
+                    .label(if expanded {
+                        t(loc, TextKey::HideDetails)
+                    } else {
+                        t(loc, TextKey::ShowDetails)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ServerConnectNotice::Failed {
+                            details_expanded, ..
+                        }) = &mut this.connect_notice
+                        {
+                            *details_expanded = !*details_expanded;
+                            cx.notify();
+                        }
+                    })),
+            );
+            if expanded {
+                left_actions = left_actions.child(
+                    views::row_action_button("toast-connect-copy-details")
+                        .outline()
+                        .label(if is_copied {
+                            t(loc, TextKey::CopiedDetails)
+                        } else {
+                            t(loc, TextKey::CopyDetails)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(raw_for_copy.clone()));
+                            if let Some(ServerConnectNotice::Failed { copied, .. }) =
+                                &mut this.connect_notice
+                            {
+                                *copied = true;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+        actions = actions.child(left_actions).child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    views::row_action_button("toast-connect-retry")
+                        .outline()
+                        .label(t(loc, TextKey::RetryAction))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_server(sid_retry.clone(), cx);
+                        })),
+                )
+                .child(
+                    views::row_action_button("toast-connect-manual")
+                        .primary()
+                        .label(t(loc, TextKey::ManualSetupAction))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.connect_notice = None;
+                            this.open_setup_server_modal(sid_manual.clone(), cx);
+                        })),
+                ),
+        );
+
+        let card = card.child(actions).into_any_element();
 
         Some(
             div()
