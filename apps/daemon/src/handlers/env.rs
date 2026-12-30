@@ -52,6 +52,9 @@ impl SharedUserSettingsState {
         if let Some(raw) = store.get_meta("user_settings_doc").ok().flatten()
             && let Ok(doc) = serde_json::from_str::<tmate_domain::SharedUserSettingsDoc>(&raw)
         {
+            if let Some(max_hlc) = doc.max_hlc() {
+                state.last_hlc = state.last_hlc.merge(&max_hlc, local_node_id);
+            }
             state.doc = doc;
             state.hydrated = true;
             state.is_holder = true;
@@ -386,6 +389,11 @@ impl TmatedEngine {
         let mut changed = false;
         let merged = {
             let mut guard = self.user_settings.write().expect("user_settings lock");
+            // Always advance local HLC against the maximum observed incoming stamp (M4) so
+            // subsequent edits on a slow/clock-skewed node strictly supersede observed edits.
+            if let Some(max_hlc) = incoming.max_hlc() {
+                guard.last_hlc = guard.last_hlc.merge(&max_hlc, &self.node_id);
+            }
             let already_mesh_synced = self
                 .store
                 .get_meta("user_settings_mesh_synced")
@@ -474,9 +482,7 @@ impl TmatedEngine {
                 ));
             }
             let key = (kind, auth_id.to_string());
-            let clean_inst = source_instance_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let clean_inst = source_instance_id.map(str::trim).filter(|s| !s.is_empty());
             if let Some(inst) = clean_inst {
                 if guard
                     .retired_dynamic_instances
@@ -500,19 +506,17 @@ impl TmatedEngine {
                             ));
                         }
                     }
-                    Some((prev_inst, _)) => {
-                        if let Some(old_inst) = prev_inst {
-                            let retired = guard
-                                .retired_dynamic_instances
-                                .entry(key.clone())
-                                .or_default();
-                            if retired.len() >= 32 {
-                                retired.clear();
-                            }
-                            retired.insert(old_inst);
+                    Some((Some(old_inst), _)) => {
+                        let retired = guard
+                            .retired_dynamic_instances
+                            .entry(key.clone())
+                            .or_default();
+                        if retired.len() >= 32 {
+                            retired.clear();
                         }
+                        retired.insert(old_inst);
                     }
-                    None => {}
+                    Some((None, _)) | None => {}
                 }
                 guard
                     .last_dynamic_gen
@@ -1619,8 +1623,8 @@ mod tests {
         let (engine, _dir) = make_test_engine("m3_autobind_minimal").await;
 
         // Non-editing restarted node discovers local GH_TOKEN before Mesh sync.
-        let (changed, _) =
-            engine.set_forwarded_dynamic_vars(BTreeMap::from([("GH_TOKEN".into(), "gho_local".into())]));
+        let (changed, _) = engine
+            .set_forwarded_dynamic_vars(BTreeMap::from([("GH_TOKEN".into(), "gho_local".into())]));
         assert!(changed);
 
         {
@@ -1681,5 +1685,48 @@ mod tests {
             "user's earlier explicit source choice must beat minimal-stamp auto-bind"
         );
         assert!(engine.user_settings.read().unwrap().hydrated);
+    }
+
+    #[tokio::test]
+    async fn clock_skewed_node_merges_incoming_hlc_so_later_edit_wins() {
+        let (engine, _dir) = make_test_engine("m4_hlc_skew").await;
+
+        // Peer with wall clock 10 minutes in the future sets FOO = "future_v1".
+        let future_wall_ms = Utc::now().timestamp_millis() + 600_000;
+        let future_stamp = test_stamp(future_wall_ms, "node-fast-clock");
+        let mut fast_peer_doc = SharedUserSettingsDoc::default();
+        fast_peer_doc.apply_patch(
+            SharedUserSettingsPatch {
+                global_vars: BTreeMap::from([("FOO".into(), Some("future_v1".into()))]),
+                ..Default::default()
+            },
+            future_stamp.clone(),
+        );
+
+        // Slow-clock local node receives fast_peer_doc -> must merge HLC.
+        engine.handle_incoming_sync_user_settings(fast_peer_doc.clone());
+
+        // Later, slow-clock local node edits FOO = "local_v2".
+        let resp = engine
+            .handle_update_shared_user_settings(SharedUserSettingsPatch {
+                global_vars: BTreeMap::from([("FOO".into(), Some("local_v2".into()))]),
+                ..Default::default()
+            })
+            .await;
+        let view = match resp {
+            ClientResponse::SharedUserSettings(v) => v,
+            other => panic!("expected SharedUserSettings, got {other:?}"),
+        };
+        let local_entry = view.doc.global_vars.get("FOO").expect("FOO entry");
+        assert_eq!(local_entry.value, "local_v2");
+        assert!(
+            local_entry.stamp.supersedes(&future_stamp),
+            "slow-clock node's later edit must supersede observed future-clock stamp"
+        );
+
+        // Merging back into fast_peer_doc must also converge to "local_v2".
+        assert!(fast_peer_doc.merge_from(&view.doc));
+        let (_, fast_vars) = fast_peer_doc.materialize_env_for_node("node-fast-clock");
+        assert_eq!(fast_vars.get("FOO").map(String::as_str), Some("local_v2"));
     }
 }

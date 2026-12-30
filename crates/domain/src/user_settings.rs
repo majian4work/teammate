@@ -222,6 +222,36 @@ impl SharedUserSettingsDoc {
         self.dynamic_creds.values().any(|e| e.stamp.hlc.wall_ms > 0)
     }
 
+    /// Return the maximum `HlcTimestamp` across all entries in the document, if non-empty.
+    /// Used by receivers to advance their local HLC (`HlcTimestamp::merge`) so subsequent
+    /// edits on a clock-skewed node strictly supersede previously observed stamps.
+    pub fn max_hlc(&self) -> Option<HlcTimestamp> {
+        fn consider<'a>(best: &mut Option<&'a HlcTimestamp>, hlc: &'a HlcTimestamp) {
+            if best.is_none_or(|cur| hlc > cur) {
+                *best = Some(hlc);
+            }
+        }
+        let mut best: Option<&HlcTimestamp> = None;
+        if let Some(e) = &self.master_enabled {
+            consider(&mut best, &e.stamp.hlc);
+        }
+        for e in self.global_vars.values() {
+            consider(&mut best, &e.stamp.hlc);
+        }
+        for m in self.server_overrides.values() {
+            for e in m.values() {
+                consider(&mut best, &e.stamp.hlc);
+            }
+        }
+        for e in self.server_disabled.values() {
+            consider(&mut best, &e.stamp.hlc);
+        }
+        for e in self.dynamic_creds.values() {
+            consider(&mut best, &e.stamp.hlc);
+        }
+        best.cloned()
+    }
+
     pub fn is_master_enabled(&self) -> bool {
         self.master_enabled
             .as_ref()
