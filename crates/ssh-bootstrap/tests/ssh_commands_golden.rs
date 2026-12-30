@@ -219,4 +219,30 @@ fn ssh_bootstrap_remote_commands_golden() {
     assert!(boot_win.contains("Get-FileHash -Algorithm SHA256"));
     assert!(boot_win.contains("exit 1"));
     assert!(boot_win.contains("BOOTSTRAP_INSTALLED_OK"));
+
+    // FU52: PowerShell 5.1 does not honor $ErrorActionPreference='Stop' for native exes;
+    // ensure $LASTEXITCODE is checked BEFORE emitting the success marker on both Windows flows.
+    let exit_guard = "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }";
+    for (label, cmd, marker) in [
+        ("boot_win", &boot_win, "BOOTSTRAP_INSTALLED_OK"),
+        ("join_win", &join_win, "EXISTING_JOIN_OK"),
+    ] {
+        let guard_pos = cmd
+            .find(exit_guard)
+            .unwrap_or_else(|| panic!("{label} must check $LASTEXITCODE after native tmate.exe"));
+        let marker_pos = cmd
+            .find(marker)
+            .unwrap_or_else(|| panic!("{label} must emit {marker}"));
+        assert!(
+            guard_pos < marker_pos,
+            "{label} must check $LASTEXITCODE before emitting {marker}"
+        );
+        // cmd.exe /c quoting safety: only the outer -Command "..." quotes, no % expansion.
+        assert_eq!(
+            cmd.matches('"').count(),
+            2,
+            "{label} must not contain inner double quotes"
+        );
+        assert!(!cmd.contains('%'), "{label} must not contain % characters");
+    }
 }
