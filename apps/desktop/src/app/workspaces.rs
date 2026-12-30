@@ -194,9 +194,9 @@ impl TmateApp {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        rt.block_on(async move {
-                            client.rename_workspace(ws_id_req, Some(alias)).await
-                        })
+                        rt.block_on(
+                            async move { client.rename_workspace(ws_id_req, Some(alias)).await },
+                        )
                     })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
