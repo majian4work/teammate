@@ -397,6 +397,37 @@ async fn l0_hello_opstatus_restart_bidirectional() {
         assert_ne!(h2.pid, h1.pid);
         assert_eq!(h2.epoch, tmate_protocol::l0::EPOCH);
         assert_eq!(h2.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+
+        // Reverse direction: OLD `tmate` CLI -> NEW `tmated` over L0 (ControlHello + ControlRestart).
+        if label == "new" {
+            let old_cli = old_dir.join(exe_name("tmate"));
+            let restart_out = Command::new(&old_cli)
+                .arg("--data-dir")
+                .arg(&node.data_dir)
+                .arg("--ipc")
+                .arg(&node.ipc_endpoint)
+                .arg("--sandbox")
+                .args(["daemon", "restart"])
+                .output()
+                .unwrap_or_else(|e| panic!("exec {}: {e}", old_cli.display()));
+            assert!(
+                restart_out.status.success(),
+                "OLD CLI `daemon restart` against NEW tmated failed (status={:?})\nstdout={}\nstderr={}",
+                restart_out.status.code(),
+                String::from_utf8_lossy(&restart_out.stdout),
+                String::from_utf8_lossy(&restart_out.stderr)
+            );
+            let h3 = node.wait_new_pid(h2.pid, Duration::from_secs(20)).await;
+            assert_ne!(h3.pid, h2.pid);
+            assert_eq!(h3.epoch, tmate_protocol::l0::EPOCH);
+            assert_eq!(h3.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+
+            let status_json = run_cli_json(&old_cli, &node, &["status"]);
+            assert!(
+                status_json.get("daemon_version").is_some(),
+                "OLD CLI `status` against restarted NEW tmated must return daemon_version: {status_json}"
+            );
+        }
     }
 
     println!(
