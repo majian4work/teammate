@@ -52,6 +52,7 @@ const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
             "entity_type",
             "entity_id",
             "payload_json",
+            "extra_json",
         ],
     ),
     ("teams", &["id", "payload_json", "updated_at"]),
@@ -227,6 +228,7 @@ impl Store {
                 entity_type TEXT NOT NULL,
                 entity_id TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
+                extra_json TEXT,
                 PRIMARY KEY (origin_node_id, origin_seq)
             );
 
@@ -269,6 +271,19 @@ impl Store {
                 ON dispatches (status, started_at_ms ASC);
             "#,
         )?;
+
+        // Additive Expand migration: add nullable `extra_json` to existing `causal_events` tables
+        // created before envelope-level extra preservation was added.
+        let has_causal_extra_json: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(\"causal_events\")")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "extra_json")
+        };
+        if !has_causal_extra_json {
+            conn.execute("ALTER TABLE causal_events ADD COLUMN extra_json TEXT", [])?;
+        }
 
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('epoch', ?1)",
@@ -335,7 +350,18 @@ impl Store {
             expected_sorted.sort_unstable();
             actual_cols.sort_unstable();
             let actual_refs: Vec<&str> = actual_cols.iter().map(String::as_str).collect();
-            if actual_refs != expected_sorted {
+            let matches_expected = if table == "causal_events" {
+                let mut pre_expand: Vec<&str> = expected_sorted
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != "extra_json")
+                    .collect();
+                pre_expand.sort_unstable();
+                actual_refs == expected_sorted || actual_refs == pre_expand
+            } else {
+                actual_refs == expected_sorted
+            };
+            if !matches_expected {
                 return Err(StorageError::IncompatibleSchema(format!(
                     "table `{table}` columns {:?} do not match Epoch 1 baseline v{SCHEMA_VERSION} {:?}; back up and reset the database before starting tmated",
                     actual_refs, expected_sorted
@@ -1784,9 +1810,14 @@ impl Store {
 
     pub fn apply_remote_causal_event(&self, event: &CausalEvent) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        let extra_json: Option<String> = if event.extra.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&event.extra)?)
+        };
         let changed = conn.execute(
-            "INSERT OR IGNORE INTO causal_events (origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO causal_events (origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json, extra_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 event.origin_node_id,
                 event.origin_seq as i64,
@@ -1794,7 +1825,8 @@ impl Store {
                 event.hlc.logical as i64,
                 event.entity_type,
                 event.entity_id,
-                event.payload_json
+                event.payload_json,
+                extra_json
             ],
         )?;
         Ok(changed == 1)
@@ -1928,7 +1960,7 @@ impl Store {
     ) -> Result<Vec<CausalEvent>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json
+            "SELECT origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json, extra_json
              FROM causal_events
              ORDER BY hlc_wall_ms ASC, hlc_logical ASC, origin_seq ASC",
         )?;
@@ -1940,6 +1972,13 @@ impl Store {
             let entity_type: String = row.get(4)?;
             let entity_id: String = row.get(5)?;
             let payload_json: String = row.get(6)?;
+            let extra_json: Option<String> = row.get(7)?;
+            let extra = extra_json
+                .as_deref()
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
+                })
+                .unwrap_or_default();
             Ok(CausalEvent {
                 origin_node_id: origin_node_id.clone(),
                 origin_seq: origin_seq as u64,
@@ -1951,7 +1990,7 @@ impl Store {
                 entity_type,
                 entity_id,
                 payload_json,
-                extra: Default::default(),
+                extra,
             })
         })?;
         let mut missing = Vec::new();
@@ -3140,6 +3179,113 @@ mod tests {
                 .extra
                 .get("future_dispatch_trace"),
             Some(&serde_json::json!("trace-99"))
+        );
+    }
+
+    #[test]
+    fn causal_event_envelope_extra_roundtrips_through_apply_and_export() {
+        let store = Store::open_in_memory().unwrap();
+
+        let ev_with_extra: CausalEvent = serde_json::from_value(serde_json::json!({
+            "origin_node_id": "node-n-envelope",
+            "origin_seq": 1,
+            "hlc": { "wall_ms": 1_700_000_000_000_i64, "logical": 0, "node_id": "node-n-envelope" },
+            "entity_type": "workspace",
+            "entity_id": "ws-env-1",
+            "payload_json": "{\"id\":\"ws-env-1\"}",
+            "future_envelope_trace": "trace-abc",
+            "future_envelope_meta": { "hop": 2, "flags": ["relay"] }
+        }))
+        .unwrap();
+        assert!(store.apply_remote_causal_event(&ev_with_extra).unwrap());
+
+        let ev_plain: CausalEvent = serde_json::from_value(serde_json::json!({
+            "origin_node_id": "node-n-envelope",
+            "origin_seq": 2,
+            "hlc": { "wall_ms": 1_700_000_000_001_i64, "logical": 0, "node_id": "node-n-envelope" },
+            "entity_type": "workspace",
+            "entity_id": "ws-env-2",
+            "payload_json": "{\"id\":\"ws-env-2\"}"
+        }))
+        .unwrap();
+        assert!(store.apply_remote_causal_event(&ev_plain).unwrap());
+
+        let exported = store.events_missing_for(&VersionVector::new()).unwrap();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(
+            exported[0].extra.get("future_envelope_trace"),
+            Some(&serde_json::json!("trace-abc"))
+        );
+        assert_eq!(
+            exported[0].extra.get("future_envelope_meta"),
+            Some(&serde_json::json!({ "hop": 2, "flags": ["relay"] }))
+        );
+        assert!(exported[1].extra.is_empty());
+
+        // Verify empty `extra` is stored as SQL NULL (not "{}") to avoid overhead.
+        let conn = store.conn.lock().unwrap();
+        let plain_raw: Option<String> = conn
+            .query_row(
+                "SELECT extra_json FROM causal_events WHERE origin_node_id = 'node-n-envelope' AND origin_seq = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(plain_raw.is_none());
+    }
+
+    #[test]
+    fn causal_events_expand_migration_adds_extra_json_to_existing_v1_db() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pre_expand_v1.db");
+
+        // Create a real v1 DB first, then replace `causal_events` with the pre-expand 7-column layout.
+        {
+            let _store = Store::open(&db_path).unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE causal_events;
+                 CREATE TABLE causal_events (
+                     origin_node_id TEXT NOT NULL,
+                     origin_seq INTEGER NOT NULL,
+                     hlc_wall_ms INTEGER NOT NULL,
+                     hlc_logical INTEGER NOT NULL,
+                     entity_type TEXT NOT NULL,
+                     entity_id TEXT NOT NULL,
+                     payload_json TEXT NOT NULL,
+                     PRIMARY KEY (origin_node_id, origin_seq)
+                 );
+                 INSERT INTO causal_events VALUES (
+                     'node-legacy', 1, 1000, 0, 'workspace', 'ws-old', '{\"id\":\"ws-old\"}'
+                 );",
+            )
+            .unwrap();
+        }
+
+        // Re-opening must succeed via additive Expand migration and preserve old + new events.
+        let store = Store::open(&db_path).unwrap();
+        let ev_new: CausalEvent = serde_json::from_value(serde_json::json!({
+            "origin_node_id": "node-new",
+            "origin_seq": 1,
+            "hlc": { "wall_ms": 2000, "logical": 0, "node_id": "node-new" },
+            "entity_type": "workspace",
+            "entity_id": "ws-new",
+            "payload_json": "{\"id\":\"ws-new\"}",
+            "future_env_key": 42
+        }))
+        .unwrap();
+        assert!(store.apply_remote_causal_event(&ev_new).unwrap());
+
+        let exported = store.events_missing_for(&VersionVector::new()).unwrap();
+        assert_eq!(exported.len(), 2);
+        assert_eq!(exported[0].entity_id, "ws-old");
+        assert!(exported[0].extra.is_empty());
+        assert_eq!(exported[1].entity_id, "ws-new");
+        assert_eq!(
+            exported[1].extra.get("future_env_key"),
+            Some(&serde_json::json!(42))
         );
     }
 }

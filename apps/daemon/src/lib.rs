@@ -1301,6 +1301,10 @@ impl TmatedEngine {
                     rec.mesh_addr = prev.mesh_addr;
                     rec.daemon_version = prev.daemon_version;
                     rec.last_seen_at = prev.last_seen_at;
+                    if let (Some(next_ssh), Some(prev_ssh)) = (&mut rec.ssh, prev.ssh) {
+                        next_ssh.extra = prev_ssh.extra;
+                    }
+                    rec.extra = prev.extra;
                 }
                 self.store.upsert_server(&rec)?;
             }
@@ -1458,6 +1462,10 @@ impl TmatedEngine {
                     ssh_srv.capabilities = prev.capabilities;
                     ssh_srv.last_seen_at = prev.last_seen_at;
                     ssh_srv.status = prev.status;
+                    if let (Some(next_ssh), Some(prev_ssh)) = (&mut ssh_srv.ssh, prev.ssh) {
+                        next_ssh.extra = prev_ssh.extra;
+                    }
+                    ssh_srv.extra = prev.extra;
                     self.store.upsert_server(&ssh_srv)?;
                 }
                 Some(_) => {}

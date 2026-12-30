@@ -276,13 +276,9 @@ impl TmatedEngine {
             match fetched {
                 Ok(Ok(prs)) => {
                     synced_repos.push(repo);
-                    for mut pr in prs {
-                        if let Some(prev) = existing_by_id.get(&pr.id) {
-                            pr.workspace_id = prev.workspace_id.clone();
-                            pr.workspace_name = prev.workspace_name.clone();
-                            pr.pane_id = prev.pane_id.clone();
-                            pr.server_id = prev.server_id.clone();
-                        }
+                    for pr in prs {
+                        let prev = existing_by_id.get(&pr.id);
+                        let pr = merge_synced_pr_with_prev(pr, prev);
                         if self.store.upsert_pr(&pr).is_ok() {
                             let _ = self.store.append_local_causal_event(
                                 &self.node_id,
@@ -605,5 +601,66 @@ impl TmatedEngine {
             }
             Err(e) => err_resp("bot_eval", e),
         }
+    }
+}
+
+/// Merge a freshly fetched PR record from `gh` with any existing local/replicated `prev` record,
+/// preserving local workspace/pane links and unknown forward-compatible `extra` fields.
+fn merge_synced_pr_with_prev(
+    mut pr: tmate_domain::PrRecord,
+    prev: Option<&tmate_domain::PrRecord>,
+) -> tmate_domain::PrRecord {
+    if let Some(prev) = prev {
+        pr.workspace_id = prev.workspace_id.clone();
+        pr.workspace_name = prev.workspace_name.clone();
+        pr.pane_id = prev.pane_id.clone();
+        pr.server_id = prev.server_id.clone();
+        pr.extra = prev.extra.clone();
+    }
+    pr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_synced_pr_with_prev_preserves_links_and_unknown_extra() {
+        let prev: tmate_domain::PrRecord = serde_json::from_value(serde_json::json!({
+            "id": "octo/repo#42",
+            "repo": "octo/repo",
+            "number": 42,
+            "title": "Old title",
+            "workspace_id": "ws-1",
+            "workspace_name": "repo",
+            "pane_id": "pane-1",
+            "server_id": "node-a",
+            "future_pr_flag": true,
+            "future_pr_reviewers": ["alice", "bob"]
+        }))
+        .unwrap();
+
+        let fresh = tmate_domain::PrRecord {
+            id: "octo/repo#42".into(),
+            repo: "octo/repo".into(),
+            number: 42,
+            title: "Updated title from gh".into(),
+            ..Default::default()
+        };
+
+        let merged = merge_synced_pr_with_prev(fresh, Some(&prev));
+        assert_eq!(merged.title, "Updated title from gh");
+        assert_eq!(merged.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(merged.workspace_name.as_deref(), Some("repo"));
+        assert_eq!(merged.pane_id.as_deref(), Some("pane-1"));
+        assert_eq!(merged.server_id.as_deref(), Some("node-a"));
+        assert_eq!(
+            merged.extra.get("future_pr_flag"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            merged.extra.get("future_pr_reviewers"),
+            Some(&serde_json::json!(["alice", "bob"]))
+        );
     }
 }
