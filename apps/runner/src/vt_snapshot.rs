@@ -6,7 +6,9 @@
 //! instead of replaying a potentially truncated raw byte stream.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -102,6 +104,27 @@ impl Default for CellStyle {
     }
 }
 
+/// Seed `history_generation` from wall-clock microseconds shifted left by 10 bits (with a
+/// monotonic atomic floor) so a replacement runner spawned by `restore_orphaned_pane` after a
+/// crash starts strictly above the previous runner's generation instead of restarting at 1.
+fn initial_history_generation() -> u64 {
+    static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+    const STEP: u64 = 1 << 10;
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(1);
+    let candidate = now_us.saturating_mul(STEP).max(1);
+    let mut prev = NEXT_SEED.load(Ordering::Relaxed);
+    loop {
+        let next = candidate.max(prev.saturating_add(STEP));
+        match NEXT_SEED.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
 pub struct RunnerVtScreen {
     term: Term<RunnerEventSink>,
     parser: Processor,
@@ -141,7 +164,7 @@ impl RunnerVtScreen {
             scrollback_limit: clamped,
             evicted_lines: 0,
             scroll_region_top: 0,
-            history_generation: 1,
+            history_generation: initial_history_generation(),
         }
     }
 
@@ -1326,5 +1349,28 @@ mod tests {
         assert_eq!(o_after, oldest_before + 15);
         assert_eq!(m_after.len(), 1);
         assert_eq!(m_after[0].seq, anchor_seq);
+    }
+
+    #[test]
+    fn new_runner_instance_starts_with_strictly_higher_history_generation() {
+        let mut old_runner = RunnerVtScreen::new(80, 24);
+        old_runner.feed(b"before-crash\r\n");
+        let g0 = old_runner.history_generation();
+        assert!(g0 >= 1);
+        // Simulate several resizes and an ED3 clear on the old runner before it crashes.
+        old_runner.resize(100, 24);
+        old_runner.resize(90, 24);
+        old_runner.feed(b"\x1b[3J");
+        let old_final_gen = old_runner.history_generation();
+        assert!(old_final_gen > g0);
+
+        // Replacement runner spawned by `restore_orphaned_pane` must start strictly higher.
+        let new_runner = RunnerVtScreen::new(90, 24);
+        assert!(
+            new_runner.history_generation() > old_final_gen,
+            "new runner generation {} must exceed crashed runner generation {}",
+            new_runner.history_generation(),
+            old_final_gen
+        );
     }
 }
