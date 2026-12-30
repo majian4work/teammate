@@ -1,5 +1,9 @@
 //! Golden JSON snapshot & compatibility guards for the Epoch 1 Frozen SSH / CLI contract.
 //!
+//! Scope boundary: locks FORMATS, PATHS, COMMANDS, and EXIT CODES only — never trust semantics
+//! (e.g. `paired => full trust` is current behaviour, not a frozen contract; extra attestations
+//! such as user-signed node attestations may be exchanged post-handshake at L3).
+//!
 //! Mirrors `l0_golden_snapshots.rs`: changing any frozen path, IPC endpoint, Mesh port,
 //! `tmated --build-info` field, or CLI exit code fails unless the corresponding snapshot under
 //! `crates/protocol/snapshots/ssh/` is intentionally updated via `UPDATE_SSH_SNAPSHOTS=1`.
