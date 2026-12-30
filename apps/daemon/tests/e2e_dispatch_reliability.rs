@@ -1,0 +1,426 @@
+//! Two-node Mesh E2E tests for Dispatch Reliability:
+//! - Cross-node `CreateDispatch` forwards to the target pane's owner node.
+//! - Owner authoritatively drives `Queued -> Sent -> Running -> Done` and pushes
+//!   `MeshFrame::DispatchUpdated` (with truncated payload preview <= 200 chars) to caller.
+//! - Caller node rejects forged `MeshFrame::DispatchUpdated` from a non-owner peer.
+//! - Terminal state automatically injects a concise feedback context into `Mcp { caller_pane_id }`
+//!   on the caller's owning node.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use tempfile::tempdir;
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{
+    DispatchMode, DispatchOrigin, DispatchStatus, MAX_DISPATCH_WIRE_PREVIEW_CHARS, PaneRecord,
+    PaneStatus, RuntimeKind,
+};
+use tmate_protocol::{
+    MeshFrame, RunnerInfo, RunnerRequest, RunnerResponse, read_frame, write_frame,
+};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+
+async fn spawn_mock_agent_runner(
+    dir: &std::path::Path,
+    pane_id: &str,
+) -> (
+    String,
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let ep = {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{pane_id}.sock"))
+                .to_string_lossy()
+                .to_string()
+        }
+        #[cfg(windows)]
+        {
+            format!(
+                r"\\.\pipe\tmate-mesh-dispatch-{}-{}",
+                std::process::id(),
+                pane_id
+            )
+        }
+    };
+    #[cfg(unix)]
+    let listener = tokio::net::UnixListener::bind(&ep).expect("bind mock unix sock");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let stop_srv = Arc::clone(&stop);
+    let writes_srv = Arc::clone(&writes);
+    let pid_str = pane_id.to_string();
+    let ep_srv = ep.clone();
+    let handle = tokio::spawn(async move {
+        #[cfg(unix)]
+        let _ = &ep_srv;
+        let mut offset = 0u64;
+        let mut sent_output = false;
+        while !stop_srv.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            let mut stream = {
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let srv = match ServerOptions::new().create(&ep_srv) {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                match tokio::time::timeout(Duration::from_millis(400), srv.connect()).await {
+                    Ok(Ok(())) => srv,
+                    _ => continue,
+                }
+            };
+            #[cfg(unix)]
+            let mut stream =
+                match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
+                    Ok(Ok((s, _))) => s,
+                    _ => continue,
+                };
+            let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+                continue;
+            };
+            let resp = match req {
+                RunnerRequest::GetInfo => RunnerResponse::Info(RunnerInfo {
+                    runner_id: format!("run-{pid_str}"),
+                    pane_id: pid_str.clone(),
+                    pid: std::process::id(),
+                    command: "copilot".into(),
+                    working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+                    running: true,
+                    exit_code: None,
+                    total_bytes_written: offset,
+                    ring_start_offset: 0,
+                    detected_agent: Some("copilot".into()),
+                    runner_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    executable_path: None,
+                    build_mtime: None,
+                    vt_snapshot_supported: false,
+                    started_at: Some(Utc::now()),
+                    agent_http_addr: None,
+                    agent_token: None,
+                }),
+                RunnerRequest::WriteInput { data } => {
+                    writes_srv.lock().unwrap().push(data);
+                    RunnerResponse::Ok
+                }
+                RunnerRequest::ReadOutput { wait_ms, .. } => {
+                    if !sent_output && !writes_srv.lock().unwrap().is_empty() {
+                        sent_output = true;
+                        let out = b"remote worker finished cleanly\r\n".to_vec();
+                        offset += out.len() as u64;
+                        RunnerResponse::Output {
+                            next_offset: offset,
+                            data: out,
+                            exited: false,
+                            exit_code: None,
+                            working_dir: None,
+                            detected_agent: Some("copilot".into()),
+                            detected_agent_checked: true,
+                            last_command_exit_code: None,
+                        }
+                    } else {
+                        let w = wait_ms.unwrap_or(40).min(80);
+                        tokio::time::sleep(Duration::from_millis(w)).await;
+                        RunnerResponse::Output {
+                            next_offset: offset,
+                            data: Vec::new(),
+                            exited: false,
+                            exit_code: None,
+                            working_dir: None,
+                            detected_agent: Some("copilot".into()),
+                            detected_agent_checked: true,
+                            last_command_exit_code: None,
+                        }
+                    }
+                }
+                _ => RunnerResponse::Ok,
+            };
+            let _ = write_frame(&mut stream, &resp).await;
+        }
+    });
+    (ep, stop, writes, handle)
+}
+
+#[tokio::test]
+async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_forged_peer() {
+    let tmp_caller = tempdir().unwrap();
+    let tmp_owner = tempdir().unwrap();
+
+    let data_c = tmp_caller.path().join("data");
+    let cfg_c = tmp_caller.path().join("config");
+    let ipc_c = default_ipc_endpoint(&data_c, true);
+
+    let data_o = tmp_owner.path().join("data");
+    let cfg_o = tmp_owner.path().join("config");
+    let ipc_o = default_ipc_endpoint(&data_o, true);
+
+    let engine_c = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_c.clone(),
+        config_dir: cfg_c,
+        ipc_endpoint: ipc_c.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("caller-node".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    let engine_o = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_o.clone(),
+        config_dir: cfg_o,
+        ipc_endpoint: ipc_o.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: Some("owner-node".into()),
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+
+    // Register a mock agent pane on owner-node and a caller pane on caller-node.
+    let (owner_ep, stop_owner, _writes_owner, runner_task) =
+        spawn_mock_agent_runner(tmp_owner.path(), "pane-remote-worker").await;
+    engine_o
+        .store
+        .upsert_pane(&PaneRecord {
+            id: "pane-remote-worker".into(),
+            server_id: "local".into(),
+            workspace_id: "ws-owner".into(),
+            workspace_name: "proj".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            runner_socket: Some(owner_ep),
+            ..Default::default()
+        })
+        .unwrap();
+    engine_c
+        .store
+        .upsert_pane(&PaneRecord {
+            id: "pane-caller-1".into(),
+            server_id: "local".into(),
+            workspace_id: "ws-caller".into(),
+            workspace_name: "coord".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let task_c = tokio::spawn(run_daemon(engine_c.clone()));
+    let task_o = tokio::spawn(run_daemon(engine_o.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let client_c = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc_c,
+        data_dir: Some(data_c),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let client_o = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc_o,
+        data_dir: Some(data_o),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+
+    // Pair caller <-> owner over mTLS Mesh and sync peers.
+    let (token, owner_mesh_addr) = client_o.create_join_token().await.unwrap();
+    client_c.join_peer(owner_mesh_addr, token).await.unwrap();
+    let _ = client_c.sync_mesh_now().await;
+    let _ = client_o.sync_mesh_now().await;
+
+    // Mirror owner's mock pane metadata into caller's store (as Mesh gossip does for live panes).
+    let owner_node_id = client_o.status().await.unwrap().node_id;
+    let caller_node_id = client_c.status().await.unwrap().node_id;
+    engine_c
+        .store
+        .upsert_pane(&PaneRecord {
+            id: "pane-remote-worker".into(),
+            server_id: owner_node_id.clone(),
+            workspace_id: "ws-owner".into(),
+            workspace_name: "proj".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Wire-ack #3: owner must reject Mcp { caller_pane_id } when caller_pane_id is not
+    // owned by the authenticated Mesh peer.
+    let unauth_err = client_c
+        .create_dispatch(
+            "pane-remote-worker".into(),
+            "spoofed caller test".into(),
+            DispatchMode::Pty,
+            DispatchOrigin::Mcp {
+                caller_pane_id: "pane-caller-1".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect_err("unknown caller_pane_id on owner must be rejected");
+    assert!(
+        unauth_err.to_string().contains("unauthorized_caller_pane"),
+        "expected unauthorized_caller_pane, got {unauth_err:?}"
+    );
+
+    // Mirror caller's pane onto owner (as Mesh gossip does) so ownership verification succeeds.
+    engine_o
+        .store
+        .upsert_pane(&PaneRecord {
+            id: "pane-caller-1".into(),
+            server_id: caller_node_id,
+            workspace_id: "ws-caller".into(),
+            workspace_name: "coord".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Long payload (> 200 chars) to verify full payload stays on owner while mirror gets preview.
+    let long_payload = format!("Please verify {}", "a".repeat(320));
+    let created = client_c
+        .create_dispatch(
+            "pane-remote-worker".into(),
+            long_payload.clone(),
+            DispatchMode::Pty,
+            DispatchOrigin::Mcp {
+                caller_pane_id: "pane-caller-1".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("cross-node create_dispatch should succeed");
+
+    // Wait for owner to send payload to mock runner.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(d)) = engine_o.store.get_dispatch(&created.id)
+            && d.status == DispatchStatus::Sent
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "owner dispatch did not reach Sent"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Owner receives TurnStarted -> Running, then TurnCompleted -> Done.
+    engine_o.notify_turn_started("pane-remote-worker");
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    engine_o.notify_turn_completed("pane-remote-worker");
+
+    // Caller awaits completion via event-driven AwaitDispatch.
+    let (awaited, timed_out) = client_c
+        .await_dispatch(vec![created.id.clone()], Some(5))
+        .await
+        .expect("await_dispatch on caller");
+    assert!(!timed_out);
+    assert_eq!(awaited.len(), 1);
+    assert_eq!(awaited[0].status, DispatchStatus::Done);
+    assert!(
+        awaited[0]
+            .output_excerpt
+            .contains("remote worker finished cleanly"),
+        "expected remote output excerpt, got {:?}",
+        awaited[0].output_excerpt
+    );
+
+    // Caller's mirrored copy must store only the truncated preview (<= 200 chars), never full payload.
+    let mirrored = engine_c
+        .store
+        .get_dispatch(&created.id)
+        .unwrap()
+        .expect("mirrored dispatch on caller");
+    assert!(
+        mirrored.payload.chars().count() <= MAX_DISPATCH_WIRE_PREVIEW_CHARS,
+        "mirrored payload exceeded 200 chars: {}",
+        mirrored.payload.chars().count()
+    );
+    assert!(
+        engine_c
+            .store
+            .get_dispatch_full_payload(&created.id)
+            .unwrap()
+            .is_none(),
+        "caller mirror must not persist full payload"
+    );
+    assert_eq!(
+        engine_o
+            .store
+            .get_dispatch_full_payload(&created.id)
+            .unwrap()
+            .as_deref(),
+        Some(long_payload.as_str()),
+        "owner must persist full payload"
+    );
+
+    // Caller pane must automatically receive a feedback context entry on terminal state.
+    let drained = engine_c.drain_agent_contexts("pane-caller-1");
+    assert!(
+        drained
+            .iter()
+            .any(|c| c.contains(&created.id) && c.contains("Done")),
+        "expected automatic terminal feedback context in caller pane, got {drained:?}"
+    );
+
+    // Forged MeshFrame::DispatchUpdated claiming a different owner must be rejected.
+    let mut forged = mirrored.clone();
+    forged.status = DispatchStatus::Failed;
+    forged.resolved_server_id = "some-other-node".into();
+    let reply = engine_c
+        .handle_mesh_frame(
+            MeshFrame::DispatchUpdated {
+                dispatch: Box::new(forged),
+            },
+            Some(&engine_o.node_id),
+        )
+        .await;
+    assert!(
+        matches!(reply, MeshFrame::Heartbeat { .. }),
+        "expected Heartbeat ack (silently ignoring non-owner DispatchUpdated), got {reply:?}"
+    );
+    // Stored dispatch on caller must remain Done.
+    assert_eq!(
+        engine_c
+            .store
+            .get_dispatch(&created.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DispatchStatus::Done
+    );
+
+    stop_owner.store(true, Ordering::Relaxed);
+    runner_task.abort();
+    let _ = client_c.shutdown_daemon().await;
+    let _ = client_o.shutdown_daemon().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_c).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task_o).await;
+}

@@ -59,6 +59,21 @@ const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
         "team_messages",
         &["id", "team_id", "created_at", "payload_json"],
     ),
+    (
+        "dispatches",
+        &[
+            "id",
+            "origin_kind",
+            "origin_pane_id",
+            "resolved_pane_id",
+            "resolved_server_id",
+            "status",
+            "payload_full",
+            "started_at_ms",
+            "updated_at_ms",
+            "payload_json",
+        ],
+    ),
 ];
 
 #[derive(Debug, Error)]

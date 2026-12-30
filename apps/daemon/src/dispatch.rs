@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tmate_domain::{
     Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MAX_DISPATCH_EXCERPT_BYTES,
-    MAX_DISPATCH_PAYLOAD_BYTES, MentionTarget, PaneId, PaneRecord, PaneStatus, RuntimeKind,
-    TeamKind, new_id, truncate_dispatch_payload_preview,
+    MAX_DISPATCH_PAYLOAD_BYTES, MentionTarget, PaneId, PaneRecord, PaneStatus, TeamKind, new_id,
+    truncate_dispatch_payload_preview,
 };
 use tmate_protocol::{ClientRequest, ClientResponse, MeshFrame, RunnerRequest, RunnerResponse};
 use tokio::sync::{broadcast, watch};
@@ -51,6 +51,8 @@ pub(crate) struct DispatchRuntime {
     feedback_sent: HashSet<String>,
     /// Configurable ack timeout (default 30s; overridable in tests).
     ack_timeout: Duration,
+    /// Configurable delay before marking a Shell dispatch with no OSC 133 D signal.
+    shell_no_signal_delay: Duration,
 }
 
 impl Default for DispatchRuntime {
@@ -62,6 +64,7 @@ impl Default for DispatchRuntime {
             updated_tx,
             feedback_sent: HashSet::new(),
             ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
+            shell_no_signal_delay: Duration::from_secs(SHELL_NO_SIGNAL_NOTICE_SECS),
         }
     }
 }
@@ -86,6 +89,20 @@ impl DispatchRuntime {
     pub(crate) fn set_ack_timeout_for_test(&mut self, timeout: Duration) {
         self.ack_timeout = timeout;
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_shell_no_signal_delay_for_test(&mut self, delay: Duration) {
+        self.shell_no_signal_delay = delay;
+    }
+}
+
+pub(crate) struct CreateDispatchParams {
+    pub target_pane_id: PaneId,
+    pub payload: String,
+    pub mode: DispatchMode,
+    pub origin: DispatchOrigin,
+    pub deadline_s: Option<u32>,
+    pub parent_dispatch_id: Option<String>,
 }
 
 impl TmatedEngine {
@@ -97,14 +114,17 @@ impl TmatedEngine {
     /// from this authenticated context — never self-reported by the request.
     pub(crate) async fn handle_create_dispatch(
         &self,
-        target_pane_id: PaneId,
-        payload: String,
-        mode: DispatchMode,
-        origin: DispatchOrigin,
-        deadline_s: Option<u32>,
-        parent_dispatch_id: Option<String>,
+        params: CreateDispatchParams,
         forwarded_peer_node_id: Option<&str>,
     ) -> ClientResponse {
+        let CreateDispatchParams {
+            target_pane_id,
+            payload,
+            mode,
+            origin,
+            deadline_s,
+            parent_dispatch_id,
+        } = params;
         let payload_trimmed = payload.trim().to_string();
         if payload_trimmed.is_empty() {
             return ClientResponse::Error {
@@ -949,12 +969,12 @@ impl TmatedEngine {
         //      (30s ack timeout -> Undelivered for Pty mode only; late TurnStarted recovers to Running;
         //       Context mode has no ack timeout).
         //    - Shell targets: OSC 133 D (exit_code) > process exit. Never guessed via quiet timeout.
-        let ack_timeout = {
+        let (ack_timeout, shell_no_signal_delay) = {
             let rt = self
                 .dispatch_runtime
                 .lock()
                 .expect("dispatch runtime mutex poisoned");
-            rt.ack_timeout
+            (rt.ack_timeout, rt.shell_no_signal_delay)
         };
         let ack_deadline = if !job.is_shell_target && job.mode == DispatchMode::Pty {
             Some(tokio::time::Instant::now() + ack_timeout)
@@ -962,7 +982,7 @@ impl TmatedEngine {
             None
         };
         let shell_signal_notice_at = if job.is_shell_target {
-            Some(tokio::time::Instant::now() + Duration::from_secs(SHELL_NO_SIGNAL_NOTICE_SECS))
+            Some(tokio::time::Instant::now() + shell_no_signal_delay)
         } else {
             None
         };
@@ -1392,8 +1412,627 @@ fn format_duration_short(ms: i64) -> String {
     }
 }
 
-/// Ensure `RuntimeKind` stays imported if needed for future checks.
-#[allow(dead_code)]
-fn _runtime_is_shell(rt: RuntimeKind) -> bool {
-    rt == RuntimeKind::LoginShell
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DaemonConfig, default_ipc_endpoint};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tmate_domain::RuntimeKind;
+    use tmate_protocol::{RunnerInfo, read_frame, write_frame};
+
+    struct MockRunnerState {
+        detected_agent: Mutex<Option<String>>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        output_chunks: Mutex<Vec<(Vec<u8>, Option<i32>)>>,
+        stop: AtomicBool,
+    }
+
+    impl MockRunnerState {
+        fn new(agent: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                detected_agent: Mutex::new(agent.map(|s| s.to_string())),
+                writes: Mutex::new(Vec::new()),
+                output_chunks: Mutex::new(Vec::new()),
+                stop: AtomicBool::new(false),
+            })
+        }
+
+        fn push_output(&self, data: &[u8], last_cmd_exit: Option<i32>) {
+            self.output_chunks
+                .lock()
+                .unwrap()
+                .push((data.to_vec(), last_cmd_exit));
+        }
+
+        fn all_writes(&self) -> Vec<Vec<u8>> {
+            self.writes.lock().unwrap().clone()
+        }
+    }
+
+    async fn setup_engine_with_mock_pane(
+        pane_id: &str,
+        runtime: RuntimeKind,
+        agent: Option<&str>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<TmatedEngine>,
+        Arc<MockRunnerState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let config_dir = dir.path().join("config");
+        let ipc_endpoint = default_ipc_endpoint(&data_dir, true);
+        let engine = TmatedEngine::initialize(DaemonConfig {
+            data_dir: data_dir.clone(),
+            config_dir,
+            ipc_endpoint,
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("dispatch-test".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        })
+        .await
+        .expect("init engine");
+
+        let runner_ep = {
+            #[cfg(unix)]
+            {
+                let sock = dir.path().join(format!("{pane_id}.sock"));
+                sock.to_string_lossy().to_string()
+            }
+            #[cfg(windows)]
+            {
+                format!(
+                    r"\\.\pipe\tmate-dispatch-test-{}-{}",
+                    std::process::id(),
+                    pane_id
+                )
+            }
+        };
+
+        #[cfg(unix)]
+        let unix_listener =
+            tokio::net::UnixListener::bind(&runner_ep).expect("bind mock runner unix sock");
+
+        let state = MockRunnerState::new(agent);
+        let srv_state = Arc::clone(&state);
+        let srv_pane_id = pane_id.to_string();
+        let srv_ep = runner_ep.clone();
+        let mock_task = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &srv_ep;
+            let mut offset = 0u64;
+            while !srv_state.stop.load(Ordering::Relaxed) {
+                #[cfg(windows)]
+                let mut stream = {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let srv = match ServerOptions::new().create(&srv_ep) {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    match tokio::time::timeout(Duration::from_millis(500), srv.connect()).await {
+                        Ok(Ok(())) => srv,
+                        _ => continue,
+                    }
+                };
+                #[cfg(unix)]
+                let mut stream =
+                    match tokio::time::timeout(Duration::from_millis(500), unix_listener.accept())
+                        .await
+                    {
+                        Ok(Ok((s, _))) => s,
+                        _ => continue,
+                    };
+                let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+                    continue;
+                };
+                let resp = match req {
+                    RunnerRequest::GetInfo => {
+                        let det = srv_state.detected_agent.lock().unwrap().clone();
+                        RunnerResponse::Info(RunnerInfo {
+                            runner_id: format!("run-{srv_pane_id}"),
+                            pane_id: srv_pane_id.clone(),
+                            pid: std::process::id(),
+                            command: "sh".into(),
+                            working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+                            running: true,
+                            exit_code: None,
+                            total_bytes_written: offset,
+                            ring_start_offset: 0,
+                            detected_agent: det,
+                            runner_version: Some(env!("CARGO_PKG_VERSION").into()),
+                            executable_path: None,
+                            build_mtime: None,
+                            vt_snapshot_supported: false,
+                            started_at: Some(Utc::now()),
+                            agent_http_addr: None,
+                            agent_token: None,
+                        })
+                    }
+                    RunnerRequest::WriteInput { data } => {
+                        srv_state.writes.lock().unwrap().push(data);
+                        RunnerResponse::Ok
+                    }
+                    RunnerRequest::ReadOutput { wait_ms, .. } => {
+                        let popped = {
+                            let mut q = srv_state.output_chunks.lock().unwrap();
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
+                        };
+                        if let Some((data, exit_code)) = popped {
+                            offset += data.len() as u64;
+                            RunnerResponse::Output {
+                                next_offset: offset,
+                                data,
+                                exited: false,
+                                exit_code: None,
+                                working_dir: None,
+                                detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
+                                detected_agent_checked: true,
+                                last_command_exit_code: exit_code,
+                            }
+                        } else {
+                            let w = wait_ms.unwrap_or(40).min(80);
+                            tokio::time::sleep(Duration::from_millis(w)).await;
+                            RunnerResponse::Output {
+                                next_offset: offset,
+                                data: Vec::new(),
+                                exited: false,
+                                exit_code: None,
+                                working_dir: None,
+                                detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
+                                detected_agent_checked: true,
+                                last_command_exit_code: None,
+                            }
+                        }
+                    }
+                    _ => RunnerResponse::Ok,
+                };
+                let _ = write_frame(&mut stream, &resp).await;
+            }
+        });
+
+        let pane = PaneRecord {
+            id: pane_id.to_string(),
+            server_id: "local".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "demo".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime,
+            status: PaneStatus::Running,
+            runner_socket: Some(runner_ep),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).expect("upsert mock pane");
+        (dir, engine, state, mock_task)
+    }
+
+    async fn wait_dispatch_status(
+        engine: &TmatedEngine,
+        dispatch_id: &str,
+        expected: DispatchStatus,
+        timeout: Duration,
+    ) -> Dispatch {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Ok(Some(d)) = engine.store.get_dispatch(dispatch_id)
+                && d.status == expected
+            {
+                return d;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let last = engine.store.get_dispatch(dispatch_id).ok().flatten();
+                panic!(
+                    "timed out waiting for dispatch {dispatch_id} to reach {expected:?}; last={last:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_agent_lifecycle_sent_running_done_and_event_driven_await() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-agent-1", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        let resp = engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-agent-1".into(),
+                    payload: "run unit tests".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await;
+        let dispatch = match resp {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch response, got {other:?}"),
+        };
+
+        // Must transition to Sent (never directly to Running without TurnStarted).
+        let sent = wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Sent,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(sent.sent_at_ms.is_some());
+        assert!(sent.acked_at_ms.is_none());
+
+        // Start event-driven AwaitDispatch in background before TurnStarted/TurnCompleted.
+        let engine_wait = Arc::clone(&engine);
+        let did = dispatch.id.clone();
+        let await_task = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            let res = engine_wait.handle_await_dispatch(vec![did], Some(10)).await;
+            (res, start.elapsed())
+        });
+
+        // Deliver TurnStarted -> Running.
+        engine.agent_control.notify_turn_started("pane-agent-1");
+        let running = wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Running,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(running.acked_at_ms.is_some());
+
+        // Push terminal output then deliver TurnCompleted -> Done.
+        state.push_output(b"all 42 tests passed\r\n", None);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        engine.agent_control.notify_turn_completed("pane-agent-1");
+
+        let (await_resp, elapsed) = await_task.await.expect("await join");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "event-driven await should wake immediately, took {elapsed:?}"
+        );
+        match await_resp {
+            ClientResponse::AwaitDispatchResult {
+                timed_out,
+                dispatches,
+            } => {
+                assert!(!timed_out);
+                assert_eq!(dispatches.len(), 1);
+                assert_eq!(dispatches[0].status, DispatchStatus::Done);
+                assert!(
+                    dispatches[0].output_excerpt.contains("all 42 tests passed"),
+                    "expected excerpt to capture output, got: {:?}",
+                    dispatches[0].output_excerpt
+                );
+            }
+            other => panic!("unexpected await response: {other:?}"),
+        }
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_ack_timeout_undelivered_recovers_on_late_turn_started() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-ack-1", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+        engine
+            .dispatch_runtime
+            .lock()
+            .unwrap()
+            .set_ack_timeout_for_test(Duration::from_millis(150));
+
+        let dispatch = match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-ack-1".into(),
+                    payload: "hello".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+
+        // Without TurnStarted, ack timeout marks Undelivered (non-terminal).
+        let undel = wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Undelivered,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(!undel.status.is_terminal());
+
+        // Late TurnStarted must recover Undelivered -> Running, then TurnCompleted -> Done.
+        engine.agent_control.notify_turn_started("pane-ack-1");
+        wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Running,
+            Duration::from_secs(2),
+        )
+        .await;
+        engine.agent_control.notify_turn_completed("pane-ack-1");
+        wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Done,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_queues_when_target_in_turn_and_sends_after_turn_completed() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-busy-1", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        // Mark target pane as currently mid-turn.
+        engine.agent_control.notify_turn_started("pane-busy-1");
+        assert!(engine.agent_control.is_in_turn("pane-busy-1"));
+
+        let dispatch = match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-busy-1".into(),
+                    payload: "queued task".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+
+        // Must stay Queued with zero PTY writes while target is in-turn.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let cur = engine.store.get_dispatch(&dispatch.id).unwrap().unwrap();
+        assert_eq!(cur.status, DispatchStatus::Queued);
+        assert!(
+            state.all_writes().is_empty(),
+            "must never type into PTY while agent is mid-turn"
+        );
+
+        // Once current turn completes, queued dispatch is immediately sent.
+        engine.agent_control.notify_turn_completed("pane-busy-1");
+        wait_dispatch_status(
+            &engine,
+            &dispatch.id,
+            DispatchStatus::Sent,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            !state.all_writes().is_empty(),
+            "queued dispatch should be written to PTY after TurnCompleted"
+        );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_pane_whose_agent_exited_with_target_not_agent() {
+        // PaneRecord still says RuntimeKind::CopilotCli (sticky metadata, D5),
+        // but live RunnerRequest::GetInfo reports detected_agent = None (exited to shell).
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-exited-1", RuntimeKind::CopilotCli, None).await;
+
+        let resp = engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-exited-1".into(),
+                    payload: "do work".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await;
+        match resp {
+            ClientResponse::Error { code, .. } => {
+                assert_eq!(code, "target_not_agent");
+            }
+            other => panic!("expected target_not_agent error, got {other:?}"),
+        }
+        assert!(
+            state.all_writes().is_empty(),
+            "must not write payload when live pre-send agent check fails"
+        );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_shell_target_completes_on_osc_133_d_and_flags_no_completion_signal() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-shell-1", RuntimeKind::LoginShell, None).await;
+        engine
+            .dispatch_runtime
+            .lock()
+            .unwrap()
+            .set_shell_no_signal_delay_for_test(Duration::from_millis(120));
+
+        let d1 = match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-shell-1".into(),
+                    payload: "echo ok".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+
+        wait_dispatch_status(
+            &engine,
+            &d1.id,
+            DispatchStatus::Running,
+            Duration::from_secs(2),
+        )
+        .await;
+        // Deliver OSC 133 D completion with exit code 0.
+        state.push_output(b"ok\r\n", Some(0));
+        let done = wait_dispatch_status(
+            &engine,
+            &d1.id,
+            DispatchStatus::Done,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(done.exit_code, Some(0));
+        assert!(!done.no_completion_signal);
+
+        // Second shell dispatch with NO OSC 133 D signal: must stay Running (never guessed Done)
+        // and flag no_completion_signal = true once output is seen without OSC 133.
+        let d2 = match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-shell-1".into(),
+                    payload: "sleep 10".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+        wait_dispatch_status(
+            &engine,
+            &d2.id,
+            DispatchStatus::Running,
+            Duration::from_secs(2),
+        )
+        .await;
+        state.push_output(b"working...\r\n", None);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let still_running = engine.store.get_dispatch(&d2.id).unwrap().unwrap();
+        assert_eq!(still_running.status, DispatchStatus::Running);
+        assert!(still_running.no_completion_signal);
+
+        // Explicit cancel must terminate it cleanly.
+        let _ = engine
+            .handle_cancel_dispatch(d2.id.clone(), false, None)
+            .await;
+        wait_dispatch_status(
+            &engine,
+            &d2.id,
+            DispatchStatus::Cancelled,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_oversized_payload_and_enforces_deadline_without_ctrl_c() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-limit-1", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        // > 64 KiB payload must be rejected with payload_too_large.
+        let huge = "x".repeat(tmate_domain::MAX_DISPATCH_PAYLOAD_BYTES + 1);
+        match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-limit-1".into(),
+                    payload: huge,
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Error { code, .. } => assert_eq!(code, "payload_too_large"),
+            other => panic!("expected payload_too_large, got {other:?}"),
+        }
+
+        // deadline_s = 1 must fail with error_code = "timeout" without sending Ctrl-C (\x03).
+        let d = match engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-limit-1".into(),
+                    payload: "long task".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Cli,
+                    deadline_s: Some(1),
+                    parent_dispatch_id: None,
+                },
+                None,
+            )
+            .await
+        {
+            ClientResponse::Dispatch(d) => *d,
+            other => panic!("expected Dispatch, got {other:?}"),
+        };
+        wait_dispatch_status(&engine, &d.id, DispatchStatus::Sent, Duration::from_secs(2)).await;
+        engine.agent_control.notify_turn_started("pane-limit-1");
+        let failed = wait_dispatch_status(
+            &engine,
+            &d.id,
+            DispatchStatus::Failed,
+            Duration::from_secs(4),
+        )
+        .await;
+        assert_eq!(failed.error_code.as_deref(), Some("timeout"));
+        assert!(
+            state
+                .all_writes()
+                .iter()
+                .all(|chunk| !chunk.contains(&0x03)),
+            "deadline_s timeout must NEVER send Ctrl-C to the target pane"
+        );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
 }

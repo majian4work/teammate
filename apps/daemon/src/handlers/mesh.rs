@@ -730,6 +730,21 @@ impl TmatedEngine {
         Ok(report)
     }
 
+    pub fn notify_turn_started(&self, pane_id: &str) {
+        self.agent_control.notify_turn_started(pane_id);
+    }
+
+    pub fn notify_turn_completed(&self, pane_id: &str) {
+        self.agent_control.notify_turn_completed(pane_id);
+    }
+
+    pub fn drain_agent_contexts(&self, pane_id: &str) -> Vec<String> {
+        self.agent_control
+            .drain_context(pane_id)
+            .into_iter()
+            .collect()
+    }
+
     pub fn is_runner_incompatible(&self, pane_id: &str) -> bool {
         self.incompatible_runners
             .lock()

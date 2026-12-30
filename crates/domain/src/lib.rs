@@ -1976,7 +1976,7 @@ impl DispatchStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DispatchOrigin {
     TeamMessage {
@@ -1989,13 +1989,8 @@ pub enum DispatchOrigin {
         #[serde(default)]
         caller_pane_id: PaneId,
     },
+    #[default]
     Cli,
-}
-
-impl Default for DispatchOrigin {
-    fn default() -> Self {
-        Self::Cli
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

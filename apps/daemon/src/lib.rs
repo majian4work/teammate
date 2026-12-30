@@ -2980,12 +2980,14 @@ impl TmatedEngine {
                     parent_dispatch_id,
                 } => {
                     self.handle_create_dispatch(
-                        target_pane_id,
-                        payload,
-                        mode,
-                        origin,
-                        deadline_s,
-                        parent_dispatch_id,
+                        crate::dispatch::CreateDispatchParams {
+                            target_pane_id,
+                            payload,
+                            mode,
+                            origin,
+                            deadline_s,
+                            parent_dispatch_id,
+                        },
                         forwarded_peer_node_id,
                     )
                     .await
