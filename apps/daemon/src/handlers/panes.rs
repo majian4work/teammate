@@ -170,6 +170,45 @@ impl TmatedEngine {
         rows: Option<u16>,
         is_forwarded: bool,
     ) -> ClientResponse {
+        self.handle_create_pane_with_placement(
+            server_id,
+            working_dir,
+            workspace_name,
+            title,
+            runtime,
+            use_devcontainer,
+            aliases,
+            venv,
+            extra_args,
+            workspace_id,
+            tab_num,
+            cols,
+            rows,
+            is_forwarded,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_create_pane_with_placement(
+        &self,
+        server_id: String,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: tmate_domain::RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        extra_args: Vec<String>,
+        workspace_id: Option<String>,
+        tab_num: Option<u32>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        is_forwarded: bool,
+        split_placement: Option<crate::handlers::layout::SplitPlacement>,
+    ) -> ClientResponse {
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
             let req_workspace_id = workspace_id.clone();
             let req_working_dir = working_dir.clone();
@@ -424,7 +463,21 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_pane(&session) {
             return err_resp("storage", e);
         }
-        self.reconcile_tab_layout_on_owner(&session.workspace_id, session.tab_num, "pane_created");
+        if let Some(placement) = split_placement {
+            self.apply_split_layout_on_owner(
+                &session.workspace_id,
+                session.tab_num,
+                &placement.target_pane_id,
+                &session.id,
+                placement.direction,
+            );
+        } else {
+            self.reconcile_tab_layout_on_owner(
+                &session.workspace_id,
+                session.tab_num,
+                "pane_created",
+            );
+        }
         self.sync_workspace_auto_name_on_owner(&session.workspace_id, "pane_created");
         self.emit_event(
             "pane.created",

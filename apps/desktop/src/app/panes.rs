@@ -177,6 +177,11 @@ impl TmateApp {
         }
 
         self.sync_workspace_leads(&snap.sessions);
+        Self::reconcile_pending_split_with_snapshot(
+            &mut self.pending_split_root,
+            &mut self.pending_split_wait_pane_id,
+            snap,
+        );
     }
 
     pub(crate) fn open_pane_tab(&mut self, sid: String) {
@@ -500,6 +505,112 @@ impl TmateApp {
         panes.into_iter().map(|s| s.id.clone()).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_optimistic_split_root(
+        workspaces: &[tmate_domain::WorkspaceRecord],
+        sessions: &[PaneRecord],
+        pending_split_root: Option<&(String, u32, tmate_domain::LayoutNode)>,
+        workspace_id: &str,
+        tab_num: u32,
+        target_pane_id: &str,
+        new_pane_id: &str,
+        direction: tmate_domain::SplitDirection,
+    ) -> tmate_domain::LayoutNode {
+        let mut live_panes: Vec<&PaneRecord> = sessions
+            .iter()
+            .filter(|s| {
+                s.workspace_id == workspace_id
+                    && s.tab_num == tab_num
+                    && s.id != new_pane_id
+                    && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                    && !Self::is_self_evolve_pane(s)
+            })
+            .collect();
+        live_panes.sort_by(|a, b| a.pane_num.cmp(&b.pane_num).then_with(|| a.id.cmp(&b.id)));
+        let live_without_new: Vec<String> = live_panes.into_iter().map(|s| s.id.clone()).collect();
+
+        let existing_root = pending_split_root
+            .filter(|(p_ws, p_tab, _)| p_ws == workspace_id && *p_tab == tab_num)
+            .map(|(_, _, r)| r.clone())
+            .or_else(|| {
+                workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .and_then(|w| w.tab_layouts.get(&tab_num))
+                    .map(|l| l.root.clone())
+            });
+        let mut root =
+            tmate_domain::LayoutNode::reconcile_with_panes(existing_root, &live_without_new)
+                .unwrap_or_else(|| tmate_domain::LayoutNode::Leaf {
+                    pane_id: target_pane_id.to_string(),
+                });
+        if !root.split_leaf(target_pane_id, new_pane_id.to_string(), direction) {
+            root = tmate_domain::LayoutNode::Split {
+                direction,
+                ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
+                first: Box::new(root),
+                second: Box::new(tmate_domain::LayoutNode::Leaf {
+                    pane_id: new_pane_id.to_string(),
+                }),
+            };
+        }
+        root
+    }
+
+    pub(crate) fn reconcile_pending_split_with_snapshot(
+        pending_split_root: &mut Option<(String, u32, tmate_domain::LayoutNode)>,
+        pending_split_wait_pane_id: &mut Option<String>,
+        snap: &WorkbenchSnapshot,
+    ) {
+        let Some(wait_pane_id) = pending_split_wait_pane_id.as_deref() else {
+            return;
+        };
+        let Some((p_ws, p_tab, _)) = pending_split_root.as_ref() else {
+            *pending_split_wait_pane_id = None;
+            return;
+        };
+        let layout_has_pane = snap
+            .workspaces
+            .iter()
+            .find(|w| w.id == *p_ws)
+            .and_then(|w| w.tab_layouts.get(p_tab))
+            .is_some_and(|l| l.root.contains_pane(wait_pane_id));
+        let pane_finished = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == wait_pane_id)
+            .is_some_and(|s| matches!(s.status, PaneStatus::Completed | PaneStatus::Failed));
+        if layout_has_pane || pane_finished {
+            *pending_split_root = None;
+            *pending_split_wait_pane_id = None;
+        }
+    }
+
+    pub(crate) fn resolve_tab_layout_for_render(
+        workspaces: &[tmate_domain::WorkspaceRecord],
+        pending_split_root: Option<&(String, u32, tmate_domain::LayoutNode)>,
+        ws_id: &str,
+        tab_num: u32,
+        live_ids: &[String],
+    ) -> Option<(Option<u64>, tmate_domain::LayoutNode)> {
+        if live_ids.is_empty() {
+            return None;
+        }
+        let ws = workspaces.iter().find(|w| w.id == ws_id);
+        let rev = ws
+            .and_then(|w| w.tab_layouts.get(&tab_num))
+            .map(|l| l.revision);
+        let existing_root = pending_split_root
+            .filter(|(p_ws, p_tab, _)| p_ws == ws_id && *p_tab == tab_num)
+            .map(|(_, _, r)| r.clone())
+            .or_else(|| {
+                ws.and_then(|w| w.tab_layouts.get(&tab_num))
+                    .map(|l| l.root.clone())
+            });
+        let reconciled = tmate_domain::LayoutNode::reconcile_with_panes(existing_root, live_ids)?;
+        Some((rev, reconciled))
+    }
+
     pub(crate) fn split_selected_pane(
         &mut self,
         direction: tmate_domain::SplitDirection,
@@ -508,6 +619,7 @@ impl TmateApp {
         let Some(target_pane_id) = self.selected_pane_id.clone() else {
             return;
         };
+        let target_pane_for_optimistic = target_pane_id.clone();
         self.zoomed_pane_id = None;
         let client = self.client.clone();
         let rt = self.runtime.clone();
@@ -526,6 +638,22 @@ impl TmateApp {
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(new_pane) => {
+                    let optimistic_root = Self::build_optimistic_split_root(
+                        &this.snapshot.workspaces,
+                        &this.snapshot.sessions,
+                        this.pending_split_root.as_ref(),
+                        &new_pane.workspace_id,
+                        new_pane.tab_num,
+                        &target_pane_for_optimistic,
+                        &new_pane.id,
+                        direction,
+                    );
+                    this.pending_split_root = Some((
+                        new_pane.workspace_id.clone(),
+                        new_pane.tab_num,
+                        optimistic_root,
+                    ));
+                    this.pending_split_wait_pane_id = Some(new_pane.id.clone());
                     let new_id = new_pane.id.clone();
                     this.terminal_buffers
                         .entry(new_id.clone())
@@ -550,6 +678,7 @@ impl TmateApp {
         expected_revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        self.pending_split_wait_pane_id = None;
         self.pending_split_root = Some((workspace_id.clone(), tab_num, root.clone()));
         let client = self.client.clone();
         let rt = self.runtime.clone();

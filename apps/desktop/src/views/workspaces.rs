@@ -795,6 +795,7 @@ impl TmateApp {
                             drag.current_ratio_milli = next_ratio;
                             let mut preview_root = drag.base_root.clone();
                             preview_root.update_ratio_at_path(&drag.path, next_ratio);
+                            this.pending_split_wait_pane_id = None;
                             this.pending_split_root =
                                 Some((drag.workspace_id.clone(), drag.tab_num, preview_root));
                             cx.notify();
@@ -861,23 +862,13 @@ impl TmateApp {
         let ws_id = pane.workspace_id.clone();
         let tab_num = pane.tab_num;
         let live_ids = self.tab_live_pane_ids(sid);
-        if live_ids.is_empty() {
-            return None;
-        }
-        let ws = self.snapshot.workspaces.iter().find(|w| w.id == ws_id);
-        let rev = ws
-            .and_then(|w| w.tab_layouts.get(&tab_num))
-            .map(|l| l.revision);
-        let existing_root = self
-            .pending_split_root
-            .as_ref()
-            .filter(|(p_ws, p_tab, _)| p_ws == &ws_id && *p_tab == tab_num)
-            .map(|(_, _, r)| r.clone())
-            .or_else(|| {
-                ws.and_then(|w| w.tab_layouts.get(&tab_num))
-                    .map(|l| l.root.clone())
-            });
-        let reconciled = tmate_domain::LayoutNode::reconcile_with_panes(existing_root, &live_ids)?;
+        let (rev, reconciled) = Self::resolve_tab_layout_for_render(
+            &self.snapshot.workspaces,
+            self.pending_split_root.as_ref(),
+            &ws_id,
+            tab_num,
+            &live_ids,
+        )?;
         Some((ws_id, tab_num, rev, reconciled))
     }
 

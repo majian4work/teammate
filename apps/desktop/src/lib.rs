@@ -938,6 +938,10 @@ pub struct TmateApp {
     pub(crate) active_split_drag: Option<SplitDragState>,
     /// Optimistic local split layout preview during drag or in-flight commit.
     pub(crate) pending_split_root: Option<(String, u32, tmate_domain::LayoutNode)>,
+    /// When `pending_split_root` was set optimistically by `split_selected_pane`, holds the
+    /// newly created pane ID so `sync_tabs_with_snapshot` clears it once the authoritative
+    /// workspace layout containing that pane arrives.
+    pub(crate) pending_split_wait_pane_id: Option<String>,
     pub(crate) notifications_open: bool,
     /// Legacy client-local workspace aliases loaded from `ui-prefs.conf` strictly for one-time
     /// migration to owner-authoritative `WorkspaceRecord.name` + `name_pinned`.
@@ -1769,6 +1773,7 @@ impl TmateApp {
             zoomed_pane_id: None,
             active_split_drag: None,
             pending_split_root: None,
+            pending_split_wait_pane_id: None,
             notifications_open: false,
             session_group_aliases: ui_prefs.session_group_aliases,
             alias_migration_in_flight: std::collections::HashSet::new(),
@@ -4751,5 +4756,122 @@ mod tests {
             "Desktop views must follow the unified button size tiers (see docs/DESIGN.md):\n{}",
             violations.join("\n")
         );
+    }
+
+    #[test]
+    fn optimistic_pending_split_renders_column_before_layout_arrives_and_clears_on_sync() {
+        let p1 = PaneRecord {
+            id: "pane-1".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "demo".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let p2 = PaneRecord {
+            id: "pane-2".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "demo".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 2,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        // Workspace snapshot still has NO tab_layouts (pane arrived before workspace layout).
+        let ws_without_layout = tmate_domain::WorkspaceRecord {
+            id: "ws-1".into(),
+            workspace_num: 1,
+            name: "demo".into(),
+            primary_server_id: "local".into(),
+            root_path: "/tmp/demo".into(),
+            ..Default::default()
+        };
+        let sessions = vec![p1, p2];
+        let workspaces = vec![ws_without_layout.clone()];
+
+        let optimistic = TmateApp::build_optimistic_split_root(
+            &workspaces,
+            &sessions,
+            None,
+            "ws-1",
+            1,
+            "pane-1",
+            "pane-2",
+            tmate_domain::SplitDirection::Column,
+        );
+        let mut pending_split_root = Some(("ws-1".to_string(), 1u32, optimistic));
+        let mut pending_split_wait = Some("pane-2".to_string());
+
+        let live_ids = vec!["pane-1".to_string(), "pane-2".to_string()];
+        let (_, rendered) = TmateApp::resolve_tab_layout_for_render(
+            &workspaces,
+            pending_split_root.as_ref(),
+            "ws-1",
+            1,
+            &live_ids,
+        )
+        .expect("resolved layout");
+        assert!(
+            matches!(
+                rendered,
+                tmate_domain::LayoutNode::Split {
+                    direction: tmate_domain::SplitDirection::Column,
+                    ..
+                }
+            ),
+            "before workspace layout arrives, rendered split must be Column (not default Row), got {rendered:?}"
+        );
+
+        // Stale snapshot (pane-2 present in sessions, still absent from workspace.tab_layouts)
+        // must keep pending_split_root intact.
+        let stale_snap = WorkbenchSnapshot {
+            sessions: sessions.clone(),
+            workspaces: workspaces.clone(),
+            ..Default::default()
+        };
+        TmateApp::reconcile_pending_split_with_snapshot(
+            &mut pending_split_root,
+            &mut pending_split_wait,
+            &stale_snap,
+        );
+        assert!(pending_split_root.is_some());
+        assert_eq!(pending_split_wait.as_deref(), Some("pane-2"));
+
+        // Authoritative snapshot containing pane-2 in tab_layouts[1] clears pending_split_root.
+        let mut ws_with_layout = ws_without_layout;
+        ws_with_layout.tab_layouts.insert(
+            1,
+            tmate_domain::TabLayout {
+                root: tmate_domain::LayoutNode::Split {
+                    direction: tmate_domain::SplitDirection::Column,
+                    ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
+                    first: Box::new(tmate_domain::LayoutNode::Leaf {
+                        pane_id: "pane-1".into(),
+                    }),
+                    second: Box::new(tmate_domain::LayoutNode::Leaf {
+                        pane_id: "pane-2".into(),
+                    }),
+                },
+                revision: 1,
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        let synced_snap = WorkbenchSnapshot {
+            sessions,
+            workspaces: vec![ws_with_layout],
+            ..Default::default()
+        };
+        TmateApp::reconcile_pending_split_with_snapshot(
+            &mut pending_split_root,
+            &mut pending_split_wait,
+            &synced_snap,
+        );
+        assert!(pending_split_root.is_none());
+        assert!(pending_split_wait.is_none());
     }
 }
