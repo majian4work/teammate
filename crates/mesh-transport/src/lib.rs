@@ -43,6 +43,8 @@ pub enum MeshTransportError {
     Protocol(#[from] tmate_protocol::ProtocolError),
     #[error("certificate error: {0}")]
     Cert(String),
+    #[error("mTLS peer certificate did not match pinned node_id '{expected}'")]
+    PeerPinMismatch { expected: String },
     #[error("tls error: {0}")]
     Tls(String),
 }
@@ -452,10 +454,29 @@ impl TlsMeshTransport {
         let _ = tcp.set_nodelay(true);
         let sni = ServerName::try_from(MESH_TLS_SNI.to_string())
             .map_err(|e| MeshTransportError::Tls(e.to_string()))?;
-        let tls = connector
-            .connect(sni, tcp)
-            .await
-            .map_err(|e| MeshTransportError::Tls(format!("mTLS handshake failed: {e}")))?;
+        let tls = connector.connect(sni, tcp).await.map_err(|e| {
+            let is_pin_mismatch = e
+                .get_ref()
+                .and_then(|r| r.downcast_ref::<RustlsError>())
+                .is_some_and(|re| {
+                    matches!(
+                        re,
+                        RustlsError::InvalidCertificate(
+                            CertificateError::ApplicationVerificationFailure
+                        )
+                    )
+                })
+                || e.to_string().contains("ApplicationVerificationFailure")
+                || e.to_string().contains("application verification failure");
+            if let Some(expected) = expected_node_id
+                && is_pin_mismatch
+            {
+                return MeshTransportError::PeerPinMismatch {
+                    expected: expected.to_string(),
+                };
+            }
+            MeshTransportError::Tls(format!("mTLS handshake failed: {e}"))
+        })?;
 
         let peer_node_id = tls
             .get_ref()

@@ -835,6 +835,60 @@ impl MeshSyncEngine {
             .await;
         let (reply, verified_id) = match first_attempt {
             Ok(pair) => pair,
+            Err(tmate_mesh_transport::MeshTransportError::PeerPinMismatch { expected }) => {
+                // The peer at `peer_addr` is reachable over TLS, but its certificate fingerprint
+                // no longer matches our pinned `node_id` (e.g. target was reset `--no-db` to a
+                // pre-Epoch-1 0.2.x daemon). Perform a strictly read-only, unpinned L0 Hello
+                // probe (no join_token, never trusted, never returns Ok(true)) solely to classify
+                // whether the host is now running a Foreign / pre-Epoch-1 daemon.
+                let probe_res = self
+                    .transport
+                    .send_and_recv_pinned(peer_addr, None, &hello)
+                    .await;
+                let probe_foreign_reason: Option<String> = match probe_res {
+                    Ok((MeshFrame::HelloAck { epoch, .. }, _)) if epoch != EPOCH => Some(format!(
+                        "unsupported epoch {epoch} after peer identity reset; needs update over SSH"
+                    )),
+                    Err(ref err) if is_hello_closed_after_mtls(err) => {
+                        match self
+                            .transport
+                            .send_and_recv_pinned(peer_addr, None, &hello)
+                            .await
+                        {
+                            Err(ref second_err) if is_hello_closed_after_mtls(second_err) => {
+                                Some("older version (closed connection after mTLS Hello with new identity); needs update over SSH".to_string())
+                            }
+                            _ => None,
+                        }
+                    }
+                    Err(tmate_mesh_transport::MeshTransportError::Protocol(
+                        ref proto_err @ (tmate_protocol::ProtocolError::Serde(_)
+                        | tmate_protocol::ProtocolError::VersionMismatch { .. }),
+                    )) => Some(format!(
+                        "older version ({proto_err}) after peer identity reset; needs update over SSH"
+                    )),
+                    _ => None,
+                };
+                if let Some(reason) = probe_foreign_reason {
+                    let (sid, dname) = self.resolve_peer_identity(&expected, peer_addr);
+                    self.record_incompatible_peer(IncompatiblePeerInfo {
+                        server_id: sid,
+                        display_name: dname,
+                        node_id: expected,
+                        mesh_addr: peer_addr.to_string(),
+                        protocol_version: 0,
+                        min_supported_protocol: 0,
+                        app_version: String::new(),
+                        reason,
+                        detected_at_ms: Utc::now().timestamp_millis(),
+                        foreign: true,
+                    });
+                    return Ok(false);
+                }
+                return Err(
+                    tmate_mesh_transport::MeshTransportError::PeerPinMismatch { expected }.into(),
+                );
+            }
             Err(ref err) if is_hello_closed_after_mtls(err) => {
                 // Pre-Epoch-1 peers (e.g. tmated 0.2.x whose MeshFrame::Hello required
                 // `capabilities`) accept mTLS and then close the connection immediately
@@ -2329,6 +2383,28 @@ impl MeshSyncEngine {
                 summary.peers_online = 1;
             }
             Ok(Err(_)) | Err(_) => {
+                // If an already-compatible peer failed GossipPeers (e.g. target was reset to
+                // pre-Epoch-1 0.2.4 with the same or a new node_id), re-run the L0 Hello gate
+                // once so we classify it as Foreign instead of leaving it merely Offline.
+                if already_compatible
+                    && let Ok(Ok(false)) = tokio::time::timeout(
+                        PEER_PROBE_TIMEOUT,
+                        self.ensure_peer_hello(&peer_addr, peer_pin.as_deref()),
+                    )
+                    .await
+                    && self.is_peer_foreign(&peer.id, peer_pin.as_deref(), Some(peer_addr.as_str()))
+                {
+                    if peer.status != ServerStatus::Foreign
+                        && !self.is_peer_forgotten(&peer)
+                        && self.store.get_server(&peer.id).ok().flatten().is_some()
+                    {
+                        peer.status = ServerStatus::Foreign;
+                        let _ = self.store.upsert_server(&peer);
+                        summary.status_changed = true;
+                    }
+                    summary.peers_foreign = 1;
+                    return summary;
+                }
                 self.record_peer_failure(&peer_addr);
                 if peer.status != ServerStatus::Offline
                     && !self.is_peer_forgotten(&peer)
@@ -3394,6 +3470,122 @@ mod tests {
                 .iter()
                 .any(|s| s.node_id.as_deref() == Some(init_node_id.as_str())),
             "reset target must receive Welcome and record initiator as paired peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_peer_reset_to_legacy_with_new_identity_becomes_foreign_and_unreachable_offline()
+    {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_old_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_new_legacy = NodeIdentity::generate_ephemeral().unwrap();
+        assert_ne!(id_old_peer.node_id, id_new_legacy.node_id);
+
+        // 1. Legacy 0.2.x listener with a brand-new NodeIdentity that accepts mTLS and immediately
+        //    closes the connection upon receiving an Epoch 1 Hello frame.
+        let (legacy_listener, legacy_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_new_legacy)
+                .await
+                .unwrap();
+        let legacy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = legacy_listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _ = read_frame::<_, MeshFrame>(&mut sock).await;
+                    drop(sock);
+                });
+            }
+        });
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "foreign-024".into(),
+                node_id: Some(id_old_peer.node_id.clone()),
+                display_name: "foreign-024".into(),
+                server_slug: Some("foreign-024".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Custom,
+                status: ServerStatus::Online,
+                mesh_addr: Some(legacy_addr.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine =
+            MeshSyncEngine::new(id_local, "hub".into(), "0.4.0".into(), store.clone()).unwrap();
+        // Simulate an already-paired, previously compatible peer before the target reset.
+        engine.mark_peer_compatible(&id_old_peer.node_id);
+
+        let summary = engine.sync_all_peers_force().await.unwrap();
+        legacy_task.abort();
+        assert_eq!(summary.peers_foreign, 1);
+        let after_legacy = store.get_server("foreign-024").unwrap().unwrap();
+        assert_eq!(
+            after_legacy.status,
+            ServerStatus::Foreign,
+            "paired Custom peer reset to legacy 0.2.x with new node_id must become Foreign in one sync cycle"
+        );
+        assert_eq!(
+            after_legacy.node_id.as_deref(),
+            Some(id_old_peer.node_id.as_str()),
+            "unpinned Foreign probe must never overwrite stored node_id"
+        );
+
+        // 2. Different-identity Epoch-1 listener (unpaired/MITM) must become Offline, never Online.
+        let id_impostor = NodeIdentity::generate_ephemeral().unwrap();
+        let (imp_listener, imp_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_impostor)
+                .await
+                .unwrap();
+        let imp_nid = id_impostor.node_id.clone();
+        let imp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = imp_listener.accept().await else {
+                    continue;
+                };
+                let imp_nid = imp_nid.clone();
+                tokio::spawn(async move {
+                    if read_frame::<_, MeshFrame>(&mut sock).await.is_ok() {
+                        let _ = write_frame(
+                            &mut sock,
+                            &MeshFrame::HelloAck {
+                                epoch: tmate_protocol::EPOCH,
+                                l0_version: tmate_protocol::L0_VERSION,
+                                l0_supported: tmate_protocol::L0_SUPPORTED,
+                                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                                min_supported_protocol: tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                app_version: "0.4.0".into(),
+                                node_id: imp_nid,
+                                control_capabilities: Vec::new(),
+                                assigned_server_slug: None,
+                                control_only: false,
+                                reason: None,
+                            },
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        let mut rec = store.get_server("foreign-024").unwrap().unwrap();
+        rec.status = ServerStatus::Online;
+        rec.mesh_addr = Some(imp_addr.to_string());
+        store.upsert_server(&rec).unwrap();
+        engine.forget_incompatible_peer("foreign-024");
+        engine.forget_incompatible_peer(&id_old_peer.node_id);
+        engine.mark_peer_compatible(&id_old_peer.node_id);
+
+        let summary_imp = engine.sync_all_peers_force().await.unwrap();
+        imp_task.abort();
+        assert_eq!(summary_imp.peers_offline, 1);
+        let after_imp = store.get_server("foreign-024").unwrap().unwrap();
+        assert_eq!(after_imp.status, ServerStatus::Offline);
+        assert_eq!(
+            after_imp.node_id.as_deref(),
+            Some(id_old_peer.node_id.as_str())
         );
     }
 
