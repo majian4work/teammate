@@ -394,26 +394,42 @@ impl TmateApp {
                         }
                     }
                     Ok(Ok(out)) => {
-                        let label = this.server_display_label(&server_id);
-                        this.node_update_status.insert(
-                            server_id.clone(),
-                            NodeUpdateUiStatus::Failed(out.message.clone()),
+                        eprintln!(
+                            "[tmate-desktop] upgrade_node failed server={} raw={}",
+                            server_id, out.message
                         );
-                        this.banner_message = Some(format!("Update {label}: {}", out.message));
+                        let label = this.server_display_label(&server_id);
+                        let friendly =
+                            tmate_i18n::format_user_facing_update_error(this.locale, &out.message);
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::failed(out.message));
+                        this.banner_message = Some(format!("Update {label}: {friendly}"));
                     }
                     Ok(Err(e)) => {
-                        let label = this.server_display_label(&server_id);
                         let msg = e.to_string();
+                        eprintln!(
+                            "[tmate-desktop] upgrade_node error server={} raw={}",
+                            server_id, msg
+                        );
+                        let label = this.server_display_label(&server_id);
+                        let friendly =
+                            tmate_i18n::format_user_facing_update_error(this.locale, &msg);
                         this.node_update_status
-                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
-                        this.banner_message = Some(format!("Update {label} failed: {msg}"));
+                            .insert(server_id.clone(), NodeUpdateUiStatus::failed(msg));
+                        this.banner_message = Some(format!("Update {label}: {friendly}"));
                     }
                     Err(e) => {
-                        let label = this.server_display_label(&server_id);
                         let msg = e.to_string();
+                        eprintln!(
+                            "[tmate-desktop] upgrade_node task error server={} raw={}",
+                            server_id, msg
+                        );
+                        let label = this.server_display_label(&server_id);
+                        let friendly =
+                            tmate_i18n::format_user_facing_update_error(this.locale, &msg);
                         this.node_update_status
-                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(msg.clone()));
-                        this.banner_message = Some(format!("Update {label} failed: {msg}"));
+                            .insert(server_id.clone(), NodeUpdateUiStatus::failed(msg));
+                        this.banner_message = Some(format!("Update {label}: {friendly}"));
                     }
                 }
                 if let Some(bin_path) = restart_desktop {
@@ -556,13 +572,21 @@ impl TmateApp {
                             }
                             Ok(o) => {
                                 fail_count += 1;
+                                eprintln!(
+                                    "[tmate-desktop] upgrade_all failed server={} raw={}",
+                                    sid, o.message
+                                );
                                 this.node_update_status
-                                    .insert(sid, NodeUpdateUiStatus::Failed(o.message));
+                                    .insert(sid, NodeUpdateUiStatus::failed(o.message));
                             }
                             Err(e) => {
                                 fail_count += 1;
+                                eprintln!(
+                                    "[tmate-desktop] upgrade_all error server={} raw={}",
+                                    sid, e
+                                );
                                 this.node_update_status
-                                    .insert(sid, NodeUpdateUiStatus::Failed(e));
+                                    .insert(sid, NodeUpdateUiStatus::failed(e));
                             }
                         }
                         cx.notify();
@@ -633,24 +657,31 @@ impl TmateApp {
                         }
                         Ok(Ok(out)) => {
                             fail_count += 1;
+                            eprintln!(
+                                "[tmate-desktop] upgrade_all failed server=local raw={}",
+                                out.message
+                            );
                             this.node_update_status.insert(
                                 "local".to_string(),
-                                NodeUpdateUiStatus::Failed(out.message),
+                                NodeUpdateUiStatus::failed(out.message),
                             );
                         }
                         Ok(Err(e)) => {
                             fail_count += 1;
-                            this.node_update_status.insert(
-                                "local".to_string(),
-                                NodeUpdateUiStatus::Failed(e.to_string()),
-                            );
+                            let msg = e.to_string();
+                            eprintln!("[tmate-desktop] upgrade_all error server=local raw={}", msg);
+                            this.node_update_status
+                                .insert("local".to_string(), NodeUpdateUiStatus::failed(msg));
                         }
                         Err(e) => {
                             fail_count += 1;
-                            this.node_update_status.insert(
-                                "local".to_string(),
-                                NodeUpdateUiStatus::Failed(e.to_string()),
+                            let msg = e.to_string();
+                            eprintln!(
+                                "[tmate-desktop] upgrade_all task error server=local raw={}",
+                                msg
                             );
+                            this.node_update_status
+                                .insert("local".to_string(), NodeUpdateUiStatus::failed(msg));
                         }
                     }
                 }
@@ -1381,15 +1412,22 @@ impl TmateApp {
                             Some(format!("Daemon restarted on {label} ({detail})"));
                     }
                     Ok(Err(err)) => {
+                        eprintln!(
+                            "[tmate-desktop] restart_server_daemon failed server={} raw={}",
+                            server_id, err
+                        );
                         this.node_update_status
-                            .insert(server_id.clone(), NodeUpdateUiStatus::Failed(err.clone()));
+                            .insert(server_id.clone(), NodeUpdateUiStatus::failed(err));
                         this.banner_message = None;
                     }
                     Err(join_err) => {
-                        this.node_update_status.insert(
-                            server_id.clone(),
-                            NodeUpdateUiStatus::Failed(join_err.to_string()),
+                        let msg = join_err.to_string();
+                        eprintln!(
+                            "[tmate-desktop] restart_server_daemon task error server={} raw={}",
+                            server_id, msg
                         );
+                        this.node_update_status
+                            .insert(server_id.clone(), NodeUpdateUiStatus::failed(msg));
                         this.banner_message = None;
                     }
                 }

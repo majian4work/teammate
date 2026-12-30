@@ -806,7 +806,21 @@ pub(crate) enum NodeUpdateUiStatus {
     Updating(UpdateSource),
     Restarting,
     Done(String),
-    Failed(String),
+    Failed {
+        raw_error: String,
+        details_expanded: bool,
+        copied: bool,
+    },
+}
+
+impl NodeUpdateUiStatus {
+    pub(crate) fn failed(raw_error: impl Into<String>) -> Self {
+        Self::Failed {
+            raw_error: raw_error.into(),
+            details_expanded: false,
+            copied: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -517,17 +517,7 @@ impl TmateApp {
                                             )),
                                     );
                                 }
-                                Some(crate::NodeUpdateUiStatus::Failed(err)) => {
-                                    let friendly = tmate_i18n::format_user_facing_error(loc, err);
-                                    right = right.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().danger)
-                                            .max_w(px(260.))
-                                            .truncate()
-                                            .child(friendly),
-                                    );
-                                }
+                                Some(crate::NodeUpdateUiStatus::Failed { .. }) => {}
                                 None => {}
                             }
                         }
@@ -855,6 +845,109 @@ impl TmateApp {
                                 }
                                 err_bar = err_bar.child(detail_btns);
                             }
+                            card_el = card_el.child(err_bar);
+                            if has_raw && details_expanded {
+                                card_el = card_el.child(
+                                    div()
+                                        .px_2()
+                                        .py_1p5()
+                                        .rounded(cx.theme().radius)
+                                        .bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(raw_detail),
+                                );
+                            }
+                        } else if let Some(crate::NodeUpdateUiStatus::Failed {
+                            raw_error,
+                            details_expanded,
+                            copied,
+                        }) = self.node_update_status.get(&srv.id).cloned()
+                        {
+                            let raw_detail = raw_error;
+                            let friendly_error =
+                                tmate_i18n::format_user_facing_update_error(loc, &raw_detail);
+                            let has_raw = !raw_detail.trim().is_empty();
+                            let sid_toggle = srv.id.clone();
+                            let sid_copy = srv.id.clone();
+                            let sid_dismiss = srv.id.clone();
+                            let raw_for_copy = raw_detail.clone();
+                            let mut err_bar = h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().red)
+                                        .child(friendly_error),
+                                );
+                            let mut detail_btns = h_flex().items_center().gap_1p5().flex_shrink_0();
+                            if has_raw {
+                                detail_btns = detail_btns.child(
+                                    row_action_button(("srv-upd-err-toggle", idx))
+                                        .outline()
+                                        .label(if details_expanded {
+                                            t(loc, TextKey::HideDetails)
+                                        } else {
+                                            t(loc, TextKey::ShowDetails)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(crate::NodeUpdateUiStatus::Failed {
+                                                details_expanded,
+                                                ..
+                                            }) = this.node_update_status.get_mut(&sid_toggle)
+                                            {
+                                                *details_expanded = !*details_expanded;
+                                                cx.notify();
+                                            }
+                                        })),
+                                );
+                                if details_expanded {
+                                    detail_btns = detail_btns.child(
+                                        row_action_button(("srv-upd-err-copy", idx))
+                                            .outline()
+                                            .label(if copied {
+                                                t(loc, TextKey::CopiedDetails)
+                                            } else {
+                                                t(loc, TextKey::CopyDetails)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        raw_for_copy.clone(),
+                                                    ),
+                                                );
+                                                if let Some(crate::NodeUpdateUiStatus::Failed {
+                                                    copied,
+                                                    ..
+                                                }) = this.node_update_status.get_mut(&sid_copy)
+                                                {
+                                                    *copied = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    );
+                                }
+                            }
+                            detail_btns = detail_btns.child(
+                                row_action_button(("srv-upd-err-dismiss", idx))
+                                    .outline()
+                                    .label(t(loc, TextKey::ActionDismiss))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.node_update_status.remove(&sid_dismiss);
+                                        cx.notify();
+                                    })),
+                            );
+                            err_bar = err_bar.child(detail_btns);
                             card_el = card_el.child(err_bar);
                             if has_raw && details_expanded {
                                 card_el = card_el.child(

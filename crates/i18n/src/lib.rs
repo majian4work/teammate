@@ -478,6 +478,7 @@ pub enum TextKey {
     ErrorReleaseNotFound,
     ErrorDaemonUnavailable,
     ErrorConnectGeneric,
+    ErrorUpdateGeneric,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1897,6 +1898,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Could not connect to the server. Open details for diagnostic info."
         }
         (Locale::ZhCn, TextKey::ErrorConnectGeneric) => "连接服务器失败，可展开详情查看诊断信息。",
+
+        (Locale::En, TextKey::ErrorUpdateGeneric) => {
+            "Could not update the server. Open details for diagnostic info."
+        }
+        (Locale::ZhCn, TextKey::ErrorUpdateGeneric) => "更新服务器失败，可展开详情查看诊断信息。",
     }
 }
 
@@ -1904,8 +1910,26 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 /// exposes internal protocol or implementation terminology (`node-*`, `mTLS`, `tmated`,
 /// `mesh_join`, raw Rust/serde errors). Raw details belong in logs or an expandable detail drawer.
 pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
+    t(
+        locale,
+        classify_user_facing_error(raw, TextKey::ErrorConnectGeneric),
+    )
+    .to_string()
+}
+
+/// Same error classification as [`format_user_facing_error`], but falls back to an
+/// update-specific generic message when the raw error does not match a known category.
+pub fn format_user_facing_update_error(locale: Locale, raw: &str) -> String {
+    t(
+        locale,
+        classify_user_facing_error(raw, TextKey::ErrorUpdateGeneric),
+    )
+    .to_string()
+}
+
+fn classify_user_facing_error(raw: &str, fallback: TextKey) -> TextKey {
     let lc = raw.to_ascii_lowercase();
-    let key = if lc.contains("already_exists") || lc.contains("server already exists") {
+    if lc.contains("already_exists") || lc.contains("server already exists") {
         TextKey::ErrorServerAlreadyExists
     } else if lc.contains("peer rejected join")
         || lc.contains("rejected join")
@@ -1994,9 +2018,8 @@ pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
     {
         TextKey::ErrorDaemonUnavailable
     } else {
-        TextKey::ErrorConnectGeneric
-    };
-    t(locale, key).to_string()
+        fallback
+    }
 }
 
 #[cfg(test)]
@@ -2142,6 +2165,15 @@ mod tests {
         assert_ne!(
             format_user_facing_error(Locale::En, "open /var/run/foo: permission denied"),
             t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        // Update failures fall back to an update-specific generic message rather than connect copy.
+        assert_eq!(
+            format_user_facing_update_error(Locale::En, "unexpected checksum mismatch on node-1"),
+            t(Locale::En, TextKey::ErrorUpdateGeneric)
+        );
+        assert_eq!(
+            format_user_facing_update_error(Locale::ZhCn, "unexpected checksum mismatch on node-1"),
+            t(Locale::ZhCn, TextKey::ErrorUpdateGeneric)
         );
     }
 }
