@@ -111,6 +111,30 @@ impl TmateApp {
     pub(crate) fn is_workspace_name_locked(&self, group_id: &str) -> bool {
         self.workspace_record_for_key(group_id)
             .is_some_and(|w| w.name_pinned)
+            || self
+                .session_group_aliases
+                .get(group_id)
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    fn owner_version_signature(&self, owner_server_id: &str) -> String {
+        self.server_record_for_id(owner_server_id)
+            .and_then(|s| s.daemon_version.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_local_workspace_alias_fallback(&mut self, workspace_id: &str, name: Option<&str>) {
+        let trimmed = name.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            Some(alias) => {
+                self.session_group_aliases
+                    .insert(workspace_id.to_string(), alias.to_string());
+            }
+            None => {
+                self.session_group_aliases.remove(workspace_id);
+            }
+        }
+        self.persist_ui_prefs();
     }
 
     pub(crate) fn submit_rename_workspace(
@@ -119,19 +143,44 @@ impl TmateApp {
         name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let owner_server_id = self
+            .workspace_record_for_key(&workspace_id)
+            .map(|w| w.primary_server_id.clone());
+        let owner_ver = owner_server_id
+            .as_deref()
+            .map(|id| self.owner_version_signature(id))
+            .unwrap_or_default();
+
+        if let Some(ref owner_id) = owner_server_id
+            && is_owner_marked_unsupported(
+                &self.rename_workspace_unsupported_owners,
+                owner_id,
+                &owner_ver,
+            )
+        {
+            self.apply_local_workspace_alias_fallback(&workspace_id, name.as_deref());
+            cx.notify();
+            return;
+        }
+
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
+        let ws_id_req = workspace_id.clone();
+        let name_req = name.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    rt.block_on(async move { client.rename_workspace(workspace_id, name).await })
+                    rt.block_on(async move { client.rename_workspace(ws_id_req, name_req).await })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(updated) => {
                         let updated_id = updated.id.clone();
+                        if let Some(ref owner_id) = owner_server_id {
+                            this.rename_workspace_unsupported_owners.remove(owner_id);
+                        }
                         if let Some(existing) = this
                             .snapshot
                             .workspaces
@@ -146,6 +195,13 @@ impl TmateApp {
                         if this.session_group_aliases.remove(&updated_id).is_some() {
                             this.persist_ui_prefs();
                         }
+                    }
+                    Err(e) if is_rename_workspace_unsupported_error(&e) => {
+                        if let Some(ref owner_id) = owner_server_id {
+                            this.rename_workspace_unsupported_owners
+                                .insert(owner_id.clone(), owner_ver.clone());
+                        }
+                        this.apply_local_workspace_alias_fallback(&workspace_id, name.as_deref());
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Rename workspace failed: {e}"));
@@ -167,8 +223,9 @@ impl TmateApp {
     /// owner-authoritative `WorkspaceRecord` names (`name_pinned = true`).
     ///
     /// Each local entry is removed from `ui-prefs.conf` ONLY after the owner daemon confirms the
-    /// write; entries whose owner is currently offline are retained and retried automatically on
-    /// subsequent snapshots or restarts.
+    /// write (or another client already pinned the workspace on the owner). For N-1 owners that
+    /// do not support `RenameWorkspace`, the local entry is retained and displayed without retry
+    /// spam until the owner's `daemon_version` changes.
     pub(crate) fn migrate_legacy_workspace_aliases(&mut self, cx: &mut Context<Self>) {
         if self.session_group_aliases.is_empty() {
             return;
@@ -181,13 +238,6 @@ impl TmateApp {
             if trimmed.is_empty() || self.alias_migration_in_flight.contains(ws_id) {
                 continue;
             }
-            if self
-                .alias_migration_retry_after
-                .get(ws_id)
-                .is_some_and(|until| *until > now)
-            {
-                continue;
-            }
             let Some(ws) = self.workspace_record_for_key(ws_id) else {
                 continue;
             };
@@ -197,12 +247,28 @@ impl TmateApp {
                 already_pinned.push(ws_id.clone());
                 continue;
             }
-            let owner_online = self.is_local_server_id(&ws.primary_server_id)
+            let owner_id = ws.primary_server_id.clone();
+            let owner_ver = self.owner_version_signature(&owner_id);
+            if is_owner_marked_unsupported(
+                &self.rename_workspace_unsupported_owners,
+                &owner_id,
+                &owner_ver,
+            ) {
+                continue;
+            }
+            if self
+                .alias_migration_retry_after
+                .get(ws_id)
+                .is_some_and(|until| *until > now)
+            {
+                continue;
+            }
+            let owner_online = self.is_local_server_id(&owner_id)
                 || self
-                    .server_record_for_id(&ws.primary_server_id)
+                    .server_record_for_id(&owner_id)
                     .is_some_and(|s| s.status == tmate_domain::ServerStatus::Online);
             if owner_online {
-                candidates.push((ws_id.clone(), trimmed.to_string()));
+                candidates.push((ws_id.clone(), trimmed.to_string(), owner_id, owner_ver));
             }
         }
         if !already_pinned.is_empty() {
@@ -213,7 +279,7 @@ impl TmateApp {
             self.persist_ui_prefs();
         }
 
-        for (ws_id, alias) in candidates {
+        for (ws_id, alias, owner_id, owner_ver) in candidates {
             self.alias_migration_in_flight.insert(ws_id.clone());
             let client = Arc::clone(&self.client);
             let rt = Arc::clone(&self.runtime);
@@ -231,6 +297,7 @@ impl TmateApp {
                     this.alias_migration_in_flight.remove(&ws_id);
                     match res {
                         Ok(updated) => {
+                            this.rename_workspace_unsupported_owners.remove(&owner_id);
                             if let Some(existing) = this
                                 .snapshot
                                 .workspaces
@@ -247,9 +314,14 @@ impl TmateApp {
                             }
                             cx.notify();
                         }
+                        Err(e) if is_rename_workspace_unsupported_error(&e) => {
+                            // N-1 owner: retain local alias and stop retrying until owner's
+                            // daemon_version changes.
+                            this.rename_workspace_unsupported_owners
+                                .insert(owner_id, owner_ver);
+                        }
                         Err(_) => {
-                            // Keep local entry on disk and back off 60s so N-1 or failing owners
-                            // are not hammered on every L1 snapshot refresh.
+                            // Transient failure: retain local entry and back off 60s.
                             this.alias_migration_retry_after.insert(
                                 ws_id,
                                 std::time::Instant::now() + std::time::Duration::from_secs(60),
@@ -271,11 +343,13 @@ impl TmateApp {
     }
 
     pub(crate) fn pane_group_display_name(&self, first_tab: &PaneRecord) -> String {
-        let ws = self.workspace_record_for_key(first_tab.workspace_key());
-        let cwd = self.workspace_root_dir(first_tab.workspace_key(), first_tab);
+        let key = first_tab.workspace_key();
+        let ws = self.workspace_record_for_key(key);
+        let cwd = self.workspace_root_dir(key, first_tab);
         let owner_server = self.server_record_for_id(&first_tab.server_id);
         let is_local_owner = self.is_local_server_id(&first_tab.server_id);
-        resolve_workspace_display_name(ws, &cwd, owner_server, is_local_owner)
+        let pending_local_alias = self.session_group_aliases.get(key).map(String::as_str);
+        resolve_workspace_display_name(ws, &cwd, owner_server, is_local_owner, pending_local_alias)
     }
 
     /// On-demand, non-blocking workspace inspector refresh:
@@ -1067,19 +1141,59 @@ impl TmateApp {
     }
 }
 
+/// Returns `true` when an error from `ClientRequest::RenameWorkspace` indicates an N-1 peer
+/// that does not recognize or support the request variant.
+pub(crate) fn is_rename_workspace_unsupported_error(err: &tmate_client::ClientError) -> bool {
+    match err {
+        tmate_client::ClientError::Protocol(_) => true,
+        tmate_client::ClientError::Remote { code, message } => {
+            let code_lc = code.to_ascii_lowercase();
+            let msg_lc = message.to_ascii_lowercase();
+            matches!(
+                code_lc.as_str(),
+                "unsupported" | "unknown_request" | "mesh_protocol"
+            ) || msg_lc.contains("unknown variant")
+                || msg_lc.contains("unsupported")
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `owner_id` was previously observed rejecting `RenameWorkspace` at the
+/// exact same `daemon_version` signature (`owner_ver`). Once the owner upgrades and its version
+/// changes, this returns `false` so migration/RPC resumes automatically with zero periodic spam.
+pub(crate) fn is_owner_marked_unsupported(
+    unsupported: &std::collections::HashMap<String, String>,
+    owner_id: &str,
+    owner_ver: &str,
+) -> bool {
+    unsupported
+        .get(owner_id)
+        .is_some_and(|recorded_ver| recorded_ver == owner_ver)
+}
+
 /// Resolve the sidebar display name for a Workspace.
 ///
-/// Primary source of truth is the owner-authoritative `WorkspaceRecord.name`.
-/// Only when `WorkspaceRecord` is absent or its `name` is empty (e.g. an N-1 peer that has not
-/// yet backfilled its auto-name) do we fall back to `compute_workspace_auto_name` using the
-/// **owner's** OS (`ServerRecord.capabilities.os`) — never the viewer's OS or `HOME` for remote
-/// workspaces.
+/// Precedence:
+/// 1. If the owner has explicitly pinned the name (`ws.name_pinned`), always render `ws.name`.
+/// 2. Otherwise, if a legacy/N-1 local alias (`pending_local_alias`) is still pending migration or
+///    active as an N-1 fallback, render it so user aliases never vanish from the UI.
+/// 3. Otherwise, render the owner-authoritative `WorkspaceRecord.name` when non-empty.
+/// 4. Finally, fall back to `compute_workspace_auto_name` using the **owner's** OS
+///    (`ServerRecord.capabilities.os`) — never the viewer's OS or `HOME` for remote workspaces.
 pub(crate) fn resolve_workspace_display_name(
     ws: Option<&WorkspaceRecord>,
     cwd: &str,
     owner_server: Option<&ServerRecord>,
     is_local_owner: bool,
+    pending_local_alias: Option<&str>,
 ) -> String {
+    let owner_pinned = ws.is_some_and(|w| w.name_pinned);
+    if !owner_pinned
+        && let Some(alias) = pending_local_alias.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return alias.to_string();
+    }
     if let Some(record) = ws {
         let name = record.name.trim();
         if !name.is_empty() {
@@ -1110,7 +1224,10 @@ pub(crate) fn resolve_workspace_display_name(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_workspace_display_name;
+    use super::{
+        is_owner_marked_unsupported, is_rename_workspace_unsupported_error,
+        resolve_workspace_display_name,
+    };
     use tmate_domain::{ServerCapabilities, ServerRecord, ServerStatus, WorkspaceRecord};
 
     fn dummy_server(id: &str, os: &str) -> ServerRecord {
@@ -1148,9 +1265,26 @@ mod tests {
                 Some(&ws),
                 r"C:\Users\majian\other",
                 Some(&win_srv),
-                false
+                false,
+                Some("stale-local-alias"),
             ),
             "my-pinned-project"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_display_name_shows_pending_or_n_minus_1_local_alias_when_unpinned() {
+        let ws_unpinned = dummy_workspace("ws-1", "code", false);
+        let win_srv = dummy_server("win-peer", "windows");
+        assert_eq!(
+            resolve_workspace_display_name(
+                Some(&ws_unpinned),
+                r"C:\Users\majian\code",
+                Some(&win_srv),
+                false,
+                Some("Legacy Alias"),
+            ),
+            "Legacy Alias"
         );
     }
 
@@ -1163,17 +1297,52 @@ mod tests {
                 Some(&ws_empty),
                 r"C:\Users\majian\code",
                 Some(&win_srv),
-                false
+                false,
+                None,
             ),
             "code"
         );
         assert_eq!(
-            resolve_workspace_display_name(None, r"C:\", Some(&win_srv), false),
+            resolve_workspace_display_name(None, r"C:\", Some(&win_srv), false, None),
             r"C:\"
         );
         assert_eq!(
-            resolve_workspace_display_name(None, r"\\filesrv\share", Some(&win_srv), false),
+            resolve_workspace_display_name(None, r"\\filesrv\share", Some(&win_srv), false, None),
             "share"
         );
+    }
+
+    #[test]
+    fn n_minus_1_unsupported_detection_and_version_gated_retry() {
+        let unknown_variant = tmate_client::ClientError::Remote {
+            code: "mesh_rejected".into(),
+            message: "unknown variant `rename_workspace`, expected one of ...".into(),
+        };
+        let unsupported_code = tmate_client::ClientError::Remote {
+            code: "unsupported".into(),
+            message: "unsupported request".into(),
+        };
+        let transient_err = tmate_client::ClientError::Remote {
+            code: "mesh_forward".into(),
+            message: "connection refused".into(),
+        };
+        assert!(is_rename_workspace_unsupported_error(&unknown_variant));
+        assert!(is_rename_workspace_unsupported_error(&unsupported_code));
+        assert!(!is_rename_workspace_unsupported_error(&transient_err));
+
+        let mut unsupported = std::collections::HashMap::new();
+        unsupported.insert("node-old".to_string(), "0.4.0-old".to_string());
+        // Same version -> stays skipped (no periodic retry spam).
+        assert!(is_owner_marked_unsupported(
+            &unsupported,
+            "node-old",
+            "0.4.0-old"
+        ));
+        // Owner upgrades -> version signature changes -> retries automatically.
+        assert!(!is_owner_marked_unsupported(
+            &unsupported,
+            "node-old",
+            "0.4.0-new"
+        ));
     }
 }
