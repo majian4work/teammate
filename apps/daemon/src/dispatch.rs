@@ -2028,9 +2028,12 @@ mod tests {
             }
             #[cfg(windows)]
             {
+                static MOCK_PIPE_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
                 format!(
-                    r"\\.\pipe\tmate-dispatch-test-{}-{}",
+                    r"\\.\pipe\tmate-dispatch-test-{}-{}-{}",
                     std::process::id(),
+                    MOCK_PIPE_SEQ.fetch_add(1, Ordering::Relaxed),
                     pane_id
                 )
             }
@@ -2039,115 +2042,53 @@ mod tests {
         #[cfg(unix)]
         let unix_listener =
             tokio::net::UnixListener::bind(&runner_ep).expect("bind mock runner unix sock");
+        #[cfg(windows)]
+        let mut win_server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&runner_ep)
+            .expect("create mock runner named pipe");
 
         let state = MockRunnerState::new(agent);
         let srv_state = Arc::clone(&state);
         let srv_pane_id = pane_id.to_string();
         let srv_ep = runner_ep.clone();
+        let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mock_task = tokio::spawn(async move {
             #[cfg(unix)]
             let _ = &srv_ep;
-            let mut offset = 0u64;
             while !srv_state.stop.load(Ordering::Relaxed) {
                 #[cfg(windows)]
-                let mut stream = {
+                let stream = {
                     use tokio::net::windows::named_pipe::ServerOptions;
-                    let srv = match ServerOptions::new().create(&srv_ep) {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    };
-                    match tokio::time::timeout(Duration::from_millis(500), srv.connect()).await {
-                        Ok(Ok(())) => srv,
-                        _ => continue,
+                    match tokio::time::timeout(Duration::from_millis(500), win_server.connect())
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            let connected = win_server;
+                            win_server = match ServerOptions::new().create(&srv_ep) {
+                                Ok(s) => s,
+                                Err(_) => break,
+                            };
+                            connected
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
                     }
                 };
                 #[cfg(unix)]
-                let mut stream =
+                let stream =
                     match tokio::time::timeout(Duration::from_millis(500), unix_listener.accept())
                         .await
                     {
                         Ok(Ok((s, _))) => s,
                         _ => continue,
                     };
-                let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
-                    continue;
-                };
-                let resp = match req {
-                    RunnerRequest::GetInfo => {
-                        let det = srv_state.detected_agent.lock().unwrap().clone();
-                        RunnerResponse::Info(RunnerInfo {
-                            runner_id: format!("run-{srv_pane_id}"),
-                            pane_id: srv_pane_id.clone(),
-                            pid: std::process::id(),
-                            command: "sh".into(),
-                            working_dir: std::env::temp_dir().to_string_lossy().to_string(),
-                            running: true,
-                            exit_code: None,
-                            total_bytes_written: offset,
-                            ring_start_offset: 0,
-                            detected_agent: det,
-                            runner_version: Some(env!("CARGO_PKG_VERSION").into()),
-                            executable_path: None,
-                            build_mtime: None,
-                            vt_snapshot_supported: false,
-                            started_at: Some(Utc::now()),
-                            agent_http_addr: None,
-                            agent_token: None,
-                            scrollback_limit: 0,
-                            total_history_lines: 0,
-                            history_oldest_seq: 0,
-                            history_generation: 0,
-                        })
-                    }
-                    RunnerRequest::WriteInput { data } => {
-                        srv_state.writes.lock().unwrap().push(data);
-                        RunnerResponse::Ok
-                    }
-                    RunnerRequest::ReadOutput { wait_ms, .. } => {
-                        let popped = {
-                            let mut q = srv_state.output_chunks.lock().unwrap();
-                            if q.is_empty() {
-                                None
-                            } else {
-                                Some(q.remove(0))
-                            }
-                        };
-                        if let Some((data, exit_code)) = popped {
-                            offset += data.len() as u64;
-                            RunnerResponse::Output {
-                                next_offset: offset,
-                                data,
-                                exited: false,
-                                exit_code: None,
-                                working_dir: None,
-                                detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
-                                detected_agent_checked: true,
-                                last_command_exit_code: exit_code,
-                                total_history_lines: None,
-                                history_oldest_seq: None,
-                                history_generation: None,
-                            }
-                        } else {
-                            let w = wait_ms.unwrap_or(40).min(80);
-                            tokio::time::sleep(Duration::from_millis(w)).await;
-                            RunnerResponse::Output {
-                                next_offset: offset,
-                                data: Vec::new(),
-                                exited: false,
-                                exit_code: None,
-                                working_dir: None,
-                                detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
-                                detected_agent_checked: true,
-                                last_command_exit_code: None,
-                                total_history_lines: None,
-                                history_oldest_seq: None,
-                                history_generation: None,
-                            }
-                        }
-                    }
-                    _ => RunnerResponse::Ok,
-                };
-                let _ = write_frame(&mut stream, &resp).await;
+                let conn_state = Arc::clone(&srv_state);
+                let conn_pane_id = srv_pane_id.clone();
+                let conn_offset = Arc::clone(&offset);
+                tokio::spawn(async move {
+                    serve_mock_runner_stream(stream, conn_state, conn_pane_id, conn_offset).await;
+                });
             }
         });
 
@@ -2166,6 +2107,96 @@ mod tests {
         };
         engine.store.upsert_pane(&pane).expect("upsert mock pane");
         (dir, engine, state, mock_task)
+    }
+
+    async fn serve_mock_runner_stream<S>(
+        mut stream: S,
+        srv_state: Arc<MockRunnerState>,
+        srv_pane_id: String,
+        offset: Arc<std::sync::atomic::AtomicU64>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+            return;
+        };
+        let resp = match req {
+            RunnerRequest::GetInfo => {
+                let det = srv_state.detected_agent.lock().unwrap().clone();
+                RunnerResponse::Info(RunnerInfo {
+                    runner_id: format!("run-{srv_pane_id}"),
+                    pane_id: srv_pane_id,
+                    pid: std::process::id(),
+                    command: "sh".into(),
+                    working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+                    running: true,
+                    exit_code: None,
+                    total_bytes_written: offset.load(Ordering::Relaxed),
+                    ring_start_offset: 0,
+                    detected_agent: det,
+                    runner_version: Some(env!("CARGO_PKG_VERSION").into()),
+                    executable_path: None,
+                    build_mtime: None,
+                    vt_snapshot_supported: false,
+                    started_at: Some(Utc::now()),
+                    agent_http_addr: None,
+                    agent_token: None,
+                    scrollback_limit: 0,
+                    total_history_lines: 0,
+                    history_oldest_seq: 0,
+                    history_generation: 0,
+                })
+            }
+            RunnerRequest::WriteInput { data } => {
+                srv_state.writes.lock().unwrap().push(data);
+                RunnerResponse::Ok
+            }
+            RunnerRequest::ReadOutput { wait_ms, .. } => {
+                let popped = {
+                    let mut q = srv_state.output_chunks.lock().unwrap();
+                    if q.is_empty() {
+                        None
+                    } else {
+                        Some(q.remove(0))
+                    }
+                };
+                if let Some((data, exit_code)) = popped {
+                    let next =
+                        offset.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
+                    RunnerResponse::Output {
+                        next_offset: next,
+                        data,
+                        exited: false,
+                        exit_code: None,
+                        working_dir: None,
+                        detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
+                        detected_agent_checked: true,
+                        last_command_exit_code: exit_code,
+                        total_history_lines: None,
+                        history_oldest_seq: None,
+                        history_generation: None,
+                    }
+                } else {
+                    let w = wait_ms.unwrap_or(40).min(80);
+                    tokio::time::sleep(Duration::from_millis(w)).await;
+                    RunnerResponse::Output {
+                        next_offset: offset.load(Ordering::Relaxed),
+                        data: Vec::new(),
+                        exited: false,
+                        exit_code: None,
+                        working_dir: None,
+                        detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
+                        detected_agent_checked: true,
+                        last_command_exit_code: None,
+                        total_history_lines: None,
+                        history_oldest_seq: None,
+                        history_generation: None,
+                    }
+                }
+            }
+            _ => RunnerResponse::Ok,
+        };
+        let _ = write_frame(&mut stream, &resp).await;
     }
 
     async fn wait_dispatch_status(
