@@ -271,6 +271,7 @@ pub fn quick_local_capabilities() -> ServerCapabilities {
         arch: std::env::consts::ARCH.to_string(),
         hostname: hostname_best_effort(),
         default_shell: default_shell_best_effort(),
+        mesh_capabilities: tmate_domain::default_mesh_capabilities(),
         ..ServerCapabilities::default()
     }
 }
@@ -351,6 +352,7 @@ pub fn probe_local_capabilities() -> ServerCapabilities {
         cargo,
         gpus,
         probed_at: Some(Utc::now()),
+        mesh_capabilities: tmate_domain::default_mesh_capabilities(),
     }
 }
 

@@ -85,6 +85,12 @@ impl TmatedEngine {
                         sess.runner_build_mtime = info.build_mtime;
                         if dirty {
                             let _ = self.store.upsert_pane(sess);
+                            if !sess.workspace_id.is_empty() {
+                                self.sync_workspace_auto_name_on_owner(
+                                    &sess.workspace_id,
+                                    "pane_info_refresh",
+                                );
+                            }
                         }
                     }
                 }
@@ -419,6 +425,7 @@ impl TmatedEngine {
             return err_resp("storage", e);
         }
         self.reconcile_tab_layout_on_owner(&session.workspace_id, session.tab_num, "pane_created");
+        self.sync_workspace_auto_name_on_owner(&session.workspace_id, "pane_created");
         self.emit_event(
             "pane.created",
             &session.id,
@@ -726,6 +733,7 @@ impl TmatedEngine {
         sess.version += 1;
         let _ = self.store.upsert_pane(&sess);
         self.prune_closed_pane_from_teams(&sess.id);
+        self.sync_workspace_auto_name_on_owner(&sess.workspace_id, "pane_stopped");
         if let Some(endpoint) = old_endpoint.as_deref() {
             let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
         }

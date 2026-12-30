@@ -1040,6 +1040,7 @@ impl TmatedEngine {
             return;
         };
         let mut dirty = false;
+        let mut cwd_changed = false;
         let mut exited_now = false;
         if let Some(dir) = working_dir
             && !dir.is_empty()
@@ -1047,6 +1048,7 @@ impl TmatedEngine {
         {
             sess.working_dir = dir;
             dirty = true;
+            cwd_changed = true;
         }
         if detected_agent_checked && detected_agent != sess.detected_agent {
             sess.detected_agent = detected_agent;
@@ -1091,6 +1093,16 @@ impl TmatedEngine {
             );
             if exited_now {
                 self.prune_closed_pane_from_teams(&sess.id);
+            }
+            if (cwd_changed || exited_now) && !sess.workspace_id.is_empty() {
+                self.sync_workspace_auto_name_on_owner(
+                    &sess.workspace_id,
+                    if exited_now {
+                        "lead_exited"
+                    } else {
+                        "cwd_changed"
+                    },
+                );
             }
         }
     }
@@ -1248,6 +1260,7 @@ impl TmatedEngine {
                 "migrated legacy 'local' server_id records to canonical node_id"
             );
         }
+        self.backfill_local_workspace_auto_names();
 
         // Read-only discovery from ~/.ssh/config (never overwrites online Mesh peers).
         self.sync_ssh_config_servers()?;
@@ -2831,6 +2844,10 @@ impl TmatedEngine {
                     )
                     .await
                 }
+                ClientRequest::RenameWorkspace { workspace_id, name } => {
+                    self.handle_rename_workspace(workspace_id, name, is_forwarded)
+                        .await
+                }
                 ClientRequest::SyncRemoteDotenv {
                     enabled,
                     vars,
@@ -3442,6 +3459,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                         "Completed background local capability probe",
                         serde_json::json!({}),
                     );
+                    let _ = probe_engine.sync_mesh_background().await;
                 }
             }
         });
@@ -4957,6 +4975,24 @@ mod env_sync_tests {
         let stored = engine.store.get_pane("pane-r3").unwrap().unwrap();
         assert_eq!(stored.working_dir, next_dir_str);
         assert_eq!(stored.detected_agent.as_deref(), Some("copilot"));
+
+        // Lead pane CWD change also updates WorkspaceRecord.root_path / auto-name and emits
+        // workspace.updated over L1 immediately.
+        let ev1_ws: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for workspace.updated")
+                .unwrap();
+        match ev1_ws {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "workspace.updated");
+                assert_eq!(ev.entity_id, ws.id);
+            }
+            other => panic!("expected workspace.updated, got {other:?}"),
+        }
+        let stored_ws = engine.store.get_workspace(&ws.id).unwrap().unwrap();
+        assert_eq!(stored_ws.name, "sub");
+        assert_eq!(stored_ws.root_path, ws.root_path);
 
         // 2. Runner reports detected_agent cleared (checked=true, agent=None).
         engine.apply_runner_output_metadata("pane-r3", None, None, true, false, None);

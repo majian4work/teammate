@@ -38,9 +38,10 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
 2. **Automatic Lead Succession**:
    - Closing the current Lead Pane promotes the next Pane inside the same Tab; closing that Tab promotes the first Pane of the next Tab (wrapping cleanly).
    - Non-lead Tabs/Panes can freely `cd` anywhere without hijacking the Workspace's name or `Files` / `Changes` root.
-3. **Workspace Context Menu & Locked Name Indicator**:
+3. **Workspace Context Menu & Mesh-Synced Locked Name Indicator**:
    - Right-click any Workspace in the left sidebar for **Rename** and **Close workspace**.
-   - Manually renaming a Workspace locks its display name so it stops changing when the Lead Tab runs `cd`. Locked Workspaces display a muted lock icon next to their name, show the real `root_path` on hover tooltip, and offer **Reset to auto name** in the right-click menu to unlock and resume following the Lead directory.
+   - Manually renaming a Workspace pins its display name on the Workspace's owner daemon (`name_pinned = true`) and syncs both the custom name and lock state across all Mesh clients so it stops changing when the Lead Tab runs `cd`. Pinned Workspaces display a muted lock icon next to their name on every connected client, show the real `root_path` on hover tooltip, and offer **Reset to auto name** in the right-click menu to unpin and resume following the Lead directory.
+   - Auto-names are always computed by the Workspace's owner machine using its own OS path and home-directory semantics (e.g., Windows `C:\Users\...\code` displays as `code` even when viewed from a Linux client).
 
 ---
 
