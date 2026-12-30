@@ -417,6 +417,118 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
         DispatchStatus::Done
     );
 
+    // H1 negative E2E: a paired peer forging an unknown dispatch id with
+    // `resolved_server_id = sender` and `origin = Mcp { caller_pane_id: local_victim }`
+    // must be ignored with zero DB insert and zero feedback injection.
+    let forged_unknown = tmate_domain::Dispatch {
+        id: "dsp-e2e-forged-unknown".into(),
+        origin: DispatchOrigin::Mcp {
+            caller_pane_id: "pane-caller-1".into(),
+        },
+        mode: DispatchMode::Pty,
+        resolved_pane_id: "pane-remote-worker".into(),
+        resolved_server_id: engine_o.node_id.clone(),
+        status: DispatchStatus::Done,
+        output_excerpt: "INJECTED PROMPT".into(),
+        started_at_ms: chrono::Utc::now().timestamp_millis(),
+        finished_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+        ..Default::default()
+    };
+    let _ = engine_c
+        .handle_mesh_frame(
+            MeshFrame::DispatchUpdated {
+                dispatch: Box::new(forged_unknown),
+            },
+            Some(&engine_o.node_id),
+        )
+        .await;
+    assert!(
+        engine_c
+            .store
+            .get_dispatch("dsp-e2e-forged-unknown")
+            .unwrap()
+            .is_none(),
+        "forged unknown dispatch must not be stored"
+    );
+    assert!(
+        engine_c.drain_agent_contexts("pane-caller-1").is_empty(),
+        "forged unknown dispatch must not inject prompt into victim pane"
+    );
+
+    // M1 E2E: Team Chat @mention targeting a remote pane must reuse the placeholder dispatch_id
+    // across the Mesh so the TeamMessage's embedded Dispatch card advances all the way to Done.
+    let team = client_c
+        .create_team(
+            "CrossNodeTeam".into(),
+            "remote dispatch verification".into(),
+            vec![tmate_domain::TeamMember {
+                id: "mem-remote-worker".into(),
+                server_id: owner_node_id.clone(),
+                workspace_id: "ws-owner".into(),
+                pane_id: Some("pane-remote-worker".into()),
+                alias: "worker".into(),
+                role_label: "Worker".into(),
+                synced_generation: 0,
+                local_dirty: false,
+            }],
+        )
+        .await
+        .expect("create team with remote member");
+    let team_msg = client_c
+        .send_team_message(
+            team.id.clone(),
+            "@worker please verify remote card".into(),
+            vec![tmate_domain::MentionTarget::Pane {
+                server_id: owner_node_id.clone(),
+                pane_id: "pane-remote-worker".into(),
+                label: "@worker".into(),
+            }],
+            None,
+            None,
+            0,
+        )
+        .await
+        .expect("send team message");
+    assert_eq!(team_msg.dispatches.len(), 1);
+    let team_dsp_id = team_msg.dispatches[0].id.clone();
+
+    // Wait for owner to receive the forwarded CreateDispatch with the SAME dispatch_id and send it.
+    let team_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(d)) = engine_o.store.get_dispatch(&team_dsp_id)
+            && d.status == DispatchStatus::Sent
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < team_deadline,
+            "owner did not reuse placeholder team dispatch_id {team_dsp_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    engine_o.notify_turn_started("pane-remote-worker");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    engine_o.notify_turn_completed("pane-remote-worker");
+
+    let (team_awaited, team_timed_out) = client_c
+        .await_dispatch(vec![team_dsp_id.clone()], Some(5))
+        .await
+        .expect("await remote team dispatch");
+    assert!(!team_timed_out);
+    assert_eq!(team_awaited.len(), 1);
+    assert_eq!(team_awaited[0].status, DispatchStatus::Done);
+
+    // Embedded TeamMessage.dispatches card on caller must ALSO reflect Done (not stuck in Queued).
+    let stored_msg = engine_c
+        .store
+        .get_team_message(&team_msg.id)
+        .unwrap()
+        .expect("stored team message");
+    assert_eq!(stored_msg.dispatches.len(), 1);
+    assert_eq!(stored_msg.dispatches[0].id, team_dsp_id);
+    assert_eq!(stored_msg.dispatches[0].status, DispatchStatus::Done);
+
     stop_owner.store(true, Ordering::Relaxed);
     runner_task.abort();
     let _ = client_c.shutdown_daemon().await;

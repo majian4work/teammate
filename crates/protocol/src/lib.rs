@@ -647,6 +647,8 @@ pub enum ClientRequest {
         deadline_s: Option<u32>,
         #[serde(default)]
         parent_dispatch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_id: Option<String>,
     },
     AwaitDispatch {
         #[serde(default)]

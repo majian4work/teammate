@@ -1494,6 +1494,7 @@ async fn execute_mcp_tool(
                         origin,
                         deadline_s,
                         parent_dispatch_id,
+                        dispatch_id: None,
                     },
                     None,
                 )

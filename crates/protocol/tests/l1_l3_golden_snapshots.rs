@@ -122,6 +122,7 @@ fn l1_and_l3_dispatch_golden_snapshots_match() {
             },
             deadline_s: Some(300),
             parent_dispatch_id: Some("dsp-parent".into()),
+            dispatch_id: None,
         },
     );
 
@@ -201,6 +202,7 @@ fn l1_and_l3_dispatch_minimal_defaults_deserialize() {
             origin,
             deadline_s,
             parent_dispatch_id,
+            dispatch_id,
         } => {
             assert_eq!(target_pane_id, "pane-1");
             assert_eq!(payload, "hi");
@@ -208,6 +210,7 @@ fn l1_and_l3_dispatch_minimal_defaults_deserialize() {
             assert_eq!(origin, DispatchOrigin::Cli);
             assert!(deadline_s.is_none());
             assert!(parent_dispatch_id.is_none());
+            assert!(dispatch_id.is_none());
         }
         other => panic!("unexpected variant: {other:?}"),
     }
