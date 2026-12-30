@@ -878,6 +878,14 @@ pub(crate) fn classify_local_protocol_mismatch_action(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpgradeRollbackNotice {
+    pub(crate) previous_version: Option<String>,
+    pub(crate) target_version: Option<String>,
+    pub(crate) message: String,
+    pub(crate) completed_at: Option<String>,
+}
+
 pub struct TmateApp {
     pub(crate) client: Arc<TmateClient>,
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
@@ -976,6 +984,8 @@ pub struct TmateApp {
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
     pub(crate) bootstrap_progress: BTreeMap<String, BootstrapProgressUi>,
     pub(crate) update_check: Option<tmate_protocol::UpdateCheckReport>,
+    pub(crate) upgrade_rollback_notice: Option<UpgradeRollbackNotice>,
+    pub(crate) upgrade_rollback_dismissed: bool,
     pub(crate) checking_updates: bool,
 
     // Interactive inputs
@@ -1792,6 +1802,8 @@ impl TmateApp {
             node_update_status: BTreeMap::new(),
             bootstrap_progress: BTreeMap::new(),
             update_check: None,
+            upgrade_rollback_notice: None,
+            upgrade_rollback_dismissed: false,
             checking_updates: false,
             diff_comment_input,
             ns_server_id: "local".to_string(),

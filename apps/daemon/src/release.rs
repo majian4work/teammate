@@ -115,6 +115,54 @@ pub(crate) fn is_real_daemon_process() -> bool {
         .is_some_and(|n| n.eq_ignore_ascii_case(daemon_name))
 }
 
+/// Probe a candidate `tmated` binary's `storage_schema` via `--build-info`.
+/// Returns `None` if the binary cannot be executed or predates `--build-info`.
+pub(crate) fn probe_binary_storage_schema(bin: &Path) -> Option<i64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(bin) {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 {
+                let _ =
+                    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(mode | 0o755));
+            }
+        }
+    }
+    let output = hidden_command(bin)
+        .arg("--build-info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    info.get("storage_schema").and_then(|v| v.as_i64())
+}
+
+/// Guard against downgrading `tmated` to a binary whose `storage_schema` is lower than the
+/// current live SQLite database schema without a matching pre-upgrade backup.
+///
+/// Returns `Ok(Some(matching_backup))` when a valid downgrade backup exists, `Ok(None)` when
+/// no downgrade is occurring, or `Err(reason)` when the downgrade must be rejected.
+pub fn check_storage_schema_downgrade(
+    data_dir: &Path,
+    candidate_tmated: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let db_path = data_dir.join("tmated.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let Some(target_schema) = probe_binary_storage_schema(candidate_tmated) else {
+        return Ok(None);
+    };
+    let backups_dir = data_dir.join("backups");
+    tmate_storage::Store::validate_downgrade_backup(&db_path, target_schema, &backups_dir, None)
+}
+
 pub(crate) fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
