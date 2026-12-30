@@ -118,9 +118,7 @@ impl TmateApp {
     }
 
     fn owner_version_signature(&self, owner_server_id: &str) -> String {
-        self.server_record_for_id(owner_server_id)
-            .and_then(|s| s.daemon_version.clone())
-            .unwrap_or_default()
+        owner_capability_signature(self.server_record_for_id(owner_server_id))
     }
 
     fn apply_local_workspace_alias_fallback(&mut self, workspace_id: &str, name: Option<&str>) {
@@ -1141,22 +1139,29 @@ impl TmateApp {
     }
 }
 
-/// Returns `true` when an error from `ClientRequest::RenameWorkspace` indicates an N-1 peer
-/// that does not recognize or support the request variant.
+/// Returns `true` when an error from `ClientRequest::RenameWorkspace` is an explicit
+/// daemon-emitted `code == "unsupported"` capability rejection (N-1 owner peer).
+/// Transport/forwarding errors (such as `mesh_forward`) stay transient so real outages are
+/// never misclassified as permanent N-1 incompatibility.
 pub(crate) fn is_rename_workspace_unsupported_error(err: &tmate_client::ClientError) -> bool {
-    match err {
-        tmate_client::ClientError::Protocol(_) => true,
-        tmate_client::ClientError::Remote { code, message } => {
-            let code_lc = code.to_ascii_lowercase();
-            let msg_lc = message.to_ascii_lowercase();
-            matches!(
-                code_lc.as_str(),
-                "unsupported" | "unknown_request" | "mesh_protocol"
-            ) || msg_lc.contains("unknown variant")
-                || msg_lc.contains("unsupported")
-        }
-        _ => false,
-    }
+    matches!(
+        err,
+        tmate_client::ClientError::Remote { code, .. } if code == "unsupported"
+    )
+}
+
+/// Build a change-detection signature for a workspace owner combining its `daemon_version` and
+/// whether it advertises the L3 `workspace_rename` capability. Including the capability ensures
+/// Desktop re-arms migration/RPC after an owner upgrades even if `daemon_version` is absent.
+pub(crate) fn owner_capability_signature(server: Option<&ServerRecord>) -> String {
+    let ver = server
+        .and_then(|s| s.daemon_version.as_deref())
+        .unwrap_or("");
+    let has_rename = server.is_some_and(|s| {
+        s.capabilities
+            .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME)
+    });
+    format!("{ver}|rename={has_rename}")
 }
 
 /// Returns `true` when `owner_id` was previously observed rejecting `RenameWorkspace` at the
@@ -1226,9 +1231,11 @@ pub(crate) fn resolve_workspace_display_name(
 mod tests {
     use super::{
         is_owner_marked_unsupported, is_rename_workspace_unsupported_error,
-        resolve_workspace_display_name,
+        owner_capability_signature, resolve_workspace_display_name,
     };
-    use tmate_domain::{ServerCapabilities, ServerRecord, ServerStatus, WorkspaceRecord};
+    use tmate_domain::{
+        MESH_CAP_WORKSPACE_RENAME, ServerCapabilities, ServerRecord, ServerStatus, WorkspaceRecord,
+    };
 
     fn dummy_server(id: &str, os: &str) -> ServerRecord {
         ServerRecord {
@@ -1313,36 +1320,50 @@ mod tests {
     }
 
     #[test]
-    fn n_minus_1_unsupported_detection_and_version_gated_retry() {
-        let unknown_variant = tmate_client::ClientError::Remote {
-            code: "mesh_rejected".into(),
-            message: "unknown variant `rename_workspace`, expected one of ...".into(),
-        };
+    fn n_minus_1_unsupported_detection_and_capability_gated_retry() {
         let unsupported_code = tmate_client::ClientError::Remote {
             code: "unsupported".into(),
-            message: "unsupported request".into(),
+            message: "workspace owner does not advertise workspace_rename".into(),
         };
-        let transient_err = tmate_client::ClientError::Remote {
+        let mesh_forward_err = tmate_client::ClientError::Remote {
             code: "mesh_forward".into(),
-            message: "connection refused".into(),
+            message: "unexpected eof".into(),
         };
-        assert!(is_rename_workspace_unsupported_error(&unknown_variant));
+        let protocol_err = tmate_client::ClientError::Protocol(tmate_protocol::ProtocolError::Io(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"),
+        ));
+        let string_only_err = tmate_client::ClientError::Remote {
+            code: "mesh_rejected".into(),
+            message: "unknown variant `rename_workspace`".into(),
+        };
         assert!(is_rename_workspace_unsupported_error(&unsupported_code));
-        assert!(!is_rename_workspace_unsupported_error(&transient_err));
+        assert!(!is_rename_workspace_unsupported_error(&mesh_forward_err));
+        assert!(!is_rename_workspace_unsupported_error(&protocol_err));
+        assert!(!is_rename_workspace_unsupported_error(&string_only_err));
+
+        // Even when daemon_version is absent, gaining `workspace_rename` capability changes
+        // the owner signature and re-arms migration/RPC automatically.
+        let old_peer = dummy_server("node-old", "linux");
+        let mut upgraded_peer = dummy_server("node-old", "linux");
+        upgraded_peer.capabilities.mesh_capabilities = vec![MESH_CAP_WORKSPACE_RENAME.to_string()];
+
+        let old_sig = owner_capability_signature(Some(&old_peer));
+        let new_sig = owner_capability_signature(Some(&upgraded_peer));
+        assert_ne!(old_sig, new_sig);
 
         let mut unsupported = std::collections::HashMap::new();
-        unsupported.insert("node-old".to_string(), "0.4.0-old".to_string());
-        // Same version -> stays skipped (no periodic retry spam).
+        unsupported.insert("node-old".to_string(), old_sig.clone());
+        // Same signature -> stays skipped (no periodic retry spam).
         assert!(is_owner_marked_unsupported(
             &unsupported,
             "node-old",
-            "0.4.0-old"
+            &old_sig
         ));
-        // Owner upgrades -> version signature changes -> retries automatically.
+        // Owner upgrades and advertises capability -> signature changes -> retries automatically.
         assert!(!is_owner_marked_unsupported(
             &unsupported,
             "node-old",
-            "0.4.0-new"
+            &new_sig
         ));
     }
 }

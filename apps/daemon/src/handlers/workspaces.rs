@@ -942,6 +942,21 @@ impl TmatedEngine {
         };
 
         if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+            let peer_supports_rename =
+                self.resolve_server(&ws.primary_server_id).is_some_and(|s| {
+                    s.capabilities
+                        .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME)
+                });
+            if !peer_supports_rename {
+                return ClientResponse::Error {
+                    code: "unsupported".into(),
+                    message: format!(
+                        "workspace owner '{}' does not advertise '{}' capability",
+                        ws.primary_server_id,
+                        tmate_domain::MESH_CAP_WORKSPACE_RENAME
+                    ),
+                };
+            }
             let remote_resp = self
                 .forward_request_to_peer(
                     &peer_addr,
@@ -1361,5 +1376,78 @@ mod tests {
         assert_eq!(ws3_pin.id, ws3.id);
         assert_eq!(ws3_pin.name, "Custom Three");
         assert!(ws3_pin.name_pinned);
+    }
+
+    #[tokio::test]
+    async fn rename_workspace_blocks_forward_and_returns_unsupported_for_n_minus_1_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-cap-gate-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        // Bind a real TCP listener to verify that zero connections/frames are sent to an N-1 peer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let n_minus_1_peer = ServerRecord {
+            id: "peer-n-minus-1".to_string(),
+            node_id: Some("node-n-minus-1".to_string()),
+            server_slug: Some("peer-n-minus-1".to_string()),
+            display_name: "Old Peer".to_string(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some(peer_addr),
+            daemon_version: Some("0.4.0".to_string()),
+            // No `workspace_rename` in mesh_capabilities (N-1 peer).
+            capabilities: tmate_domain::ServerCapabilities::default(),
+            ..Default::default()
+        };
+        engine.store.upsert_server(&n_minus_1_peer).unwrap();
+
+        let ws = WorkspaceRecord {
+            id: "ws-remote-n1".to_string(),
+            workspace_num: 1,
+            name: "old-repo".to_string(),
+            name_pinned: false,
+            primary_server_id: "peer-n-minus-1".to_string(),
+            root_path: "/home/dev/old-repo".to_string(),
+            ..Default::default()
+        };
+        engine.store.upsert_workspace(&ws).unwrap();
+
+        // Both pin-rename and reset-to-auto must short-circuit with `code == "unsupported"`.
+        for req_name in [Some("Pinned Name".to_string()), None] {
+            let resp = engine
+                .handle_rename_workspace("ws-remote-n1".to_string(), req_name, false)
+                .await;
+            match resp {
+                ClientResponse::Error { code, .. } => assert_eq!(code, "unsupported"),
+                other => panic!("expected Error(unsupported), got {other:?}"),
+            }
+        }
+
+        // Yield briefly and assert the N-1 peer listener never even received a TCP connection.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "daemon must not forward RenameWorkspace to an N-1 peer lacking workspace_rename"
+        );
+        accept_task.abort();
     }
 }

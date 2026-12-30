@@ -141,6 +141,14 @@ pub struct GpuInfo {
     pub utilization_pct: u8,
 }
 
+/// L3 Mesh data-plane capability indicating that a daemon handles `ClientRequest::RenameWorkspace`.
+pub const MESH_CAP_WORKSPACE_RENAME: &str = "workspace_rename";
+
+/// Default L3 Mesh data-plane capabilities advertised by this build in `ServerCapabilities`.
+pub fn default_mesh_capabilities() -> Vec<String> {
+    vec![MESH_CAP_WORKSPACE_RENAME.to_string()]
+}
+
 /// Live-probed host capabilities. Teammate never silently installs third-party CLIs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -166,9 +174,17 @@ pub struct ServerCapabilities {
     pub cargo: ToolProbe,
     pub gpus: Vec<GpuInfo>,
     pub probed_at: Option<DateTime<Utc>>,
+    /// L3 Mesh data-plane capabilities advertised by this daemon in `ExchangeState`
+    /// (e.g. `["workspace_rename"]`). Empty on N-1 peers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_capabilities: Vec<String>,
 }
 
 impl ServerCapabilities {
+    pub fn has_mesh_capability(&self, capability: &str) -> bool {
+        self.mesh_capabilities.iter().any(|c| c == capability)
+    }
+
     pub fn container_engine_ready(&self) -> bool {
         (self.docker.installed && self.docker_daemon_running)
             || (self.podman.installed && self.podman_daemon_running)
