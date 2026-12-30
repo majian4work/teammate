@@ -21,6 +21,7 @@ If an action is infrequent or destructive (e.g., `Delete Team`, `Add Workspace` 
 Before finalizing any layout, check every item below and fix violations immediately:
 
 - **Single Representation Rule (单一呈现)**: Any piece of information or action (member list, member count, type badge when the icon already encodes type, `@mention` targets when `@` autocomplete exists, dismiss action) may appear in **at most ONE place** per screen. Whenever you move a control to a better location or add a smarter affordance, **delete the old/duplicate representation in the same edit** — never keep both.
+- **Failure feedback placement**: One-off failures not tied to a specific object (update check, background sync, one-time action failure) go to bottom-right notifications; object/row-bound failures needing user action (upgrade rollback banner, SSH connect/join row failure, node update row failure) stay inline on that row — never show the same failure in both places.
 - **Duplicate titles**: Is the same name shown in both the title bar and the sidebar/header right below it? Remove the duplicate.
 - **ALL-CAPS labels**: Any `TEAMS`, `SERVERS`, `SETTINGS`? Convert to clean Title Case or Sentence case.
 - **Header clutter**: Does a panel header have more than 1–2 high-frequency controls? Move management/destructive actions into the right-click context menu.
