@@ -1489,60 +1489,65 @@ impl TmateApp {
                     if this.active_view != ActiveView::Sessions || this.active_modal.is_some() {
                         return false;
                     }
-                    match this
+                    let term_focused = this.term_focus_handle.is_focused(window);
+                    let Some(action) = this
                         .keymap
                         .match_scope(crate::keymap::ActionScope::Sessions, key, mods)
-                    {
-                        Some(crate::keymap::ActionId::TabNext) => {
+                        .filter(|a| {
+                            crate::keymap::should_dispatch_sessions_action(*a, term_focused)
+                        })
+                    else {
+                        return false;
+                    };
+                    match action {
+                        crate::keymap::ActionId::TabNext => {
                             this.cycle_active_workspace_tab(1, cx);
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::TabPrev) => {
+                        crate::keymap::ActionId::TabPrev => {
                             this.cycle_active_workspace_tab(-1, cx);
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneSplitRight) => {
+                        crate::keymap::ActionId::PaneSplitRight => {
                             this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneSplitDown) => {
+                        crate::keymap::ActionId::PaneSplitDown => {
                             this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneFocusLeft)
+                        crate::keymap::ActionId::PaneFocusLeft
                             if this
                                 .focus_neighbor_pane(tmate_domain::PaneNavDirection::Left, cx) =>
                         {
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneFocusRight)
+                        crate::keymap::ActionId::PaneFocusRight
                             if this
                                 .focus_neighbor_pane(tmate_domain::PaneNavDirection::Right, cx) =>
                         {
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneFocusUp)
+                        crate::keymap::ActionId::PaneFocusUp
                             if this.focus_neighbor_pane(tmate_domain::PaneNavDirection::Up, cx) =>
                         {
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneFocusDown)
+                        crate::keymap::ActionId::PaneFocusDown
                             if this
                                 .focus_neighbor_pane(tmate_domain::PaneNavDirection::Down, cx) =>
                         {
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }
-                        Some(crate::keymap::ActionId::PaneZoom)
-                            if this.toggle_zoom_selected_pane(cx) =>
-                        {
+                        crate::keymap::ActionId::PaneZoom if this.toggle_zoom_selected_pane(cx) => {
                             window.focus(&this.term_focus_handle, cx);
                             true
                         }

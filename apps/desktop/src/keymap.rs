@@ -774,6 +774,27 @@ pub(crate) fn keymap_path() -> Option<PathBuf> {
     crate::ui_prefs_path().and_then(|p| p.parent().map(|dir| dir.join("keymap.toml")))
 }
 
+/// Whether a `Sessions`-scoped action may fire from global keystroke interception.
+///
+/// Pane split, directional focus, and zoom chords must only fire when the
+/// terminal itself has focus so text inputs inside Sessions (such as the
+/// terminal search box) can receive `Alt+Arrow`, `Ctrl+Shift+Enter`, and split
+/// chords normally. Command Palette entries and context menus bypass keystroke
+/// interception and continue to work regardless of focus.
+pub(crate) fn should_dispatch_sessions_action(action: ActionId, term_focused: bool) -> bool {
+    match action {
+        ActionId::TabNext | ActionId::TabPrev => true,
+        ActionId::PaneSplitRight
+        | ActionId::PaneSplitDown
+        | ActionId::PaneFocusLeft
+        | ActionId::PaneFocusRight
+        | ActionId::PaneFocusUp
+        | ActionId::PaneFocusDown
+        | ActionId::PaneZoom => term_focused,
+        _ => false,
+    }
+}
+
 fn strip_inline_comment(raw: &str) -> &str {
     let mut in_quotes = false;
     let mut escaped = false;
@@ -1123,5 +1144,44 @@ mod tests {
                 "app/panes.rs must dispatch via Keymap instead of hardcoded {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn sessions_pane_shortcuts_require_terminal_focus() {
+        for spec in ACTION_SPECS {
+            if spec.scope != ActionScope::Sessions {
+                continue;
+            }
+            match spec.id {
+                ActionId::TabNext | ActionId::TabPrev => {
+                    assert!(should_dispatch_sessions_action(spec.id, false));
+                    assert!(should_dispatch_sessions_action(spec.id, true));
+                }
+                _ => {
+                    assert!(
+                        !should_dispatch_sessions_action(spec.id, false),
+                        "{} must not hijack keys when terminal is unfocused",
+                        spec.stable_id
+                    );
+                    assert!(
+                        should_dispatch_sessions_action(spec.id, true),
+                        "{} must fire when terminal is focused",
+                        spec.stable_id
+                    );
+                }
+            }
+        }
+
+        // Static guard: lib.rs Sessions-scope dispatch must check terminal focus.
+        let lib_src = include_str!("lib.rs");
+        let start = lib_src
+            .find("ActionScope::Sessions")
+            .expect("lib.rs must dispatch ActionScope::Sessions");
+        let window_slice = &lib_src[start.saturating_sub(240)..(start + 240).min(lib_src.len())];
+        assert!(
+            window_slice.contains("term_focus_handle.is_focused(window)")
+                && window_slice.contains("should_dispatch_sessions_action"),
+            "lib.rs Sessions-scope keystroke dispatch must guard pane actions with term_focus_handle.is_focused(window) and should_dispatch_sessions_action"
+        );
     }
 }
