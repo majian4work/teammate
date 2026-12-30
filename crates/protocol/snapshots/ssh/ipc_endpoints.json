@@ -1,0 +1,8 @@
+{
+  "linux_prod": "/home/alice/.local/share/tmate/tmated.sock",
+  "linux_sandbox": "/home/alice/.local/share/tmate-sandbox/tmated.sock",
+  "windows_prod": "\\\\.\\pipe\\tmated",
+  "windows_sandbox": "\\\\.\\pipe\\tmated-sandbox-6adf4f525d9a32bb",
+  "linux_runner": "/home/alice/.local/share/tmate/runners/run-abc123.sock",
+  "windows_runner": "\\\\.\\pipe\\tmate-runner-run-abc123"
+}

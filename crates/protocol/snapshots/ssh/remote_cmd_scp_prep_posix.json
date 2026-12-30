@@ -1,0 +1,3 @@
+{
+  "command": "sh -c 'set -eu; rm -rf \"$HOME/.local/bin/.tmate-scp-stage\"; mkdir -p \"$HOME/.local/bin/.tmate-scp-stage\" \"$HOME/.local/share/tmate\"'"
+}

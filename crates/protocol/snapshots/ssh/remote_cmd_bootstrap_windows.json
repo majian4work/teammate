@@ -1,0 +1,3 @@
+{
+  "command": "Invoke-WebRequest \"https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-windows-x86_64.zip\" -OutFile \"$env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip\"; Expand-Archive -Force \"$env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip\" \"$env:LOCALAPPDATA\\tmate\\bin\"; & \"$env:LOCALAPPDATA\\tmate\\bin\\tmate.exe\" join 10.0.0.1:9876 --token tok-golden-1"
+}

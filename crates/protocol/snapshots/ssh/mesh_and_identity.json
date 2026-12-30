@@ -1,0 +1,10 @@
+{
+  "default_mesh_port": 9876,
+  "default_mesh_listen_addr": "0.0.0.0:9876",
+  "sandbox_mesh_listen_addr": "127.0.0.1:0",
+  "mesh_tls_sni": "tmate.mesh.local",
+  "linux_node_cert": "/home/alice/.local/share/tmate/identity/node.crt.pem",
+  "linux_node_key": "/home/alice/.local/share/tmate/identity/node.key.pem",
+  "windows_node_cert": "C:\\Users\\alice\\AppData\\Local\\tmate\\identity\\node.crt.pem",
+  "windows_node_key": "C:\\Users\\alice\\AppData\\Local\\tmate\\identity\\node.key.pem"
+}

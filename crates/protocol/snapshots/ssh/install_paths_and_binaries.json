@@ -1,0 +1,34 @@
+{
+  "linux": {
+    "install_dir": "/home/alice/.local/bin",
+    "binaries": [
+      "tmated",
+      "tmate-runner",
+      "tmate",
+      "tmate-desktop"
+    ],
+    "prev_binaries": [
+      "tmated.prev",
+      "tmate-runner.prev",
+      "tmate.prev",
+      "tmate-desktop.prev"
+    ],
+    "scp_stage_dir": "/home/alice/.local/bin/.tmate-scp-stage"
+  },
+  "windows": {
+    "install_dir": "C:\\Users\\alice\\AppData\\Local\\tmate\\bin",
+    "binaries": [
+      "tmated.exe",
+      "tmate-runner.exe",
+      "tmate.exe",
+      "tmate-desktop.exe"
+    ],
+    "prev_binaries": [
+      "tmated.exe.prev",
+      "tmate-runner.exe.prev",
+      "tmate.exe.prev",
+      "tmate-desktop.exe.prev"
+    ],
+    "scp_stage_dir": "C:\\Users\\alice\\AppData\\Local\\tmate\\bin\\.tmate-scp-stage"
+  }
+}
