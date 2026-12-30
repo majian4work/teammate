@@ -1779,7 +1779,10 @@ Host gpu-02 gpu-03 *.internal
         };
         let (t_same, a_same) = build_ssh_base_args("10.238.4.56", Some(&ep_same_alias), 5);
         assert_eq!(t_same, "tmtest@10.238.4.56");
-        assert_eq!(a_same.last().map(String::as_str), Some("tmtest@10.238.4.56"));
+        assert_eq!(
+            a_same.last().map(String::as_str),
+            Some("tmtest@10.238.4.56")
+        );
         let (scp_same, _) = build_scp_base_args("10.238.4.56", Some(&ep_same_alias), 5);
         assert_eq!(scp_same, "tmtest@10.238.4.56");
 
