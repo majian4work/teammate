@@ -2820,7 +2820,8 @@ EMPTY=
         has_extra_map(&ev.extra);
 
         // Source-level check: each of the 20 structs annotates `extra` with flatten + default + skip_serializing_if.
-        let combined = format!("{}\n{}", include_str!("lib.rs"), include_str!("layout.rs"));
+        let combined = format!("{}\n{}", include_str!("lib.rs"), include_str!("layout.rs"))
+            .replace("\r\n", "\n");
         let expected_structs = [
             "ServerRecord",
             "ServerTombstone",

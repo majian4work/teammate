@@ -18,9 +18,12 @@ where
     T: Serialize + DeserializeOwned,
 {
     let path = snapshots_dir().join(format!("{name}.json"));
-    let actual = serde_json::to_string_pretty(value).expect("serialize golden");
+    let actual = serde_json::to_string_pretty(value)
+        .expect("serialize golden")
+        .replace("\r\n", "\n");
     let expected = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("missing golden snapshot {}: {e}", path.display()));
+        .unwrap_or_else(|e| panic!("missing golden snapshot {}: {e}", path.display()))
+        .replace("\r\n", "\n");
     assert_eq!(
         actual.trim(),
         expected.trim(),
