@@ -969,7 +969,7 @@ pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
 pub fn build_ssh_bootstrap_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
-            "; & (Join-Path $bin 'tmate.exe') join '{}' --token '{}'",
+            "; & (Join-Path $bin 'tmate.exe') join '{}' --token '{}'; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}",
             plan.join_peer_addr, plan.join_token
         )
     } else {
@@ -1087,7 +1087,7 @@ pub fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String
 pub fn build_ssh_existing_join_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
-            "; & $ctl join '{}' --token '{}'",
+            "; & $ctl join '{}' --token '{}'; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}",
             plan.join_peer_addr, plan.join_token
         )
     } else {
