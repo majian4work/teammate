@@ -5,6 +5,12 @@
 //! JSON schema, and CLI exit codes. All path/endpoint functions accept explicit `os` and base
 //! directory strings so Linux CI can verify both Linux and Windows contract outputs.
 //!
+//! Scope boundary: freezes FORMATS, PATHS, COMMANDS, and EXIT CODES only — NOT trust
+//! semantics. Current `paired => full trust / transitive peer discovery` behaviour is not part
+//! of this contract and may be narrowed later via L3 capabilities; additional attestations
+//! (e.g. user-signed node attestations) may be exchanged post-handshake at L3 without altering
+//! the L0 node cert format.
+//!
 //! Compatibility policy: additive-only within the Epoch 1 L0 compatibility window
 //! (>= 12 months or >= 2 minor releases, whichever is longer). Any future change must carry a
 //! `// COMPAT(sunset: v0.x.0, scope: l0, reason: ...)` tag and update the golden snapshots under

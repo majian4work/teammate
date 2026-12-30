@@ -75,6 +75,7 @@ L0 guarantees that **any two Epoch 1 nodes, regardless of L1/L3 skew, can identi
 
 When a target node's `tmated` is stopped or unreachable over L0, SSH provides the permanent out-of-band start, reinstall, and artifact delivery path (never business logic). All values below are frozen as part of **Epoch 1 (`v0.4.0`)**, factored through `crates/protocol/src/ssh_contract.rs` and `crates/ssh-bootstrap/src/lib.rs`, and locked by golden snapshots under `crates/protocol/snapshots/ssh/*.json` (tested by `crates/protocol/tests/ssh_contract_golden.rs` and `crates/ssh-bootstrap/tests/ssh_commands_golden.rs`; intentional updates require `UPDATE_SSH_SNAPSHOTS=1`).
 
+- **Scope Boundary (Formats, Paths, Commands, Exit Codes Only — NOT Trust Semantics)**: This contract freezes **formats, file/directory paths, CLI/SSH command strings, and exit codes only**. It does **not** freeze trust or authorization semantics. The current behaviour (`paired => full trust / transitive peer discovery`) is an implementation default, **not** a compatibility contract, and may later be narrowed by an authorization layer, user identity above node identity, scoped visibility/sharing, and policy-isolated sub-meshes negotiated via L3 capabilities.
 - **Change Rule (L0 Compat Window)**: **Additive only** — no rename, removal, or retype within the **≥ 12 months or ≥ 2 minor releases** (whichever is longer) L0 compatibility window.
 - **Sunset Tag Convention**: Any future compatibility shim or fallback branch retained for older Epoch 1 nodes MUST carry a grep-able tag:
   `// COMPAT(sunset: v0.x.0, scope: l0, reason: <why>)`
@@ -151,7 +152,7 @@ When a target node's `tmated` is stopped or unreachable over L0, SSH provides th
 | Default Mesh listen address (prod) | `0.0.0.0:9876` (TCP port `9876`) | Linux, Windows | `v0.4.0` | Frozen default port |
 | Default Mesh listen address (sandbox) | `127.0.0.1:0` (ephemeral loopback) | Linux, Windows | `v0.4.0` | Frozen |
 | mTLS SNI & cert CN | SNI `tmate.mesh.local`, CN `tmated-node` | Linux, Windows | `v0.4.0` | Frozen |
-| Persistent node identity cert & key | `<data_dir>/identity/node.crt.pem`, `<data_dir>/identity/node.key.pem` (Unix `0600`) | Linux, Windows | `v0.4.0` | Frozen; `node_id` derived from DER SHA-256 |
+| Persistent node identity cert & key | `<data_dir>/identity/node.crt.pem`, `<data_dir>/identity/node.key.pem` (Unix `0600`) | Linux, Windows | `v0.4.0` | Frozen L0 cert/pairing file format & location; additional attestations (e.g. a user-signed node attestation) may be exchanged **after** the handshake at **L3** without changing the L0 cert format |
 
 #### 3.5.7 Remote Commands Executed by `tmate-ssh-bootstrap`
 
