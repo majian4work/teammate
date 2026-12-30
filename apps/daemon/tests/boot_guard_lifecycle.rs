@@ -1,0 +1,396 @@
+//! P0-6 integration tests for `tmated` startup guard:
+//! 1. `--build-info` and `--health-probe` (real IPC L0 ControlHello + PID check).
+//! 2. Post-upgrade boot-loop guard: N consecutive unhealthy startups trigger automatic
+//!    rollback of `*.prev` binaries + pre-upgrade SQLite WAL backup + re-exec of the
+//!    previous binary + `UpgradeStatus.rolled_back == true`.
+//! 3. Storage schema downgrade guard: downgrading to a lower `storage_schema` binary
+//!    is rejected when no matching pre-upgrade DB backup exists, and accepted when one does.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{ServerRecord, ServerSource, ServerStatus};
+use tmate_protocol::L0Response;
+use tmate_storage::Store;
+use tmated::boot_guard::{self, BootAttempt, PendingUpgradeGuard};
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn short_ipc_endpoint(tag: &str) -> String {
+    let id = format!(
+        "tm-bg-{}-{}-{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos()
+    );
+    #[cfg(unix)]
+    {
+        format!("/tmp/{id}.sock")
+    }
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\{id}")
+    }
+}
+
+fn tmated_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "tmated.exe"
+    } else {
+        "tmated"
+    }
+}
+
+fn make_client(ipc: &str) -> TmateClient {
+    TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc.to_string(),
+        data_dir: None,
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    })
+}
+
+async fn wait_for_control_hello(ipc: &str, timeout: Duration) -> (u32, String) {
+    let deadline = Instant::now() + timeout;
+    let client = make_client(ipc);
+    loop {
+        if let Ok(info) = client.control_hello().await {
+            return (info.pid, info.app_version);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tmated L0 ControlHello at {ipc}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+}
+
+async fn shutdown_daemon(ipc: &str, mut guard: ChildGuard) {
+    let client = make_client(ipc);
+    let _ = client.shutdown_daemon().await;
+    if let Some(mut child) = guard.0.take() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(ipc);
+}
+
+#[tokio::test]
+async fn build_info_and_health_probe_verify_live_ipc_hello() {
+    let tmated_bin = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
+
+    // 1. `--build-info` prints valid JSON with storage_schema and epoch.
+    let out = Command::new(&tmated_bin)
+        .arg("--build-info")
+        .output()
+        .expect("run tmated --build-info");
+    assert!(out.status.success(), "--build-info must exit 0");
+    let info: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse --build-info JSON");
+    assert_eq!(
+        info.get("storage_schema").and_then(|v| v.as_i64()),
+        Some(tmate_storage::SCHEMA_VERSION)
+    );
+    assert_eq!(
+        info.get("epoch").and_then(|v| v.as_u64()),
+        Some(tmate_protocol::EPOCH as u64)
+    );
+
+    // 2. Start an isolated sandbox daemon and probe it via `--health-probe`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    let ipc = short_ipc_endpoint("hp");
+
+    let child = Command::new(&tmated_bin)
+        .args([
+            "--sandbox",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--ipc",
+            &ipc,
+            "--mesh-listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tmated");
+    let expected_pid = child.id();
+    let guard = ChildGuard(Some(child));
+
+    let (hello_pid, _) = wait_for_control_hello(&ipc, Duration::from_secs(10)).await;
+    assert_eq!(hello_pid, expected_pid);
+
+    // Matching PID succeeds.
+    let probe_ok = Command::new(&tmated_bin)
+        .args([
+            "--sandbox",
+            "--ipc",
+            &ipc,
+            "--health-probe",
+            "--expect-pid",
+            &expected_pid.to_string(),
+        ])
+        .status()
+        .expect("run --health-probe");
+    assert!(
+        probe_ok.success(),
+        "--health-probe with live PID must exit 0"
+    );
+
+    // Wrong PID must fail.
+    let probe_wrong_pid = Command::new(&tmated_bin)
+        .args([
+            "--sandbox",
+            "--ipc",
+            &ipc,
+            "--health-probe",
+            "--expect-pid",
+            "999999999",
+        ])
+        .status()
+        .expect("run --health-probe with wrong pid");
+    assert!(
+        !probe_wrong_pid.success(),
+        "--health-probe with mismatched PID must fail"
+    );
+
+    shutdown_daemon(&ipc, guard).await;
+}
+
+#[tokio::test]
+async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
+    let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    // Prepare pre-upgrade SQLite DB with a sentinel server record, then take a WAL backup.
+    let db_path = data_dir.join("tmated.db");
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    let backup_path = backups_dir.join("tmated-pre-upgrade-test.db");
+    {
+        let store = Store::open(&db_path).expect("open store");
+        store
+            .upsert_server(&ServerRecord {
+                id: "sentinel-before-upgrade".into(),
+                display_name: "Sentinel Pre-Upgrade".into(),
+                source: ServerSource::Custom,
+                status: ServerStatus::Offline,
+                ssh: None,
+                mesh_addr: None,
+                node_id: None,
+                capabilities: Default::default(),
+                path_aliases: vec![],
+                local_venvs: vec![],
+                default_workspace_root: None,
+                last_seen_at: None,
+                daemon_version: None,
+                server_slug: None,
+                server_slug_claimed: false,
+                is_local_alias: false,
+                name_updated_at_ms: 0,
+            })
+            .expect("insert sentinel");
+        store
+            .checkpoint_and_backup(&backup_path)
+            .expect("backup pre-upgrade DB");
+
+        // Mutate the live DB to simulate changes made by the bad upgrade candidate.
+        store
+            .remove_server("sentinel-before-upgrade")
+            .expect("delete sentinel in mutated DB");
+    }
+
+    // Install `tmated` (candidate) and `tmated.prev` (previous good binary) into bin_dir.
+    let live_bin = bin_dir.join(tmated_exe_name());
+    let prev_bin = bin_dir.join(format!("{}.prev", tmated_exe_name()));
+    std::fs::copy(&real_tmated, &live_bin).expect("copy candidate tmated");
+    std::fs::copy(&real_tmated, &prev_bin).expect("copy prev tmated");
+
+    // Arm boot guard with 3 prior unhealthy crash attempts in the current window so the
+    // very next startup trips `TMATE_BOOT_GUARD_MAX_CRASHES=3` -> automatic rollback!
+    let now = chrono::Utc::now();
+    boot_guard::arm_pending_upgrade(
+        &data_dir,
+        PendingUpgradeGuard {
+            upgraded_at: now - chrono::Duration::seconds(30),
+            previous_version: Some("0.4.0+prev".to_string()),
+            target_version: Some("0.4.0+bad".to_string()),
+            install_dir: bin_dir.clone(),
+            swapped_binaries: vec![tmated_exe_name().to_string()],
+            db_backup_path: Some(backup_path.clone()),
+        },
+    );
+    let mut state = boot_guard::load_state(&data_dir);
+    state.recent_boots.push(BootAttempt {
+        pid: 10001,
+        started_at: now - chrono::Duration::seconds(15),
+        ready_at: None,
+        clean_shutdown: false,
+    });
+    state.recent_boots.push(BootAttempt {
+        pid: 10002,
+        started_at: now - chrono::Duration::seconds(10),
+        ready_at: None,
+        clean_shutdown: false,
+    });
+    state.recent_boots.push(BootAttempt {
+        pid: 10003,
+        started_at: now - chrono::Duration::seconds(5),
+        ready_at: None,
+        clean_shutdown: false,
+    });
+    boot_guard::save_state(&data_dir, &state);
+
+    let ipc = short_ipc_endpoint("loop");
+    let child = Command::new(&live_bin)
+        .env("TMATE_BOOT_GUARD_MAX_CRASHES", "3")
+        .env("TMATE_BOOT_GUARD_WINDOW_SECS", "120")
+        .env("TMATE_BOOT_GUARD_STABLE_SECS", "60")
+        .args([
+            "--sandbox",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--ipc",
+            &ipc,
+            "--mesh-listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn candidate tmated");
+    let guard = ChildGuard(Some(child));
+
+    // Restored previous binary should be re-exec'd and answer L0 ControlHello!
+    let (_pid, _ver) = wait_for_control_hello(&ipc, Duration::from_secs(12)).await;
+
+    // 1. `tmated.prev` was restored into `tmated`.
+    assert!(
+        !prev_bin.exists(),
+        "tmated.prev should be consumed by automatic rollback"
+    );
+    assert!(live_bin.is_file(), "restored tmated binary must exist");
+
+    // 2. L0 ControlUpgradeStatus reports `rolled_back = true` with previous/target versions.
+    let client = make_client(&ipc);
+    let status = client
+        .control_upgrade_status(None)
+        .await
+        .expect("query ControlUpgradeStatus");
+    match status {
+        L0Response::UpgradeStatus {
+            rolled_back,
+            phase,
+            previous_version,
+            target_version,
+            message,
+            ..
+        } => {
+            assert!(
+                rolled_back,
+                "expected rolled_back=true, got phase={phase} msg={message}"
+            );
+            assert_eq!(phase, "rolled_back");
+            assert_eq!(previous_version.as_deref(), Some("0.4.0+prev"));
+            assert_eq!(target_version.as_deref(), Some("0.4.0+bad"));
+        }
+        other => panic!("unexpected ControlUpgradeStatus response: {other:?}"),
+    }
+
+    // 3. Boot guard pending upgrade was cleared after rollback.
+    let post_state = boot_guard::load_state(&data_dir);
+    assert!(
+        post_state.pending_upgrade.is_none(),
+        "pending_upgrade must be cleared after rollback"
+    );
+
+    // 4. Pre-upgrade SQLite DB backup was restored (sentinel server is back!).
+    shutdown_daemon(&ipc, guard).await;
+    let restored_store = Store::open(&db_path).expect("reopen restored DB");
+    assert!(
+        restored_store
+            .get_server("sentinel-before-upgrade")
+            .expect("query sentinel")
+            .is_some(),
+        "pre-upgrade SQLite backup must be restored so sentinel server exists again"
+    );
+}
+
+#[test]
+fn schema_downgrade_requires_matching_pre_upgrade_backup() {
+    let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path();
+    let db_path = data_dir.join("tmated.db");
+
+    // Create a v1 DB, take a v1 backup under `backups/`, then bump live DB schema_version to v2.
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    let v1_backup = backups_dir.join("tmated-pre-upgrade-v1.db");
+    {
+        let store = Store::open(&db_path).expect("open v1 store");
+        store
+            .checkpoint_and_backup(&v1_backup)
+            .expect("backup v1 DB");
+        // Bump live DB schema_version to 2 (simulating a future schema).
+        store
+            .set_meta("schema_version", "2")
+            .expect("bump schema_version to 2");
+    }
+
+    // Case 1: With matching v1 backup present -> downgrade is allowed and returns the backup path.
+    let ok = tmated::check_storage_schema_downgrade(data_dir, &real_tmated)
+        .expect("downgrade with matching v1 backup should succeed");
+    assert_eq!(ok.as_deref(), Some(Path::new(&v1_backup)));
+
+    // Case 2: Remove the v1 backup -> downgrade MUST be rejected with a clear error!
+    std::fs::remove_file(&v1_backup).unwrap();
+    let err = tmated::check_storage_schema_downgrade(data_dir, &real_tmated)
+        .expect_err("downgrade without matching v1 backup must be rejected");
+    assert!(
+        err.contains("refusing downgrade") && err.contains("v2") && err.contains("v1"),
+        "unexpected downgrade rejection error: {err}"
+    );
+}

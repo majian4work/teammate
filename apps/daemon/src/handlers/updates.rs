@@ -137,6 +137,7 @@ impl TmatedEngine {
         {
             let _ = std::fs::rename(&tmp_path, &ready_path);
         }
+        crate::boot_guard::mark_boot_ready(&self.config.data_dir, std::process::id());
     }
 
     pub(crate) fn upgrade_result_path(&self) -> PathBuf {
@@ -784,10 +785,26 @@ impl TmatedEngine {
             return;
         }
 
+        // P0-6: Arm persistent boot-loop guard so repeated crashes after restart also
+        // trigger automatic `*.prev` + SQLite WAL backup rollback on the next startup.
+        crate::boot_guard::arm_pending_upgrade(
+            &self.config.data_dir,
+            crate::boot_guard::PendingUpgradeGuard {
+                upgraded_at: Utc::now(),
+                previous_version: prev_ver.clone(),
+                target_version: target_ver.clone(),
+                install_dir: install_dir.clone(),
+                swapped_binaries: swapped_bins.clone(),
+                db_backup_path: db_backup_path.clone(),
+            },
+        );
+
         let shutdown_tx = self.shutdown_tx.clone();
         let orig_args = self.build_self_restart_args();
         let data_dir = self.config.data_dir.clone();
+        let ipc_endpoint = self.config.ipc_endpoint.clone();
         let ready_path = data_dir.join("daemon-ready.json");
+        let boot_guard_path = crate::boot_guard::boot_guard_path(&data_dir);
         let result_path = self.upgrade_result_path();
         let db_path = data_dir.join("tmated.db");
 
@@ -814,7 +831,9 @@ impl TmatedEngine {
                     r#"
 OLD_PID={old_pid}
 BIN={bin}
+IPC={ipc}
 READY={ready}
+BOOT_GUARD={boot_guard}
 RESULT={result}
 DB={db}
 DB_BAK={db_bak}
@@ -833,15 +852,17 @@ while [ $j -lt 75 ]; do
     break
   fi
   if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
-    HEALTHY=1
-    break
+    if "$BIN" --health-probe --ipc "$IPC" --expect-pid "$NEW_PID" >/dev/null 2>&1; then
+      HEALTHY=1
+      break
+    fi
   fi
   sleep 0.2
   j=$((j+1))
 done
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ "$HEALTHY" = "1" ]; then
-  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
   exit 0
 fi
 kill "$NEW_PID" 2>/dev/null || true
@@ -900,7 +921,7 @@ else
     fi
   done
 fi
-rm -f "$READY"
+rm -f "$READY" "$BOOT_GUARD"
 "$BIN" "$@" >/dev/null 2>&1 </dev/null &
 if [ -z "$ROLLBACK_ERR" ]; then
   printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
@@ -910,7 +931,9 @@ fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
+                    ipc = sh_escape(&ipc_endpoint),
                     ready = sh_escape(&ready_path.to_string_lossy()),
+                    boot_guard = sh_escape(&boot_guard_path.to_string_lossy()),
                     result = sh_escape(&result_path.to_string_lossy()),
                     db = sh_escape(&db_path.to_string_lossy()),
                     db_bak = sh_escape(&db_backup_s),
@@ -949,8 +972,10 @@ fi
                 let script = format!(
                     "$oldPid = {old_pid}\n\
                      $bin = '{bin}'\n\
+                     $ipc = '{ipc}'\n\
                      $argLine = '{arg_line}'\n\
                      $ready = '{ready}'\n\
+                     $bootGuard = '{boot_guard}'\n\
                      $result = '{result}'\n\
                      $db = '{db}'\n\
                      $dbBak = '{db_bak}'\n\
@@ -982,7 +1007,10 @@ fi
                          if (Test-Path -LiteralPath $ready) {{\n\
                            try {{\n\
                              $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
-                             if ($j.pid -eq $proc.Id) {{ $healthy = $true; break }}\n\
+                             if ($j.pid -eq $proc.Id) {{\n\
+                               & $bin --health-probe --ipc $ipc --expect-pid $proc.Id *> $null\n\
+                               if ($LASTEXITCODE -eq 0) {{ $healthy = $true; break }}\n\
+                             }}\n\
                            }} catch {{}}\n\
                          }}\n\
                          Start-Sleep -Milliseconds 200\n\
@@ -990,7 +1018,7 @@ fi
                      }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if ($healthy) {{\n\
-                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ')'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ', IPC L0 Hello verified)'); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                        exit 0\n\
                      }}\n\
                      if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
@@ -1036,6 +1064,7 @@ fi
                        }}\n\
                      }}\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     Remove-Item -LiteralPath $bootGuard -Force -ErrorAction SilentlyContinue\n\
                      [void](Start-TmatedDetached $bin $argLine)\n\
                      if (-not $rbErr) {{\n\
                        Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
@@ -1044,8 +1073,10 @@ fi
                      }}\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
+                    ipc = ps_esc(&ipc_endpoint),
                     arg_line = ps_arg_line,
                     ready = ps_esc(&ready_path.to_string_lossy()),
+                    boot_guard = ps_esc(&boot_guard_path.to_string_lossy()),
                     result = ps_esc(&result_path.to_string_lossy()),
                     db = ps_esc(&db_path.to_string_lossy()),
                     db_bak = ps_esc(&db_backup_s),
@@ -1500,7 +1531,27 @@ fi
             }
         }
 
-        let db_backup = self.backup_db_before_upgrade();
+        // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
+        let mut downgrade_backup: Option<PathBuf> = None;
+        for (name, part_path) in &verified {
+            if name == "tmated" || name == "tmated.exe" {
+                match check_storage_schema_downgrade(&self.config.data_dir, part_path) {
+                    Ok(bak) => downgrade_backup = bak,
+                    Err(err_msg) => {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return MeshFrame::CommitBinaryUpgradeAck {
+                            succeeded: false,
+                            installed_dir: install_dir.to_string_lossy().to_string(),
+                            new_version: None,
+                            restarting: false,
+                            error: Some(err_msg),
+                        };
+                    }
+                }
+            }
+        }
+
+        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
 
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1805,7 +1856,30 @@ fi
             }
         }
 
-        let db_backup = self.backup_db_before_upgrade();
+        // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
+        let mut downgrade_backup: Option<PathBuf> = None;
+        for (name, part_path) in &verified {
+            if name == "tmated" || name == "tmated.exe" {
+                match check_storage_schema_downgrade(&self.config.data_dir, part_path) {
+                    Ok(bak) => downgrade_backup = bak,
+                    Err(err_msg) => {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        return MeshFrame::ActivateUpgradeAck {
+                            request_id,
+                            transfer_id,
+                            activated: false,
+                            installed_dir: install_dir_str,
+                            new_version: None,
+                            restarting: false,
+                            rolled_back: false,
+                            error: Some(err_msg),
+                        };
+                    }
+                }
+            }
+        }
+
+        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             let _ = std::fs::remove_dir_all(&stage_dir);
             return MeshFrame::ActivateUpgradeAck {
@@ -2874,7 +2948,30 @@ fi
             };
         }
 
-        let db_backup = self.backup_db_before_upgrade();
+        // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
+        let mut downgrade_backup: Option<PathBuf> = None;
+        for (name, src) in bins {
+            if name == "tmated" || name == "tmated.exe" {
+                match check_storage_schema_downgrade(&self.config.data_dir, src) {
+                    Ok(bak) => downgrade_backup = bak,
+                    Err(err_msg) => {
+                        return NodeUpgradeOutcome {
+                            server_id: "local".to_string(),
+                            succeeded: false,
+                            method: method.to_string(),
+                            previous_version: prev_ver,
+                            new_version: None,
+                            restarted_daemon: false,
+                            desktop_updated: false,
+                            desktop_bin_path: None,
+                            message: err_msg,
+                        };
+                    }
+                }
+            }
+        }
+
+        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
 
         let mut installed_count = 0usize;
         let mut daemon_changed = false;
