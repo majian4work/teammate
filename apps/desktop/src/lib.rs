@@ -827,6 +827,7 @@ pub(crate) enum NodeUpdateUiStatus {
     Updating(UpdateSource),
     Restarting,
     Done(String),
+    SkippedReadOnly(String),
     Failed {
         raw_error: String,
         details_expanded: bool,

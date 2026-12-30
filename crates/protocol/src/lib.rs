@@ -910,6 +910,16 @@ pub struct NodeUpgradeOutcome {
     #[serde(default)]
     pub desktop_bin_path: Option<String>,
     pub message: String,
+    /// Optional structured error code (e.g. `"install_dir_not_writable"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+impl NodeUpgradeOutcome {
+    pub fn is_install_dir_not_writable(&self) -> bool {
+        self.error_code.as_deref() == Some("install_dir_not_writable")
+            || self.message.contains("install_dir_not_writable:")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

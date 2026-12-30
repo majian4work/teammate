@@ -425,6 +425,8 @@ pub enum TextKey {
     TeamDispatchMinutesUnit,
     TeamDispatchUndeliveredTooltip,
     TeamDispatchJumpToChat,
+    UpdateSkippedReadOnlyLabel,
+    DuplicateInstallNotice,
     TeamDispatchDone,
     TeamDispatchFailed,
     TeamDispatchCancelled,
@@ -1736,6 +1738,14 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamDispatchJumpToChat) => "Jump to Team Chat dispatch",
         (Locale::ZhCn, TextKey::TeamDispatchJumpToChat) => "跳转到 Team Chat 派活消息",
+        (Locale::En, TextKey::UpdateSkippedReadOnlyLabel) => "Skipped (read-only install dir)",
+        (Locale::ZhCn, TextKey::UpdateSkippedReadOnlyLabel) => "已跳过（安装目录不可写）",
+        (Locale::En, TextKey::DuplicateInstallNotice) => {
+            "Two installations detected: {running} (running) and {current} (this window). Keep a single user-level install in ~/.local/bin and remove the extra copy."
+        }
+        (Locale::ZhCn, TextKey::DuplicateInstallNotice) => {
+            "检测到两份安装：{running}（正在运行）、{current}（当前窗口）。建议仅保留一份 ~/.local/bin 用户级安装并移除多余副本。"
+        }
 
         (Locale::En, TextKey::TeamDispatchDone) => "Done",
         (Locale::ZhCn, TextKey::TeamDispatchDone) => "已完成",
@@ -2068,9 +2078,29 @@ pub fn format_user_facing_error(locale: Locale, raw: &str) -> String {
     .to_string()
 }
 
+/// Extracts the read-only install directory path from a structured
+/// `install_dir_not_writable:<path>` error string.
+pub fn extract_readonly_install_dir(raw: &str) -> Option<&str> {
+    let marker = "install_dir_not_writable:";
+    let start = raw.find(marker)? + marker.len();
+    let rest = raw[start..].trim();
+    let path = rest.lines().next().unwrap_or(rest).trim();
+    if path.is_empty() { None } else { Some(path) }
+}
+
 /// Same error classification as [`format_user_facing_error`], but falls back to an
 /// update-specific generic message when the raw error does not match a known category.
 pub fn format_user_facing_update_error(locale: Locale, raw: &str) -> String {
+    if let Some(path) = extract_readonly_install_dir(raw) {
+        return match locale {
+            Locale::En => format!(
+                "Install directory is not writable ({path}); automatic updates are unavailable. Re-run the install script or switch to the default user directory (~/.local/bin)."
+            ),
+            Locale::ZhCn => format!(
+                "安装目录不可写（{path}），无法自动更新。请重新运行安装脚本，或改用默认的用户目录安装（~/.local/bin）。"
+            ),
+        };
+    }
     t(
         locale,
         classify_user_facing_error(raw, TextKey::ErrorUpdateGeneric),

@@ -1521,6 +1521,15 @@ fi
         restart_daemon: bool,
     ) -> MeshFrame {
         let install_dir = self.resolve_install_bin_dir();
+        if let Err(err_msg) = check_install_dir_writable(&install_dir) {
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(err_msg),
+            };
+        }
         if !validate_transfer_id(&transfer_id) || files.is_empty() {
             return MeshFrame::CommitBinaryUpgradeAck {
                 succeeded: false,
@@ -1852,6 +1861,18 @@ fi
     ) -> MeshFrame {
         let install_dir = self.resolve_install_bin_dir();
         let install_dir_str = install_dir.to_string_lossy().to_string();
+        if let Err(err_msg) = check_install_dir_writable(&install_dir) {
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some(err_msg),
+            };
+        }
         if !validate_transfer_id(&transfer_id) {
             return MeshFrame::ActivateUpgradeAck {
                 request_id,
@@ -2232,6 +2253,7 @@ fi
                             remote_os,
                             remote_arch
                         ),
+                        error_code: None,
                     });
                 }
                 false
@@ -2288,6 +2310,7 @@ fi
                         } else {
                             format!("GitHub Release update failed: {}", out.stderr)
                         },
+                        error_code: None,
                     })
                 }
                 ClientResponse::Error { message, .. } => Ok(NodeUpgradeOutcome {
@@ -2300,6 +2323,7 @@ fi
                     desktop_updated: false,
                     desktop_bin_path: None,
                     message,
+                    error_code: None,
                 }),
                 _ => Err(("upgrade".into(), "unexpected bootstrap response".into())),
             };
@@ -2319,6 +2343,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: e,
+                        error_code: None,
                     });
                 }
             };
@@ -2345,6 +2370,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: msg,
+                        error_code: None,
                     });
                 }
             }
@@ -2410,6 +2436,7 @@ fi
                     } else {
                         format!("SSH/SCP fallback failed: {}", out.stderr)
                     },
+                    error_code: None,
                 })
             }
             Err(e) => Err(("upgrade_join".into(), e.to_string())),
@@ -2634,6 +2661,7 @@ fi
                 src_dir.display(),
                 installed_dir
             ),
+            error_code: None,
         })
     }
 
@@ -2834,6 +2862,20 @@ fi
     ) -> NodeUpgradeOutcome {
         let prev_ver = Some(DAEMON_VERSION.to_string());
         let install_dir = self.resolve_install_bin_dir();
+        if let Err(err_msg) = check_install_dir_writable(&install_dir) {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: "github_release".to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: err_msg,
+                error_code: Some(ERR_INSTALL_DIR_NOT_WRITABLE.to_string()),
+            };
+        }
         let explicit_url = artifact_url
             .as_deref()
             .map(str::trim)
@@ -2864,6 +2906,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: format!("Failed to resolve 'latest' release tag: {e}"),
+                        error_code: None,
                     };
                 }
                 Err(e) => {
@@ -2877,6 +2920,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: format!("Failed to resolve 'latest' release tag: {e}"),
+                        error_code: None,
                     };
                 }
             }
@@ -2902,6 +2946,7 @@ fi
                 message: format!(
                     "Refusing downgrade from v{DAEMON_VERSION} to {resolved_tag}; use ControlRollback to restore *.prev"
                 ),
+                error_code: None,
             };
         }
 
@@ -2959,6 +3004,7 @@ fi
                     desktop_updated: false,
                     desktop_bin_path: None,
                     message: e,
+                    error_code: None,
                 };
             }
             Err(e) => {
@@ -2973,6 +3019,7 @@ fi
                     desktop_updated: false,
                     desktop_bin_path: None,
                     message: format!("upgrade task failed: {e}"),
+                    error_code: None,
                 };
             }
         };
@@ -3017,6 +3064,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: e,
+                        error_code: None,
                     });
                 }
             };
@@ -3041,6 +3089,20 @@ fi
         source_label: &str,
         explicit_target_ver: Option<String>,
     ) -> NodeUpgradeOutcome {
+        if let Err(err_msg) = check_install_dir_writable(install_dir) {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: err_msg,
+                error_code: Some(ERR_INSTALL_DIR_NOT_WRITABLE.to_string()),
+            };
+        }
         if let Err(e) = std::fs::create_dir_all(install_dir) {
             return NodeUpgradeOutcome {
                 server_id: "local".to_string(),
@@ -3052,6 +3114,7 @@ fi
                 desktop_updated: false,
                 desktop_bin_path: None,
                 message: format!("create {}: {e}", install_dir.display()),
+                error_code: None,
             };
         }
 
@@ -3072,6 +3135,7 @@ fi
                             desktop_updated: false,
                             desktop_bin_path: None,
                             message: err_msg,
+                            error_code: None,
                         };
                     }
                 }
@@ -3092,6 +3156,7 @@ fi
                 desktop_bin_path: None,
                 message: "refusing storage_schema downgrade: failed to create fresh pre-downgrade DB backup for rollback"
                     .to_string(),
+                error_code: None,
             };
         }
 
@@ -3128,6 +3193,7 @@ fi
                         desktop_updated: false,
                         desktop_bin_path: None,
                         message: format!("install '{name}' failed: {e}"),
+                        error_code: None,
                     };
                 }
                 swapped_bins.push(name.clone());
@@ -3193,7 +3259,54 @@ fi
                     install_dir.display()
                 )
             },
+            error_code: None,
         }
+    }
+}
+
+pub(crate) const ERR_INSTALL_DIR_NOT_WRITABLE: &str = "install_dir_not_writable";
+
+/// Checks whether `install_dir` (or its nearest existing ancestor if not yet created) is writable
+/// by creating and immediately removing a temporary probe file. Never touches any existing binary
+/// or creates `install_dir` when it is not writable.
+pub(crate) fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
+    let mut probe_dir = install_dir;
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe_dir = parent,
+            _ => {
+                return Err(format!(
+                    "{ERR_INSTALL_DIR_NOT_WRITABLE}:{}",
+                    install_dir.display()
+                ));
+            }
+        }
+    }
+    if !probe_dir.is_dir() {
+        return Err(format!(
+            "{ERR_INSTALL_DIR_NOT_WRITABLE}:{}",
+            install_dir.display()
+        ));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = probe_dir.join(format!(".tmate-write-probe-{}-{nanos}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe_path);
+            Ok(())
+        }
+        Err(_) => Err(format!(
+            "{ERR_INSTALL_DIR_NOT_WRITABLE}:{}",
+            install_dir.display()
+        )),
     }
 }
 
@@ -3241,5 +3354,78 @@ mod tests {
             fallback_install_bin_dir(ContractOs::Windows, Some(home), None, tmp),
             tmp.join("tmate").join("bin")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn readonly_install_dir_refuses_upgrade_without_any_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ro_dir = tmp.path().join("ro-bin");
+        std::fs::create_dir_all(&ro_dir).expect("mkdir");
+        let sentinel = ro_dir.join("tmated");
+        std::fs::write(&sentinel, b"old-binary-v1").expect("write sentinel");
+
+        let src_dir = tmp.path().join("src-bin");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let new_bin = src_dir.join("tmated");
+        std::fs::write(&new_bin, b"new-binary-v2").expect("write new bin");
+
+        // Make install dir read-only (r-xr-xr-x).
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 555");
+
+        let is_writable_despite_chmod = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(ro_dir.join(".root-probe"))
+            .map(|f| {
+                drop(f);
+                let _ = std::fs::remove_file(ro_dir.join(".root-probe"));
+                true
+            })
+            .unwrap_or(false);
+
+        if !is_writable_despite_chmod {
+            let err = check_install_dir_writable(&ro_dir)
+                .expect_err("read-only install dir must fail writable check");
+            assert!(
+                err.starts_with("install_dir_not_writable:"),
+                "unexpected error: {err}"
+            );
+            assert!(err.contains(&ro_dir.display().to_string()));
+
+            let mut cfg = DaemonConfig::default_paths(true);
+            cfg.data_dir = tmp.path().join("data");
+            cfg.ipc_endpoint = tmp.path().join("ro.sock").to_string_lossy().to_string();
+            let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+            let outcome = engine.install_local_binaries_atomic(
+                &ro_dir,
+                &[("tmated".to_string(), new_bin)],
+                Some("0.4.0".to_string()),
+                "local_atomic",
+                "test",
+                None,
+            );
+            assert!(!outcome.succeeded);
+            assert!(outcome.is_install_dir_not_writable());
+            assert_eq!(
+                outcome.error_code.as_deref(),
+                Some(ERR_INSTALL_DIR_NOT_WRITABLE)
+            );
+
+            // Verify zero writes occurred in the read-only directory.
+            let entries: Vec<String> = std::fs::read_dir(&ro_dir)
+                .expect("read_dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(entries, vec!["tmated".to_string()]);
+            assert_eq!(std::fs::read(&sentinel).expect("read"), b"old-binary-v1");
+        }
+
+        // Restore write permission so TempDir cleans up cleanly.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
     }
 }

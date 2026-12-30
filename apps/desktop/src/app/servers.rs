@@ -401,6 +401,7 @@ impl TmateApp {
                                 desktop_updated: false,
                                 desktop_bin_path: None,
                                 message: "Update timed out after 240s".to_string(),
+                                error_code: None,
                             });
                         }
                     };
@@ -428,6 +429,16 @@ impl TmateApp {
                         if out.desktop_updated {
                             restart_desktop = out.desktop_bin_path.clone();
                         }
+                    }
+                    Ok(Ok(out)) if out.is_install_dir_not_writable() => {
+                        let label = this.server_display_label(&server_id);
+                        let friendly =
+                            tmate_i18n::format_user_facing_update_error(this.locale, &out.message);
+                        this.node_update_status.insert(
+                            server_id.clone(),
+                            NodeUpdateUiStatus::SkippedReadOnly(friendly.clone()),
+                        );
+                        this.banner_message = Some(format!("Update {label}: {friendly}"));
                     }
                     Ok(Ok(out)) => {
                         eprintln!(
@@ -593,6 +604,7 @@ impl TmateApp {
 
             let mut ok_count = 0usize;
             let mut fail_count = 0usize;
+            let mut skipped_readonly: Vec<String> = Vec::new();
             for _ in 0..remote_count {
                 if let Some((sid, outcome)) = rx.recv().await {
                     let _ = weak.update(cx, |this, cx| {
@@ -605,6 +617,16 @@ impl TmateApp {
                                 };
                                 this.node_update_status
                                     .insert(sid, NodeUpdateUiStatus::Done(label));
+                            }
+                            Ok(o) if o.is_install_dir_not_writable() => {
+                                let display = this.server_display_label(&sid);
+                                skipped_readonly.push(display);
+                                let friendly = tmate_i18n::format_user_facing_update_error(
+                                    this.locale,
+                                    &o.message,
+                                );
+                                this.node_update_status
+                                    .insert(sid, NodeUpdateUiStatus::SkippedReadOnly(friendly));
                             }
                             Ok(o) => {
                                 fail_count += 1;
@@ -659,6 +681,7 @@ impl TmateApp {
                                     desktop_updated: false,
                                     desktop_bin_path: None,
                                     message: "Update timed out after 240s".to_string(),
+                                    error_code: None,
                                 });
                             }
                         };
@@ -691,6 +714,18 @@ impl TmateApp {
                                 restart_desktop = out.desktop_bin_path.clone();
                             }
                         }
+                        Ok(Ok(out)) if out.is_install_dir_not_writable() => {
+                            let display = this.server_display_label("local");
+                            skipped_readonly.push(display);
+                            let friendly = tmate_i18n::format_user_facing_update_error(
+                                this.locale,
+                                &out.message,
+                            );
+                            this.node_update_status.insert(
+                                "local".to_string(),
+                                NodeUpdateUiStatus::SkippedReadOnly(friendly),
+                            );
+                        }
                         Ok(Ok(out)) => {
                             fail_count += 1;
                             eprintln!(
@@ -721,9 +756,17 @@ impl TmateApp {
                         }
                     }
                 }
-                this.banner_message = Some(format!(
-                    "Update All finished: {ok_count} succeeded, {fail_count} failed."
-                ));
+                this.banner_message = Some(if skipped_readonly.is_empty() {
+                    format!(
+                        "Update All finished: {ok_count} succeeded, {fail_count} failed."
+                    )
+                } else {
+                    format!(
+                        "Update All finished: {ok_count} succeeded, {} skipped (read-only: {}), {fail_count} failed.",
+                        skipped_readonly.len(),
+                        skipped_readonly.join(", ")
+                    )
+                });
                 if let Some(bin_path) = restart_desktop {
                     this.banner_message =
                         Some(t(this.locale, TextKey::RestartingDesktopNotice).to_string());
