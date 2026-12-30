@@ -1958,14 +1958,6 @@ fn classify_user_facing_error(raw: &str, fallback: TextKey) -> TextKey {
         || lc.contains("installed but")
     {
         TextKey::ErrorRemoteStartFailed
-    } else if lc.contains("ssh mkdir failed:")
-        || lc.contains("scp failed:")
-        || ((lc.contains("mkdir:")
-            || lc.contains("cannot create directory")
-            || lc.contains("read-only file system"))
-            && lc.contains("permission denied"))
-    {
-        TextKey::ErrorRemoteInstallPermission
     } else if lc.contains("permission denied (publickey")
         || lc.contains("permission denied (password")
         || lc.contains("permission denied (keyboard-interactive")
@@ -1977,6 +1969,14 @@ fn classify_user_facing_error(raw: &str, fallback: TextKey) -> TextKey {
         || lc.contains("too many authentication failures")
     {
         TextKey::ErrorSshAuthFailed
+    } else if ((lc.contains("ssh mkdir failed:")
+        || lc.contains("scp failed:")
+        || lc.contains("mkdir:")
+        || lc.contains("cannot create directory"))
+        && (lc.contains("permission denied") || lc.contains("read-only file system")))
+        || lc.contains("read-only file system")
+    {
+        TextKey::ErrorRemoteInstallPermission
     } else if lc.contains("could not resolve hostname")
         || lc.contains("name or service not known")
         || lc.contains("nodename nor servname")
@@ -2160,6 +2160,37 @@ mod tests {
                 "scp failed: /usr/local/bin/tmated: Permission denied"
             ),
             t(Locale::ZhCn, TextKey::ErrorRemoteInstallPermission)
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "scp failed: /opt/tmate: Read-only file system"),
+            t(Locale::En, TextKey::ErrorRemoteInstallPermission)
+        );
+        // Prefixes `ssh mkdir failed:` / `scp failed:` must NOT swallow auth, timeout,
+        // connection-closed, or ENOSPC errors.
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: Permission denied (publickey)."
+            ),
+            t(Locale::En, TextKey::ErrorSshAuthFailed)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "ssh mkdir failed: ssh: connect to host 10.0.0.1 port 22: Connection timed out"
+            ),
+            t(Locale::En, TextKey::ErrorConnectionTimeout)
+        );
+        assert_eq!(
+            format_user_facing_error(
+                Locale::En,
+                "scp failed: Connection closed by 10.0.0.1 port 22"
+            ),
+            t(Locale::En, TextKey::ErrorConnectionRefused)
+        );
+        assert_eq!(
+            format_user_facing_error(Locale::En, "scp failed: No space left on device"),
+            t(Locale::En, TextKey::ErrorConnectGeneric)
         );
         // Generic non-auth permission denied without mkdir/scp must NOT be misclassified as SSH auth.
         assert_ne!(
