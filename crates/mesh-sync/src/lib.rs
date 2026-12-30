@@ -1158,7 +1158,7 @@ impl MeshSyncEngine {
         peer: ServerRecord,
         authoritative_capabilities: bool,
     ) -> Result<ServerRecord, MeshSyncError> {
-        self.upsert_remote_peer_with_reclaim(peer, false, authoritative_capabilities)
+        self.upsert_remote_peer_with_reclaim(peer, false, authoritative_capabilities, false)
     }
 
     /// Re-read a peer row from storage and update ONLY its liveness fields (`status` and
@@ -1190,6 +1190,7 @@ impl MeshSyncEngine {
         mut peer: ServerRecord,
         reclaim_by_id: bool,
         authoritative_capabilities: bool,
+        allow_ssh_bind: bool,
     ) -> Result<ServerRecord, MeshSyncError> {
         peer.id = tmate_domain::normalize_server_id(&peer.id);
         if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
@@ -1221,8 +1222,13 @@ impl MeshSyncEngine {
                                 == Some(peer.id.as_str()))
                 })
             })
-            // 2. Otherwise match an SshConfig/Custom entry by mesh host or remote hostname.
+            // 2. Otherwise match an unbound SshConfig/Custom entry ONLY during an authenticated
+            //    direct mTLS bootstrap/join (`allow_ssh_bind == true`). Never bind an SSH record
+            //    to a Mesh identity from gossip/relay/address matching alone.
             .or_else(|| {
+                if !allow_ssh_bind {
+                    return None;
+                }
                 let is_loopback = |h: &str| {
                     matches!(
                         h.trim().to_ascii_lowercase().as_str(),
@@ -1251,7 +1257,10 @@ impl MeshSyncEngine {
                 };
                 let mut candidates: Vec<&ServerRecord> = existing_servers
                     .iter()
-                    .filter(|s| matches!(s.source, ServerSource::SshConfig | ServerSource::Custom))
+                    .filter(|s| {
+                        matches!(s.source, ServerSource::SshConfig | ServerSource::Custom)
+                            && s.node_id.is_none()
+                    })
                     .filter(|s| {
                         let Some(ep) = s.ssh.as_ref() else {
                             return false;
@@ -1391,7 +1400,74 @@ impl MeshSyncEngine {
             peer.display_name = canonical.to_string();
         }
 
+        // Freshly written/active peer record is not superseded.
+        peer.superseded = false;
+
+        // If `peer.id` is currently occupied by an older MeshPeer with a DIFFERENT `node_id`
+        // (e.g. container rebuild reusing the same slug), preserve the old record under a unique
+        // superseded key rather than silently overwriting it.
+        if let Some(new_nid) = peer.node_id.as_deref()
+            && peer.id != "local"
+            && let Ok(Some(mut old)) = self.store.get_server(&peer.id)
+            && old.source == ServerSource::MeshPeer
+            && old
+                .node_id
+                .as_deref()
+                .is_some_and(|old_nid| old_nid != new_nid)
+        {
+            let suffix: String = old
+                .node_id
+                .as_deref()
+                .unwrap_or("old")
+                .trim_start_matches("node-")
+                .chars()
+                .take(6)
+                .collect();
+            let old_key = old.id.clone();
+            old.id = format!("{old_key}-{suffix}");
+            old.superseded = true;
+            old.status = ServerStatus::Offline;
+            let _ = self.store.remove_server(&old_key);
+            let _ = self.store.upsert_server(&old);
+        }
+
         self.store.upsert_server(&peer)?;
+
+        // When a canonical `server_slug` is bound to a new `node_id`, mark any older MeshPeer
+        // records sharing that slug (with a distinct `node_id`) as `superseded`.
+        if let (Some(new_nid), Some(new_slug)) = (
+            peer.node_id.as_deref(),
+            peer.server_slug
+                .as_deref()
+                .map(tmate_domain::normalize_server_id)
+                .filter(|s| !s.is_empty()),
+        ) && peer.id != "local"
+            && let Ok(all) = self.store.list_servers()
+        {
+            for mut other in all {
+                if other.id == "local"
+                    || other.id == peer.id
+                    || other.source != ServerSource::MeshPeer
+                    || other.superseded
+                {
+                    continue;
+                }
+                let distinct_node = other
+                    .node_id
+                    .as_deref()
+                    .is_some_and(|oid| !oid.eq_ignore_ascii_case(new_nid));
+                let same_slug = other
+                    .server_slug
+                    .as_deref()
+                    .map(tmate_domain::normalize_server_id)
+                    .is_some_and(|s| s == new_slug);
+                if distinct_node && same_slug {
+                    other.superseded = true;
+                    let _ = self.store.upsert_server(&other);
+                }
+            }
+        }
+
         if let Some(nid) = peer.node_id.as_deref()
             && peer.id != "local"
         {
@@ -1715,9 +1791,18 @@ impl MeshSyncEngine {
                     local_venvs: Vec::new(),
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
+                    superseded: false,
                 };
-                let peer =
-                    self.upsert_remote_peer_with_reclaim(peer, reclaim_bound_record, false)?;
+                // Direct authenticated Hello proves the peer is genuinely back online;
+                // clear any local removal tombstone for this peer.
+                self.unforget_peer(Some(&peer.id), Some(&node_id), peer.mesh_addr.as_deref());
+                let allow_ssh_bind = accepted_join_token || reclaim_bound_record;
+                let peer = self.upsert_remote_peer_with_reclaim(
+                    peer,
+                    reclaim_bound_record,
+                    false,
+                    allow_ssh_bind,
+                )?;
                 self.forget_incompatible_peer_matching(
                     Some(&peer.id),
                     Some(&node_id),
@@ -1847,11 +1932,27 @@ impl MeshSyncEngine {
                     if is_sender_self {
                         // Direct mTLS proof of liveness: refresh both status and last_seen_at
                         // locally rather than trusting the sender's potentially stale local DB timestamp.
+                        self.unforget_peer(
+                            Some(&peer.id),
+                            peer.node_id.as_deref(),
+                            peer.mesh_addr.as_deref(),
+                        );
                         peer.status = ServerStatus::Online;
                         peer.last_seen_at = Some(Utc::now());
-                    } else if let Some(ref existing) = prev {
-                        // Third-party gossip must not overwrite our locally observed liveness.
-                        peer.status = existing.status;
+                    } else {
+                        // Self-authority & tombstone guard: third-party relays may only seed a
+                        // peer we do not have yet, and must NEVER overwrite an existing record
+                        // or resurrect a tombstoned one.
+                        if prev.is_some()
+                            || self
+                                .store
+                                .latest_server_tombstone_hlc(&peer.id, peer.node_id.as_deref())
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        {
+                            continue;
+                        }
                     }
                     let resolved = self.upsert_remote_peer(peer, is_sender_self)?;
                     let changed = match prev {
@@ -2145,8 +2246,38 @@ impl MeshSyncEngine {
                             p.node_id.as_deref(),
                             p.mesh_addr.as_deref(),
                         );
+                        p.status = ServerStatus::Online;
+                        p.last_seen_at = Some(Utc::now());
+                    } else {
+                        let exists_locally = p
+                            .node_id
+                            .as_deref()
+                            .and_then(|nid| {
+                                self.store
+                                    .list_servers()
+                                    .ok()?
+                                    .into_iter()
+                                    .find(|s| s.node_id.as_deref() == Some(nid))
+                            })
+                            .or_else(|| self.store.get_server(&p.id).ok().flatten())
+                            .is_some();
+                        if exists_locally
+                            || self
+                                .store
+                                .latest_server_tombstone_hlc(&p.id, p.node_id.as_deref())
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        {
+                            continue;
+                        }
                     }
-                    let upserted = self.upsert_remote_peer(p, is_direct_peer)?;
+                    let upserted = self.upsert_remote_peer_with_reclaim(
+                        p,
+                        false,
+                        is_direct_peer,
+                        is_direct_peer,
+                    )?;
                     if is_direct_peer {
                         direct_peer_id = Some(upserted.id);
                     }
@@ -2439,19 +2570,29 @@ impl MeshSyncEngine {
                     if is_direct_peer {
                         rp.status = ServerStatus::Online;
                         rp.last_seen_at = Some(Utc::now());
-                    } else if let Some(existing) = rp
-                        .node_id
-                        .as_deref()
-                        .and_then(|nid| {
-                            self.store
-                                .list_servers()
-                                .ok()?
-                                .into_iter()
-                                .find(|s| s.node_id.as_deref() == Some(nid))
-                        })
-                        .or_else(|| self.store.get_server(&rp.id).ok().flatten())
-                    {
-                        rp.status = existing.status;
+                    } else {
+                        let exists_locally = rp
+                            .node_id
+                            .as_deref()
+                            .and_then(|nid| {
+                                self.store
+                                    .list_servers()
+                                    .ok()?
+                                    .into_iter()
+                                    .find(|s| s.node_id.as_deref() == Some(nid))
+                            })
+                            .or_else(|| self.store.get_server(&rp.id).ok().flatten())
+                            .is_some();
+                        if exists_locally
+                            || self
+                                .store
+                                .latest_server_tombstone_hlc(&rp.id, rp.node_id.as_deref())
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        {
+                            continue;
+                        }
                     }
                     let _ = self.upsert_remote_peer(rp, is_direct_peer);
                 }
@@ -2592,12 +2733,16 @@ impl MeshSyncEngine {
 
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
-        // Apply `"server"` events first so remote `origin_node_id -> server_id` mappings are
-        // available before materializing `"workspace"` / `"pane"` events in the same batch.
-        let ordered = events
-            .iter()
-            .filter(|ev| ev.entity_type == "server")
-            .chain(events.iter().filter(|ev| ev.entity_type != "server"));
+        // Apply `"server_tombstone"` first, then `"server"` events so removals and remote
+        // `origin_node_id -> server_id` mappings are settled before materializing workspaces/panes.
+        let ordered =
+            events
+                .iter()
+                .filter(|ev| ev.entity_type == "server_tombstone")
+                .chain(events.iter().filter(|ev| ev.entity_type == "server"))
+                .chain(events.iter().filter(|ev| {
+                    !matches!(ev.entity_type.as_str(), "server_tombstone" | "server")
+                }));
         for ev in ordered {
             // Strip any local-only SSH/Custom fields from remote "server" payloads BEFORE
             // persisting to causal_events so SyncBatch never relays them to other peers.
@@ -2611,6 +2756,27 @@ impl MeshSyncEngine {
                 let is_remote = stored_ev.origin_node_id != self.local_node_id;
                 // Materialize replicated entity snapshots where recognized.
                 match stored_ev.entity_type.as_str() {
+                    "server_tombstone" => {
+                        if let Ok(tomb) = serde_json::from_str::<tmate_domain::ServerTombstone>(
+                            &stored_ev.payload_json,
+                        ) && tomb.server_id != "local"
+                            && tomb.node_id.as_deref() != Some(self.local_node_id.as_str())
+                        {
+                            self.forget_peer(&tomb.server_id, tomb.node_id.as_deref(), None);
+                            if let Ok(all) = self.store.list_servers() {
+                                for existing in all {
+                                    if existing.id == "local"
+                                        || existing.source != ServerSource::MeshPeer
+                                    {
+                                        continue;
+                                    }
+                                    if tomb.matches(&existing.id, existing.node_id.as_deref()) {
+                                        let _ = self.store.remove_server(&existing.id);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "server" => {
                         if let Ok(mut srv) =
                             serde_json::from_str::<ServerRecord>(&stored_ev.payload_json)
@@ -2630,29 +2796,58 @@ impl MeshSyncEngine {
                                 let is_origin_self = srv.id == "local"
                                     || srv.node_id.as_deref()
                                         == Some(stored_ev.origin_node_id.as_str());
+                                let is_self_announcement = is_origin_self
+                                    && srv.node_id.as_deref()
+                                        == Some(stored_ev.origin_node_id.as_str());
                                 if srv.id == "local" {
                                     srv.id = srv
                                         .server_slug
                                         .clone()
                                         .unwrap_or_else(|| stored_ev.origin_node_id.clone());
                                 }
+
+                                // A. Tombstone check: ignore server upserts unless this is a fresh
+                                //    self-announcement strictly newer than the latest tombstone.
+                                if let Ok(Some(tomb_hlc)) = self
+                                    .store
+                                    .latest_server_tombstone_hlc(&srv.id, srv.node_id.as_deref())
+                                {
+                                    if !(is_self_announcement && stored_ev.hlc > tomb_hlc) {
+                                        continue;
+                                    }
+                                    self.unforget_peer(
+                                        Some(&srv.id),
+                                        srv.node_id.as_deref(),
+                                        srv.mesh_addr.as_deref(),
+                                    );
+                                }
+
+                                let existing = srv
+                                    .node_id
+                                    .as_deref()
+                                    .and_then(|nid| {
+                                        self.store
+                                            .list_servers()
+                                            .ok()?
+                                            .into_iter()
+                                            .find(|cur| cur.node_id.as_deref() == Some(nid))
+                                    })
+                                    .or_else(|| self.store.get_server(&srv.id).ok().flatten());
+
+                                // B. Self-authority: third-party relays may only seed a server
+                                //    record we do not have yet; they must never overwrite an
+                                //    existing record.
+                                if is_remote && !is_self_announcement && existing.is_some() {
+                                    continue;
+                                }
+
                                 if is_remote {
                                     srv = sanitize_server_for_wire(srv, is_origin_self);
                                     // Historical causal events do not prove current liveness;
                                     // live status comes from Hello/Welcome/GossipPeers. Keep
                                     // Online only if we already know this exact node_id is Online,
                                     // and never downgrade an existing Foreign record to Offline.
-                                    let existing_status = srv.node_id.as_deref().and_then(|nid| {
-                                        self.store
-                                            .list_servers()
-                                            .ok()?
-                                            .into_iter()
-                                            .find(|existing| {
-                                                existing.node_id.as_deref() == Some(nid)
-                                            })
-                                            .map(|existing| existing.status)
-                                    });
-                                    match existing_status {
+                                    match existing.as_ref().map(|e| e.status) {
                                         Some(ServerStatus::Foreign) => {
                                             srv.status = ServerStatus::Foreign;
                                         }
@@ -2668,7 +2863,7 @@ impl MeshSyncEngine {
                                 if !self.is_self_server_record(&srv)
                                     && !self.is_peer_forgotten(&srv)
                                 {
-                                    let _ = self.upsert_remote_peer(srv, false);
+                                    let _ = self.upsert_remote_peer(srv, is_self_announcement);
                                 }
                             }
                         }
@@ -5847,6 +6042,327 @@ mod tests {
         assert!(
             updated.last_seen_at.is_some_and(|ts| ts >= before),
             "authenticated Heartbeat from online peer must advance last_seen_at"
+        );
+    }
+
+    #[test]
+    fn fu82_server_tombstone_blocks_resurrection_by_relay_and_gossip() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_relay = NodeIdentity::generate_ephemeral().unwrap();
+        let engine = MeshSyncEngine::new(
+            id_local.clone(),
+            "local".into(),
+            "0.4.0".into(),
+            store.clone(),
+        )
+        .unwrap();
+
+        let victim = ServerRecord {
+            id: "foreign-024".into(),
+            node_id: Some(id_peer.node_id.clone()),
+            server_slug: Some("foreign-024".into()),
+            server_slug_claimed: true,
+            display_name: "foreign-024".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            mesh_addr: Some("172.18.0.2:9876".into()),
+            ..Default::default()
+        };
+        store.upsert_server(&victim).unwrap();
+
+        // Apply a server_tombstone causal event for foreign-024.
+        let tomb = tmate_domain::ServerTombstone {
+            server_id: "foreign-024".into(),
+            node_id: Some(id_peer.node_id.clone()),
+        };
+        let tomb_ev = CausalEvent {
+            origin_node_id: id_local.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 2_000,
+                logical: 0,
+                node_id: id_local.node_id.clone(),
+            },
+            entity_type: "server_tombstone".into(),
+            entity_id: "foreign-024".into(),
+            payload_json: serde_json::to_string(&tomb).unwrap(),
+        };
+        engine.apply_causal_batch(&[tomb_ev]).unwrap();
+        assert!(store.get_server("foreign-024").unwrap().is_none());
+
+        // Third-party relay causal event (even with higher HLC) must NOT resurrect it.
+        let relay_ev = CausalEvent {
+            origin_node_id: id_relay.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 9_999,
+                logical: 0,
+                node_id: id_relay.node_id.clone(),
+            },
+            entity_type: "server".into(),
+            entity_id: "foreign-024".into(),
+            payload_json: serde_json::to_string(&victim).unwrap(),
+        };
+        engine.apply_causal_batch(&[relay_ev]).unwrap();
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "third-party causal relay must not resurrect tombstoned server"
+        );
+
+        // Third-party GossipPeers must also NOT resurrect it.
+        engine.mark_peer_compatible(&id_relay.node_id);
+        engine
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers {
+                    peers: vec![victim],
+                },
+                Some(id_relay.node_id.as_str()),
+            )
+            .unwrap();
+        assert!(
+            store.get_server("foreign-024").unwrap().is_none(),
+            "third-party GossipPeers must not resurrect tombstoned server"
+        );
+    }
+
+    #[test]
+    fn fu82_self_announcement_newer_than_tombstone_restores_server() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let engine = MeshSyncEngine::new(
+            id_local.clone(),
+            "local".into(),
+            "0.4.0".into(),
+            store.clone(),
+        )
+        .unwrap();
+
+        let peer_rec = ServerRecord {
+            id: "worker-1".into(),
+            node_id: Some(id_peer.node_id.clone()),
+            server_slug: Some("worker-1".into()),
+            server_slug_claimed: true,
+            display_name: "worker-1".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            mesh_addr: Some("10.0.0.21:9876".into()),
+            ..Default::default()
+        };
+        store.upsert_server(&peer_rec).unwrap();
+
+        let tomb = tmate_domain::ServerTombstone {
+            server_id: "worker-1".into(),
+            node_id: Some(id_peer.node_id.clone()),
+        };
+        let tomb_ev = CausalEvent {
+            origin_node_id: id_local.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 5_000,
+                logical: 0,
+                node_id: id_local.node_id.clone(),
+            },
+            entity_type: "server_tombstone".into(),
+            entity_id: "worker-1".into(),
+            payload_json: serde_json::to_string(&tomb).unwrap(),
+        };
+        engine.apply_causal_batch(&[tomb_ev]).unwrap();
+        assert!(store.get_server("worker-1").unwrap().is_none());
+
+        // Older self-announcement (hlc <= tombstone) is ignored.
+        let old_self_ev = CausalEvent {
+            origin_node_id: id_peer.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 4_000,
+                logical: 0,
+                node_id: id_peer.node_id.clone(),
+            },
+            entity_type: "server".into(),
+            entity_id: "local".into(),
+            payload_json: serde_json::to_string(&peer_rec).unwrap(),
+        };
+        engine.apply_causal_batch(&[old_self_ev]).unwrap();
+        assert!(store.get_server("worker-1").unwrap().is_none());
+
+        // Newer self-announcement (origin == peer.node_id && hlc > tombstone) restores it.
+        let fresh_self_ev = CausalEvent {
+            origin_node_id: id_peer.node_id.clone(),
+            origin_seq: 2,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 6_000,
+                logical: 0,
+                node_id: id_peer.node_id.clone(),
+            },
+            entity_type: "server".into(),
+            entity_id: "local".into(),
+            payload_json: serde_json::to_string(&peer_rec).unwrap(),
+        };
+        engine.apply_causal_batch(&[fresh_self_ev]).unwrap();
+        let restored = store.get_server("worker-1").unwrap();
+        assert!(
+            restored.is_some(),
+            "fresh self-announcement newer than tombstone must restore server record"
+        );
+    }
+
+    #[test]
+    fn fu82_third_party_relay_cannot_overwrite_existing_server_record() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_target = NodeIdentity::generate_ephemeral().unwrap();
+        let id_relay = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let authoritative = ServerRecord {
+            id: "bmg-dev".into(),
+            node_id: Some(id_target.node_id.clone()),
+            server_slug: Some("bmg-dev".into()),
+            server_slug_claimed: true,
+            display_name: "bmg-dev".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            daemon_version: Some("0.4.0+new".into()),
+            mesh_addr: Some("10.23.164.170:9876".into()),
+            ..Default::default()
+        };
+        store.upsert_server(&authoritative).unwrap();
+
+        // Stale N-1 third-party relay attempts to overwrite version/display_name.
+        let mut stale_relay_rec = authoritative.clone();
+        stale_relay_rec.daemon_version = Some("0.4.0+old".into());
+        stale_relay_rec.display_name = "stale-alias".into();
+        let relay_ev = CausalEvent {
+            origin_node_id: id_relay.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 9_999,
+                logical: 0,
+                node_id: id_relay.node_id.clone(),
+            },
+            entity_type: "server".into(),
+            entity_id: "bmg-dev".into(),
+            payload_json: serde_json::to_string(&stale_relay_rec).unwrap(),
+        };
+        engine.apply_causal_batch(&[relay_ev]).unwrap();
+
+        let after = store.get_server("bmg-dev").unwrap().unwrap();
+        assert_eq!(after.daemon_version.as_deref(), Some("0.4.0+new"));
+        assert_eq!(after.display_name, "bmg-dev");
+    }
+
+    #[test]
+    fn fu82_slug_rebind_marks_previous_distinct_node_as_superseded() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_old = NodeIdentity::generate_ephemeral().unwrap();
+        let id_new = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let old_node = ServerRecord {
+            id: "devbox".into(),
+            node_id: Some(id_old.node_id.clone()),
+            server_slug: Some("devbox".into()),
+            server_slug_claimed: true,
+            display_name: "devbox".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            mesh_addr: Some("10.0.0.10:9876".into()),
+            ..Default::default()
+        };
+        engine.upsert_remote_peer(old_node, true).unwrap();
+
+        // New container rebuild binds the same slug `devbox` with a fresh node_id.
+        let new_node = ServerRecord {
+            id: "devbox".into(),
+            node_id: Some(id_new.node_id.clone()),
+            server_slug: Some("devbox".into()),
+            server_slug_claimed: true,
+            display_name: "devbox".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some("10.0.0.11:9876".into()),
+            ..Default::default()
+        };
+        engine.upsert_remote_peer(new_node, true).unwrap();
+
+        let all = store.list_servers().unwrap();
+        let active = all
+            .iter()
+            .find(|s| s.node_id.as_deref() == Some(id_new.node_id.as_str()))
+            .expect("new node record must exist");
+        assert_eq!(active.id, "devbox");
+        assert!(!active.superseded);
+
+        let superseded = all
+            .iter()
+            .find(|s| s.node_id.as_deref() == Some(id_old.node_id.as_str()))
+            .expect("old node record must be preserved and marked superseded");
+        assert!(superseded.superseded);
+        assert_eq!(superseded.status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn fu82_ssh_config_record_never_bound_by_gossip_or_causal_address_match() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_container = NodeIdentity::generate_ephemeral().unwrap();
+        let id_relay = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // Local ~/.ssh/config candidate `aifw01` (never bootstrapped).
+        store
+            .upsert_server(&ServerRecord {
+                id: "aifw01".into(),
+                display_name: "aifw01".into(),
+                source: ServerSource::SshConfig,
+                status: ServerStatus::NotInitialized,
+                ssh: Some(tmate_domain::SshEndpoint {
+                    host_alias: "aifw01".into(),
+                    hostname: "10.165.55.10".into(),
+                    port: Some(22),
+                    user: Some("majian".into()),
+                    identity_file: None,
+                    proxy_jump: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Unrelated container advertised via GossipPeers with a matching IP/hostname.
+        let container = ServerRecord {
+            id: "foreign-024".into(),
+            node_id: Some(id_container.node_id.clone()),
+            server_slug: Some("foreign-024".into()),
+            server_slug_claimed: true,
+            display_name: "foreign-024".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            mesh_addr: Some("10.165.55.10:9876".into()),
+            ..Default::default()
+        };
+        engine.mark_peer_compatible(&id_relay.node_id);
+        engine
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers {
+                    peers: vec![container],
+                },
+                Some(id_relay.node_id.as_str()),
+            )
+            .unwrap();
+
+        let aifw = store.get_server("aifw01").unwrap().unwrap();
+        assert_eq!(aifw.source, ServerSource::SshConfig);
+        assert_eq!(aifw.status, ServerStatus::NotInitialized);
+        assert!(
+            aifw.node_id.is_none(),
+            "gossip address match must NEVER bind an SSH config record to a Mesh identity"
         );
     }
 }

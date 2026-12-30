@@ -1799,6 +1799,49 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Return the latest `HlcTimestamp` of any persisted `server_tombstone` causal event matching
+    /// `(server_id, node_id)`. Used to block stale gossip or relay causal events from resurrecting
+    /// a deleted server record across restarts.
+    pub fn latest_server_tombstone_hlc(
+        &self,
+        server_id: &str,
+        node_id: Option<&str>,
+    ) -> Result<Option<HlcTimestamp>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT origin_node_id, hlc_wall_ms, hlc_logical, payload_json
+             FROM causal_events
+             WHERE entity_type = 'server_tombstone'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut latest: Option<HlcTimestamp> = None;
+        for row in rows {
+            let (origin_node_id, wall_ms, logical, payload_json) = row?;
+            let Ok(tomb) = serde_json::from_str::<tmate_domain::ServerTombstone>(&payload_json)
+            else {
+                continue;
+            };
+            if tomb.matches(server_id, node_id) {
+                let hlc = HlcTimestamp {
+                    wall_ms,
+                    logical: logical.max(0) as u32,
+                    node_id: origin_node_id,
+                };
+                if latest.as_ref().is_none_or(|cur| hlc > *cur) {
+                    latest = Some(hlc);
+                }
+            }
+        }
+        Ok(latest)
+    }
+
     /// Re-attribute any replicated workspaces/sessions originated by `origin_node_id` that were
     /// stored under `"local"` (or raw `origin_node_id`) to the peer's canonical `peer_server_id`.
     pub fn remap_remote_local_entities(

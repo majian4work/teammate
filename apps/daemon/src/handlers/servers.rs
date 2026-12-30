@@ -536,6 +536,7 @@ impl TmatedEngine {
             local_venvs: Vec::new(),
             last_seen_at: None,
             is_local_alias: false,
+            superseded: false,
         };
         if let Err(e) = self.store.upsert_server(&rec) {
             return err_resp("storage", e);
@@ -686,6 +687,23 @@ impl TmatedEngine {
             Ok(counts) => counts,
             Err(e) => return err_resp("storage", e),
         };
+        // Emit a durable `server_tombstone` causal event so peer replays and gossip cannot
+        // resurrect the removed server record across restarts or other Mesh nodes.
+        let emit_server_tombstone = |sid: &str, nid: Option<&str>| {
+            let tomb = tmate_domain::ServerTombstone {
+                server_id: sid.to_string(),
+                node_id: nid.map(str::to_string),
+            };
+            if let Ok(json) = serde_json::to_string(&tomb) {
+                let _ = self.store.append_local_causal_event(
+                    &self.node_id,
+                    "server_tombstone",
+                    sid,
+                    &json,
+                );
+            }
+        };
+        emit_server_tombstone(&server_id, srv.node_id.as_deref());
         // Also purge any duplicate sibling MeshPeer rows pointing to the same physical node
         // (e.g. an unlinked hostname alias like `jf-aifw2` alongside SSH alias `dvt02`).
         if let Ok(all_servers) = self.store.list_servers() {
@@ -700,6 +718,7 @@ impl TmatedEngine {
                         dup.node_id.as_deref(),
                         dup.mesh_addr.as_deref(),
                     );
+                    emit_server_tombstone(&dup.id, dup.node_id.as_deref());
                     if let Ok((w, p)) = self.store.purge_server_state(&dup.id) {
                         ws_deleted += w;
                         panes_deleted += p;
@@ -707,6 +726,15 @@ impl TmatedEngine {
                 }
             }
         }
+        // If this record corresponded to a host in `~/.ssh/config` (e.g. resetting a mis-bound
+        // SSH host), restore the clean unbound SSH candidate entry (`NotInitialized`, no Mesh ID).
+        if srv.ssh.is_some() && srv.source != ServerSource::Custom {
+            let _ = self.sync_ssh_config_servers();
+        }
+        let mesh = self.mesh.clone();
+        tokio::spawn(async move {
+            let _ = mesh.sync_all_peers_force().await;
+        });
         let server_label = self.display_server_slug(&server_id);
         let summary = format!(
             "Removed server {server_label} (cleaned {ws_deleted} workspaces, {panes_deleted} panes; {remote_note})"

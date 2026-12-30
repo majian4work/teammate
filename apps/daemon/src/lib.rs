@@ -1266,6 +1266,7 @@ impl TmatedEngine {
                 .unwrap_or_default(),
             last_seen_at: Some(Utc::now()),
             is_local_alias: false,
+            superseded: false,
         };
         self.store.upsert_server(&local_server)?;
         if let Ok((ws_migrated, sess_migrated)) = self.store.migrate_local_server_id(&self.node_id)
@@ -5012,6 +5013,7 @@ mod env_sync_tests {
                 local_venvs: vec![],
                 last_seen_at: Some(Utc::now()),
                 is_local_alias: false,
+                superseded: false,
             }],
         };
         let ack3 = engine.handle_mesh_frame(gossip, None).await;
@@ -6383,6 +6385,7 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             server_slug_claimed: false,
             name_updated_at_ms: 0,
             is_local_alias: false,
+            superseded: false,
         };
         let mesh_peer = make_srv(
             "majian-desk",

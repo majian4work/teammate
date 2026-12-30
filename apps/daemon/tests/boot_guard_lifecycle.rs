@@ -226,6 +226,7 @@ async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
                 server_slug: None,
                 server_slug_claimed: false,
                 is_local_alias: false,
+                superseded: false,
                 name_updated_at_ms: 0,
             })
             .expect("insert sentinel");

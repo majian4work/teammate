@@ -295,6 +295,44 @@ pub struct ServerRecord {
     /// machine (e.g. a `~/.ssh/config` alias pointing at localhost). Never persisted as `true`.
     #[serde(default)]
     pub is_local_alias: bool,
+    /// True when this record's canonical `server_slug` has been rebound to a newer distinct
+    /// `node_id` (e.g. container rebuild / fresh reinstall), marking this older node record as
+    /// superseded so users can identify and remove it manually.
+    #[serde(default)]
+    pub superseded: bool,
+}
+
+/// Payload for `entity_type = "server_tombstone"` causal events emitted by `servers rm`.
+/// Carries the removed server's key (`server_id` + `node_id`); ordering is governed by the
+/// enclosing `CausalEvent.hlc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerTombstone {
+    pub server_id: ServerId,
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
+}
+
+impl ServerTombstone {
+    /// Return `true` when this tombstone targets the candidate `(server_id, node_id)`.
+    ///
+    /// Matches by identical `node_id`, or by normalized `server_id` only when at least one side
+    /// lacks a `node_id` (never blocks a distinct newer `node_id` that later reuses the slug).
+    pub fn matches(&self, server_id: &str, node_id: Option<&str>) -> bool {
+        let tomb_nid = self
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cand_nid = node_id.map(str::trim).filter(|s| !s.is_empty());
+        match (tomb_nid, cand_nid) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => {
+                let a = normalize_server_id(&self.server_id);
+                let b = normalize_server_id(server_id);
+                !a.is_empty() && a == b
+            }
+        }
+    }
 }
 
 impl Default for ServerRecord {
@@ -317,6 +355,7 @@ impl Default for ServerRecord {
             local_venvs: Vec::new(),
             last_seen_at: None,
             is_local_alias: false,
+            superseded: false,
         }
     }
 }
