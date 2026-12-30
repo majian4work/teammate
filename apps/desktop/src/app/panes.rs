@@ -177,6 +177,11 @@ impl TmateApp {
         }
 
         self.sync_workspace_leads(&snap.sessions);
+        Self::reconcile_pending_connect_servers(
+            &mut self.pending_connect_servers,
+            &mut self.connect_notice,
+            &snap.servers,
+        );
     }
 
     pub(crate) fn open_pane_tab(&mut self, sid: String) {

@@ -270,10 +270,11 @@ impl TmateApp {
                     for &idx in &node_idx {
                         let srv = &self.snapshot.servers[idx];
                         let pending_card = self.pending_connect_servers.get(&srv.id).cloned();
-                        let pending_failed = matches!(
-                            pending_card.as_ref().map(|c| &c.state),
-                            Some(crate::PendingConnectState::Failed { .. })
-                        );
+                        let pending_failed = srv.status != ServerStatus::Online
+                            && matches!(
+                                pending_card.as_ref().map(|c| &c.state),
+                                Some(crate::PendingConnectState::Failed { .. })
+                            );
                         let pending_connecting = matches!(
                             pending_card.as_ref().map(|c| &c.state),
                             Some(crate::PendingConnectState::Connecting)

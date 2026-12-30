@@ -856,6 +856,7 @@ impl TmateApp {
                 display_label: label.clone(),
                 ssh_summary,
                 is_update,
+                recorded_status: None,
                 state: PendingConnectState::Connecting,
             },
         );
@@ -1082,6 +1083,16 @@ impl TmateApp {
         friendly_error: String,
         raw_detail: String,
     ) {
+        let current_status = self
+            .snapshot
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| s.status);
+        if current_status == Some(tmate_domain::ServerStatus::Online) {
+            self.pending_connect_servers.remove(server_id);
+            return;
+        }
         let label = self.server_display_label(server_id);
         let entry = self
             .pending_connect_servers
@@ -1091,14 +1102,50 @@ impl TmateApp {
                 display_label: label,
                 ssh_summary: None,
                 is_update,
+                recorded_status: current_status,
                 state: PendingConnectState::Connecting,
             });
+        entry.recorded_status = current_status;
         entry.state = PendingConnectState::Failed {
             friendly_error,
             raw_detail,
             details_expanded: false,
             copied: false,
         };
+    }
+
+    pub(crate) fn reconcile_pending_connect_servers(
+        pending: &mut std::collections::BTreeMap<String, PendingConnectCard>,
+        notice: &mut Option<ServerConnectNotice>,
+        servers: &[tmate_domain::ServerRecord],
+    ) {
+        pending.retain(|sid, card| {
+            let PendingConnectState::Failed { .. } = card.state else {
+                return true;
+            };
+            let Some(srv) = servers.iter().find(|s| s.id == *sid) else {
+                return false;
+            };
+            if srv.status == tmate_domain::ServerStatus::Online {
+                return false;
+            }
+            if let Some(prev_status) = card.recorded_status
+                && srv.status != prev_status
+            {
+                return false;
+            }
+            true
+        });
+
+        if let Some(ServerConnectNotice::Failed { server_id, .. }) = notice {
+            let drop_notice = match servers.iter().find(|s| s.id == *server_id) {
+                None => true,
+                Some(srv) => srv.status == tmate_domain::ServerStatus::Online,
+            };
+            if drop_notice {
+                *notice = None;
+            }
+        }
     }
 
     pub(crate) fn dismiss_pending_connect_server(

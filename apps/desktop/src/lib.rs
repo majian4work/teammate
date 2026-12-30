@@ -464,6 +464,9 @@ pub(crate) struct PendingConnectCard {
     pub(crate) display_label: String,
     pub(crate) ssh_summary: Option<String>,
     pub(crate) is_update: bool,
+    /// Server status observed when a failure was recorded so snapshot reconciliation
+    /// can drop stale failure cards once the server recovers or transitions state.
+    pub(crate) recorded_status: Option<tmate_domain::ServerStatus>,
     pub(crate) state: PendingConnectState,
 }
 
@@ -2982,6 +2985,87 @@ mod tests {
             super::format_bootstrap_progress(Locale::ZhCn, &starting),
             "等待启动…"
         );
+    }
+
+    #[test]
+    fn reconcile_pending_connect_servers_drops_stale_failures_on_recovery() {
+        use super::{PendingConnectCard, PendingConnectState, ServerConnectNotice, TmateApp};
+        use std::collections::BTreeMap;
+        use tmate_domain::{ServerRecord, ServerStatus};
+
+        let make_srv = |id: &str, status: ServerStatus| ServerRecord {
+            id: id.into(),
+            display_name: id.into(),
+            status,
+            ..Default::default()
+        };
+        let make_failed = |id: &str, recorded: Option<ServerStatus>| PendingConnectCard {
+            server_id: id.into(),
+            display_label: id.into(),
+            ssh_summary: None,
+            is_update: false,
+            recorded_status: recorded,
+            state: PendingConnectState::Failed {
+                friendly_error: "err".into(),
+                raw_detail: "raw".into(),
+                details_expanded: false,
+                copied: false,
+            },
+        };
+
+        let mut pending = BTreeMap::new();
+        pending.insert(
+            "srv-online".into(),
+            make_failed("srv-online", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-changed".into(),
+            make_failed("srv-changed", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-removed".into(),
+            make_failed("srv-removed", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-still-offline".into(),
+            make_failed("srv-still-offline", Some(ServerStatus::Offline)),
+        );
+        pending.insert(
+            "srv-connecting".into(),
+            PendingConnectCard {
+                server_id: "srv-connecting".into(),
+                display_label: "srv-connecting".into(),
+                ssh_summary: None,
+                is_update: false,
+                recorded_status: None,
+                state: PendingConnectState::Connecting,
+            },
+        );
+
+        let mut notice = Some(ServerConnectNotice::Failed {
+            server_id: "srv-online".into(),
+            detail: "err".into(),
+            raw_detail: "raw".into(),
+            details_expanded: false,
+            copied: false,
+            is_update: false,
+        });
+
+        let servers = vec![
+            make_srv("srv-online", ServerStatus::Online),
+            make_srv("srv-changed", ServerStatus::Upgrading),
+            make_srv("srv-still-offline", ServerStatus::Offline),
+            make_srv("srv-connecting", ServerStatus::Offline),
+        ];
+
+        TmateApp::reconcile_pending_connect_servers(&mut pending, &mut notice, &servers);
+
+        assert!(!pending.contains_key("srv-online"));
+        assert!(!pending.contains_key("srv-changed"));
+        assert!(!pending.contains_key("srv-removed"));
+        assert!(pending.contains_key("srv-still-offline"));
+        assert!(pending.contains_key("srv-connecting"));
+        assert!(notice.is_none());
     }
 
     #[test]
