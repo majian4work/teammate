@@ -229,6 +229,7 @@ impl TmatedEngine {
             Some(target.tab_num),
             None,
             None,
+            false,
             true,
             Some(SplitPlacement {
                 target_pane_id,

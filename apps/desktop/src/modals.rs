@@ -35,7 +35,9 @@ impl TmateApp {
             | ActiveModal::AddTeamMember
             | ActiveModal::LinkPr
             | ActiveModal::AddBotRule => px(440.0),
-            ActiveModal::RenamePane { .. } | ActiveModal::RenameServer { .. } => px(420.0),
+            ActiveModal::RenamePane { .. }
+            | ActiveModal::RenameServer { .. }
+            | ActiveModal::RenameTeamMemberAlias { .. } => px(420.0),
             ActiveModal::IncompatibleEntities => px(520.0),
             ActiveModal::QuickSwitcher { .. } => px(560.0),
             ActiveModal::ServerEnv { .. } => px(600.0),
@@ -53,6 +55,9 @@ impl TmateApp {
             ActiveModal::RenamePane { .. } => self.render_rename_pane_modal(cx).into_any_element(),
             ActiveModal::RenameServer { server_id } => self
                 .render_rename_server_modal(&server_id, cx)
+                .into_any_element(),
+            ActiveModal::RenameTeamMemberAlias { .. } => self
+                .render_rename_team_member_alias_modal(cx)
                 .into_any_element(),
             ActiveModal::ServerEnv {
                 server_id,
@@ -208,7 +213,6 @@ impl TmateApp {
         let recent_dirs = self.recent_dirs_for_server(&self.ns_server_id);
         let raw_cwd = self.ns_cwd_input.read(cx).value().to_string();
         let cwd_trimmed = raw_cwd.trim();
-        let existing_ws = self.existing_workspace_for_dir(&current_server_id, cwd_trimmed);
         let can_submit = is_online && !cwd_trimmed.is_empty();
         let mut cwd_row = h_flex().gap_2().items_center().child(
             div()
@@ -239,18 +243,6 @@ impl TmateApp {
                     .child(t(loc, TextKey::WorkingDirectory)),
             )
             .child(cwd_row);
-
-        if let Some(ws) = existing_ws {
-            let hint = t(loc, TextKey::NewWorkspaceExistingDirHint)
-                .replace("{name}", &ws.name)
-                .replace("{addr}", &ws.short_label());
-            dir_section = dir_section.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
-            );
-        }
 
         if !recent_dirs.is_empty() {
             let mut recent_row = h_flex().flex_wrap().gap_1();
@@ -407,11 +399,7 @@ impl TmateApp {
                             .small()
                             .min_w(px(MODAL_ACTION_MIN_W))
                             .disabled(!can_submit)
-                            .label(if existing_ws.is_some() {
-                                t(loc, TextKey::ActionOpenTab)
-                            } else {
-                                t(loc, TextKey::ActionStartPane)
-                            })
+                            .label(t(loc, TextKey::ActionStartPane))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_new_pane(window, cx);
                             })),

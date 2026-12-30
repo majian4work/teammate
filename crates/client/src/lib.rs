@@ -992,6 +992,43 @@ impl TmateClient {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<PaneRecord, ClientError> {
+        self.create_pane_with_options(
+            server_id,
+            working_dir,
+            workspace_name,
+            title,
+            runtime,
+            use_devcontainer,
+            aliases,
+            venv,
+            extra_args,
+            workspace_id,
+            tab_num,
+            cols,
+            rows,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_pane_with_options(
+        &self,
+        server_id: ServerId,
+        working_dir: String,
+        workspace_name: Option<String>,
+        title: Option<String>,
+        runtime: RuntimeKind,
+        use_devcontainer: bool,
+        aliases: Vec<String>,
+        venv: Option<String>,
+        extra_args: Vec<String>,
+        workspace_id: Option<WorkspaceId>,
+        tab_num: Option<u32>,
+        cols: Option<u16>,
+        rows: Option<u16>,
+        new_workspace: bool,
+    ) -> Result<PaneRecord, ClientError> {
         self.ensure_connected().await?;
         match self
             .send(ClientRequest::CreatePane {
@@ -1008,6 +1045,7 @@ impl TmateClient {
                 tab_num,
                 cols,
                 rows,
+                new_workspace,
             })
             .await?
         {

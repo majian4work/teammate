@@ -4,7 +4,10 @@
 use std::path::PathBuf;
 
 use serde::{Serialize, de::DeserializeOwned};
-use tmate_domain::{Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget};
+use tmate_domain::{
+    Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget, RuntimeKind,
+    WorkspaceRecord,
+};
 use tmate_protocol::{ClientRequest, MeshFrame};
 
 fn snapshots_dir() -> PathBuf {
@@ -253,4 +256,66 @@ fn l1_and_l3_dispatch_minimal_defaults_deserialize() {
     let frame: MeshFrame = serde_json::from_str(r#"{"type":"dispatch_updated"}"#)
         .expect("minimal DispatchUpdated should deserialize with defaults");
     assert!(matches!(frame, MeshFrame::DispatchUpdated { .. }));
+}
+
+#[test]
+fn l1_and_l3_workspace_container_golden_snapshots_and_n_minus_1_compat() {
+    assert_golden(
+        "l1_create_pane_new_workspace",
+        &ClientRequest::CreatePane {
+            server_id: "local".into(),
+            working_dir: "~".into(),
+            workspace_name: None,
+            title: None,
+            runtime: RuntimeKind::LoginShell,
+            use_devcontainer: false,
+            aliases: Vec::new(),
+            venv: None,
+            extra_args: Vec::new(),
+            workspace_id: None,
+            tab_num: None,
+            cols: None,
+            rows: None,
+            new_workspace: true,
+        },
+    );
+
+    assert_golden(
+        "l3_workspace_record_lead_pane",
+        &WorkspaceRecord {
+            id: "ws-alpha".into(),
+            workspace_num: 1,
+            name: "teammate".into(),
+            primary_server_id: "node-owner".into(),
+            root_path: "/home/dev/teammate".into(),
+            lead_pane_id: Some("pane-lead-1".into()),
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            ..Default::default()
+        },
+    );
+
+    // N-1 client omitting `new_workspace` defaults cleanly to `false`.
+    let legacy_create: ClientRequest = serde_json::from_str(
+        r#"{"type":"create_pane","server_id":"local","working_dir":"~","workspace_name":null,"title":null,"runtime":"login_shell","use_devcontainer":false,"aliases":[],"venv":null}"#,
+    )
+    .expect("legacy CreatePane without new_workspace");
+    assert!(matches!(
+        legacy_create,
+        ClientRequest::CreatePane {
+            new_workspace: false,
+            ..
+        }
+    ));
+
+    // N-1 peer omitting `lead_pane_id` defaults to `None`; unknown future fields survive roundtrip via `extra`.
+    let future_ws: WorkspaceRecord = serde_json::from_str(
+        r#"{"id":"ws-1","workspace_num":1,"name":"demo","primary_server_id":"node-1","root_path":"/tmp","future_l3_field":"keep-me"}"#,
+    )
+    .expect("WorkspaceRecord with future field");
+    assert_eq!(future_ws.lead_pane_id, None);
+    let reserialized = serde_json::to_string(&future_ws).unwrap();
+    assert!(
+        reserialized.contains("\"future_l3_field\":\"keep-me\""),
+        "N-1 relay must preserve unknown L3 fields via extra"
+    );
 }

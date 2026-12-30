@@ -1250,7 +1250,11 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "workspace_id": {
                         "type": "string",
-                        "description": "Optional existing workspace_id to open the new tab/pane inside."
+                        "description": "Optional existing workspace selector ('ws-...' or 'wN') to open the new tab/pane inside. Mutually exclusive with new_workspace."
+                    },
+                    "new_workspace": {
+                        "type": "boolean",
+                        "description": "When true, always create a new workspace even if another workspace already uses the same directory. Mutually exclusive with workspace_id."
                     },
                     "tab_num": {
                         "type": "integer",
@@ -1716,13 +1720,13 @@ async fn execute_mcp_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("local")
                 .to_string();
-            let working_dir = args
+            let explicit_working_dir = args
                 .get("working_dir")
+                .or_else(|| args.get("cwd"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("~")
-                .to_string();
+                .map(ToString::to_string);
             let runtime = match args.get("runtime").and_then(Value::as_str) {
                 Some(raw) => match parse_mcp_runtime(raw) {
                     Some(rt) => rt,
@@ -1749,12 +1753,46 @@ async fn execute_mcp_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let workspace_id = args
+            let mut workspace_id = args
                 .get("workspace_id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let new_workspace = args
+                .get("new_workspace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if new_workspace && workspace_id.is_some() {
+                return (
+                    "invalid_request: cannot specify both workspace_id and new_workspace"
+                        .to_string(),
+                    true,
+                );
+            }
+            // Default MCP behavior (WORKSPACE.md §4.4): when workspace_id, working_dir, and
+            // new_workspace are all omitted, open inside the caller pane's workspace on the
+            // same server; when working_dir is given, fall through to CreatePane path matching.
+            let working_dir = if let Some(dir) = explicit_working_dir {
+                dir
+            } else if workspace_id.is_none()
+                && !new_workspace
+                && let Some(caller_id) = caller_pane
+                && let Ok(Some(caller)) = engine.store.get_pane(caller_id)
+                && (engine.canonical_server_id(&server_id)
+                    == engine.canonical_server_id(&caller.server_id))
+            {
+                if !caller.workspace_id.trim().is_empty() {
+                    workspace_id = Some(caller.workspace_id.clone());
+                }
+                if !caller.working_dir.trim().is_empty() {
+                    caller.working_dir
+                } else {
+                    "~".to_string()
+                }
+            } else {
+                "~".to_string()
+            };
             let tab_num = args
                 .get("tab_num")
                 .and_then(Value::as_u64)
@@ -1782,6 +1820,7 @@ async fn execute_mcp_tool(
                     tab_num,
                     cols: None,
                     rows: None,
+                    new_workspace,
                 }))
                 .await
             {

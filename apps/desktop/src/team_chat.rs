@@ -94,16 +94,36 @@ fn sanitize_slug_part(raw: &str) -> String {
     cleaned.trim_matches('-').to_string()
 }
 
-/// Build a canonical server-first member alias: `<server>/<ws>` (following `server/ws[/tab[/pane]]`).
-fn build_team_member_alias(server_slug: &str, ws_name: &str, fallback_ws_id: &str) -> String {
-    let srv = sanitize_slug_part(server_slug);
+/// Build a default member alias from the workspace display name (sanitized for `@mention`).
+/// Collisions within a team are disambiguated with `-2`, `-3`, ...
+fn build_team_member_alias(ws_name: &str, fallback_ws_id: &str) -> String {
     let ws = sanitize_slug_part(ws_name);
-    match (srv.is_empty(), ws.is_empty()) {
-        (false, false) => format!("{srv}/{ws}"),
-        (false, true) => format!("{srv}/{fallback_ws_id}"),
-        (true, false) => ws,
-        (true, true) => fallback_ws_id.to_string(),
+    if !ws.is_empty() {
+        ws
+    } else {
+        let fb = sanitize_slug_part(fallback_ws_id);
+        if fb.is_empty() {
+            "member".to_string()
+        } else {
+            fb
+        }
     }
+}
+
+fn dedup_team_member_alias(
+    base: &str,
+    used_lower: &mut std::collections::BTreeSet<String>,
+) -> String {
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{base}-{n}");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base.to_string()
 }
 
 /// Extract trailing `@<prefix>` token if the user is actively typing a mention.
@@ -222,30 +242,6 @@ impl TmateApp {
         self.member_live_pane(member, None)
     }
 
-    pub(crate) fn team_server_slug(&self, server_id: &str) -> String {
-        let srv_rec = self
-            .snapshot
-            .servers
-            .iter()
-            .find(|s| s.id == server_id || s.node_id.as_deref() == Some(server_id));
-        let is_local = server_id == "local"
-            || self
-                .snapshot
-                .status
-                .as_ref()
-                .map(|st| st.node_id.as_str() == server_id)
-                .unwrap_or(false)
-            || srv_rec
-                .map(|s| s.id == "local" || s.is_local_alias)
-                .unwrap_or(false);
-        if is_local {
-            return self.local_server_slug();
-        }
-        srv_rec
-            .map(|s| s.id.clone())
-            .unwrap_or_else(|| server_id.to_string())
-    }
-
     pub(crate) fn effective_team_id(&self) -> Option<String> {
         if let Some(id) = self.active_team_id.as_ref()
             && self.snapshot.teams.iter().any(|t| &t.id == id)
@@ -333,35 +329,21 @@ impl TmateApp {
             .iter()
             .map(|m| m.alias.to_ascii_lowercase())
             .collect();
-        let mut alias_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let mut base_aliases: Vec<String> = Vec::with_capacity(selected_sessions.len());
-        for sess in &selected_sessions {
-            let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
-            *alias_counts.entry(base.clone()).or_insert(0) += 1;
-            base_aliases.push(base);
-        }
 
         let mut to_add: Vec<(String, String, String, String)> =
             Vec::with_capacity(selected_sessions.len());
-        for (sess, base) in selected_sessions.into_iter().zip(base_aliases) {
+        for sess in selected_sessions {
             let ws_key = sess.workspace_key().to_string();
-            let tab_num = sess.tab_num.max(1);
-            let pane_num = sess.pane_num.max(1);
-            let needs_disambig = alias_counts.get(&base).copied().unwrap_or(0) > 1
-                || existing_aliases.contains(&base.to_ascii_lowercase());
-            let alias = if needs_disambig {
-                if pane_num > 1 {
-                    format!("{base}/t{tab_num}/p{pane_num}")
-                } else {
-                    format!("{base}/t{tab_num}")
-                }
-            } else {
-                base
-            };
-            existing_aliases.insert(alias.to_ascii_lowercase());
+            let ws_name = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_key)
+                .map(|w| w.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&sess.workspace_name);
+            let base = build_team_member_alias(ws_name, &ws_key);
+            let alias = dedup_team_member_alias(&base, &mut existing_aliases);
             to_add.push((sess.server_id, ws_key, sess.id, alias));
         }
 
@@ -506,12 +488,14 @@ impl TmateApp {
         if trimmed.is_empty() {
             return;
         }
+        self.team_chat_error = None;
         self.team_chat_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
 
         let client = self.client.clone();
         let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
+        let restore_body = body.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let res = runtime
                 .spawn(async move {
                     client
@@ -522,6 +506,7 @@ impl TmateApp {
             match res {
                 Ok(Ok(msg)) => {
                     let _ = this.update(cx, |this, cx| {
+                        this.team_chat_error = None;
                         if !this.team_messages.iter().any(|m| m.id == msg.id) {
                             this.team_messages.push(msg);
                         }
@@ -531,14 +516,30 @@ impl TmateApp {
                     });
                 }
                 Ok(Err(err)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.banner_message = Some(format!("Send team message failed: {err}"));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.team_chat_input.read(cx).value().trim().is_empty() {
+                            let end = restore_body.len();
+                            this.team_chat_input.update(cx, |inp, cx| {
+                                inp.set_value(restore_body.clone(), window, cx);
+                                inp.set_selections(vec![(end..end, false)], cx);
+                                inp.focus(window, cx);
+                            });
+                        }
+                        this.team_chat_error = Some(err.to_string());
                         cx.notify();
                     });
                 }
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.banner_message = Some(format!("Send team message failed: {err}"));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.team_chat_input.read(cx).value().trim().is_empty() {
+                            let end = restore_body.len();
+                            this.team_chat_input.update(cx, |inp, cx| {
+                                inp.set_value(restore_body.clone(), window, cx);
+                                inp.set_selections(vec![(end..end, false)], cx);
+                                inp.focus(window, cx);
+                            });
+                        }
+                        this.team_chat_error = Some(format!("Send team message failed: {err}"));
                         cx.notify();
                     });
                 }
@@ -662,30 +663,42 @@ impl TmateApp {
             ));
         }
         for m in &team.members {
-            let is_live = self.member_live_pane(m, team.kind).is_some();
+            let live_pane = self.member_live_pane(m, team.kind);
+            let is_live = live_pane.is_some();
             let alias = if !m.alias.is_empty() {
                 m.alias.clone()
             } else {
                 m.workspace_id.clone()
             };
             let srv_label = self.team_server_label(&m.server_id);
-            if alias.to_ascii_lowercase().contains(&needle) {
-                suggestions.push((format!("@{alias}"), srv_label.clone(), is_live));
-            }
-            if let Some(ws) = self
+            let ws_opt = self
                 .snapshot
                 .workspaces
                 .iter()
-                .find(|w| w.id == m.workspace_id)
-            {
-                let w_tok = format!("w{}", ws.workspace_num);
-                if !needle.is_empty() && w_tok.starts_with(&needle) {
-                    suggestions.push((
-                        format!("@{w_tok}"),
-                        format!("{alias} · {srv_label}"),
-                        is_live,
-                    ));
+                .find(|w| w.id == m.workspace_id);
+            let addr = match (ws_opt, live_pane) {
+                (Some(ws), Some(pane)) if m.pane_id.is_some() => {
+                    if pane.pane_num > 1 {
+                        format!(
+                            "{srv_label}/w{}/t{}/p{}",
+                            ws.workspace_num, pane.tab_num, pane.pane_num
+                        )
+                    } else {
+                        format!("{srv_label}/w{}/t{}", ws.workspace_num, pane.tab_num)
+                    }
                 }
+                (Some(ws), _) => format!("{srv_label}/w{}", ws.workspace_num),
+                (None, _) => srv_label.clone(),
+            };
+            let ws_name_lower = ws_opt
+                .map(|w| w.name.to_ascii_lowercase())
+                .unwrap_or_default();
+            if needle.is_empty()
+                || alias.to_ascii_lowercase().contains(&needle)
+                || addr.to_ascii_lowercase().contains(&needle)
+                || ws_name_lower.contains(&needle)
+            {
+                suggestions.push((format!("@{alias}"), addr, is_live));
             }
         }
         // Rank live suggestions before offline ones while preserving stable order.
@@ -754,30 +767,21 @@ impl TmateApp {
         if selected_sessions.len() < 2 {
             return;
         }
-        let mut alias_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let mut base_aliases: Vec<String> = Vec::with_capacity(selected_sessions.len());
-        for sess in &selected_sessions {
-            let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
-            *alias_counts.entry(base.clone()).or_insert(0) += 1;
-            base_aliases.push(base);
-        }
+        let mut used_aliases: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut initial_members: Vec<TeamMember> = Vec::with_capacity(selected_sessions.len());
-        for (sess, base) in selected_sessions.into_iter().zip(base_aliases) {
+        for sess in selected_sessions {
             let ws_key = sess.workspace_key().to_string();
-            let tab_num = sess.tab_num.max(1);
-            let pane_num = sess.pane_num.max(1);
-            let alias = if alias_counts.get(&base).copied().unwrap_or(0) > 1 {
-                if pane_num > 1 {
-                    format!("{base}/t{tab_num}/p{pane_num}")
-                } else {
-                    format!("{base}/t{tab_num}")
-                }
-            } else {
-                base
-            };
+            let ws_name = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_key)
+                .map(|w| w.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&sess.workspace_name);
+            let base = build_team_member_alias(ws_name, &ws_key);
+            let alias = dedup_team_member_alias(&base, &mut used_aliases);
             initial_members.push(TeamMember {
                 id: String::new(),
                 server_id: sess.server_id.clone(),
@@ -1292,31 +1296,23 @@ impl TmateApp {
             .iter()
             .filter(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
             .collect();
-        let mut alias_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        for sess in &live_sessions {
-            let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
-            *alias_counts.entry(base).or_insert(0) += 1;
-        }
-
+        let mut used_aliases: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut all_cands: Vec<CreatePaneCand> = Vec::new();
         for sess in live_sessions {
             let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            let ws_name = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_key)
+                .map(|w| w.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&sess.workspace_name);
+            let base = build_team_member_alias(ws_name, &ws_key);
+            let alias = dedup_team_member_alias(&base, &mut used_aliases);
             let tab_num = sess.tab_num.max(1);
             let pane_num = sess.pane_num.max(1);
-            let alias = if alias_counts.get(&base).copied().unwrap_or(0) > 1 {
-                if pane_num > 1 {
-                    format!("{base}/t{tab_num}/p{pane_num}")
-                } else {
-                    format!("{base}/t{tab_num}")
-                }
-            } else {
-                base
-            };
             let tab_label = if pane_num > 1 {
                 format!("t{tab_num}/p{pane_num}")
             } else {
@@ -1795,7 +1791,7 @@ impl TmateApp {
             })
             .collect();
 
-        let existing_aliases: std::collections::BTreeSet<String> = team
+        let mut used_aliases: std::collections::BTreeSet<String> = team
             .map(|tm| {
                 tm.members
                     .iter()
@@ -1803,33 +1799,22 @@ impl TmateApp {
                     .collect()
             })
             .unwrap_or_default();
-        let mut alias_counts: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        for sess in &live_sessions {
-            let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
-            *alias_counts.entry(base).or_insert(0) += 1;
-        }
 
         let mut all_cands: Vec<AddPaneCand> = Vec::new();
         for sess in live_sessions {
             let ws_key = sess.workspace_key().to_string();
-            let srv_slug = self.team_server_slug(&sess.server_id);
-            let base = build_team_member_alias(&srv_slug, &sess.workspace_name, &ws_key);
+            let ws_name = self
+                .snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_key)
+                .map(|w| w.name.as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(&sess.workspace_name);
+            let base = build_team_member_alias(ws_name, &ws_key);
+            let alias = dedup_team_member_alias(&base, &mut used_aliases);
             let tab_num = sess.tab_num.max(1);
             let pane_num = sess.pane_num.max(1);
-            let needs_disambig = alias_counts.get(&base).copied().unwrap_or(0) > 1
-                || existing_aliases.contains(&base.to_ascii_lowercase());
-            let alias = if needs_disambig {
-                if pane_num > 1 {
-                    format!("{base}/t{tab_num}/p{pane_num}")
-                } else {
-                    format!("{base}/t{tab_num}")
-                }
-            } else {
-                base
-            };
             let tab_label = if pane_num > 1 {
                 format!("t{tab_num}/p{pane_num}")
             } else {
@@ -3045,6 +3030,20 @@ impl TmateApp {
                             .border_color(cx.theme().border)
                             .bg(cx.theme().sidebar)
                             .children(autocomplete_popover)
+                            .when_some(self.team_chat_error.clone(), |el, err_msg| {
+                                el.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().warning.opacity(0.45))
+                                        .bg(cx.theme().warning.opacity(0.10))
+                                        .text_xs()
+                                        .text_color(cx.theme().warning_foreground)
+                                        .child(err_msg),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .items_end()
@@ -3439,6 +3438,188 @@ impl TmateApp {
                         .child(dispatch.output_excerpt.clone()),
                 )
             })
+    }
+
+    pub(crate) fn open_rename_team_member_alias_modal(
+        &mut self,
+        workspace_id: String,
+        pane_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(team_id) = self.effective_team_id() else {
+            return;
+        };
+        let Some(member) = self
+            .snapshot
+            .teams
+            .iter()
+            .find(|t| t.id == team_id)
+            .and_then(|t| {
+                t.members
+                    .iter()
+                    .find(|m| m.workspace_id == workspace_id && m.pane_id == pane_id)
+            })
+        else {
+            return;
+        };
+        let server_id = member.server_id.clone();
+        let current_alias = member.alias.clone();
+        self.rename_team_member_alias_input.update(cx, |input, cx| {
+            input.set_value(current_alias, window, cx);
+            input.focus(window, cx);
+        });
+        self.active_modal = Some(ActiveModal::RenameTeamMemberAlias {
+            team_id,
+            server_id,
+            workspace_id,
+            pane_id,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_rename_team_member_alias(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveModal::RenameTeamMemberAlias {
+            team_id,
+            server_id,
+            workspace_id,
+            pane_id,
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        let raw = self
+            .rename_team_member_alias_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let existing_member = self
+            .snapshot
+            .teams
+            .iter()
+            .find(|t| t.id == team_id)
+            .and_then(|t| {
+                t.members
+                    .iter()
+                    .find(|m| m.workspace_id == workspace_id && m.pane_id == pane_id)
+            })
+            .cloned();
+        let mut updated_member = existing_member.unwrap_or(TeamMember {
+            id: String::new(),
+            server_id,
+            workspace_id,
+            pane_id,
+            alias: String::new(),
+            role_label: String::new(),
+            synced_generation: 0,
+            local_dirty: false,
+            extra: Default::default(),
+        });
+        updated_member.alias = raw;
+        self.active_modal = None;
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { client.add_team_member(team_id, updated_member).await })
+                .await;
+            match res {
+                Ok(Ok(updated_team)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(slot) = this
+                            .snapshot
+                            .teams
+                            .iter_mut()
+                            .find(|t| t.id == updated_team.id)
+                        {
+                            *slot = updated_team;
+                        }
+                        this.team_chat_error = None;
+                        cx.notify();
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.team_chat_error = Some(err.to_string());
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.team_chat_error = Some(format!("Rename alias failed: {err}"));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn render_rename_team_member_alias_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let loc = self.locale;
+        let can_save = !self
+            .rename_team_member_alias_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t(loc, TextKey::TeamRenameMemberAlias)),
+                    )
+                    .child(
+                        Button::new("rename-team-member-alias-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.rename_team_member_alias_input).small())
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("rename-team-member-alias-cancel")
+                            .outline()
+                            .small()
+                            .label(t(loc, TextKey::ActionCancel))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_modal = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-team-member-alias-confirm")
+                            .primary()
+                            .small()
+                            .disabled(!can_save)
+                            .label(t(loc, TextKey::ActionSave))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_rename_team_member_alias(cx);
+                            })),
+                    ),
+            )
     }
 }
 

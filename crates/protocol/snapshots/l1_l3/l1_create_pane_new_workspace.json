@@ -1,0 +1,17 @@
+{
+  "type": "create_pane",
+  "server_id": "local",
+  "working_dir": "~",
+  "workspace_name": null,
+  "title": null,
+  "runtime": "login_shell",
+  "use_devcontainer": false,
+  "aliases": [],
+  "venv": null,
+  "extra_args": [],
+  "workspace_id": null,
+  "tab_num": null,
+  "cols": null,
+  "rows": null,
+  "new_workspace": true
+}

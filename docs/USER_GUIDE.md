@@ -25,19 +25,22 @@ Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ..
 ## 2. Workspaces & Directory Rules
 
 ### Creating a Workspace
-- Click **`+`** next to any online Server in the left `Workspaces` sidebar to open a new Workspace immediately in that server's home directory (`~`) — no modal interruption.
-- Or open the **New workspace** dialog from the Quick Switcher (`Ctrl+K` → **New workspace**): the default directory picks the server's `default_workspace_root` (if set) and then `~`, automatically skipping candidates that are already existing Workspaces on that server (leaving the input empty and focused with the submit button disabled when all candidates already exist). Entering or picking a directory that already belongs to an existing Workspace on that server shows an inline hint and switches the submit button to **Open Tab**, opening a new Tab inside that existing Workspace instead of creating a duplicate.
+- Click **`+`** next to any online Server in the left `Workspaces` sidebar to open a new Workspace immediately in that server's home directory (`~`) — no modal interruption. Multiple Workspaces can coexist in the same directory (including `~`), so clicking **`+`** always creates a new Workspace (`wN`).
+- Or open the **New workspace** dialog from the Quick Switcher (`Ctrl+K` → **New workspace**): the default directory starts at the server's `default_workspace_root` (if set) or `~`, and submitting always creates a new Workspace (`wN`) even if another Workspace is currently in the same directory.
+- From the CLI (`tmate shell` / `tmate run`), pass `--new-workspace` to always create a new Workspace, `--workspace <wN|ws-*>` to open a Tab inside an existing Workspace, or omit both to join an existing Workspace whose live `root_path` matches `cwd` (preferring the one with the most recently active Lead pane if multiple match, or creating a new Workspace if none match).
 - Offline servers display a **Reconnect** button with a red status dot; clicking it attempts direct Mesh mTLS reconnection first and falls back to SSH bootstrap if needed.
 - Servers that need an update keep their server header row in the Workspaces sidebar with a warning status dot and a **Needs update** tooltip (or **Newer version — update this machine** when the remote server is newer); their workspaces stay hidden and clicking the header row jumps to **Servers** and highlights that server card.
 
 ### How Workspace Path (`root_path`) Follows and Locks
 Teammate automatically injects **OSC 7** directory reporting into launched Login Shells (PowerShell `pwsh`/`powershell` and `bash`) without breaking custom prompts (Starship, Oh-My-Posh, etc.).
 
-1. **Single-Tab Exploration (Auto-Follow)**:
-   - Each Workspace automatically elects a **Lead Tab/Pane** (starting with the first Tab/Pane), marked by a subtle muted dot on the Tab bar with a hover tooltip. Running `cd` inside the Lead Tab/Pane automatically updates the Workspace's `root_path`, sidebar display name (folder basename, or `~` for your home directory), and right-hand `Files` / `Changes` panel via OSC 7, Windows OSC 9;9, or Linux `/proc/<pid>/cwd`.
-   - You can `cd` multiple times (e.g., `cd code` -> `ls` -> `cd teammate`) and the Workspace follows naturally.
-2. **Automatic Lead Succession**:
-   - Closing the current Lead Pane promotes the next Pane inside the same Tab; closing that Tab promotes the first Pane of the next Tab (wrapping cleanly).
+1. **Owner-Authoritative Lead Pane & Auto-Follow**:
+   - Each Workspace's owner daemon (`tmated`) automatically elects and syncs a single sticky **Lead Pane** (`lead_pane_id`), marked by a subtle **Home** icon on its Tab with a hover tooltip across all connected clients.
+   - Running `cd` inside the Lead Pane updates the Workspace's live `root_path`, sidebar display name (folder basename, or `~` for your home directory), and right-hand `Files` / `Changes` panel via OSC 7, Windows OSC 9;9, or Linux `/proc/<pid>/cwd`.
+   - You can `cd` multiple times (e.g., `cd code` -> `ls` -> `cd teammate`) and the Workspace follows naturally; multiple Workspaces can even point to the same directory independently.
+2. **Sticky Lead & Automatic Succession**:
+   - Opening new Tabs — even when a newly opened Tab reuses a closed Tab number like `t1` — never steals Lead from the current live Lead Pane.
+   - Closing the current Lead Pane promotes the next Pane inside the same Tab; closing that Tab promotes the first Pane of the next Tab (wrapping cleanly) and updates `root_path` / auto-name to the new Lead's directory.
    - Non-lead Tabs/Panes can freely `cd` anywhere without hijacking the Workspace's name or `Files` / `Changes` root.
 3. **Workspace Context Menu & Mesh-Synced Locked Name Indicator**:
    - Right-click any Workspace in the left sidebar for **Rename** and **Close workspace**.
@@ -88,7 +91,10 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 ## 5. Teams & Team Chat (`@mention` Dispatch)
 
 - **Pane-Typed Teams (`Agent Team` vs `Shell Team`)**: Teams bind members to specific **Panes** across local and remote Servers (creating a new team requires at least 2 members). Selecting the first pane automatically locks the team's kind (`Agent Team` for coding-agent panes, `Shell Team` for plain shell panes), and the **Add Member** (`+` at the right edge of each team row in the left `Teams` sidebar) modal filters out the opposite kind and supports live search filtering (removing all members unlocks the team). If an Agent exits back to a plain shell inside an `Agent Team`, that member stays visible as **offline** and cannot be `@`-mentioned until an agent resumes; if a bound pane is closed on its server, the member is automatically removed from the team. Right-click any team in the left `Teams` sidebar to **Add Member** or **Delete Team** (with two-step confirmation); use a member row's `…` / right-click menu to remove a member (also with two-step confirmation).
-- In **Team Chat**, the composer starts at a single line and auto-wraps / grows up to 6 lines for long messages (`Enter` sends, `Shift+Enter` inserts a newline). Type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert, `Esc` to dismiss) targeting any live member Pane or `@all`.
+- **Member Aliases & `@mention` Syntax**:
+  - When a Pane joins a Team without a custom alias, Teammate assigns a fixed default alias from its Workspace's current display name (automatically appending `-2`, `-3`, … if already taken in that Team). The alias stays fixed even when the Lead Pane runs `cd`, and can be renamed anytime from the member's right-click / `…` menu.
+  - `@` mentions are resolved at send time into stable member IDs in priority order: (1) member alias (`@reviewer`), (2) qualified address (`@bmg-dev/w1`, `@bmg-dev/w1/t2`), (3) short address (`@w1`, `@t2`) only when unique within the Team, (4) workspace display name (`@foo`) only when unique within the Team. If a mention is ambiguous (for example, two servers both have `w1`), sending is blocked with an inline candidate hint (`name · server/wN`) and no dispatch is sent.
+- In **Team Chat**, the composer starts at a single line and auto-wraps / grows up to 6 lines for long messages (`Enter` sends, `Shift+Enter` inserts a newline). Type **`@`** to open keyboard-navigable autocomplete (`↑`/`↓` to select, `Tab`/`Enter` to insert `@<alias>`, `Esc` to dismiss); each row displays the member's **alias** alongside its muted `server/wN/tY` address, plus `@all`.
 - **Loop & Hop Safety**: Self-mentions are ignored, and cross-agent relays enforce a hop limit (`max_hops = 3`) with visible `hop X/3` and `Hop limit reached` badges.
 - **Chain Approval Policy**: Toggle the **Chain approval** (`链式审批`) switch in the active **Team Chat** top bar to gate multi-hop (`hop_depth > 0`) agent-to-agent `@mention` dispatches behind the **Needs You** approval queue. Approving enqueues the dispatch; rejecting or timing out cancels it cleanly.
 - **Reliable Dispatch Tracking & Visual Feedback**: Every Team Chat `@mention` and MCP `tmate_dispatch_pane` call creates a durable, owner-tracked **Dispatch** (`Queued` → `Delivered` → `Running` → `Done` / `Undelivered` / `NoSignal` / `Cancelled`):

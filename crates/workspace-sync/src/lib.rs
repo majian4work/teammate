@@ -98,6 +98,7 @@ pub fn scan_workspace(
         name_pinned,
         primary_server_id: server_id.to_string(),
         root_path: root_str,
+        lead_pane_id: None,
         ownership: WorkspaceOwnership::Active,
         repos,
         root_files,

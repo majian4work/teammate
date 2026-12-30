@@ -154,6 +154,8 @@ impl TmatedEngine {
         }
         let now = Utc::now().timestamp_millis();
         let mut normalized_members: Vec<TeamMember> = Vec::with_capacity(members.len());
+        let mut used_aliases: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let mut locked_kind: Option<TeamKind> = None;
         for mut m in members {
             if m.id.trim().is_empty() {
@@ -184,6 +186,13 @@ impl TmatedEngine {
                 }
             });
             if !dup {
+                m.alias = m.alias.trim().to_string();
+                if m.alias.is_empty() {
+                    let ws_name = self.member_default_workspace_name(&m);
+                    m.alias =
+                        compute_default_member_alias(&used_aliases, &ws_name, &m.workspace_id);
+                }
+                used_aliases.insert(m.alias.to_ascii_lowercase());
                 normalized_members.push(m);
             }
         }
@@ -308,25 +317,58 @@ impl TmatedEngine {
             &team_id,
         );
 
-        let existing = if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
+        member.alias = member.alias.trim().to_string();
+        let existing_idx = if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
             team.members
-                .iter_mut()
-                .find(|m| m.pane_id.as_deref() == Some(sid))
+                .iter()
+                .position(|m| m.pane_id.as_deref() == Some(sid))
         } else {
             team.members
-                .iter_mut()
-                .find(|m| m.pane_id.is_none() && m.workspace_id == member.workspace_id)
+                .iter()
+                .position(|m| m.pane_id.is_none() && m.workspace_id == member.workspace_id)
         };
-        if let Some(existing) = existing {
-            if !member.alias.trim().is_empty() {
-                existing.alias = member.alias;
+        let used_aliases: std::collections::BTreeSet<String> = team
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| existing_idx != Some(*idx))
+            .map(|(_, m)| m.alias.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if let Some(idx) = existing_idx {
+            if !member.alias.is_empty() {
+                if used_aliases.contains(&member.alias.to_ascii_lowercase()) {
+                    return ClientResponse::Error {
+                        code: "alias_taken".into(),
+                        message: format!(
+                            "Alias '@{}' is already used by another member in this team",
+                            member.alias
+                        ),
+                    };
+                }
+                team.members[idx].alias = member.alias;
+            } else if team.members[idx].alias.trim().is_empty() {
+                let ws_name = self.member_default_workspace_name(&member);
+                team.members[idx].alias =
+                    compute_default_member_alias(&used_aliases, &ws_name, &member.workspace_id);
             }
             if !member.role_label.trim().is_empty() {
-                existing.role_label = member.role_label;
+                team.members[idx].role_label = member.role_label;
             }
-            existing.server_id = member.server_id;
-            existing.workspace_id = member.workspace_id;
+            team.members[idx].server_id = member.server_id;
+            team.members[idx].workspace_id = member.workspace_id;
         } else {
+            if member.alias.is_empty() {
+                let ws_name = self.member_default_workspace_name(&member);
+                member.alias =
+                    compute_default_member_alias(&used_aliases, &ws_name, &member.workspace_id);
+            } else if used_aliases.contains(&member.alias.to_ascii_lowercase()) {
+                member.alias = compute_default_member_alias(
+                    &used_aliases,
+                    &member.alias,
+                    &member.workspace_id,
+                );
+            }
             team.members.push(member);
         }
         team.updated_at_ms = Utc::now().timestamp_millis();
@@ -426,10 +468,31 @@ impl TmatedEngine {
         };
         let sessions = self.store.list_panes().unwrap_or_default();
         let workspaces = self.store.list_workspaces().unwrap_or_default();
+        let servers = self.store.list_servers().unwrap_or_default();
 
         // Parse `@mentions` from body if caller did not pass structured mentions.
+        // Ambiguous mentions NEVER guess: block sending and return candidate hints.
         let mentions = if explicit_mentions.is_empty() {
-            parse_mentions_from_body(&body_trimmed, &team, &sessions, &workspaces)
+            match parse_mentions_from_body_strict(
+                &body_trimmed,
+                &team,
+                &sessions,
+                &workspaces,
+                &servers,
+                &self.node_id,
+            ) {
+                Ok(parsed) => parsed,
+                Err(ambiguous) => {
+                    let details: Vec<String> = ambiguous
+                        .iter()
+                        .map(|a| format!("@{} ({})", a.token, a.candidates.join(", ")))
+                        .collect();
+                    return ClientResponse::Error {
+                        code: "ambiguous_mention".into(),
+                        message: format!("Ambiguous mention: {}", details.join("; ")),
+                    };
+                }
+            }
         } else {
             explicit_mentions
         };
@@ -765,6 +828,125 @@ impl TmatedEngine {
             serde_json::json!({ "team_id": msg.team_id, "message": msg }),
         );
     }
+
+    /// Look up the current display name of a member's workspace for default alias generation.
+    fn member_default_workspace_name(&self, member: &TeamMember) -> String {
+        if let Ok(Some(ws)) = self.store.get_workspace(&member.workspace_id)
+            && !ws.name.trim().is_empty()
+        {
+            return ws.name;
+        }
+        if let Some(pid) = member.pane_id.as_deref().filter(|s| !s.is_empty())
+            && let Ok(Some(pane)) = self.store.get_pane(pid)
+            && !pane.workspace_name.trim().is_empty()
+        {
+            return pane.workspace_name;
+        }
+        self.store
+            .list_panes()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| {
+                p.workspace_key() == member.workspace_id && !p.workspace_name.trim().is_empty()
+            })
+            .map(|p| p.workspace_name)
+            .unwrap_or_else(|| member.workspace_id.clone())
+    }
+
+    /// Startup reconciliation: backfill empty `member.alias` for locally owned members using the
+    /// default alias rule (current workspace display name, `-2`/`-3` suffix on collision).
+    pub(crate) fn backfill_team_member_aliases_on_owner(&self) {
+        let Ok(teams) = self.store.list_teams() else {
+            return;
+        };
+        for mut team in teams {
+            let mut used: std::collections::BTreeSet<String> = team
+                .members
+                .iter()
+                .map(|m| m.alias.trim().to_ascii_lowercase())
+                .filter(|a| !a.is_empty())
+                .collect();
+            let mut changed = false;
+            for i in 0..team.members.len() {
+                if !team.members[i].alias.trim().is_empty() {
+                    continue;
+                }
+                let is_local_member = team.members[i].server_id == "local"
+                    || team.members[i].server_id == self.node_id
+                    || self
+                        .store
+                        .get_workspace(&team.members[i].workspace_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|w| {
+                            w.primary_server_id == "local" || w.primary_server_id == self.node_id
+                        });
+                if !is_local_member {
+                    continue;
+                }
+                let ws_name = self.member_default_workspace_name(&team.members[i]);
+                let alias =
+                    compute_default_member_alias(&used, &ws_name, &team.members[i].workspace_id);
+                used.insert(alias.to_ascii_lowercase());
+                team.members[i].alias = alias;
+                changed = true;
+            }
+            if changed {
+                team.updated_at_ms = Utc::now().timestamp_millis();
+                if self.store.upsert_team(&team).is_ok() {
+                    self.replicate_team(&team, "team.updated");
+                }
+            }
+        }
+    }
+}
+
+/// Sanitize a workspace name into a clean `@alias` base and append `-2`, `-3`, ... on collision
+/// within the same Team.
+pub fn compute_default_member_alias(
+    used_aliases_lower: &std::collections::BTreeSet<String>,
+    ws_name: &str,
+    fallback_ws_id: &str,
+) -> String {
+    let raw = if ws_name.trim() == "~" {
+        "home"
+    } else {
+        ws_name.trim()
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let base = if trimmed.is_empty() {
+        fallback_ws_id.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !used_aliases_lower.contains(&base.to_ascii_lowercase()) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if !used_aliases_lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+/// Ambiguous `@mention` token discovered during Team Chat parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmbiguousMention {
+    pub token: String,
+    /// Disambiguation candidates formatted as `name · server/wN`.
+    pub candidates: Vec<String>,
 }
 
 /// Format a prompt for PTY injection: uses bracketed paste (`\x1b[200~...\x1b[201~` + `\r`)
@@ -786,13 +968,37 @@ pub fn format_prompt_for_pty(prompt: &str) -> Vec<u8> {
 }
 
 /// Parse `@mention` tokens from a raw Team Chat message body scoped to `team`.
+/// Legacy convenience wrapper that ignores ambiguity errors; production send paths
+/// MUST use [`parse_mentions_from_body_strict`].
 pub fn parse_mentions_from_body(
     body: &str,
     team: &Team,
     sessions: &[PaneRecord],
     workspaces: &[tmate_domain::WorkspaceRecord],
 ) -> Vec<MentionTarget> {
+    parse_mentions_from_body_strict(body, team, sessions, workspaces, &[], "local")
+        .unwrap_or_default()
+}
+
+/// Strict `@mention` parser following `docs/design/WORKSPACE.md §5.1` priority:
+/// 1. Member alias (`@reviewer`, or `<alias>/tY[/pZ]`)
+/// 2. Qualified address (`@<server>/wN[/tY[/pZ]]`)
+/// 3. Short address (`@wN`, `@tY`, `@pZ`) — only when unique among Team members
+/// 4. Workspace display name (`@foo`) — only when unique among Team members
+///
+/// Any ambiguous token blocks sending and returns `Err(Vec<AmbiguousMention>)` with candidates
+/// formatted as `name · server/wN`.
+pub fn parse_mentions_from_body_strict(
+    body: &str,
+    team: &Team,
+    sessions: &[PaneRecord],
+    workspaces: &[tmate_domain::WorkspaceRecord],
+    servers: &[tmate_domain::ServerRecord],
+    local_node_id: &str,
+) -> Result<Vec<MentionTarget>, Vec<AmbiguousMention>> {
     let mut out = Vec::new();
+    let mut ambiguous = Vec::new();
+
     for raw_tok in body.split_whitespace() {
         let Some(rest) = raw_tok.strip_prefix('@') else {
             continue;
@@ -808,11 +1014,175 @@ pub fn parse_mentions_from_body(
             continue;
         }
 
-        // Handle hierarchical `<prefix>/tY/pZ`, `<prefix>/tY`, or `<prefix>/pZ`
-        // where `<prefix>` can itself contain `/` (e.g. `local/majian/t2/p1` or `dvt02/w1/t1`).
+        // Priority 1a: Exact member alias match (supports aliases with or without `/`).
+        let alias_matches: Vec<&TeamMember> = team
+            .members
+            .iter()
+            .filter(|m| !m.alias.is_empty() && m.alias.eq_ignore_ascii_case(tok))
+            .collect();
+        if alias_matches.len() == 1 {
+            out.push(member_to_mention_target(alias_matches[0], tok));
+            continue;
+        } else if alias_matches.len() > 1 {
+            ambiguous.push(AmbiguousMention {
+                token: tok.to_string(),
+                candidates: alias_matches
+                    .iter()
+                    .map(|m| {
+                        format_member_candidate(m, workspaces, sessions, servers, local_node_id)
+                    })
+                    .collect(),
+            });
+            continue;
+        }
+
+        // Hierarchical tokens containing `/`:
+        // - Priority 1b: `<alias>/tY/pZ`, `<alias>/tY`, `<alias>/pZ`
+        // - Priority 2:  `<server>/wN`, `<server>/wN/tY`, `<server>/wN/tY/pZ`
+        // - Priority 3b: `wN/tY`, `wN/tY/pZ`, `wN/pZ` (only when `wN` is unique in Team)
         let parts: Vec<&str> = tok.split('/').collect();
         if parts.len() >= 2 {
-            // Try `<head>/tY/pZ`
+            // Check Priority 2: `<server>/wN[/tY[/pZ]]`
+            if let Some(w_num) = parse_numbered(parts[1], 'w') {
+                let server_slug = parts[0];
+                let mut srv_matches: Vec<&TeamMember> = team
+                    .members
+                    .iter()
+                    .filter(|m| {
+                        server_matches_slug(&m.server_id, server_slug, servers, local_node_id)
+                            && member_workspace_num(m, workspaces, sessions) == Some(w_num)
+                    })
+                    .collect();
+                if !srv_matches.is_empty() {
+                    if parts.len() == 2 {
+                        if srv_matches.len() == 1 {
+                            out.push(member_to_mention_target(srv_matches[0], tok));
+                        } else {
+                            ambiguous.push(AmbiguousMention {
+                                token: tok.to_string(),
+                                candidates: srv_matches
+                                    .iter()
+                                    .map(|m| {
+                                        format_member_candidate(
+                                            m,
+                                            workspaces,
+                                            sessions,
+                                            servers,
+                                            local_node_id,
+                                        )
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        continue;
+                    }
+                    if parts.len() == 3 {
+                        if let Some(tab_num) = parse_numbered(parts[2], 't') {
+                            let tab_matches: Vec<&TeamMember> = srv_matches
+                                .iter()
+                                .copied()
+                                .filter(|m| {
+                                    find_live_pane_for_member(m, team.kind, sessions)
+                                        .iter()
+                                        .any(|s| s.tab_num == tab_num)
+                                })
+                                .collect();
+                            let picked = if !tab_matches.is_empty() {
+                                tab_matches
+                            } else {
+                                std::mem::take(&mut srv_matches)
+                            };
+                            if picked.len() == 1 {
+                                out.push(MentionTarget::Tab {
+                                    server_id: picked[0].server_id.clone(),
+                                    workspace_id: picked[0].workspace_id.clone(),
+                                    tab_id: format!("t{tab_num}"),
+                                    label: format!("@{tok}"),
+                                });
+                            } else {
+                                ambiguous.push(AmbiguousMention {
+                                    token: tok.to_string(),
+                                    candidates: picked
+                                        .iter()
+                                        .map(|m| {
+                                            format_member_candidate(
+                                                m,
+                                                workspaces,
+                                                sessions,
+                                                servers,
+                                                local_node_id,
+                                            )
+                                        })
+                                        .collect(),
+                                });
+                            }
+                            continue;
+                        }
+                        if let Some(pane_num) = parse_numbered(parts[2], 'p') {
+                            let pane_matches: Vec<&PaneRecord> = srv_matches
+                                .iter()
+                                .flat_map(|m| find_live_pane_for_member(m, team.kind, sessions))
+                                .filter(|s| s.pane_num == pane_num)
+                                .collect();
+                            if pane_matches.len() == 1 {
+                                let sess = pane_matches[0];
+                                out.push(MentionTarget::Pane {
+                                    server_id: sess.server_id.clone(),
+                                    pane_id: sess.id.clone(),
+                                    label: format!("@{tok}"),
+                                });
+                            } else if pane_matches.len() > 1 {
+                                ambiguous.push(AmbiguousMention {
+                                    token: tok.to_string(),
+                                    candidates: pane_matches
+                                        .iter()
+                                        .map(|s| {
+                                            format_pane_candidate(
+                                                s,
+                                                workspaces,
+                                                servers,
+                                                local_node_id,
+                                            )
+                                        })
+                                        .collect(),
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    if parts.len() == 4
+                        && let (Some(tab_num), Some(pane_num)) =
+                            (parse_numbered(parts[2], 't'), parse_numbered(parts[3], 'p'))
+                    {
+                        let pane_matches: Vec<&PaneRecord> = srv_matches
+                            .iter()
+                            .flat_map(|m| find_live_pane_for_member(m, team.kind, sessions))
+                            .filter(|s| s.tab_num == tab_num && s.pane_num == pane_num)
+                            .collect();
+                        if pane_matches.len() == 1 {
+                            let sess = pane_matches[0];
+                            out.push(MentionTarget::Pane {
+                                server_id: sess.server_id.clone(),
+                                pane_id: sess.id.clone(),
+                                label: format!("@{tok}"),
+                            });
+                        } else if pane_matches.len() > 1 {
+                            ambiguous.push(AmbiguousMention {
+                                token: tok.to_string(),
+                                candidates: pane_matches
+                                    .iter()
+                                    .map(|s| {
+                                        format_pane_candidate(s, workspaces, servers, local_node_id)
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Try `<head>/tY/pZ` (where `<head>` is an alias, unique `wN`, or unique ws name)
             if parts.len() >= 3
                 && let (Some(tab_num), Some(pane_num)) = (
                     parse_numbered(parts[parts.len() - 2], 't'),
@@ -820,99 +1190,173 @@ pub fn parse_mentions_from_body(
                 )
             {
                 let head = parts[..parts.len() - 2].join("/");
-                if let Some(member) = find_member_by_token(&head, team, sessions, workspaces)
-                    && let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
-                        .into_iter()
-                        .find(|s| s.tab_num == tab_num && s.pane_num == pane_num)
-                {
-                    out.push(MentionTarget::Pane {
-                        server_id: sess.server_id.clone(),
-                        pane_id: sess.id.clone(),
-                        label: format!("@{tok}"),
-                    });
-                    continue;
+                match find_members_by_head(&head, team, sessions, workspaces) {
+                    MemberMatch::One(member) => {
+                        if let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
+                            .into_iter()
+                            .find(|s| s.tab_num == tab_num && s.pane_num == pane_num)
+                        {
+                            out.push(MentionTarget::Pane {
+                                server_id: sess.server_id.clone(),
+                                pane_id: sess.id.clone(),
+                                label: format!("@{tok}"),
+                            });
+                            continue;
+                        }
+                    }
+                    MemberMatch::Ambiguous(ms) => {
+                        ambiguous.push(AmbiguousMention {
+                            token: tok.to_string(),
+                            candidates: ms
+                                .iter()
+                                .map(|m| {
+                                    format_member_candidate(
+                                        m,
+                                        workspaces,
+                                        sessions,
+                                        servers,
+                                        local_node_id,
+                                    )
+                                })
+                                .collect(),
+                        });
+                        continue;
+                    }
+                    MemberMatch::None => {}
                 }
             }
+
             // Try `<head>/tY` or `<head>/pZ`
             let head = parts[..parts.len() - 1].join("/");
             let tail = parts[parts.len() - 1];
-            if let Some(member) = find_member_by_token(&head, team, sessions, workspaces) {
-                if let Some(tab_num) = parse_numbered(tail, 't') {
-                    out.push(MentionTarget::Tab {
-                        server_id: member.server_id.clone(),
-                        workspace_id: member.workspace_id.clone(),
-                        tab_id: format!("t{tab_num}"),
-                        label: format!("@{tok}"),
-                    });
-                    continue;
-                }
-                if let Some(pane_num) = parse_numbered(tail, 'p')
-                    && let Some(sess) = find_live_pane_for_member(member, team.kind, sessions)
-                        .into_iter()
-                        .find(|s| s.pane_num == pane_num)
-                {
-                    out.push(MentionTarget::Pane {
-                        server_id: sess.server_id.clone(),
-                        pane_id: sess.id.clone(),
-                        label: format!("@{tok}"),
-                    });
-                    continue;
+            if parse_numbered(tail, 't').is_some() || parse_numbered(tail, 'p').is_some() {
+                match find_members_by_head(&head, team, sessions, workspaces) {
+                    MemberMatch::One(member) => {
+                        if let Some(tab_num) = parse_numbered(tail, 't') {
+                            out.push(MentionTarget::Tab {
+                                server_id: member.server_id.clone(),
+                                workspace_id: member.workspace_id.clone(),
+                                tab_id: format!("t{tab_num}"),
+                                label: format!("@{tok}"),
+                            });
+                            continue;
+                        }
+                        if let Some(pane_num) = parse_numbered(tail, 'p')
+                            && let Some(sess) =
+                                find_live_pane_for_member(member, team.kind, sessions)
+                                    .into_iter()
+                                    .find(|s| s.pane_num == pane_num)
+                        {
+                            out.push(MentionTarget::Pane {
+                                server_id: sess.server_id.clone(),
+                                pane_id: sess.id.clone(),
+                                label: format!("@{tok}"),
+                            });
+                            continue;
+                        }
+                    }
+                    MemberMatch::Ambiguous(ms) => {
+                        ambiguous.push(AmbiguousMention {
+                            token: tok.to_string(),
+                            candidates: ms
+                                .iter()
+                                .map(|m| {
+                                    format_member_candidate(
+                                        m,
+                                        workspaces,
+                                        sessions,
+                                        servers,
+                                        local_node_id,
+                                    )
+                                })
+                                .collect(),
+                        });
+                        continue;
+                    }
+                    MemberMatch::None => {}
                 }
             }
         }
 
-        // Direct `@pZ` (match across team member panes)
-        if let Some(pane_num) = parse_numbered(tok, 'p')
-            && let Some(sess) = team_live_panes(team, sessions)
+        // Priority 3: Short address `@pZ`, `@tY`, `@wN` (ONLY when unique among Team members).
+        if let Some(pane_num) = parse_numbered(tok, 'p') {
+            let matches: Vec<&PaneRecord> = team_live_panes(team, sessions)
                 .into_iter()
-                .find(|s| s.pane_num == pane_num)
-        {
-            out.push(MentionTarget::Pane {
-                server_id: sess.server_id.clone(),
-                pane_id: sess.id.clone(),
-                label: format!("@p{pane_num}"),
-            });
-            continue;
-        }
-
-        // Direct `@tY` (match across team member tabs)
-        if let Some(tab_num) = parse_numbered(tok, 't')
-            && let Some(sess) = team_live_panes(team, sessions)
-                .into_iter()
-                .find(|s| s.tab_num == tab_num)
-        {
-            out.push(MentionTarget::Tab {
-                server_id: sess.server_id.clone(),
-                workspace_id: sess.workspace_key().to_string(),
-                tab_id: format!("t{tab_num}"),
-                label: format!("@t{tab_num}"),
-            });
-            continue;
-        }
-
-        // Member alias / workspace name / `wX`
-        if let Some(member) = find_member_by_token(tok, team, sessions, workspaces) {
-            let label = if !member.alias.is_empty() {
-                format!("@{}", member.alias)
-            } else {
-                format!("@{tok}")
-            };
-            if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
+                .filter(|s| s.pane_num == pane_num)
+                .collect();
+            if matches.len() == 1 {
+                let sess = matches[0];
                 out.push(MentionTarget::Pane {
-                    server_id: member.server_id.clone(),
-                    pane_id: sid.to_string(),
-                    label,
+                    server_id: sess.server_id.clone(),
+                    pane_id: sess.id.clone(),
+                    label: format!("@p{pane_num}"),
                 });
-            } else {
-                out.push(MentionTarget::Workspace {
-                    server_id: member.server_id.clone(),
-                    workspace_id: member.workspace_id.clone(),
-                    label,
+                continue;
+            } else if matches.len() > 1 {
+                ambiguous.push(AmbiguousMention {
+                    token: tok.to_string(),
+                    candidates: matches
+                        .iter()
+                        .map(|s| format_pane_candidate(s, workspaces, servers, local_node_id))
+                        .collect(),
+                });
+                continue;
+            }
+        }
+
+        if let Some(tab_num) = parse_numbered(tok, 't') {
+            let mut seen_ws_tab: std::collections::BTreeSet<(String, u32)> =
+                std::collections::BTreeSet::new();
+            let matches: Vec<&PaneRecord> = team_live_panes(team, sessions)
+                .into_iter()
+                .filter(|s| s.tab_num == tab_num)
+                .filter(|s| seen_ws_tab.insert((s.workspace_key().to_string(), s.tab_num)))
+                .collect();
+            if matches.len() == 1 {
+                let sess = matches[0];
+                out.push(MentionTarget::Tab {
+                    server_id: sess.server_id.clone(),
+                    workspace_id: sess.workspace_key().to_string(),
+                    tab_id: format!("t{tab_num}"),
+                    label: format!("@t{tab_num}"),
+                });
+                continue;
+            } else if matches.len() > 1 {
+                ambiguous.push(AmbiguousMention {
+                    token: tok.to_string(),
+                    candidates: matches
+                        .iter()
+                        .map(|s| format_pane_candidate(s, workspaces, servers, local_node_id))
+                        .collect(),
+                });
+                continue;
+            }
+        }
+
+        // Priority 3 (`@wN`) & Priority 4 (workspace display name `@foo`)
+        match find_members_by_head(tok, team, sessions, workspaces) {
+            MemberMatch::One(member) => {
+                out.push(member_to_mention_target(member, tok));
+            }
+            MemberMatch::Ambiguous(ms) => {
+                ambiguous.push(AmbiguousMention {
+                    token: tok.to_string(),
+                    candidates: ms
+                        .iter()
+                        .map(|m| {
+                            format_member_candidate(m, workspaces, sessions, servers, local_node_id)
+                        })
+                        .collect(),
                 });
             }
+            MemberMatch::None => {}
         }
     }
-    out
+
+    if !ambiguous.is_empty() {
+        return Err(ambiguous);
+    }
+    Ok(out)
 }
 
 /// Resolve structured `MentionTarget`s to concrete live `PaneRecord`s (deduplicated by `pane_id`).
@@ -1062,42 +1506,217 @@ fn find_live_pane_for_member<'a>(
     rows
 }
 
-fn find_member_by_token<'a>(
+enum MemberMatch<'a> {
+    None,
+    One(&'a TeamMember),
+    Ambiguous(Vec<&'a TeamMember>),
+}
+
+fn member_to_mention_target(member: &TeamMember, tok: &str) -> MentionTarget {
+    let label = if !member.alias.is_empty() {
+        format!("@{}", member.alias)
+    } else {
+        format!("@{tok}")
+    };
+    if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
+        MentionTarget::Pane {
+            server_id: member.server_id.clone(),
+            pane_id: sid.to_string(),
+            label,
+        }
+    } else {
+        MentionTarget::Workspace {
+            server_id: member.server_id.clone(),
+            workspace_id: member.workspace_id.clone(),
+            label,
+        }
+    }
+}
+
+fn member_workspace_num(
+    m: &TeamMember,
+    workspaces: &[tmate_domain::WorkspaceRecord],
+    sessions: &[PaneRecord],
+) -> Option<u32> {
+    workspaces
+        .iter()
+        .find(|w| w.id == m.workspace_id && w.workspace_num > 0)
+        .map(|w| w.workspace_num)
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| s.workspace_key() == m.workspace_id && s.workspace_num > 0)
+                .map(|s| s.workspace_num)
+        })
+}
+
+fn server_slug_for_id(
+    server_id: &str,
+    servers: &[tmate_domain::ServerRecord],
+    local_node_id: &str,
+) -> String {
+    let is_local = server_id == "local" || server_id == local_node_id;
+    if let Some(srv) = servers.iter().find(|s| {
+        s.id == server_id
+            || s.node_id.as_deref() == Some(server_id)
+            || (is_local && (s.id == "local" || s.is_local_alias))
+    }) {
+        if let Some(slug) = srv.server_slug.as_deref().filter(|s| !s.trim().is_empty()) {
+            return slug.to_string();
+        }
+        if !srv.display_name.trim().is_empty() && srv.display_name != "local" {
+            return srv.display_name.clone();
+        }
+        return srv.id.clone();
+    }
+    if is_local {
+        "local".to_string()
+    } else {
+        server_id.to_string()
+    }
+}
+
+fn server_matches_slug(
+    server_id: &str,
+    slug: &str,
+    servers: &[tmate_domain::ServerRecord],
+    local_node_id: &str,
+) -> bool {
+    if server_id.eq_ignore_ascii_case(slug) {
+        return true;
+    }
+    let is_local = server_id == "local" || server_id == local_node_id;
+    if is_local && slug.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    servers.iter().any(|s| {
+        let same_srv = s.id == server_id
+            || s.node_id.as_deref() == Some(server_id)
+            || (is_local && (s.id == "local" || s.is_local_alias));
+        same_srv
+            && (s
+                .server_slug
+                .as_deref()
+                .is_some_and(|sl| sl.eq_ignore_ascii_case(slug))
+                || s.display_name.eq_ignore_ascii_case(slug)
+                || s.id.eq_ignore_ascii_case(slug))
+    })
+}
+
+fn format_member_candidate(
+    m: &TeamMember,
+    workspaces: &[tmate_domain::WorkspaceRecord],
+    sessions: &[PaneRecord],
+    servers: &[tmate_domain::ServerRecord],
+    local_node_id: &str,
+) -> String {
+    let name = workspaces
+        .iter()
+        .find(|w| w.id == m.workspace_id && !w.name.trim().is_empty())
+        .map(|w| w.name.as_str())
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|s| {
+                    s.workspace_key() == m.workspace_id && !s.workspace_name.trim().is_empty()
+                })
+                .map(|s| s.workspace_name.as_str())
+        })
+        .unwrap_or(if !m.alias.is_empty() {
+            m.alias.as_str()
+        } else {
+            m.workspace_id.as_str()
+        });
+    let srv = server_slug_for_id(&m.server_id, servers, local_node_id);
+    match member_workspace_num(m, workspaces, sessions) {
+        Some(w_num) => format!("{name} · {srv}/w{w_num}"),
+        None => format!("{name} · {srv}"),
+    }
+}
+
+fn format_pane_candidate(
+    s: &PaneRecord,
+    workspaces: &[tmate_domain::WorkspaceRecord],
+    servers: &[tmate_domain::ServerRecord],
+    local_node_id: &str,
+) -> String {
+    let ws_key = s.workspace_key();
+    let name = workspaces
+        .iter()
+        .find(|w| w.id == ws_key && !w.name.trim().is_empty())
+        .map(|w| w.name.as_str())
+        .unwrap_or(if !s.workspace_name.trim().is_empty() {
+            s.workspace_name.as_str()
+        } else {
+            ws_key
+        });
+    let srv = server_slug_for_id(&s.server_id, servers, local_node_id);
+    let w_num = workspaces
+        .iter()
+        .find(|w| w.id == ws_key && w.workspace_num > 0)
+        .map(|w| w.workspace_num)
+        .unwrap_or(s.workspace_num);
+    if w_num > 0 {
+        format!("{name} · {srv}/w{w_num}")
+    } else {
+        format!("{name} · {srv}")
+    }
+}
+
+/// Resolve a member head token (alias, unique `wN`, or unique workspace display name).
+fn find_members_by_head<'a>(
     tok: &str,
     team: &'a Team,
     sessions: &[PaneRecord],
     workspaces: &[tmate_domain::WorkspaceRecord],
-) -> Option<&'a TeamMember> {
+) -> MemberMatch<'a> {
     // 1. Exact alias match (case-insensitive)
-    if let Some(m) = team
+    let alias_hits: Vec<&TeamMember> = team
         .members
         .iter()
-        .find(|m| !m.alias.is_empty() && m.alias.eq_ignore_ascii_case(tok))
-    {
-        return Some(m);
+        .filter(|m| !m.alias.is_empty() && m.alias.eq_ignore_ascii_case(tok))
+        .collect();
+    if alias_hits.len() == 1 {
+        return MemberMatch::One(alias_hits[0]);
+    } else if alias_hits.len() > 1 {
+        return MemberMatch::Ambiguous(alias_hits);
     }
-    // 2. `wX` workspace number match
-    if let Some(w_num) = parse_numbered(tok, 'w')
-        && let Some(m) = team.members.iter().find(|m| {
+
+    // 2. `wX` workspace number match (only when unique among Team members)
+    if let Some(w_num) = parse_numbered(tok, 'w') {
+        let w_hits: Vec<&TeamMember> = team
+            .members
+            .iter()
+            .filter(|m| member_workspace_num(m, workspaces, sessions) == Some(w_num))
+            .collect();
+        if w_hits.len() == 1 {
+            return MemberMatch::One(w_hits[0]);
+        } else if w_hits.len() > 1 {
+            return MemberMatch::Ambiguous(w_hits);
+        }
+    }
+
+    // 3. Workspace display name match (only when unique among Team members)
+    let name_hits: Vec<&TeamMember> = team
+        .members
+        .iter()
+        .filter(|m| {
             workspaces
                 .iter()
-                .any(|w| w.id == m.workspace_id && w.workspace_num == w_num)
-                || sessions
-                    .iter()
-                    .any(|s| s.workspace_key() == m.workspace_id && s.workspace_num == w_num)
+                .any(|w| w.id == m.workspace_id && w.name.eq_ignore_ascii_case(tok))
+                || sessions.iter().any(|s| {
+                    s.workspace_key() == m.workspace_id
+                        && s.workspace_name.eq_ignore_ascii_case(tok)
+                })
         })
-    {
-        return Some(m);
+        .collect();
+    if name_hits.len() == 1 {
+        MemberMatch::One(name_hits[0])
+    } else if name_hits.len() > 1 {
+        MemberMatch::Ambiguous(name_hits)
+    } else {
+        MemberMatch::None
     }
-    // 3. Workspace name match
-    team.members.iter().find(|m| {
-        workspaces
-            .iter()
-            .any(|w| w.id == m.workspace_id && w.name.eq_ignore_ascii_case(tok))
-            || sessions.iter().any(|s| {
-                s.workspace_key() == m.workspace_id && s.workspace_name.eq_ignore_ascii_case(tok)
-            })
-    })
 }
 
 fn parse_numbered(tok: &str, prefix: char) -> Option<u32> {

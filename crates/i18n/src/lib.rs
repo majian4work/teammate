@@ -287,8 +287,6 @@ pub enum TextKey {
     ActionDelete,
     ActionReprobe,
     ActionStartPane,
-    ActionOpenTab,
-    NewWorkspaceExistingDirHint,
     ActionAddCustomCred,
     ActionLinkPr,
     ActionSyncPrs,
@@ -410,6 +408,8 @@ pub enum TextKey {
     TeamSelectMembersLabel,
     TeamKindHintAny,
     TeamDelete,
+    TeamRenameMemberAlias,
+    TeamRenameMemberAliasPlaceholder,
     TeamDeleteEmpty,
     TeamEmptyBadge,
     TeamEmptyBannerHint,
@@ -1327,16 +1327,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionStartPane) => "Open workspace",
         (Locale::ZhCn, TextKey::ActionStartPane) => "打开工作区",
 
-        (Locale::En, TextKey::ActionOpenTab) => "Open Tab",
-        (Locale::ZhCn, TextKey::ActionOpenTab) => "打开标签页",
-
-        (Locale::En, TextKey::NewWorkspaceExistingDirHint) => {
-            "This directory is already workspace {name} ({addr}); a new tab will open there."
-        }
-        (Locale::ZhCn, TextKey::NewWorkspaceExistingDirHint) => {
-            "该目录已是工作区 {name}（{addr}），将在其中新建标签页"
-        }
-
         (Locale::En, TextKey::ActionAddCustomCred) => "Add credential",
         (Locale::ZhCn, TextKey::ActionAddCustomCred) => "新增凭据",
 
@@ -1705,6 +1695,10 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamDelete) => "Delete team",
         (Locale::ZhCn, TextKey::TeamDelete) => "删除团队",
+        (Locale::En, TextKey::TeamRenameMemberAlias) => "Rename alias",
+        (Locale::ZhCn, TextKey::TeamRenameMemberAlias) => "重命名别名",
+        (Locale::En, TextKey::TeamRenameMemberAliasPlaceholder) => "Member alias (e.g. reviewer)",
+        (Locale::ZhCn, TextKey::TeamRenameMemberAliasPlaceholder) => "成员别名（如 reviewer）",
         (Locale::En, TextKey::TeamDeleteEmpty) => "Delete empty team",
         (Locale::ZhCn, TextKey::TeamDeleteEmpty) => "删除空团队",
         (Locale::En, TextKey::TeamEmptyBadge) => "Empty",

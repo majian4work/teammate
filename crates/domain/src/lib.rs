@@ -529,6 +529,9 @@ pub struct WorkspaceRecord {
     pub name_pinned: bool,
     pub primary_server_id: ServerId,
     pub root_path: String,
+    /// Stable pane ID of the currently elected Lead pane, decided exclusively by the owning `tmated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_pane_id: Option<PaneId>,
     pub ownership: WorkspaceOwnership,
     pub repos: Vec<RepoMember>,
     pub root_files: Vec<String>,
@@ -565,6 +568,7 @@ impl Default for WorkspaceRecord {
             name_pinned: false,
             primary_server_id: String::new(),
             root_path: String::new(),
+            lead_pane_id: None,
             ownership: WorkspaceOwnership::Active,
             repos: Vec::new(),
             root_files: Vec::new(),

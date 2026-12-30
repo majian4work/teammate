@@ -78,8 +78,6 @@ impl TmateApp {
             locale: self.locale,
             terminal_font_size: self.terminal_font_size,
             session_group_aliases: self.session_group_aliases.clone(),
-            workspace_root_paths: self.workspace_root_paths.clone(),
-            workspace_lead_sessions: self.workspace_lead_sessions.clone(),
             labs_prs_enabled: self.labs_prs_enabled,
             labs_memory_enabled: self.labs_memory_enabled,
             labs_bots_enabled: self.labs_bots_enabled,

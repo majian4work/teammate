@@ -118,7 +118,6 @@ impl Store {
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
         };
         store.configure_and_migrate()?;
-        let _ = store.deduplicate_workspaces()?;
         store.backfill_hierarchy_numbers()?;
         Ok(store)
     }
@@ -131,7 +130,6 @@ impl Store {
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
         };
         store.configure_and_migrate()?;
-        let _ = store.deduplicate_workspaces()?;
         store.backfill_hierarchy_numbers()?;
         Ok(store)
     }
@@ -919,9 +917,6 @@ impl Store {
                 conn.execute("DELETE FROM meta WHERE key = ?1", params![old_key])?;
             }
         }
-        if ws_migrated > 0 {
-            let _ = self.deduplicate_workspaces()?;
-        }
         Ok((ws_migrated, sess_migrated))
     }
 
@@ -1137,20 +1132,6 @@ impl Store {
         Ok(ws)
     }
 
-    /// Ensure a `WorkspaceRecord` exists for `(server_id, root_path)`, allocating the smallest free
-    /// `wX` number on creation or returning the existing workspace unchanged.
-    pub fn ensure_workspace(
-        &self,
-        server_id: &str,
-        root_path: &str,
-        name_override: Option<String>,
-    ) -> Result<WorkspaceRecord, StorageError> {
-        if let Some(existing) = self.find_workspace_by_server_and_path(server_id, root_path)? {
-            return Ok(existing);
-        }
-        self.create_workspace(server_id, root_path, name_override)
-    }
-
     /// Backfill `workspace_num` (`wX`), `workspace_id`, `tab_num` (`tY`), and `pane_num` (`pZ`)
     /// on any pre-existing records and raise monotonic counters above all assigned numbers.
     pub fn backfill_hierarchy_numbers(&self) -> Result<(), StorageError> {
@@ -1290,110 +1271,27 @@ impl Store {
         Ok(())
     }
 
-    pub fn find_workspace_by_server_and_path(
+    /// Find all workspaces on `server_id` whose normalized `root_path` matches `root_path`.
+    /// Multiple workspaces may coexist in the same directory; callers that want a single match
+    /// apply their own tie-breaking (e.g., most recently active Lead pane).
+    pub fn find_workspaces_by_server_and_path(
         &self,
         server_id: &str,
         root_path: &str,
-    ) -> Result<Option<WorkspaceRecord>, StorageError> {
+    ) -> Result<Vec<WorkspaceRecord>, StorageError> {
         let target = Self::normalize_workspace_path(root_path);
         let workspaces = self.list_workspaces()?;
-        Ok(workspaces.into_iter().find(|w| {
-            w.primary_server_id == server_id
-                && Self::normalize_workspace_path(&w.root_path) == target
-        }))
-    }
-
-    pub fn deduplicate_workspaces(&self) -> Result<usize, StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt =
-            conn.prepare("SELECT payload_json FROM workspaces ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut all = Vec::new();
-        for row in rows {
-            all.push(serde_json::from_str::<WorkspaceRecord>(&row?)?);
-        }
-        drop(stmt);
-
-        let mut kept: std::collections::HashMap<(String, String), WorkspaceRecord> =
-            std::collections::HashMap::new();
-        let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut removed = 0usize;
-
-        for ws in all {
-            let key = (
-                ws.primary_server_id.clone(),
-                Self::normalize_workspace_path(&ws.root_path),
-            );
-            if let Some(primary) = kept.get_mut(&key) {
-                if ws.auto_checkpoint_enabled && !primary.auto_checkpoint_enabled {
-                    primary.auto_checkpoint_enabled = true;
-                }
-                remap.insert(ws.id.clone(), primary.id.clone());
-                conn.execute("DELETE FROM workspaces WHERE id = ?1", params![ws.id])?;
-                removed += 1;
-            } else {
-                kept.insert(key, ws);
-            }
-        }
-
-        if removed > 0 {
-            for primary in kept.values() {
-                let json = serde_json::to_string(primary)?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                    params![primary.id, json, primary.updated_at.to_rfc3339()],
-                )?;
-            }
-            let mut sess_stmt = conn.prepare("SELECT payload_json FROM panes")?;
-            let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut panes_to_update = Vec::new();
-            for row in sess_rows {
-                let mut sess: PaneRecord = serde_json::from_str(&row?)?;
-                if let Some(new_wid) = remap.get(&sess.workspace_id) {
-                    sess.workspace_id = new_wid.clone();
-                    panes_to_update.push(sess);
-                }
-            }
-            drop(sess_stmt);
-            for sess in panes_to_update {
-                let json = serde_json::to_string(&sess)?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-                    params![sess.id, json, sess.updated_at.to_rfc3339()],
-                )?;
-            }
-        }
-
-        Ok(removed)
+        Ok(workspaces
+            .into_iter()
+            .filter(|w| {
+                w.primary_server_id == server_id
+                    && Self::normalize_workspace_path(&w.root_path) == target
+            })
+            .collect())
     }
 
     pub fn upsert_workspace(&self, ws: &WorkspaceRecord) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let target_key = (
-            ws.primary_server_id.clone(),
-            Self::normalize_workspace_path(&ws.root_path),
-        );
-        let mut stmt = conn.prepare("SELECT id, payload_json FROM workspaces")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut stale_ids = Vec::new();
-        for row in rows {
-            let (id, raw) = row?;
-            if id != ws.id
-                && let Ok(existing) = serde_json::from_str::<WorkspaceRecord>(&raw)
-                && (
-                    existing.primary_server_id,
-                    Self::normalize_workspace_path(&existing.root_path),
-                ) == target_key
-            {
-                stale_ids.push(id);
-            }
-        }
-        drop(stmt);
-        for stale_id in stale_ids {
-            conn.execute("DELETE FROM workspaces WHERE id = ?1", params![stale_id])?;
-        }
         let json = serde_json::to_string(ws)?;
         conn.execute(
             "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
@@ -2479,10 +2377,11 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_deduplicate_by_server_and_normalized_path() {
+    fn multiple_workspaces_can_coexist_in_same_directory() {
         let store = Store::open_in_memory().unwrap();
         let ws1 = WorkspaceRecord {
-            id: "ws-old".to_string(),
+            id: "ws-first".to_string(),
+            workspace_num: 1,
             name: "teammate".to_string(),
             primary_server_id: "local".to_string(),
             root_path: "/home/dev/teammate/".to_string(),
@@ -2490,7 +2389,8 @@ mod tests {
             ..Default::default()
         };
         let ws2 = WorkspaceRecord {
-            id: "ws-new".to_string(),
+            id: "ws-second".to_string(),
+            workspace_num: 2,
             name: "teammate".to_string(),
             primary_server_id: "local".to_string(),
             root_path: "/home/dev/teammate".to_string(),
@@ -2501,36 +2401,36 @@ mod tests {
         store.upsert_workspace(&ws2).unwrap();
 
         let list = store.list_workspaces().unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "ws-new");
-        assert!(
-            store
-                .find_workspace_by_server_and_path("local", "/home/dev/teammate/")
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(list.len(), 2);
+        let matches = store
+            .find_workspaces_by_server_and_path("local", "/home/dev/teammate/")
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert!(matches.iter().any(|w| w.id == "ws-first"));
+        assert!(matches.iter().any(|w| w.id == "ws-second"));
     }
 
     #[test]
     fn hierarchy_numbers_reuse_smallest_free_live_slot() {
         let store = Store::open_in_memory().unwrap();
         let w1 = store
-            .ensure_workspace("gpu-1", "/work/app-a", None)
+            .create_workspace("gpu-1", "/work/app-a", None)
             .unwrap();
         let w2 = store
-            .ensure_workspace("gpu-1", "/work/app-b", None)
+            .create_workspace("gpu-1", "/work/app-b", None)
             .unwrap();
         assert_eq!(w1.workspace_num, 1);
         assert_eq!(w2.workspace_num, 2);
         assert_eq!(w1.addr().to_string(), "gpu-1/w1");
         assert_eq!(w2.addr().to_string(), "gpu-1/w2");
 
-        // Re-ensuring the same path reuses w1 instead of allocating w3.
-        let w1_again = store
-            .ensure_workspace("gpu-1", "/work/app-a/", None)
+        // Creating another workspace in the same directory allocates a distinct wN (w3).
+        let w1_dup = store
+            .create_workspace("gpu-1", "/work/app-a/", None)
             .unwrap();
-        assert_eq!(w1_again.id, w1.id);
-        assert_eq!(w1_again.workspace_num, 1);
+        assert_ne!(w1_dup.id, w1.id);
+        assert_eq!(w1_dup.workspace_num, 3);
+        assert!(store.delete_workspace(&w1_dup.id).unwrap());
 
         // Concurrent/sequential allocations reserve distinct slots before upsert_pane.
         let t1 = store.alloc_tab_num(&w1.id).unwrap();
@@ -2571,7 +2471,7 @@ mod tests {
         assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 1);
 
         // Close the remaining tab in w1 while w1 is still persisted -> w1 MUST keep its
-        // wX slot (no collision); a new workspace gets w3, and reopening /work/app-a reuses w1.
+        // wX slot (no collision); a new workspace gets w3.
         s2.status = PaneStatus::Completed;
         store.upsert_pane(&s2).unwrap();
         let w3 = store
@@ -2580,12 +2480,6 @@ mod tests {
         assert_ne!(w3.id, w1.id);
         assert_eq!(w3.workspace_num, 3);
         assert_eq!(store.alloc_tab_num(&w3.id).unwrap(), 1);
-
-        let w1_reopened = store
-            .ensure_workspace("gpu-1", "/work/app-a", None)
-            .unwrap();
-        assert_eq!(w1_reopened.id, w1.id);
-        assert_eq!(w1_reopened.workspace_num, 1);
 
         // Once w1 is explicitly removed from storage, w1 becomes free for reuse.
         assert!(store.delete_workspace(&w1.id).unwrap());

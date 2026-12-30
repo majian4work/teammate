@@ -93,6 +93,12 @@ enum Commands {
         server: String,
         #[arg(long)]
         cwd: Option<String>,
+        /// Open inside an existing workspace (`wN` or `ws-*`). Mutually exclusive with `--new-workspace`.
+        #[arg(long, conflicts_with = "new_workspace")]
+        workspace: Option<String>,
+        /// Always create a brand-new workspace even if another workspace already uses the same directory.
+        #[arg(long, conflicts_with = "workspace")]
+        new_workspace: bool,
         #[arg(long)]
         alias: Vec<String>,
         #[arg(long)]
@@ -105,6 +111,12 @@ enum Commands {
         server: String,
         #[arg(long)]
         cwd: String,
+        /// Open inside an existing workspace (`wN` or `ws-*`). Mutually exclusive with `--new-workspace`.
+        #[arg(long, conflicts_with = "new_workspace")]
+        workspace: Option<String>,
+        /// Always create a brand-new workspace even if another workspace already uses the same directory.
+        #[arg(long, conflicts_with = "workspace")]
+        new_workspace: bool,
         #[arg(long, value_enum, default_value_t = RuntimeArg::Shell)]
         runtime: RuntimeArg,
         #[arg(long)]
@@ -1258,6 +1270,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Shell {
             server,
             cwd,
+            workspace,
+            new_workspace,
             alias,
             venv,
             devcontainer,
@@ -1268,7 +1282,7 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|_| ".".to_string())
             });
             let sess = client
-                .create_pane(
+                .create_pane_with_options(
                     server,
                     working_dir,
                     None,
@@ -1278,6 +1292,11 @@ async fn main() -> anyhow::Result<()> {
                     alias,
                     venv,
                     Vec::new(),
+                    workspace,
+                    None,
+                    None,
+                    None,
+                    new_workspace,
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&sess)?);
@@ -1285,6 +1304,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Run {
             server,
             cwd,
+            workspace,
+            new_workspace,
             runtime,
             devcontainer,
             title,
@@ -1293,7 +1314,7 @@ async fn main() -> anyhow::Result<()> {
             extra_args,
         } => {
             let sess = client
-                .create_pane(
+                .create_pane_with_options(
                     server,
                     cwd,
                     None,
@@ -1303,6 +1324,11 @@ async fn main() -> anyhow::Result<()> {
                     alias,
                     venv,
                     extra_args,
+                    workspace,
+                    None,
+                    None,
+                    None,
+                    new_workspace,
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&sess)?);
