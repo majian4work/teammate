@@ -1007,6 +1007,27 @@ impl MeshSyncEngine {
                 if !verified_id.is_empty() && verified_id != node_id {
                     self.mark_peer_compatible(&verified_id);
                 }
+                // Backfill missing `node_id` on any local ServerRecord matching `peer_addr` so
+                // subsequent periodic sync cycles hit `already_compatible` instead of re-sending
+                // Hello every tick.
+                let effective_nid = if !node_id.is_empty() {
+                    node_id
+                } else {
+                    verified_id
+                };
+                if !effective_nid.is_empty()
+                    && let Ok(servers) = self.store.list_servers()
+                {
+                    for mut srv in servers {
+                        if srv.id != "local"
+                            && srv.node_id.is_none()
+                            && srv.mesh_addr.as_deref() == Some(peer_addr)
+                        {
+                            srv.node_id = Some(effective_nid.clone());
+                            let _ = self.store.upsert_server(&srv);
+                        }
+                    }
+                }
                 Ok(true)
             }
             MeshFrame::HelloAck {
@@ -1655,15 +1676,16 @@ impl MeshSyncEngine {
                 } else {
                     final_slug.clone()
                 };
-                let existing_caps = self
-                    .store
-                    .list_servers()
-                    .ok()
-                    .and_then(|list| {
-                        list.into_iter()
-                            .find(|s| s.node_id.as_deref() == Some(node_id.as_str()))
-                            .map(|s| s.capabilities)
+                let prev_peer = self.store.list_servers().ok().and_then(|list| {
+                    list.into_iter().find(|s| {
+                        s.id != "local"
+                            && (s.node_id.as_deref() == Some(node_id.as_str())
+                                || s.id == final_peer_id)
                     })
+                });
+                let existing_caps = prev_peer
+                    .as_ref()
+                    .map(|s| s.capabilities.clone())
                     .unwrap_or_default();
                 let peer = ServerRecord {
                     id: final_peer_id,
@@ -1694,13 +1716,18 @@ impl MeshSyncEngine {
                 if compat == CompatibilityState::CompatibleUpgradeAvailable {
                     self.queue_upgrade_candidate(peer.id.clone());
                 }
-                let wire_peer = sanitize_server_for_wire(peer.clone(), false);
-                let _ = self.store.append_local_causal_event(
-                    &self.local_node_id,
-                    "server",
-                    &wire_peer.id,
-                    &serde_json::to_string(&wire_peer).unwrap_or_default(),
-                );
+                if prev_peer
+                    .as_ref()
+                    .is_none_or(|old| server_replicated_fields_differ(old, &peer))
+                {
+                    let wire_peer = sanitize_server_for_wire(peer.clone(), false);
+                    let _ = self.store.append_local_causal_event(
+                        &self.local_node_id,
+                        "server",
+                        &wire_peer.id,
+                        &serde_json::to_string(&wire_peer).unwrap_or_default(),
+                    );
+                }
 
                 self.mark_peer_compatible(&node_id);
 
@@ -2716,6 +2743,18 @@ impl MeshSyncEngine {
         }
         Ok(applied)
     }
+}
+
+fn server_replicated_fields_differ(prev: &ServerRecord, next: &ServerRecord) -> bool {
+    prev.id != next.id
+        || prev.node_id != next.node_id
+        || prev.server_slug != next.server_slug
+        || prev.server_slug_claimed != next.server_slug_claimed
+        || prev.name_updated_at_ms != next.name_updated_at_ms
+        || prev.display_name != next.display_name
+        || prev.mesh_addr != next.mesh_addr
+        || prev.daemon_version != next.daemon_version
+        || prev.capabilities != next.capabilities
 }
 
 fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
@@ -4314,6 +4353,75 @@ mod tests {
         assert!(store.get_workspace("ws-peer-a").unwrap().is_none());
         assert!(store.get_pane("pane-peer-a").unwrap().is_none());
         assert!(store.get_pane("pane-standalone").unwrap().is_none());
+    }
+
+    #[test]
+    fn repeated_identical_hello_does_not_bloat_server_causal_events() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let join_token = engine.create_join_token();
+
+        let mk_hello = |ver: &str, addr: &str, tok: Option<String>| MeshFrame::Hello {
+            epoch: EPOCH,
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: "node-dvt02".into(),
+            mesh_addr: addr.into(),
+            daemon_version: ver.into(),
+            server_slug: Some("dvt02".into()),
+            server_slug_claimed: true,
+            control_capabilities: default_control_capabilities(),
+            join_token: tok,
+        };
+
+        // First Hello registers peer and emits 1 "server" causal event; repeats emit 0 more.
+        for i in 0..5 {
+            let tok = if i == 0 {
+                Some(join_token.clone())
+            } else {
+                None
+            };
+            let reply = engine
+                .handle_incoming_authenticated(
+                    mk_hello("0.4.0+abc", "10.0.0.2:9876", tok),
+                    Some("node-dvt02"),
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    MeshFrame::HelloAck {
+                        control_only: false,
+                        ..
+                    }
+                ),
+                "expected full HelloAck, got {reply:?}"
+            );
+        }
+        let empty_vv = tmate_domain::VersionVector::default();
+        let events1 = store.events_missing_for(&empty_vv).unwrap();
+        let srv_events1 = events1.iter().filter(|e| e.entity_type == "server").count();
+        assert_eq!(
+            srv_events1, 1,
+            "repeated identical Hello frames must not append duplicate server causal events"
+        );
+
+        // Changing a replicated field (daemon_version) MUST emit a new event.
+        engine
+            .handle_incoming_authenticated(
+                mk_hello("0.4.0+def", "10.0.0.2:9876", None),
+                Some("node-dvt02"),
+            )
+            .unwrap();
+        let events2 = store.events_missing_for(&empty_vv).unwrap();
+        let srv_events2 = events2.iter().filter(|e| e.entity_type == "server").count();
+        assert_eq!(
+            srv_events2, 2,
+            "changing daemon_version in Hello must append a new server causal event"
+        );
     }
 
     #[test]
