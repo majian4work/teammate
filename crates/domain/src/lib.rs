@@ -324,6 +324,10 @@ pub enum WorkspaceOwnership {
     HandedOffReadOnly,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Multi-Repo Workspace (may be a plain non-Git parent directory containing multiple cloned repos).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -332,6 +336,10 @@ pub struct WorkspaceRecord {
     /// 1-based smallest-free workspace number on `primary_server_id` (`w1`, `w2`, ...).
     pub workspace_num: u32,
     pub name: String,
+    /// True when the user explicitly renamed (pinned) this Workspace's display name.
+    /// While `true`, the owner daemon never auto-renames `name` when the Lead pane `cd`s.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_pinned: bool,
     pub primary_server_id: ServerId,
     pub root_path: String,
     pub ownership: WorkspaceOwnership,
@@ -361,6 +369,7 @@ impl Default for WorkspaceRecord {
             id: String::new(),
             workspace_num: 0,
             name: String::new(),
+            name_pinned: false,
             primary_server_id: String::new(),
             root_path: String::new(),
             ownership: WorkspaceOwnership::Active,
@@ -371,6 +380,74 @@ impl Default for WorkspaceRecord {
             updated_at: Utc::now(),
         }
     }
+}
+
+/// Compute the automatic display name for a Workspace path using the **owner's** OS path
+/// semantics and home directory — never `std::path::Path` on the viewer's OS.
+///
+/// Rules:
+/// - Empty or `"~"` → `"~"`
+/// - Matches `home_dir` (case-insensitive on Windows, exact on Unix, ignoring trailing separators) → `"~"`
+/// - Windows drive root (`C:\`, `C:/`, `C:`) → `"C:\\"`
+/// - Windows UNC (`\\server\share`, `\\server\share\sub`) → last non-empty component (`share` / `sub`)
+/// - Unix root (`/`) → `"/"`
+/// - Otherwise → last non-empty path component using owner-OS separator rules.
+pub fn compute_workspace_auto_name(path: &str, home_dir: Option<&str>, is_windows: bool) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return "~".to_string();
+    }
+
+    if is_windows {
+        let stripped = trimmed.trim_end_matches(['\\', '/']);
+        if let Some(home) = home_dir {
+            let home_stripped = home.trim().trim_end_matches(['\\', '/']);
+            if !home_stripped.is_empty() {
+                let p_norm = stripped.replace('\\', "/");
+                let h_norm = home_stripped.replace('\\', "/");
+                if p_norm.eq_ignore_ascii_case(&h_norm) {
+                    return "~".to_string();
+                }
+            }
+        }
+        // Drive root: `C:\`, `C:/`, `C:`
+        let bytes = stripped.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{stripped}\\");
+        }
+        if stripped.is_empty() {
+            return "\\".to_string();
+        }
+        // UNC / normal Windows path: split on both `\` and `/`
+        if let Some(last) = stripped.rsplit(['\\', '/']).find(|seg| !seg.is_empty()) {
+            return last.to_string();
+        }
+        stripped.to_string()
+    } else {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() {
+            return "/".to_string();
+        }
+        if let Some(home) = home_dir {
+            let home_stripped = home.trim().trim_end_matches('/');
+            if !home_stripped.is_empty() && stripped == home_stripped {
+                return "~".to_string();
+            }
+        }
+        stripped
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "/".to_string())
+    }
+}
+
+/// Compute the automatic display name for a path owned by the current local process.
+pub fn compute_local_workspace_auto_name(path: &str) -> String {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| h.to_string_lossy().to_string());
+    compute_workspace_auto_name(path, home.as_deref(), cfg!(windows))
 }
 
 /// Normalize a `ServerId` to canonical lowercase (trimmed) so hierarchical addresses like
@@ -2175,5 +2252,85 @@ EMPTY=
         );
         assert_eq!(allocate_unique_server_name("local", []), "server");
         assert_eq!(allocate_unique_server_name("w1", ["server"]), "server-2");
+    }
+
+    #[test]
+    fn compute_workspace_auto_name_handles_linux_and_windows_paths() {
+        // Linux paths
+        assert_eq!(
+            compute_workspace_auto_name("/home/majian", Some("/home/majian"), false),
+            "~"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("/home/majian/", Some("/home/majian/"), false),
+            "~"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("/home/majian/code/teammate/", Some("/home/majian"), false),
+            "teammate"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("/", Some("/home/majian"), false),
+            "/"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("///", Some("/home/majian"), false),
+            "/"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("", Some("/home/majian"), false),
+            "~"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("~", Some("/home/majian"), false),
+            "~"
+        );
+
+        // Windows paths (including case-insensitive home, mixed separators, drive root, UNC)
+        assert_eq!(
+            compute_workspace_auto_name(r"C:\Users\majian", Some(r"c:\users\majian\"), true),
+            "~"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(r"C:/Users/majian/", Some(r"C:\Users\majian"), true),
+            "~"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(r"C:\Users\majian\code\", Some(r"C:\Users\majian"), true),
+            "code"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(r"C:/Users/majian/code", Some(r"C:\Users\majian"), true),
+            "code"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(r"C:\", Some(r"C:\Users\majian"), true),
+            r"C:\"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("C:/", Some(r"C:\Users\majian"), true),
+            r"C:\"
+        );
+        assert_eq!(
+            compute_workspace_auto_name("D:", Some(r"C:\Users\majian"), true),
+            r"D:\"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(r"\\filesrv\share", Some(r"C:\Users\majian"), true),
+            "share"
+        );
+        assert_eq!(
+            compute_workspace_auto_name(
+                r"\\filesrv\share\project\",
+                Some(r"C:\Users\majian"),
+                true
+            ),
+            "project"
+        );
+        // Cross-OS fallback on Linux (no home_dir): Windows path still splits on `\`.
+        assert_eq!(
+            compute_workspace_auto_name(r"C:\Users\majian\code", None, true),
+            "code"
+        );
     }
 }
