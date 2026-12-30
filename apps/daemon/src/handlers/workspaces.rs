@@ -182,9 +182,13 @@ impl TmatedEngine {
                     ws.workspace_num = existing.workspace_num;
                     ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
                     ws.tab_layouts = existing.tab_layouts;
-                    ws.name_pinned = existing.name_pinned;
-                    if existing.name_pinned && !explicit_name {
-                        ws.name = existing.name;
+                    if explicit_name {
+                        ws.name_pinned = true;
+                    } else {
+                        ws.name_pinned = existing.name_pinned;
+                        if existing.name_pinned {
+                            ws.name = existing.name;
+                        }
                     }
                 } else {
                     ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
@@ -1260,5 +1264,102 @@ mod tests {
             .expect("ws-b must survive reset auto name");
         assert_eq!(ws_a2.root_path, "/tmp/proj-a");
         assert_eq!(ws_b2.root_path, "/tmp/proj-b");
+    }
+
+    #[tokio::test]
+    async fn explicit_workspace_name_pins_and_survives_auto_name_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsname-explicit-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+
+        // 1. StartPane/CreatePane path (`create_workspace_with_id` with explicit name) pins it.
+        let ws_dir = dir.path().join("repo-one");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws = engine
+            .store
+            .create_workspace_with_id(
+                None,
+                &node_id,
+                &ws_dir.to_string_lossy(),
+                Some("  Backend API  ".into()),
+            )
+            .unwrap();
+        assert_eq!(ws.name, "Backend API");
+        assert!(ws.name_pinned);
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-exp".into(),
+                title: "shell".into(),
+                workspace_id: ws.id.clone(),
+                workspace_name: ws.name.clone(),
+                workspace_num: ws.workspace_num,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: dir.path().join("other").to_string_lossy().into_owned(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.sync_workspace_auto_name_on_owner(&ws.id, "pane_created");
+        let after_sync = engine.store.get_workspace(&ws.id).unwrap().unwrap();
+        assert_eq!(after_sync.name, "Backend API");
+        assert!(after_sync.name_pinned);
+
+        // 2. ScanWorkspace with explicit name pins both new and existing workspaces.
+        let scan_dir = dir.path().join("repo-two");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        let resp = engine.handle_scan_workspace(
+            node_id.clone(),
+            scan_dir.to_string_lossy().into_owned(),
+            Some("ML Pipeline".into()),
+        );
+        let scanned = match resp {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert_eq!(scanned.name, "ML Pipeline");
+        assert!(scanned.name_pinned);
+        engine.sync_workspace_auto_name_on_owner(&scanned.id, "after_scan");
+        let scanned_after = engine.store.get_workspace(&scanned.id).unwrap().unwrap();
+        assert_eq!(scanned_after.name, "ML Pipeline");
+        assert!(scanned_after.name_pinned);
+
+        // Re-scanning an unpinned workspace with an explicit name pins it too.
+        let scan_dir3 = dir.path().join("repo-three");
+        std::fs::create_dir_all(&scan_dir3).unwrap();
+        let resp3 = engine.handle_scan_workspace(
+            node_id.clone(),
+            scan_dir3.to_string_lossy().into_owned(),
+            None,
+        );
+        let ws3 = match resp3 {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert!(!ws3.name_pinned);
+        let resp3_pin = engine.handle_scan_workspace(
+            node_id,
+            scan_dir3.to_string_lossy().into_owned(),
+            Some("Custom Three".into()),
+        );
+        let ws3_pin = match resp3_pin {
+            ClientResponse::Workspace(w) => w,
+            other => panic!("expected Workspace, got {other:?}"),
+        };
+        assert_eq!(ws3_pin.id, ws3.id);
+        assert_eq!(ws3_pin.name, "Custom Three");
+        assert!(ws3_pin.name_pinned);
     }
 }

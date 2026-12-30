@@ -1055,8 +1055,13 @@ impl Store {
         name_override: Option<String>,
     ) -> Result<WorkspaceRecord, StorageError> {
         let norm_path = Self::normalize_workspace_path(root_path);
-        let ws_name = name_override
-            .filter(|n| !n.trim().is_empty())
+        let explicit_name = name_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToString::to_string);
+        let name_pinned = explicit_name.is_some();
+        let ws_name = explicit_name
             .unwrap_or_else(|| tmate_domain::compute_local_workspace_auto_name(&norm_path));
         let workspace_num = self.alloc_workspace_num(server_id)?;
         let ws = WorkspaceRecord {
@@ -1065,6 +1070,7 @@ impl Store {
                 .unwrap_or_else(|| tmate_domain::new_id("ws")),
             workspace_num,
             name: ws_name,
+            name_pinned,
             primary_server_id: server_id.to_string(),
             root_path: norm_path,
             ..Default::default()

@@ -82,15 +82,20 @@ pub fn scan_workspace(
     root_files.sort();
 
     let root_str = root.to_string_lossy().to_string();
-    let name = name_override
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| tmate_domain::compute_local_workspace_auto_name(&root_str));
+    let explicit_name = name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToString::to_string);
+    let name_pinned = explicit_name.is_some();
+    let name =
+        explicit_name.unwrap_or_else(|| tmate_domain::compute_local_workspace_auto_name(&root_str));
 
     Ok(WorkspaceRecord {
         id: new_id("ws"),
         workspace_num: 0,
         name,
-        name_pinned: false,
+        name_pinned,
         primary_server_id: server_id.to_string(),
         root_path: root_str,
         ownership: WorkspaceOwnership::Active,
