@@ -442,6 +442,8 @@ pub struct TmatedEngine {
     forwarded_dynamic_vars: Arc<RwLock<BTreeMap<String, String>>>,
     /// Last synced remote env generation per online peer `server_id` (cleared when offline).
     peer_env_sync_gen: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+    /// Online peer `server_id`s whose pane/workspace mirrors have been reconciled since coming online.
+    peer_mirror_reconciled: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Monotonic generation bumped on `.env` save or forwarded dynamic credential change.
     remote_env_generation: AtomicU64,
     pub started_at: DateTime<Utc>,
@@ -584,6 +586,7 @@ impl TmatedEngine {
             user_settings: Arc::new(RwLock::new(initial_user_settings)),
             forwarded_dynamic_vars: Arc::new(RwLock::new(BTreeMap::new())),
             peer_env_sync_gen: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            peer_mirror_reconciled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             remote_env_generation: AtomicU64::new(initial_gen.max(1)),
             started_at: Utc::now(),
             instance_id: new_id("inst"),
@@ -629,6 +632,12 @@ impl TmatedEngine {
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
         engine.recover_inflight_dispatches();
+        {
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move {
+                eng.reconcile_online_peer_mirrors().await;
+            });
+        }
 
         Ok(engine)
     }

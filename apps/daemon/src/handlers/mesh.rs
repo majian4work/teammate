@@ -727,14 +727,244 @@ impl TmatedEngine {
         }
         self.trigger_pending_peer_auto_upgrades();
         self.sync_peer_envs(false).await;
-        if report.peers_online > 0
-            && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
-        {
+        if let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) {
+            let has_online = report.peers_online > 0;
             tokio::spawn(async move {
-                engine.reconcile_remote_dispatches(None).await;
+                engine.reconcile_online_peer_mirrors().await;
+                if has_online {
+                    engine.reconcile_remote_dispatches(None).await;
+                }
             });
         }
         Ok(report)
+    }
+
+    fn peer_owns_server_id(
+        peer_server_id: &str,
+        peer_node_id: Option<&str>,
+        record_server_id: &str,
+    ) -> bool {
+        record_server_id == "local"
+            || record_server_id == peer_server_id
+            || peer_node_id.is_some_and(|nid| record_server_id == nid)
+    }
+
+    fn local_mirror_belongs_to_peer(
+        &self,
+        peer_server_id: &str,
+        peer_node_id: Option<&str>,
+        record_server_id: &str,
+    ) -> bool {
+        if self.is_local_server_id(record_server_id) {
+            return false;
+        }
+        record_server_id == peer_server_id
+            || peer_node_id.is_some_and(|nid| record_server_id == nid)
+    }
+
+    /// Reconcile local mirrored panes for `peer_server_id` against the authoritative list returned
+    /// by that peer. Returns `(upserted, deleted)`.
+    pub(crate) fn apply_authoritative_peer_panes(
+        &self,
+        peer_server_id: &str,
+        peer_node_id: Option<&str>,
+        remote_panes: Vec<PaneRecord>,
+    ) -> (usize, usize) {
+        let mut authoritative_ids = std::collections::HashSet::new();
+        let mut upserted = 0usize;
+        for mut pane in remote_panes {
+            if !Self::peer_owns_server_id(peer_server_id, peer_node_id, &pane.server_id) {
+                continue;
+            }
+            pane.server_id = peer_server_id.to_string();
+            pane.runner_socket = None;
+            authoritative_ids.insert(pane.id.clone());
+            if self.persist_remote_pane_mirror(&pane).is_ok() {
+                upserted += 1;
+            }
+        }
+        let mut deleted = 0usize;
+        if let Ok(local_panes) = self.store.list_panes() {
+            for existing in local_panes {
+                if self.local_mirror_belongs_to_peer(
+                    peer_server_id,
+                    peer_node_id,
+                    &existing.server_id,
+                ) && !authoritative_ids.contains(&existing.id)
+                    && self.store.delete_pane(&existing.id).unwrap_or(false)
+                {
+                    deleted += 1;
+                }
+            }
+        }
+        (upserted, deleted)
+    }
+
+    /// Reconcile local mirrored workspaces for `peer_server_id` against the authoritative list
+    /// returned by that peer. Returns `(upserted, deleted)`.
+    pub(crate) fn apply_authoritative_peer_workspaces(
+        &self,
+        peer_server_id: &str,
+        peer_node_id: Option<&str>,
+        remote_workspaces: Vec<tmate_domain::WorkspaceRecord>,
+    ) -> (usize, usize) {
+        let mut authoritative_ids = std::collections::HashSet::new();
+        let mut upserted = 0usize;
+        for mut ws in remote_workspaces {
+            if !Self::peer_owns_server_id(peer_server_id, peer_node_id, &ws.primary_server_id) {
+                continue;
+            }
+            ws.primary_server_id = peer_server_id.to_string();
+            authoritative_ids.insert(ws.id.clone());
+            if self.persist_remote_workspace_mirror(&ws).is_ok() {
+                upserted += 1;
+            }
+        }
+        let mut deleted = 0usize;
+        if let Ok(local_workspaces) = self.store.list_workspaces() {
+            for existing in local_workspaces {
+                if self.local_mirror_belongs_to_peer(
+                    peer_server_id,
+                    peer_node_id,
+                    &existing.primary_server_id,
+                ) && !authoritative_ids.contains(&existing.id)
+                    && self.store.delete_workspace(&existing.id).unwrap_or(false)
+                {
+                    deleted += 1;
+                }
+            }
+        }
+        (upserted, deleted)
+    }
+
+    /// Reconcile remote pane & workspace mirrors for peers that have just transitioned to Online
+    /// (and once on startup for already-online peers). Uses existing L1 forwarding (`ListPanes` /
+    /// `ListWorkspaces`) with bounded timeouts so it never blocks sync or fails on older peers.
+    pub(crate) async fn reconcile_online_peer_mirrors(&self) {
+        let Ok(servers) = self.store.list_servers() else {
+            return;
+        };
+        let online_ids: std::collections::HashSet<String> = servers
+            .iter()
+            .filter(|s| {
+                !self.is_local_server_id(&s.id)
+                    && s.status == ServerStatus::Online
+                    && s.mesh_addr.is_some()
+            })
+            .map(|s| s.id.clone())
+            .collect();
+
+        let peers_to_reconcile: Vec<(String, Option<String>, String)> = {
+            let mut reconciled = self
+                .peer_mirror_reconciled
+                .lock()
+                .expect("peer_mirror_reconciled lock");
+            // Drop peers that went offline so they reconcile again upon reconnecting.
+            reconciled.retain(|id| online_ids.contains(id));
+
+            let mut todo = Vec::new();
+            for s in &servers {
+                if !online_ids.contains(&s.id) {
+                    continue;
+                }
+                if reconciled.contains(&s.id) {
+                    continue;
+                }
+                if let Some(addr) = s.mesh_addr.clone() {
+                    reconciled.insert(s.id.clone());
+                    todo.push((s.id.clone(), s.node_id.clone(), addr));
+                }
+            }
+            todo
+        };
+
+        const PEER_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        for (peer_id, peer_node_id, peer_addr) in peers_to_reconcile {
+            let mut panes_deleted = 0usize;
+            let mut ws_deleted = 0usize;
+            let mut any_ok = false;
+            let mut transport_failed = false;
+
+            match tokio::time::timeout(
+                PEER_RECONCILE_TIMEOUT,
+                self.forward_request_to_peer(&peer_addr, ClientRequest::ListPanes),
+            )
+            .await
+            {
+                Ok(ClientResponse::Panes(remote_panes)) => {
+                    any_ok = true;
+                    let (_, del) = self.apply_authoritative_peer_panes(
+                        &peer_id,
+                        peer_node_id.as_deref(),
+                        remote_panes,
+                    );
+                    panes_deleted = del;
+                }
+                Ok(ClientResponse::Error { code, .. }) if code == "mesh_forward" => {
+                    transport_failed = true;
+                }
+                Err(_) => {
+                    transport_failed = true;
+                }
+                Ok(_) => {}
+            }
+
+            match tokio::time::timeout(
+                PEER_RECONCILE_TIMEOUT,
+                self.forward_request_to_peer(&peer_addr, ClientRequest::ListWorkspaces),
+            )
+            .await
+            {
+                Ok(ClientResponse::Workspaces(remote_workspaces)) => {
+                    any_ok = true;
+                    let (_, del) = self.apply_authoritative_peer_workspaces(
+                        &peer_id,
+                        peer_node_id.as_deref(),
+                        remote_workspaces,
+                    );
+                    ws_deleted = del;
+                }
+                Ok(ClientResponse::Error { code, .. }) if code == "mesh_forward" => {
+                    transport_failed = true;
+                }
+                Err(_) => {
+                    transport_failed = true;
+                }
+                Ok(_) => {}
+            }
+
+            if !any_ok {
+                if transport_failed {
+                    // Allow a retry on the next sync cycle if the peer timed out transiently.
+                    self.peer_mirror_reconciled
+                        .lock()
+                        .expect("peer_mirror_reconciled lock")
+                        .remove(&peer_id);
+                }
+                continue;
+            }
+
+            if panes_deleted > 0 || ws_deleted > 0 {
+                tracing::info!(
+                    peer = %peer_id,
+                    panes_deleted,
+                    ws_deleted,
+                    "reconciled stale remote mirrors against authoritative peer state"
+                );
+                self.emit_event(
+                    "mesh.mirror_reconciled",
+                    &peer_id,
+                    format!(
+                        "Reconciled remote mirrors for {peer_id} (pruned {panes_deleted} panes, {ws_deleted} workspaces)"
+                    ),
+                    serde_json::json!({
+                        "server_id": peer_id,
+                        "panes_deleted": panes_deleted,
+                        "workspaces_deleted": ws_deleted,
+                    }),
+                );
+            }
+        }
     }
 
     pub fn notify_turn_started(&self, pane_id: &str) {
@@ -1387,6 +1617,128 @@ mod authz_guard_tests {
             sync_missing.is_empty(),
             "crates/mesh-sync/src/lib.rs::handle_incoming_authenticated_inner has inbound MeshFrame arm(s) bypassing authz::authorize: {sync_missing:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn authoritative_reconcile_upserts_present_prunes_stale_and_respects_ownership() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = dir.path().join("data");
+        cfg.config_dir = dir.path().join("config");
+        cfg.ipc_endpoint = dir.path().join("tm.sock").display().to_string();
+        cfg.mesh_listen_addr = "127.0.0.1:0".into();
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let now = Utc::now();
+        // Seed: 1 local pane, 2 peer-a panes (one live, one stale ghost), 1 peer-b pane.
+        let mk_pane = |id: &str, srv: &str, ws: &str, status: PaneStatus| PaneRecord {
+            id: id.into(),
+            server_id: srv.into(),
+            workspace_id: ws.into(),
+            status,
+            created_at: now,
+            updated_at: now,
+            ..PaneRecord::default()
+        };
+        let mk_ws = |id: &str, srv: &str| tmate_domain::WorkspaceRecord {
+            id: id.into(),
+            name: id.into(),
+            primary_server_id: srv.into(),
+            root_path: format!("/tmp/{id}"),
+            updated_at: now,
+            ..Default::default()
+        };
+
+        engine
+            .persist_local_pane(&mk_pane(
+                "p-local",
+                &engine.node_id,
+                "ws-local",
+                PaneStatus::Running,
+            ))
+            .unwrap();
+        engine
+            .persist_remote_pane_mirror(&mk_pane(
+                "p-a-keep",
+                "peer-a",
+                "ws-a-keep",
+                PaneStatus::Running,
+            ))
+            .unwrap();
+        engine
+            .persist_remote_pane_mirror(&mk_pane(
+                "p-a-ghost",
+                "peer-a",
+                "ws-a-ghost",
+                PaneStatus::Running,
+            ))
+            .unwrap();
+        engine
+            .persist_remote_pane_mirror(&mk_pane(
+                "p-b-keep",
+                "peer-b",
+                "ws-b-keep",
+                PaneStatus::Running,
+            ))
+            .unwrap();
+
+        engine
+            .persist_local_workspace(&mk_ws("ws-local", &engine.node_id))
+            .unwrap();
+        engine
+            .persist_remote_workspace_mirror(&mk_ws("ws-a-keep", "peer-a"))
+            .unwrap();
+        engine
+            .persist_remote_workspace_mirror(&mk_ws("ws-a-ghost", "peer-a"))
+            .unwrap();
+        engine
+            .persist_remote_workspace_mirror(&mk_ws("ws-b-keep", "peer-b"))
+            .unwrap();
+
+        // peer-a reports: p-a-keep (now Completed), p-a-new (Running), plus a mirrored peer-b row
+        // (which MUST be ignored because peer-a does not own peer-b).
+        let (upserted_p, deleted_p) = engine.apply_authoritative_peer_panes(
+            "peer-a",
+            Some("node-peer-a"),
+            vec![
+                mk_pane("p-a-keep", "local", "ws-a-keep", PaneStatus::Completed),
+                mk_pane("p-a-new", "node-peer-a", "ws-a-keep", PaneStatus::Running),
+                mk_pane("p-b-forged", "peer-b", "ws-b-keep", PaneStatus::Completed),
+            ],
+        );
+        assert_eq!(upserted_p, 2);
+        assert_eq!(deleted_p, 1);
+
+        assert_eq!(
+            engine.store.get_pane("p-a-keep").unwrap().unwrap().status,
+            PaneStatus::Completed
+        );
+        assert!(engine.store.get_pane("p-a-new").unwrap().is_some());
+        assert!(engine.store.get_pane("p-a-ghost").unwrap().is_none());
+        assert!(engine.store.get_pane("p-b-forged").unwrap().is_none());
+        assert!(engine.store.get_pane("p-local").unwrap().is_some());
+        assert!(engine.store.get_pane("p-b-keep").unwrap().is_some());
+
+        // Same for workspaces.
+        let (upserted_w, deleted_w) = engine.apply_authoritative_peer_workspaces(
+            "peer-a",
+            Some("node-peer-a"),
+            vec![
+                mk_ws("ws-a-keep", "local"),
+                mk_ws("ws-a-new", "node-peer-a"),
+                mk_ws("ws-b-forged", "peer-b"),
+            ],
+        );
+        assert_eq!(upserted_w, 2);
+        assert_eq!(deleted_w, 1);
+
+        assert!(engine.store.get_workspace("ws-a-keep").unwrap().is_some());
+        assert!(engine.store.get_workspace("ws-a-new").unwrap().is_some());
+        assert!(engine.store.get_workspace("ws-a-ghost").unwrap().is_none());
+        assert!(engine.store.get_workspace("ws-b-forged").unwrap().is_none());
+        assert!(engine.store.get_workspace("ws-local").unwrap().is_some());
+        assert!(engine.store.get_workspace("ws-b-keep").unwrap().is_some());
     }
 
     #[test]
