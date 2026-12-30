@@ -6622,4 +6622,157 @@ mod tests {
         assert_eq!(announced.server_slug.as_deref(), Some("x-renamed"));
         assert_eq!(announced.name_updated_at_ms, 200);
     }
+
+    #[test]
+    fn l3_unknown_fields_survive_causal_apply_sanitize_mutate_and_rebroadcast() {
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+
+        let store_b = Store::open_in_memory().unwrap();
+        let engine_b = MeshSyncEngine::new(
+            id_b.clone(),
+            "relay-b".into(),
+            "0.4.0".into(),
+            store_b.clone(),
+        )
+        .unwrap();
+
+        // Node A (future version N) emits "server", "workspace", "pane", and "team" causal events
+        // carrying unknown fields that Node B (version N-1) does not know about.
+        let srv_payload = serde_json::json!({
+            "id": "local",
+            "node_id": id_a.node_id,
+            "server_slug": "future-a",
+            "server_slug_claimed": true,
+            "name_updated_at_ms": 100,
+            "display_name": "future-a",
+            "source": "local",
+            "status": "online",
+            "ssh": { "host_alias": "secret-local", "hostname": "10.0.0.1" },
+            "mesh_addr": "10.0.0.10:9876",
+            "daemon_version": "0.5.0",
+            "capabilities": { "os": "linux", "arch": "x86_64", "future_cap_v2": true },
+            "future_server_ext": { "zone": "lab-1", "tier": 3 }
+        });
+        let ws_payload = serde_json::json!({
+            "id": "ws-future-1",
+            "name": "app",
+            "primary_server_id": "local",
+            "root_path": "/work/app",
+            "workspace_num": 1,
+            "future_ws_ext": "preserved-ws"
+        });
+        let pane_payload = serde_json::json!({
+            "id": "pane-future-1",
+            "workspace_id": "ws-future-1",
+            "server_id": "local",
+            "workspace_num": 1,
+            "tab_num": 1,
+            "pane_num": 1,
+            "future_pane_ext": 9001
+        });
+        let team_payload = serde_json::json!({
+            "id": "team-future-1",
+            "name": "alpha",
+            "members": [{
+                "id": "m-1",
+                "server_id": id_a.node_id,
+                "workspace_id": "ws-future-1",
+                "alias": "a",
+                "future_member_ext": "m-ok"
+            }],
+            "updated_at_ms": 500,
+            "future_team_ext": "t-ok"
+        });
+
+        let mk_ev = |seq: u64, etype: &str, eid: &str, val: serde_json::Value| CausalEvent {
+            origin_node_id: id_a.node_id.clone(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 10_000 + seq as i64,
+                logical: 0,
+                node_id: id_a.node_id.clone(),
+            },
+            entity_type: etype.into(),
+            entity_id: eid.into(),
+            payload_json: serde_json::to_string(&val).unwrap(),
+            extra: Default::default(),
+        };
+        let batch = vec![
+            mk_ev(1, "server", "local", srv_payload),
+            mk_ev(2, "workspace", "ws-future-1", ws_payload),
+            mk_ev(3, "pane", "pane-future-1", pane_payload),
+            mk_ev(4, "team", "team-future-1", team_payload),
+        ];
+
+        assert_eq!(engine_b.apply_causal_batch(&batch).unwrap(), 4);
+
+        // 1. Storage on relay B preserved unknown fields on every entity (and stripped SSH on server).
+        let srv_b = store_b.get_server("future-a").unwrap().unwrap();
+        assert!(srv_b.ssh.is_none(), "server sanitizer must still strip ssh");
+        assert_eq!(
+            srv_b.extra.get("future_server_ext"),
+            Some(&serde_json::json!({ "zone": "lab-1", "tier": 3 }))
+        );
+        assert_eq!(
+            srv_b.capabilities.extra.get("future_cap_v2"),
+            Some(&serde_json::json!(true))
+        );
+
+        // 2. Non-authoritative gossip merge on B must not wipe `srv_b.extra`.
+        let stale_gossip = ServerRecord {
+            id: "future-a".into(),
+            node_id: Some(id_a.node_id.clone()),
+            server_slug: Some("future-a".into()),
+            display_name: "future-a".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        engine_b.upsert_remote_peer(stale_gossip, false).unwrap();
+        let srv_b_after = store_b.get_server("future-a").unwrap().unwrap();
+        assert_eq!(
+            srv_b_after.extra.get("future_server_ext"),
+            Some(&serde_json::json!({ "zone": "lab-1", "tier": 3 })),
+            "non-authoritative peer merge must preserve existing extra"
+        );
+
+        // 3. Relayed causal events exported to a third node C retain all unknown fields
+        //    even after sanitize_causal_event_for_wire re-serialized the "server" event.
+        let relayed = store_b
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap();
+        let relayed_srv_ev = relayed
+            .iter()
+            .find(|e| e.entity_type == "server")
+            .expect("relayed server event");
+        let relayed_srv_json: serde_json::Value =
+            serde_json::from_str(&relayed_srv_ev.payload_json).unwrap();
+        assert!(relayed_srv_json.get("ssh").is_none() || relayed_srv_json["ssh"].is_null());
+        assert_eq!(
+            relayed_srv_json["future_server_ext"],
+            serde_json::json!({ "zone": "lab-1", "tier": 3 })
+        );
+        assert_eq!(relayed_srv_json["capabilities"]["future_cap_v2"], true);
+
+        let ws_b = store_b.get_workspace("ws-future-1").unwrap().unwrap();
+        assert_eq!(
+            ws_b.extra.get("future_ws_ext"),
+            Some(&serde_json::json!("preserved-ws"))
+        );
+        let pane_b = store_b.get_pane("pane-future-1").unwrap().unwrap();
+        assert_eq!(
+            pane_b.extra.get("future_pane_ext"),
+            Some(&serde_json::json!(9001))
+        );
+        let team_b = store_b.get_team("team-future-1").unwrap().unwrap();
+        assert_eq!(
+            team_b.extra.get("future_team_ext"),
+            Some(&serde_json::json!("t-ok"))
+        );
+        assert_eq!(
+            team_b.members[0].extra.get("future_member_ext"),
+            Some(&serde_json::json!("m-ok"))
+        );
+    }
 }

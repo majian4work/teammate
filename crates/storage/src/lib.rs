@@ -2998,4 +2998,148 @@ mod tests {
             (0, 0)
         );
     }
+
+    #[test]
+    fn l3_storage_roundtrip_preserves_unknown_extra_fields_across_writes() {
+        let store = Store::open_in_memory().unwrap();
+
+        // 1. ServerRecord + nested ServerCapabilities
+        let mut srv: ServerRecord = serde_json::from_value(serde_json::json!({
+            "id": "peer-n",
+            "node_id": "node-peer-n",
+            "server_slug": "peer-n",
+            "display_name": "peer-n",
+            "source": "mesh_peer",
+            "status": "online",
+            "capabilities": {
+                "os": "linux",
+                "arch": "x86_64",
+                "future_cap": "avx512"
+            },
+            "future_server_field": { "region": "us-west" }
+        }))
+        .unwrap();
+        store.upsert_server(&srv).unwrap();
+        let mut loaded_srv = store.get_server("peer-n").unwrap().unwrap();
+        assert_eq!(
+            loaded_srv.extra.get("future_server_field"),
+            Some(&serde_json::json!({ "region": "us-west" }))
+        );
+        assert_eq!(
+            loaded_srv.capabilities.extra.get("future_cap"),
+            Some(&serde_json::json!("avx512"))
+        );
+        loaded_srv.display_name = "peer-n-renamed".into();
+        store.upsert_server(&loaded_srv).unwrap();
+        srv = store.get_server("peer-n").unwrap().unwrap();
+        assert_eq!(srv.display_name, "peer-n-renamed");
+        assert_eq!(
+            srv.extra.get("future_server_field"),
+            Some(&serde_json::json!({ "region": "us-west" }))
+        );
+
+        // 2. WorkspaceRecord + nested TabLayout
+        let ws: WorkspaceRecord = serde_json::from_value(serde_json::json!({
+            "id": "ws-extra",
+            "name": "repo-x",
+            "primary_server_id": "peer-n",
+            "root_path": "/work/repo-x",
+            "tab_layouts": {
+                "1": {
+                    "root": { "kind": "leaf", "pane_id": "pane-extra" },
+                    "revision": 1,
+                    "updated_at": "2026-04-01T00:00:00Z",
+                    "future_tab_meta": 7
+                }
+            },
+            "future_ws_meta": "keep-me"
+        }))
+        .unwrap();
+        store.upsert_workspace(&ws).unwrap();
+        let mut loaded_ws = store.get_workspace("ws-extra").unwrap().unwrap();
+        loaded_ws.name = "repo-x-updated".into();
+        store.upsert_workspace(&loaded_ws).unwrap();
+        let reloaded_ws = store.get_workspace("ws-extra").unwrap().unwrap();
+        assert_eq!(
+            reloaded_ws.extra.get("future_ws_meta"),
+            Some(&serde_json::json!("keep-me"))
+        );
+        assert_eq!(
+            reloaded_ws.tab_layouts[&1].extra.get("future_tab_meta"),
+            Some(&serde_json::json!(7))
+        );
+
+        // 3. PaneRecord
+        let pane: PaneRecord = serde_json::from_value(serde_json::json!({
+            "id": "pane-extra",
+            "workspace_id": "ws-extra",
+            "server_id": "peer-n",
+            "workspace_num": 1,
+            "tab_num": 1,
+            "pane_num": 1,
+            "future_pane_meta": [10, 20]
+        }))
+        .unwrap();
+        store.upsert_pane(&pane).unwrap();
+        let mut loaded_pane = store.get_pane("pane-extra").unwrap().unwrap();
+        loaded_pane.title = "updated-title".into();
+        store.upsert_pane(&loaded_pane).unwrap();
+        let reloaded_pane = store.get_pane("pane-extra").unwrap().unwrap();
+        assert_eq!(
+            reloaded_pane.extra.get("future_pane_meta"),
+            Some(&serde_json::json!([10, 20]))
+        );
+
+        // 4. Team + TeamMessage + nested Dispatch
+        let team: tmate_domain::Team = serde_json::from_value(serde_json::json!({
+            "id": "team-extra",
+            "name": "t-extra",
+            "members": [{
+                "id": "m-1",
+                "server_id": "peer-n",
+                "workspace_id": "ws-extra",
+                "alias": "gpu",
+                "future_member_role": "lead"
+            }],
+            "future_team_policy": true
+        }))
+        .unwrap();
+        store.upsert_team(&team).unwrap();
+        let reloaded_team = store.get_team("team-extra").unwrap().unwrap();
+        assert_eq!(
+            reloaded_team.extra.get("future_team_policy"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            reloaded_team.members[0].extra.get("future_member_role"),
+            Some(&serde_json::json!("lead"))
+        );
+
+        let msg: tmate_domain::TeamMessage = serde_json::from_value(serde_json::json!({
+            "id": "msg-extra",
+            "team_id": "team-extra",
+            "body": "hello",
+            "dispatches": [{
+                "id": "dsp-extra",
+                "message_id": "msg-extra",
+                "resolved_pane_id": "pane-extra",
+                "resolved_server_id": "peer-n",
+                "future_dispatch_trace": "trace-99"
+            }],
+            "future_msg_tag": "urgent"
+        }))
+        .unwrap();
+        store.upsert_team_message(&msg).unwrap();
+        let reloaded_msgs = store.list_team_messages("team-extra", 10, None).unwrap();
+        assert_eq!(
+            reloaded_msgs[0].extra.get("future_msg_tag"),
+            Some(&serde_json::json!("urgent"))
+        );
+        assert_eq!(
+            reloaded_msgs[0].dispatches[0]
+                .extra
+                .get("future_dispatch_trace"),
+            Some(&serde_json::json!("trace-99"))
+        );
+    }
 }

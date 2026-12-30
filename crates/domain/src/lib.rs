@@ -2647,4 +2647,218 @@ EMPTY=
             "code"
         );
     }
+
+    fn assert_unknown_fields_roundtrip_val<T>(sample: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+    {
+        // 1. Sample instance has empty `extra` and emits no unexpected keys.
+        let mut base = serde_json::to_value(sample).expect("serialize sample");
+        let obj = base
+            .as_object_mut()
+            .expect("L3 struct must serialize as JSON object");
+        assert!(
+            !obj.contains_key("extra"),
+            "extra must be flattened, never serialized as a literal `extra` key"
+        );
+
+        // 2. Inject unknown scalar + nested object fields and verify lossless roundtrip.
+        obj.insert(
+            "future_scalar_v2".into(),
+            serde_json::json!("hello-from-v0.5"),
+        );
+        obj.insert(
+            "future_nested_v2".into(),
+            serde_json::json!({ "flag": true, "scores": [1, 2, 3] }),
+        );
+        let parsed: T = serde_json::from_value(base).expect("deserialize with unknown fields");
+        let reserialized = serde_json::to_value(&parsed).expect("reserialize with unknown fields");
+        let out = reserialized.as_object().expect("reserialized object");
+        assert_eq!(
+            out.get("future_scalar_v2"),
+            Some(&serde_json::json!("hello-from-v0.5")),
+            "unknown scalar field lost for {}",
+            std::any::type_name::<T>()
+        );
+        assert_eq!(
+            out.get("future_nested_v2"),
+            Some(&serde_json::json!({ "flag": true, "scores": [1, 2, 3] })),
+            "unknown nested field lost for {}",
+            std::any::type_name::<T>()
+        );
+    }
+
+    fn assert_unknown_fields_roundtrip<T>()
+    where
+        T: Default + Serialize + for<'de> Deserialize<'de>,
+    {
+        assert_unknown_fields_roundtrip_val(&T::default());
+    }
+
+    #[test]
+    fn l3_all_20_structs_preserve_unknown_fields_on_roundtrip() {
+        // 10 top-level L3 replicated/persisted records
+        assert_unknown_fields_roundtrip::<ServerRecord>();
+        assert_unknown_fields_roundtrip::<ServerTombstone>();
+        assert_unknown_fields_roundtrip::<WorkspaceRecord>();
+        assert_unknown_fields_roundtrip::<PaneRecord>();
+        assert_unknown_fields_roundtrip::<PrRecord>();
+        assert_unknown_fields_roundtrip::<BotRule>();
+        assert_unknown_fields_roundtrip::<ApprovalItem>();
+        assert_unknown_fields_roundtrip::<Team>();
+        assert_unknown_fields_roundtrip::<TeamMessage>();
+        assert_unknown_fields_roundtrip::<Dispatch>();
+
+        // 10 nested / envelope L3 structs
+        assert_unknown_fields_roundtrip::<ServerCapabilities>();
+        assert_unknown_fields_roundtrip::<ToolProbe>();
+        assert_unknown_fields_roundtrip::<GpuInfo>();
+        assert_unknown_fields_roundtrip::<PathAlias>();
+        assert_unknown_fields_roundtrip::<LocalVenv>();
+        assert_unknown_fields_roundtrip::<SshEndpoint>();
+        assert_unknown_fields_roundtrip::<RepoMember>();
+        assert_unknown_fields_roundtrip::<TabLayout>();
+        assert_unknown_fields_roundtrip::<TeamMember>();
+        let sample_ev = CausalEvent {
+            origin_node_id: "node-a".into(),
+            origin_seq: 1,
+            hlc: HlcTimestamp {
+                wall_ms: 1,
+                logical: 0,
+                node_id: "node-a".into(),
+            },
+            entity_type: "workspace".into(),
+            entity_id: "ws-1".into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+        assert_unknown_fields_roundtrip_val(&sample_ev);
+
+        // Edge case 1: WorkspaceRecord combines #[serde(flatten)] with serde_int_key_map on tab_layouts.
+        let ws_json = serde_json::json!({
+            "id": "ws-edge",
+            "name": "edge",
+            "primary_server_id": "node-a",
+            "root_path": "/work/edge",
+            "tab_layouts": {
+                "1": {
+                    "root": { "kind": "leaf", "pane_id": "pane-1" },
+                    "revision": 3,
+                    "updated_at": "2026-04-01T00:00:00Z",
+                    "future_layout_hint": "tiled-v2"
+                }
+            },
+            "future_ws_flag": 42
+        });
+        let ws: WorkspaceRecord = serde_json::from_value(ws_json).expect("deserialize ws edge");
+        assert_eq!(ws.tab_layouts.len(), 1);
+        assert_eq!(
+            ws.tab_layouts[&1].extra.get("future_layout_hint"),
+            Some(&serde_json::json!("tiled-v2"))
+        );
+        assert_eq!(ws.extra.get("future_ws_flag"), Some(&serde_json::json!(42)));
+        let ws_back = serde_json::to_value(&ws).expect("reserialize ws edge");
+        assert_eq!(
+            ws_back["tab_layouts"]["1"]["future_layout_hint"],
+            "tiled-v2"
+        );
+        assert_eq!(ws_back["future_ws_flag"], 42);
+
+        // Edge case 2: PaneRecord combines #[serde(flatten)] with deserialize_null_default on workspace_id.
+        let pane_json = serde_json::json!({
+            "id": "pane-edge",
+            "workspace_id": null,
+            "server_id": "node-a",
+            "future_pane_tag": { "tier": "gpu" }
+        });
+        let pane: PaneRecord = serde_json::from_value(pane_json).expect("deserialize pane edge");
+        assert_eq!(pane.workspace_id, "");
+        assert_eq!(
+            pane.extra.get("future_pane_tag"),
+            Some(&serde_json::json!({ "tier": "gpu" }))
+        );
+        let pane_back = serde_json::to_value(&pane).expect("reserialize pane edge");
+        assert_eq!(pane_back["future_pane_tag"]["tier"], "gpu");
+    }
+
+    #[test]
+    fn l3_structs_static_guard_all_carry_serde_flatten_extra() {
+        // Compile-time check: every L3 struct exposes `pub extra: serde_json::Map<String, serde_json::Value>`.
+        fn has_extra_map(_: &serde_json::Map<String, serde_json::Value>) {}
+        has_extra_map(&ServerRecord::default().extra);
+        has_extra_map(&ServerTombstone::default().extra);
+        has_extra_map(&WorkspaceRecord::default().extra);
+        has_extra_map(&PaneRecord::default().extra);
+        has_extra_map(&PrRecord::default().extra);
+        has_extra_map(&BotRule::default().extra);
+        has_extra_map(&ApprovalItem::default().extra);
+        has_extra_map(&Team::default().extra);
+        has_extra_map(&TeamMessage::default().extra);
+        has_extra_map(&Dispatch::default().extra);
+        has_extra_map(&ServerCapabilities::default().extra);
+        has_extra_map(&ToolProbe::default().extra);
+        has_extra_map(&GpuInfo::default().extra);
+        has_extra_map(&PathAlias::default().extra);
+        has_extra_map(&LocalVenv::default().extra);
+        has_extra_map(&SshEndpoint::default().extra);
+        has_extra_map(&RepoMember::default().extra);
+        has_extra_map(&TabLayout::default().extra);
+        has_extra_map(&TeamMember::default().extra);
+        let ev = CausalEvent {
+            origin_node_id: String::new(),
+            origin_seq: 0,
+            hlc: HlcTimestamp {
+                wall_ms: 0,
+                logical: 0,
+                node_id: String::new(),
+            },
+            entity_type: String::new(),
+            entity_id: String::new(),
+            payload_json: String::new(),
+            extra: Default::default(),
+        };
+        has_extra_map(&ev.extra);
+
+        // Source-level check: each of the 20 structs annotates `extra` with flatten + default + skip_serializing_if.
+        let combined = format!("{}\n{}", include_str!("lib.rs"), include_str!("layout.rs"));
+        let expected_structs = [
+            "ServerRecord",
+            "ServerTombstone",
+            "WorkspaceRecord",
+            "PaneRecord",
+            "PrRecord",
+            "BotRule",
+            "ApprovalItem",
+            "Team",
+            "TeamMessage",
+            "Dispatch",
+            "ServerCapabilities",
+            "ToolProbe",
+            "GpuInfo",
+            "PathAlias",
+            "LocalVenv",
+            "SshEndpoint",
+            "RepoMember",
+            "TabLayout",
+            "TeamMember",
+            "CausalEvent",
+        ];
+        for name in expected_structs {
+            let marker = format!("pub struct {name} {{");
+            let start = combined
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing struct definition for {name}"));
+            let rest = &combined[start..];
+            let end = rest
+                .find("\n}")
+                .unwrap_or_else(|| panic!("unterminated struct definition for {name}"));
+            let body = &rest[..end];
+            assert!(
+                body.contains(
+                    r#"#[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]"#
+                ) && body.contains("pub extra: serde_json::Map<String, serde_json::Value>"),
+                "L3 struct {name} must carry #[serde(flatten, default, skip_serializing_if = \"serde_json::Map::is_empty\")] pub extra"
+            );
+        }
+    }
 }
