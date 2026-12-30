@@ -632,10 +632,17 @@ impl TmatedEngine {
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
         engine.recover_inflight_dispatches();
+        if let Ok(initial_servers) = engine.store.list_servers()
+            && initial_servers.iter().any(|s| {
+                !engine.is_local_server_id(&s.id)
+                    && s.status == ServerStatus::Online
+                    && s.mesh_addr.is_some()
+            })
         {
             let eng = Arc::clone(&engine);
             tokio::spawn(async move {
-                eng.reconcile_online_peer_mirrors().await;
+                eng.reconcile_peer_mirrors_for_servers(initial_servers)
+                    .await;
             });
         }
 

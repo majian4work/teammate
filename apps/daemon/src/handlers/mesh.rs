@@ -844,6 +844,10 @@ impl TmatedEngine {
         let Ok(servers) = self.store.list_servers() else {
             return;
         };
+        self.reconcile_peer_mirrors_for_servers(servers).await;
+    }
+
+    pub(crate) async fn reconcile_peer_mirrors_for_servers(&self, servers: Vec<ServerRecord>) {
         let online_ids: std::collections::HashSet<String> = servers
             .iter()
             .filter(|s| {
