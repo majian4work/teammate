@@ -36,6 +36,7 @@ impl TmateApp {
             search_matches,
             active_search_match,
             hovered_link: buf.hovered_link.clone(),
+            rows_override: buf.compose_paginated_rows(),
         };
 
         let callbacks = tmate_term::TerminalCallbacks {

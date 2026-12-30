@@ -16,7 +16,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 /// Maximum primary-screen scrollback lines included in a reconnect snapshot.
-const MAX_SNAPSHOT_HISTORY_LINES: usize = 300;
+pub const MAX_SNAPSHOT_HISTORY_LINES: usize = 500;
 
 #[derive(Clone, Default)]
 struct RunnerEventSink {
@@ -102,13 +102,20 @@ pub struct RunnerVtScreen {
     term: Term<RunnerEventSink>,
     parser: Processor,
     sink: RunnerEventSink,
+    scrollback_limit: u32,
+    history_generation: u64,
 }
 
 impl RunnerVtScreen {
     pub fn new(cols: u16, rows: u16) -> Self {
+        Self::new_with_scrollback(cols, rows, tmate_protocol::DEFAULT_SCROLLBACK_LINES)
+    }
+
+    pub fn new_with_scrollback(cols: u16, rows: u16, scrollback_lines: u32) -> Self {
         let sink = RunnerEventSink::default();
+        let clamped = tmate_protocol::clamp_scrollback_lines(scrollback_lines);
         let cfg = Config {
-            scrolling_history: 1000,
+            scrolling_history: clamped as usize,
             ..Config::default()
         };
         let size = RunnerGridSize {
@@ -120,11 +127,81 @@ impl RunnerVtScreen {
             term,
             parser: Processor::new(),
             sink,
+            scrollback_limit: clamped,
+            history_generation: 1,
+        }
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn total_history_lines(&self) -> u64 {
+        if self.is_alt_screen() {
+            0
+        } else {
+            self.term.grid().history_size() as u64
+        }
+    }
+
+    pub fn history_generation(&self) -> u64 {
+        self.history_generation
+    }
+
+    pub fn scrollback_limit(&self) -> u32 {
+        self.scrollback_limit
+    }
+
+    pub fn set_scrollback_lines(&mut self, lines: u32) {
+        let clamped = tmate_protocol::clamp_scrollback_lines(lines);
+        if clamped == self.scrollback_limit {
+            return;
+        }
+        let was_alt = self.is_alt_screen();
+        let prev_h = if was_alt {
+            0
+        } else {
+            self.term.grid().history_size()
+        };
+        self.scrollback_limit = clamped;
+        self.term.set_options(Config {
+            scrolling_history: clamped as usize,
+            ..Config::default()
+        });
+        if !was_alt && self.term.grid().history_size() < prev_h {
+            self.history_generation = self.history_generation.saturating_add(1);
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        let was_alt = self.is_alt_screen();
+        let prev_h = if was_alt {
+            0
+        } else {
+            self.term.grid().history_size()
+        };
+        let prev_oldest_fp = if !was_alt && prev_h > 0 && prev_h >= self.scrollback_limit as usize {
+            Some(row_fingerprint(self.term.grid(), Line(-(prev_h as i32))))
+        } else {
+            None
+        };
+
         self.parser.advance(&mut self.term, bytes);
+
+        if !was_alt && !self.is_alt_screen() {
+            let next_h = self.term.grid().history_size();
+            if next_h < prev_h {
+                // ED3 (`\x1b[3J` / clear) or similar history reset.
+                self.history_generation = self.history_generation.saturating_add(1);
+            } else if let Some(old_fp) = prev_oldest_fp
+                && next_h == prev_h
+                && next_h > 0
+                && row_fingerprint(self.term.grid(), Line(-(next_h as i32))) != old_fp
+            {
+                // Ring eviction at scrollback capacity shifted line sequence numbers.
+                self.history_generation = self.history_generation.saturating_add(1);
+            }
+        }
     }
 
     pub fn take_pty_writes(&mut self) -> Vec<Vec<u8>> {
@@ -136,11 +213,201 @@ impl RunnerVtScreen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        let was_alt = self.is_alt_screen();
+        let prev_cols = self.term.grid().columns();
+        let prev_h = if was_alt {
+            0
+        } else {
+            self.term.grid().history_size()
+        };
+        let new_cols = cols.max(10) as usize;
+        let new_rows = rows.max(4) as usize;
         let size = RunnerGridSize {
-            cols: cols.max(10) as usize,
-            rows: rows.max(4) as usize,
+            cols: new_cols,
+            rows: new_rows,
         };
         self.term.resize(size);
+        if !was_alt
+            && !self.is_alt_screen()
+            && (new_cols != prev_cols || self.term.grid().history_size() != prev_h)
+        {
+            self.history_generation = self.history_generation.saturating_add(1);
+        }
+    }
+
+    /// Read a page of primary-screen scrollback history ending before `before_seq` (exclusive),
+    /// returned in oldest-to-newest order (`seq` ascending).
+    ///
+    /// Enforces server-side caps (`limit <= MAX_HISTORY_PAGE_LIMIT`, serialized payload <= ~1 MB).
+    /// When `generation` mismatches the current `history_generation`, ignores `before_seq` and
+    /// returns the newest page with the updated `history_generation`.
+    pub fn read_history_page(
+        &self,
+        before_seq: Option<u64>,
+        limit: u32,
+        generation: Option<u64>,
+    ) -> (Vec<tmate_protocol::TerminalHistoryLine>, u64, u64, bool) {
+        let cur_gen = self.history_generation;
+        if self.is_alt_screen() {
+            return (Vec::new(), 0, cur_gen, false);
+        }
+        let grid = self.term.grid();
+        let total = grid.history_size() as u64;
+        if total == 0 {
+            return (Vec::new(), 0, cur_gen, false);
+        }
+        let cols = grid.columns();
+        let gen_mismatch = generation.is_some_and(|g| g != cur_gen);
+        let end_seq = if gen_mismatch {
+            total
+        } else {
+            before_seq.unwrap_or(total).min(total)
+        };
+        if end_seq == 0 {
+            return (Vec::new(), total, cur_gen, false);
+        }
+
+        let eff_limit = limit.clamp(1, tmate_protocol::MAX_HISTORY_PAGE_LIMIT) as u64;
+        let target_start = end_seq.saturating_sub(eff_limit);
+
+        let mut rev_lines = Vec::with_capacity((end_seq - target_start) as usize);
+        let mut approx_bytes: usize = 0;
+        let mut actual_start = end_seq;
+
+        for seq in (target_start..end_seq).rev() {
+            let line = Line(-((total - seq) as i32));
+            let mut ansi = String::new();
+            let mut cur_style = CellStyle::default();
+            write_row(&mut ansi, &mut cur_style, grid, line, cols);
+            if cur_style != CellStyle::default() {
+                ansi.push_str("\x1b[0m");
+            }
+            let wrapped = cols > 0 && grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let line_cost = ansi.len() + 48;
+            if !rev_lines.is_empty()
+                && approx_bytes.saturating_add(line_cost) > tmate_protocol::MAX_HISTORY_PAGE_BYTES
+            {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(line_cost);
+            rev_lines.push(tmate_protocol::TerminalHistoryLine { seq, ansi, wrapped });
+            actual_start = seq;
+        }
+
+        rev_lines.reverse();
+        let has_more = actual_start > 0;
+        (rev_lines, total, cur_gen, has_more)
+    }
+
+    /// Search primary-screen scrollback history (excludes alternate screen).
+    pub fn search_history(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_matches: Option<u32>,
+    ) -> (Vec<tmate_protocol::TerminalHistoryMatch>, u64, u64, bool) {
+        let cur_gen = self.history_generation;
+        if self.is_alt_screen() || query.is_empty() {
+            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+        }
+        let query = truncate_utf8_bytes(query, tmate_protocol::MAX_HISTORY_SEARCH_QUERY_LEN);
+        if query.is_empty() {
+            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+        }
+        let cap = max_matches
+            .unwrap_or(tmate_protocol::DEFAULT_HISTORY_SEARCH_MAX_MATCHES)
+            .clamp(1, tmate_protocol::MAX_HISTORY_SEARCH_MAX_MATCHES) as usize;
+
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        if needle.is_empty() {
+            return (Vec::new(), self.total_history_lines(), cur_gen, false);
+        }
+
+        let grid = self.term.grid();
+        let total = grid.history_size() as u64;
+        let cols = grid.columns();
+        let mut matches = Vec::new();
+        let mut truncated = false;
+
+        'outer: for seq in 0..total {
+            let line = Line(-((total - seq) as i32));
+            let row = &grid[line];
+            let mut text = String::with_capacity(cols);
+            let mut byte_to_col: Vec<u16> = Vec::with_capacity(cols);
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let start_len = text.len();
+                text.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for &ch in zw {
+                        text.push(ch);
+                    }
+                }
+                for _ in start_len..text.len() {
+                    byte_to_col.push(col_idx as u16);
+                }
+            }
+            let trimmed_len = text.trim_end_matches(' ').len();
+            if trimmed_len == 0 {
+                continue;
+            }
+            let slice = &text[..trimmed_len];
+            let hay = if case_sensitive {
+                std::borrow::Cow::Borrowed(slice)
+            } else {
+                std::borrow::Cow::Owned(slice.to_lowercase())
+            };
+
+            let mut search_from = 0usize;
+            while search_from < hay.len() {
+                let Some(rel) = hay[search_from..].find(&needle) else {
+                    break;
+                };
+                let start_b = search_from + rel;
+                let end_b = start_b + needle.len();
+                // Map byte offsets safely back to columns (for ASCII & case-folded Unicode).
+                let col_start = byte_to_col
+                    .get(start_b)
+                    .copied()
+                    .unwrap_or_else(|| byte_to_col.last().copied().unwrap_or(0));
+                let col_end = if end_b > 0 {
+                    byte_to_col
+                        .get(end_b - 1)
+                        .copied()
+                        .unwrap_or(col_start)
+                        .saturating_add(1)
+                } else {
+                    col_start.saturating_add(1)
+                };
+                if matches.len() >= cap {
+                    truncated = true;
+                    break 'outer;
+                }
+                matches.push(tmate_protocol::TerminalHistoryMatch {
+                    seq,
+                    col_start,
+                    col_end,
+                });
+                let step = hay[start_b..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                search_from = start_b + step;
+            }
+        }
+
+        (matches, total, cur_gen, truncated)
     }
 
     /// Serialize the exact current terminal state (primary or alternate screen, scrollback,
@@ -371,6 +638,31 @@ fn named_color_sgr_code(named: NamedColor, is_bg: bool) -> Option<u8> {
     Some(if is_bg { base + 10 } else { base })
 }
 
+fn row_fingerprint(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: Line,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let row = &grid[line];
+    let cols = grid.columns();
+    for c in 0..cols {
+        row[Column(c)].c.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,5 +724,108 @@ mod tests {
         vt.feed(b"\x1b[3;5H\x1b[6n");
         let replies = vt.take_pty_writes();
         assert_eq!(replies, vec![b"\x1b[3;5R".to_vec()]);
+    }
+
+    #[test]
+    fn history_paging_covers_first_middle_last_and_generation_reset() {
+        let mut vt = RunnerVtScreen::new_with_scrollback(80, 10, 2000);
+        for i in 0..1200 {
+            let line = format!("line-{i:04}\r\n");
+            vt.feed(line.as_bytes());
+        }
+        let total = vt.total_history_lines();
+        assert!(total >= 1190, "expected >=1190 history lines, got {total}");
+        let gen1 = vt.history_generation();
+
+        // First page (newest, limit capped at 500 even if caller asks for 999).
+        let (p1, t1, g1, has_more1) = vt.read_history_page(None, 999, Some(gen1));
+        assert_eq!(p1.len(), 500);
+        assert_eq!(t1, total);
+        assert_eq!(g1, gen1);
+        assert!(has_more1);
+        assert_eq!(p1.last().unwrap().seq, total - 1);
+        assert_eq!(p1.first().unwrap().seq, total - 500);
+
+        // Second page before p1.first.
+        let (p2, _, _, has_more2) =
+            vt.read_history_page(Some(p1.first().unwrap().seq), 500, Some(gen1));
+        assert_eq!(p2.len(), 500);
+        assert!(has_more2);
+        assert_eq!(p2.last().unwrap().seq + 1, p1.first().unwrap().seq);
+
+        // Last page reaches seq 0 with has_more == false.
+        let (p3, _, _, has_more3) =
+            vt.read_history_page(Some(p2.first().unwrap().seq), 500, Some(gen1));
+        assert!(!p3.is_empty());
+        assert!(!has_more3);
+        assert_eq!(p3.first().unwrap().seq, 0);
+        assert!(p3.first().unwrap().ansi.contains("line-0000"));
+
+        // Generation mismatch ignores stale before_seq and resets to newest page.
+        let (pm, _, gm, _) = vt.read_history_page(Some(10), 100, Some(gen1 + 99));
+        assert_eq!(gm, gen1);
+        assert_eq!(pm.len(), 100);
+        assert_eq!(pm.last().unwrap().seq, total - 1);
+    }
+
+    #[test]
+    fn history_generation_bumps_on_ed3_resize_and_scrollback_shrink_not_alt_screen() {
+        let mut vt = RunnerVtScreen::new_with_scrollback(80, 10, 2000);
+        for i in 0..1500 {
+            vt.feed(format!("row-{i}\r\n").as_bytes());
+        }
+        let g0 = vt.history_generation();
+
+        // Alt screen must not bump history_generation and returns empty history/search.
+        vt.feed(b"\x1b[?1049h\x1b[2Jalt content\r\n");
+        assert!(vt.is_alt_screen());
+        assert_eq!(vt.history_generation(), g0);
+        assert_eq!(vt.total_history_lines(), 0);
+        let (alt_lines, _, _, _) = vt.read_history_page(None, 50, None);
+        assert!(alt_lines.is_empty());
+        let (alt_matches, _, _, _) = vt.search_history("alt", false, None);
+        assert!(alt_matches.is_empty());
+        vt.feed(b"\x1b[?1049l");
+        assert!(!vt.is_alt_screen());
+        assert_eq!(vt.history_generation(), g0);
+
+        // Shrinking scrollback truncates oldest lines and bumps generation.
+        vt.set_scrollback_lines(1000);
+        assert!(vt.total_history_lines() <= 1000);
+        let g1 = vt.history_generation();
+        assert!(g1 > g0);
+
+        // Resize width bumps generation.
+        vt.resize(100, 10);
+        let g2 = vt.history_generation();
+        assert!(g2 > g1);
+
+        // ED3 (`\x1b[3J`) clears scrollback and bumps generation.
+        vt.feed(b"\x1b[3J");
+        assert_eq!(vt.total_history_lines(), 0);
+        assert!(vt.history_generation() > g2);
+    }
+
+    #[test]
+    fn search_history_finds_matches_and_enforces_truncation_cap() {
+        let mut vt = RunnerVtScreen::new_with_scrollback(80, 10, 2000);
+        for i in 0..120 {
+            if i % 10 == 0 {
+                vt.feed(format!("ERROR: needle-{i}\r\n").as_bytes());
+            } else {
+                vt.feed(format!("ok-{i}\r\n").as_bytes());
+            }
+        }
+        let (matches, total, _, truncated) = vt.search_history("error", false, Some(100));
+        assert!(total >= 110);
+        assert!(!truncated);
+        assert!(matches.len() >= 10);
+
+        let (cs_matches, _, _, _) = vt.search_history("error", true, Some(100));
+        assert!(cs_matches.is_empty());
+
+        let (capped, _, _, was_truncated) = vt.search_history("ERROR", true, Some(3));
+        assert_eq!(capped.len(), 3);
+        assert!(was_truncated);
     }
 }

@@ -16,8 +16,9 @@ pub use element::{
     resolve_terminal_font,
 };
 pub use grid::{
-    GridPoint, HoveredLink, MouseButtonCode, SearchMatch, SelectionRange, TermGrid,
-    encode_mouse_event,
+    DESKTOP_LOCAL_SCROLLBACK_LINES, GridPoint, HoveredLink, MouseButtonCode, RenderRow,
+    SearchMatch, SelectionRange, TermGrid, encode_mouse_event, parse_ansi_lines_to_render_rows,
+    placeholder_render_row,
 };
 pub use keys::encode_keystroke;
 pub use scrollbar::{

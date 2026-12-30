@@ -667,12 +667,13 @@ impl TmatedEngine {
             initial_rows,
         )
         .map_err(|e| ("runner_spawn".to_string(), e.to_string()))?;
-        if !wait_for_runner_ready(&runner_endpoint).await {
+        let Some(runner_caps) = wait_for_runner_ready(&runner_endpoint).await else {
             return Err((
                 "runner_timeout".to_string(),
                 format!("detached tmate-runner failed to become ready at {runner_endpoint}"),
             ));
-        }
+        };
+        self.record_runner_control_caps(&runner_endpoint, runner_caps);
 
         // Phase 2: query runner's loopback Agent HTTP address & per-runner token over L2,
         // materialize non-invasive per-pane Hook & MCP wiring, attach the L2 Agent Bridge,
@@ -720,6 +721,7 @@ impl TmatedEngine {
                 env: env_vars,
                 cols: initial_cols,
                 rows: initial_rows,
+                scrollback_lines: Some(self.terminal_scrollback_lines()),
             },
         )
         .await
@@ -860,11 +862,15 @@ impl TmatedEngine {
                         working_dir,
                         detected_agent,
                         detected_agent_checked,
+                        total_history_lines,
+                        history_generation,
                     }) => {
                         if data.is_empty()
                             && !exited
                             && !detected_agent_checked
                             && working_dir.is_none()
+                            && total_history_lines.is_none()
+                            && history_generation.is_none()
                             && let Some(deadline) = wait_deadline
                         {
                             let now = std::time::Instant::now();
@@ -905,6 +911,8 @@ impl TmatedEngine {
                             data,
                             exited,
                             exit_code,
+                            total_history_lines,
+                            history_generation,
                         });
                     }
                     Ok(RunnerResponse::Error { message }) => {
@@ -927,6 +935,241 @@ impl TmatedEngine {
         ClientResponse::Error {
             code: "pane_inactive".into(),
             message: format!("pane {pane_id} has no live runner"),
+        }
+    }
+
+    pub(crate) fn record_runner_control_caps(&self, endpoint: &str, caps: Vec<String>) {
+        self.runner_control_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(endpoint.to_string(), caps);
+    }
+
+    pub(crate) async fn ensure_runner_control_caps(&self, endpoint: &str) -> Vec<String> {
+        if let Some(caps) = self
+            .runner_control_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(endpoint)
+            .cloned()
+        {
+            return caps;
+        }
+        if let Ok(RunnerResponse::HelloAck {
+            control_capabilities,
+            ..
+        }) = send_runner_request(
+            endpoint,
+            &RunnerRequest::Hello {
+                epoch: EPOCH,
+                l0_supported: L0_SUPPORTED,
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                app_version: DAEMON_VERSION.to_string(),
+                control_capabilities: default_control_capabilities(),
+            },
+        )
+        .await
+        {
+            self.record_runner_control_caps(endpoint, control_capabilities.clone());
+            return control_capabilities;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn terminal_scrollback_lines(&self) -> u32 {
+        self.store
+            .get_meta("terminal.scrollback_lines")
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .map(clamp_scrollback_lines)
+            .unwrap_or(DEFAULT_SCROLLBACK_LINES)
+    }
+
+    pub(crate) async fn handle_set_terminal_scrollback_lines(&self, lines: u32) -> ClientResponse {
+        let clamped = clamp_scrollback_lines(lines);
+        if let Err(e) = self
+            .store
+            .set_meta("terminal.scrollback_lines", &clamped.to_string())
+        {
+            return err_resp("storage", e);
+        }
+        // Broadcast live limit update to all local running panes whose runner supports
+        // `scrollback_paging`; older runners are silently skipped.
+        if let Ok(panes) = self.store.list_panes() {
+            for pane in panes {
+                if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+                    continue;
+                }
+                if self.peer_mesh_addr(&pane.server_id).is_some() {
+                    continue;
+                }
+                let Some(endpoint) = pane.runner_socket.as_deref() else {
+                    continue;
+                };
+                let caps = self.ensure_runner_control_caps(endpoint).await;
+                if caps.iter().any(|c| c == CAP_SCROLLBACK_PAGING) {
+                    let _ = send_runner_request(
+                        endpoint,
+                        &RunnerRequest::SetScrollbackLines { lines: clamped },
+                    )
+                    .await;
+                }
+            }
+        }
+        self.emit_event(
+            "daemon.status",
+            "local",
+            format!("terminal scrollback limit set to {clamped} lines"),
+            serde_json::json!({ "terminal_scrollback_lines": clamped }),
+        );
+        self.handle_get_status()
+    }
+
+    pub(crate) async fn handle_read_terminal_history(
+        &self,
+        pane_id: String,
+        before_seq: Option<u64>,
+        limit: u32,
+        generation: Option<u64>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::ReadTerminalHistory {
+                        pane_id,
+                        before_seq,
+                        limit,
+                        generation,
+                    },
+                )
+                .await;
+        }
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
+            };
+        };
+        let caps = self.ensure_runner_control_caps(endpoint).await;
+        if !caps.iter().any(|c| c == CAP_SCROLLBACK_PAGING) {
+            return ClientResponse::Error {
+                code: "unsupported".into(),
+                message: "runner does not support scrollback_paging".into(),
+            };
+        }
+        match send_runner_request(
+            endpoint,
+            &RunnerRequest::ReadHistory {
+                before_seq,
+                limit,
+                generation,
+            },
+        )
+        .await
+        {
+            Ok(RunnerResponse::HistoryPage {
+                lines,
+                total_history_lines,
+                history_generation,
+                has_more,
+            }) => ClientResponse::TerminalHistoryPage {
+                lines,
+                total_history_lines,
+                history_generation,
+                has_more,
+            },
+            Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
+                code: "runner_error".into(),
+                message,
+            },
+            Err(e) => err_resp("runner_unreachable", e),
+            _ => ClientResponse::Error {
+                code: "unsupported".into(),
+                message: "runner does not support ReadHistory".into(),
+            },
+        }
+    }
+
+    pub(crate) async fn handle_search_terminal_history(
+        &self,
+        pane_id: String,
+        query: String,
+        case_sensitive: bool,
+        max_matches: Option<u32>,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
+            return ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("pane {pane_id} not found"),
+            };
+        };
+        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+            return self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::SearchTerminalHistory {
+                        pane_id,
+                        query,
+                        case_sensitive,
+                        max_matches,
+                    },
+                )
+                .await;
+        }
+        let Some(endpoint) = sess.runner_socket.as_deref() else {
+            return ClientResponse::Error {
+                code: "pane_inactive".into(),
+                message: format!("pane {pane_id} has no live runner"),
+            };
+        };
+        let caps = self.ensure_runner_control_caps(endpoint).await;
+        if !caps.iter().any(|c| c == CAP_SCROLLBACK_PAGING) {
+            return ClientResponse::Error {
+                code: "unsupported".into(),
+                message: "runner does not support scrollback_paging".into(),
+            };
+        }
+        match send_runner_request(
+            endpoint,
+            &RunnerRequest::SearchHistory {
+                query,
+                case_sensitive,
+                max_matches,
+            },
+        )
+        .await
+        {
+            Ok(RunnerResponse::SearchMatches {
+                matches,
+                total_history_lines,
+                history_generation,
+                truncated,
+            }) => ClientResponse::TerminalHistorySearchMatches {
+                matches,
+                total_history_lines,
+                history_generation,
+                truncated,
+            },
+            Ok(RunnerResponse::Error { message }) => ClientResponse::Error {
+                code: "runner_error".into(),
+                message,
+            },
+            Err(e) => err_resp("runner_unreachable", e),
+            _ => ClientResponse::Error {
+                code: "unsupported".into(),
+                message: "runner does not support SearchHistory".into(),
+            },
         }
     }
 

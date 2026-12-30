@@ -117,6 +117,7 @@ pub struct SpawnSpec {
     pub env: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
+    pub scrollback_lines: Option<u32>,
 }
 
 /// Incremental OSC 7 (`\x1b]7;file://host/path`) and Windows OSC 9;9 (`\x1b]9;9;path`)
@@ -241,6 +242,7 @@ struct SharedPtyState {
     trailing_probe_due: Option<std::time::Instant>,
     running: bool,
     exit_code: Option<i32>,
+    last_reported_history: Option<(u64, u64)>,
 }
 
 pub struct PtyPaneHost {
@@ -282,6 +284,7 @@ impl PtyPaneHost {
             trailing_probe_due: None,
             running: true,
             exit_code: None,
+            last_reported_history: None,
         }));
         Ok(Self {
             runner_id,
@@ -381,6 +384,9 @@ impl PtyPaneHost {
             st.working_dir = spec.working_dir.to_string_lossy().to_string();
             st.child_pid = child_pid;
             st.pty_started = true;
+            if let Some(limit) = spec.scrollback_lines {
+                st.vt.set_scrollback_lines(limit);
+            }
             st.vt.resize(init_cols, init_rows);
         }
         *self.writer.lock().expect("pty writer lock") = Some(pty_writer);
@@ -483,20 +489,49 @@ impl PtyPaneHost {
             vt_snapshot_supported: true,
             agent_http_addr: Some(self.agent_bridge.addr().to_string()),
             agent_token: Some(self.agent_bridge.token().to_string()),
+            total_history_lines: st.vt.total_history_lines(),
+            history_generation: st.vt.history_generation(),
+            scrollback_limit: st.vt.scrollback_limit(),
         }
     }
 
     pub fn read_output(&self, since_offset: u64) -> RunnerResponse {
         let mut st = self.state.lock().expect("pty state lock");
         let end = st.ring.end_offset();
+        let is_snapshot = end > 0
+            && (since_offset == 0 || since_offset < st.ring.start_offset() || since_offset > end);
         let (data, next_offset) = if end == 0 {
             (Vec::new(), 0)
-        } else if since_offset == 0 || since_offset < st.ring.start_offset() || since_offset > end {
+        } else if is_snapshot {
             // Initial attach/reconnect, evicted offset, or client offset from a prior runner
             // before reboot/crash restore: return a clean, self-contained ANSI VT snapshot.
             (st.vt.serialize_ansi_snapshot(), end)
         } else {
             st.ring.read_since(since_offset)
+        };
+        let cur_total = st.vt.total_history_lines();
+        let cur_gen = st.vt.history_generation();
+        let (total_history_lines, history_generation) = match st.last_reported_history {
+            _ if is_snapshot => {
+                st.last_reported_history = Some((cur_total, cur_gen));
+                (Some(cur_total), Some(cur_gen))
+            }
+            None => {
+                if cur_total > 0 || !data.is_empty() {
+                    st.last_reported_history = Some((cur_total, cur_gen));
+                    (Some(cur_total), Some(cur_gen))
+                } else {
+                    (None, None)
+                }
+            }
+            Some((prev_total, prev_gen)) => {
+                let total_opt = (cur_total != prev_total).then_some(cur_total);
+                let gen_opt = (cur_gen != prev_gen).then_some(cur_gen);
+                if total_opt.is_some() || gen_opt.is_some() {
+                    st.last_reported_history = Some((cur_total, cur_gen));
+                }
+                (total_opt, gen_opt)
+            }
         };
         let exited = !st.running;
         let now = std::time::Instant::now();
@@ -545,7 +580,48 @@ impl PtyPaneHost {
             working_dir,
             detected_agent,
             detected_agent_checked,
+            total_history_lines,
+            history_generation,
         }
+    }
+
+    pub fn read_history(
+        &self,
+        before_seq: Option<u64>,
+        limit: u32,
+        generation: Option<u64>,
+    ) -> RunnerResponse {
+        let st = self.state.lock().expect("pty state lock");
+        let (lines, total_history_lines, history_generation, has_more) =
+            st.vt.read_history_page(before_seq, limit, generation);
+        RunnerResponse::HistoryPage {
+            lines,
+            total_history_lines,
+            history_generation,
+            has_more,
+        }
+    }
+
+    pub fn search_history(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_matches: Option<u32>,
+    ) -> RunnerResponse {
+        let st = self.state.lock().expect("pty state lock");
+        let (matches, total_history_lines, history_generation, truncated) =
+            st.vt.search_history(query, case_sensitive, max_matches);
+        RunnerResponse::SearchMatches {
+            matches,
+            total_history_lines,
+            history_generation,
+            truncated,
+        }
+    }
+
+    pub fn set_scrollback_lines(&self, lines: u32) {
+        let mut st = self.state.lock().expect("pty state lock");
+        st.vt.set_scrollback_lines(lines);
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<(), RunnerError> {
@@ -634,7 +710,7 @@ impl PtyPaneHost {
                         protocol_version: PROTOCOL_VERSION,
                         min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                         app_version: env!("CARGO_PKG_VERSION").to_string(),
-                        control_capabilities: tmate_protocol::default_control_capabilities(),
+                        control_capabilities: tmate_protocol::default_runner_control_capabilities(),
                         runner_id: self.runner_id.clone(),
                     },
                     false,
@@ -669,6 +745,7 @@ impl PtyPaneHost {
                 env,
                 cols,
                 rows,
+                scrollback_lines,
             } => {
                 let spec = SpawnSpec {
                     runner_id: self.runner_id.clone(),
@@ -679,6 +756,7 @@ impl PtyPaneHost {
                     env,
                     cols,
                     rows,
+                    scrollback_lines,
                 };
                 match self.start_pty(spec) {
                     Ok(()) => (RunnerResponse::Ok, false),
@@ -689,6 +767,23 @@ impl PtyPaneHost {
                         false,
                     ),
                 }
+            }
+            RunnerRequest::ReadHistory {
+                before_seq,
+                limit,
+                generation,
+            } => (self.read_history(before_seq, limit, generation), false),
+            RunnerRequest::SearchHistory {
+                query,
+                case_sensitive,
+                max_matches,
+            } => (
+                self.search_history(&query, case_sensitive, max_matches),
+                false,
+            ),
+            RunnerRequest::SetScrollbackLines { lines } => {
+                self.set_scrollback_lines(lines);
+                (RunnerResponse::Ok, false)
             }
             RunnerRequest::AttachAgentBridge => (
                 RunnerResponse::Error {
@@ -1286,6 +1381,7 @@ mod tests {
             env: BTreeMap::new(),
             cols: 80,
             rows: 24,
+            scrollback_lines: None,
         })
         .unwrap();
 
@@ -1360,6 +1456,7 @@ mod tests {
             env: BTreeMap::new(),
             cols: 80,
             rows: 24,
+            scrollback_lines: Some(4000),
         })
         .unwrap();
 

@@ -63,6 +63,9 @@ pub struct TerminalRenderOptions {
     pub search_matches: Vec<SearchMatch>,
     pub active_search_match: Option<usize>,
     pub hovered_link: Option<HoveredLink>,
+    /// Optional pre-composited `(rows, virtual_display_offset)` when viewing paginated runner
+    /// history above the local `TermGrid` window.
+    pub rows_override: Option<(Vec<RenderRow>, usize)>,
 }
 
 /// Event callback signature used by [`TerminalCallbacks`].
@@ -172,12 +175,27 @@ pub fn render_terminal(
     focus_handle: FocusHandle,
     callbacks: TerminalCallbacks,
 ) -> impl IntoElement {
-    let (rows, cursor) = grid.snapshot_rows();
+    let (rows, cursor, display_offset) = if let Some((override_rows, v_offset)) = opts.rows_override
+    {
+        (
+            override_rows,
+            GridCursor {
+                row: 0,
+                col: 0,
+                visible: false,
+                shape: TermCursorShape::Hidden,
+            },
+            v_offset,
+        )
+    } else {
+        let (rows, cursor) = grid.snapshot_rows();
+        (rows, cursor, grid.display_offset())
+    };
     let pointer_cursor = opts.hovered_link.is_some();
     let snapshot = TerminalSnapshot {
         rows,
         cursor,
-        display_offset: grid.display_offset(),
+        display_offset,
         cols: grid.cols(),
         font: opts.font,
         font_size: opts.font_size,
