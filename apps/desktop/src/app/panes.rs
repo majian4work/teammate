@@ -2174,6 +2174,35 @@ impl TmateApp {
         cx.notify();
     }
 
+    pub(crate) fn set_terminal_scrollback_lines(&mut self, lines: u32, cx: &mut Context<Self>) {
+        let clamped = tmate_protocol::clamp_scrollback_lines(lines);
+        if self.terminal_scrollback_lines == clamped {
+            return;
+        }
+        self.terminal_scrollback_lines = clamped;
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.set_terminal_scrollback_lines(clamped)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(status) = res {
+                    let applied = status
+                        .terminal_scrollback_lines
+                        .map(tmate_protocol::clamp_scrollback_lines)
+                        .unwrap_or(clamped);
+                    this.terminal_scrollback_lines = applied;
+                    this.snapshot.status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn copy_terminal_selection(
         &mut self,
         pane_id: &str,

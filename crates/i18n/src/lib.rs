@@ -192,6 +192,9 @@ pub enum TextKey {
     SettingsAboutReleases,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
+    TerminalScrollbackLinesSetting,
+    TerminalScrollbackLinesNote,
+    TerminalScrollbackLinesUnit,
     LabsSection,
     LabsPrsDesc,
     LabsSyncDesc,
@@ -1008,6 +1011,19 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Adjust the embedded terminal font size (takes effect immediately)"
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）",
+
+        (Locale::En, TextKey::TerminalScrollbackLinesSetting) => "Terminal Scrollback",
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesSetting) => "终端回滚历史",
+
+        (Locale::En, TextKey::TerminalScrollbackLinesNote) => {
+            "Lines kept per terminal runner (1,000–50,000)"
+        }
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesNote) => {
+            "每个终端 runner 保留的历史行数（1,000–50,000）"
+        }
+
+        (Locale::En, TextKey::TerminalScrollbackLinesUnit) => "lines",
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesUnit) => "行",
 
         (Locale::En, TextKey::LabsSection) => "Labs",
         (Locale::ZhCn, TextKey::LabsSection) => "实验室",

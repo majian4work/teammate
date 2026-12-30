@@ -1231,6 +1231,8 @@ pub struct TmateApp {
     pub(crate) terminal_font: Font,
     pub(crate) terminal_font_size: f32,
     pub(crate) terminal_font_size_input: Entity<InputState>,
+    pub(crate) terminal_scrollback_lines: u32,
+    pub(crate) terminal_scrollback_lines_input: Entity<InputState>,
     pub(crate) term_search_open: bool,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
@@ -1612,6 +1614,29 @@ impl TmateApp {
                         this.set_terminal_font_size(parsed, cx);
                     }
                     let formatted = format!("{:.0}", this.terminal_font_size);
+                    if raw != formatted {
+                        entity.update(cx, |st, cx| {
+                            st.set_value(formatted, window, cx);
+                        });
+                    }
+                }
+            },
+        );
+
+        let terminal_scrollback_lines = tmate_protocol::DEFAULT_SCROLLBACK_LINES;
+        let terminal_scrollback_lines_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(terminal_scrollback_lines.to_string())
+        });
+        let terminal_scrollback_lines_sub = cx.subscribe_in(
+            &terminal_scrollback_lines_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = entity.read(cx).value().to_string();
+                    if let Ok(parsed) = raw.trim().replace([',', '_', ' '], "").parse::<u32>() {
+                        this.set_terminal_scrollback_lines(parsed, cx);
+                    }
+                    let formatted = this.terminal_scrollback_lines.to_string();
                     if raw != formatted {
                         entity.update(cx, |st, cx| {
                             st.set_value(formatted, window, cx);
@@ -2072,6 +2097,8 @@ impl TmateApp {
             terminal_font,
             terminal_font_size,
             terminal_font_size_input,
+            terminal_scrollback_lines,
+            terminal_scrollback_lines_input,
             term_search_open: false,
             term_search_input,
             term_search_matches: Vec::new(),
@@ -2213,6 +2240,7 @@ impl TmateApp {
                 team_new_name_sub,
                 team_new_member_filter_sub,
                 terminal_font_size_sub,
+                terminal_scrollback_lines_sub,
                 files_filter_sub,
                 shortcuts_search_sub,
                 quick_switcher_sub,
@@ -2230,6 +2258,17 @@ impl TmateApp {
             Ok(snap) => {
                 app.local_protocol_mismatch = None;
                 app.sync_tabs_with_snapshot(&snap);
+                if let Some(lines) = snap
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.terminal_scrollback_lines)
+                {
+                    let clamped = tmate_protocol::clamp_scrollback_lines(lines);
+                    app.terminal_scrollback_lines = clamped;
+                    app.terminal_scrollback_lines_input.update(cx, |st, cx| {
+                        st.set_value(clamped.to_string(), window, cx);
+                    });
+                }
                 app.snapshot = snap;
             }
             Err(tmate_client::ClientError::ProtocolMismatch {
