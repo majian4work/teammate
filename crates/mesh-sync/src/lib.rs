@@ -2198,7 +2198,7 @@ impl MeshSyncEngine {
 
     async fn sync_one_peer(
         &self,
-        mut peer: ServerRecord,
+        peer: ServerRecord,
         exportable: Vec<ServerRecord>,
     ) -> MeshSyncSummary {
         let mut summary = MeshSyncSummary::default();
@@ -2247,22 +2247,20 @@ impl MeshSyncEngine {
                     );
                     if is_foreign {
                         if peer.status != ServerStatus::Foreign
-                            && !self.is_peer_forgotten(&peer)
-                            && self.store.get_server(&peer.id).ok().flatten().is_some()
+                            && self
+                                .update_peer_liveness(&peer, ServerStatus::Foreign, false)
+                                .is_some()
                         {
-                            peer.status = ServerStatus::Foreign;
-                            let _ = self.store.upsert_server(&peer);
                             summary.status_changed = true;
                         }
                         summary.peers_foreign = 1;
                     } else {
                         self.record_peer_failure(&peer_addr);
                         if peer.status != ServerStatus::Offline
-                            && !self.is_peer_forgotten(&peer)
-                            && self.store.get_server(&peer.id).ok().flatten().is_some()
+                            && self
+                                .update_peer_liveness(&peer, ServerStatus::Offline, false)
+                                .is_some()
                         {
-                            peer.status = ServerStatus::Offline;
-                            let _ = self.store.upsert_server(&peer);
                             summary.status_changed = true;
                         }
                         summary.peers_offline = 1;
@@ -2272,11 +2270,10 @@ impl MeshSyncEngine {
                 Ok(Err(_)) | Err(_) => {
                     self.record_peer_failure(&peer_addr);
                     if peer.status != ServerStatus::Offline
-                        && !self.is_peer_forgotten(&peer)
-                        && self.store.get_server(&peer.id).ok().flatten().is_some()
+                        && self
+                            .update_peer_liveness(&peer, ServerStatus::Offline, false)
+                            .is_some()
                     {
-                        peer.status = ServerStatus::Offline;
-                        let _ = self.store.upsert_server(&peer);
                         summary.status_changed = true;
                     }
                     summary.peers_offline = 1;
@@ -5201,6 +5198,96 @@ mod tests {
         assert_eq!(
             seeded.capabilities.os, "windows",
             "relayed record should still seed capabilities when none are stored yet"
+        );
+    }
+
+    #[tokio::test]
+    async fn hello_gate_failure_does_not_revert_concurrent_capability_update() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let peer_nid = id_peer.node_id.clone();
+
+        // Listener accepts Hello, simulates a concurrent inbound capability update landing in
+        // `store` during the Hello window, then replies with an epoch-0 (pre-Epoch-1) HelloAck so
+        // the pre-gossip L0 Hello gate classifies the peer as Foreign and writes back liveness.
+        let (listener, peer_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_peer)
+                .await
+                .unwrap();
+        let store_during_hello = store.clone();
+        let peer_nid_srv = peer_nid.clone();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_frame::<_, MeshFrame>(&mut sock).await;
+                if let Ok(Some(mut cur)) = store_during_hello.get_server("hello-win-peer") {
+                    cur.daemon_version = Some("0.4.2".into());
+                    cur.capabilities.mesh_capabilities =
+                        vec![tmate_domain::MESH_CAP_WORKSPACE_RENAME.into()];
+                    let _ = store_during_hello.upsert_server(&cur);
+                }
+                let _ = write_frame(
+                    &mut sock,
+                    &MeshFrame::HelloAck {
+                        epoch: 0,
+                        l0_version: 0,
+                        l0_supported: L0_SUPPORTED,
+                        protocol_version: 1,
+                        min_supported_protocol: 1,
+                        app_version: "0.2.4".into(),
+                        node_id: peer_nid_srv,
+                        control_capabilities: Vec::new(),
+                        assigned_server_slug: None,
+                        control_only: false,
+                        reason: None,
+                    },
+                )
+                .await;
+            }
+        });
+
+        store
+            .upsert_server(&ServerRecord {
+                id: "hello-win-peer".into(),
+                node_id: Some(peer_nid),
+                display_name: "hello-win-peer".into(),
+                server_slug: Some("hello-win-peer".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(peer_addr.to_string()),
+                daemon_version: Some("0.4.0".into()),
+                capabilities: ServerCapabilities {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    hostname: "hello-win-peer".into(),
+                    mesh_capabilities: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.2".into(), store.clone()).unwrap();
+        // Do NOT mark peer compatible so `sync_one_peer` enters the pre-gossip L0 Hello gate.
+        let summary = engine.sync_all_peers_force().await.unwrap();
+        server_task.abort();
+
+        assert_eq!(summary.peers_foreign, 1);
+        assert!(summary.status_changed);
+        let after = store.get_server("hello-win-peer").unwrap().unwrap();
+        assert_eq!(after.status, ServerStatus::Foreign);
+        assert_eq!(
+            after.daemon_version.as_deref(),
+            Some("0.4.2"),
+            "pre-gossip Hello gate must not revert daemon_version merged during the Hello window"
+        );
+        assert!(
+            after
+                .capabilities
+                .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME),
+            "pre-gossip Hello gate must not revert mesh_capabilities merged during the Hello window"
         );
     }
 }
