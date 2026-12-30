@@ -70,7 +70,18 @@ async fn remote_viewer_receives_owner_push_invalidation_over_mesh() {
         daemon_binary: None,
     });
 
-    // Pair viewer -> owner over mTLS Mesh.
+    // Create a real workspace on the owner daemon and sync it to the viewer so the viewer
+    // recognizes `owner-node` as the authoritative workspace owner.
+    let ws = client_o
+        .scan_workspace(
+            "local".into(),
+            watched_dir.to_string_lossy().into_owned(),
+            Some("project".into()),
+        )
+        .await
+        .expect("scan workspace on owner");
+
+    // Pair viewer -> owner over mTLS Mesh and sync workspace metadata.
     let (token, owner_mesh_addr) = client_o.create_join_token().await.unwrap();
     client_v.join_peer(owner_mesh_addr, token).await.unwrap();
     let _ = client_v.sync_mesh_now().await;
@@ -86,7 +97,7 @@ async fn remote_viewer_receives_owner_push_invalidation_over_mesh() {
     // Viewer subscribes to owner's `project/src` directory via Mesh forwarding.
     client_v
         .watch_workspace_files(
-            "ws-remote-demo".into(),
+            ws.id.clone(),
             watched_dir.to_string_lossy().into_owned(),
             Some("owner-node".into()),
             "src".into(),
@@ -117,20 +128,59 @@ async fn remote_viewer_receives_owner_push_invalidation_over_mesh() {
         }
     }
     let ev = received.expect("viewer should receive workspace.files_changed invalidation");
-    assert_eq!(ev.entity_id, "ws-remote-demo");
+    assert_eq!(ev.entity_id, ws.id);
     assert_eq!(
         ev.payload.get("workspace_id").and_then(|v| v.as_str()),
-        Some("ws-remote-demo")
+        Some(ws.id.as_str())
     );
     assert_eq!(
         ev.payload.get("rel_dir").and_then(|v| v.as_str()),
         Some("src")
     );
 
+    // Non-owner peer (and unknown/local workspaces) must be rejected by inbound owner check.
+    let forged_unknown = engine_v
+        .handle_mesh_frame(
+            tmate_protocol::MeshFrame::WorkspaceFilesChanged {
+                workspace_id: "ws-does-not-exist".into(),
+                rel_dir: "src".into(),
+            },
+            Some(&engine_o.node_id),
+        )
+        .await;
+    assert!(
+        matches!(
+            forged_unknown,
+            tmate_protocol::MeshFrame::Unsupported { .. }
+        ),
+        "expected Unsupported for unknown workspace, got {forged_unknown:?}"
+    );
+    let local_ws = client_v
+        .scan_workspace(
+            "local".into(),
+            tmp_viewer.path().to_string_lossy().into_owned(),
+            Some("local-only".into()),
+        )
+        .await
+        .expect("scan local workspace on viewer");
+    let forged_local = engine_v
+        .handle_mesh_frame(
+            tmate_protocol::MeshFrame::WorkspaceFilesChanged {
+                workspace_id: local_ws.id.clone(),
+                rel_dir: String::new(),
+            },
+            Some(&engine_o.node_id),
+        )
+        .await;
+    assert!(
+        matches!(forged_local, tmate_protocol::MeshFrame::Unsupported { .. }),
+        "expected Unsupported when remote peer claims local workspace, got {forged_local:?}"
+    );
+
     // Unwatch cleanly over Mesh.
     client_v
         .unwatch_workspace_files(
-            "ws-remote-demo".into(),
+            ws.id,
             Some("owner-node".into()),
             "src".into(),
             "desktop-viewer-1".into(),

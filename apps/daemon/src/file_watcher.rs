@@ -23,6 +23,14 @@ pub const DEFAULT_LEASE_SECS: u64 = 60;
 pub const MIN_LEASE_SECS: u64 = 1;
 pub const MAX_LEASE_SECS: u64 = 180;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 300;
+/// Maximum time a continuous burst of events can delay an invalidation (prevents debounce starvation).
+pub const DEFAULT_MAX_WAIT_MS: u64 = 1000;
+
+#[cfg(unix)]
+fn read_dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WatchKey {
@@ -57,10 +65,19 @@ struct WatcherInner {
     entries: HashMap<WatchKey, WatchEntry>,
     /// Reverse index: canonical watched directory -> active `WatchKey`s referencing it.
     dir_to_keys: HashMap<PathBuf, HashSet<WatchKey>>,
+    /// Directories currently attached to `os_watcher` (removed if the directory is deleted on disk
+    /// so the next renewal cleanly re-attaches after recreation).
+    os_attached_dirs: HashSet<PathBuf>,
+    /// On Unix, `(dev, ino)` captured when `os_watcher.watch` succeeded so a fast delete+recreate
+    /// between events still triggers a re-watch on renewal.
+    #[cfg(unix)]
+    dir_identities: HashMap<PathBuf, (u64, u64)>,
     /// Lazily instantiated OS watcher; `None` when `dir_to_keys` is empty (0% idle CPU).
     os_watcher: Option<RecommendedWatcher>,
     /// Active trailing debounce generation per `WatchKey`.
     debounce_gen: HashMap<WatchKey, u64>,
+    /// Start instant of the current coalesced burst per `WatchKey` (enforces `max_wait`).
+    debounce_burst_start: HashMap<WatchKey, Instant>,
     /// Active debounce timers to abort cleanly if the key is unwatched.
     debounce_tasks: HashMap<WatchKey, tokio::task::JoinHandle<()>>,
 }
@@ -70,8 +87,12 @@ impl WatcherInner {
         Self {
             entries: HashMap::new(),
             dir_to_keys: HashMap::new(),
+            os_attached_dirs: HashSet::new(),
+            #[cfg(unix)]
+            dir_identities: HashMap::new(),
             os_watcher: None,
             debounce_gen: HashMap::new(),
+            debounce_burst_start: HashMap::new(),
             debounce_tasks: HashMap::new(),
         }
     }
@@ -84,11 +105,14 @@ impl WatcherInner {
     }
 }
 
+type RawWatchEvent = (EventKind, Vec<PathBuf>);
+
 pub struct WorkspaceFileWatcher {
     inner: Arc<Mutex<WatcherInner>>,
     debounce: Duration,
+    max_wait: Duration,
     on_invalidate: InvalidationCallback,
-    event_tx: tokio::sync::mpsc::UnboundedSender<Vec<PathBuf>>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<RawWatchEvent>,
     reaper_wake: Arc<Notify>,
     max_watches: usize,
 }
@@ -142,22 +166,39 @@ pub fn resolve_watch_dir(working_dir: &Path, rel_dir: &str) -> Result<(String, P
 
 impl WorkspaceFileWatcher {
     pub fn new(on_invalidate: InvalidationCallback) -> Arc<Self> {
-        Self::new_with_config(
+        Self::new_with_timing(
             Duration::from_millis(DEFAULT_DEBOUNCE_MS),
+            Duration::from_millis(DEFAULT_MAX_WAIT_MS),
             MAX_CONCURRENT_WATCHES,
             on_invalidate,
         )
     }
 
+    #[cfg(test)]
     pub fn new_with_config(
         debounce: Duration,
         max_watches: usize,
         on_invalidate: InvalidationCallback,
     ) -> Arc<Self> {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
+        Self::new_with_timing(
+            debounce,
+            Duration::from_millis(DEFAULT_MAX_WAIT_MS).max(debounce),
+            max_watches,
+            on_invalidate,
+        )
+    }
+
+    pub fn new_with_timing(
+        debounce: Duration,
+        max_wait: Duration,
+        max_watches: usize,
+        on_invalidate: InvalidationCallback,
+    ) -> Arc<Self> {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<RawWatchEvent>();
         let watcher = Arc::new(Self {
             inner: Arc::new(Mutex::new(WatcherInner::new())),
             debounce,
+            max_wait: max_wait.max(debounce),
             on_invalidate,
             event_tx,
             reaper_wake: Arc::new(Notify::new()),
@@ -167,11 +208,11 @@ impl WorkspaceFileWatcher {
         // Event-driven debounce dispatcher (blocks on channel recv -> 0% CPU when idle).
         let weak_events = Arc::downgrade(&watcher);
         tokio::spawn(async move {
-            while let Some(paths) = event_rx.recv().await {
+            while let Some((kind, paths)) = event_rx.recv().await {
                 let Some(this) = weak_events.upgrade() else {
                     break;
                 };
-                this.handle_raw_paths(paths);
+                this.handle_raw_paths(kind, paths);
             }
         });
 
@@ -267,7 +308,12 @@ impl WorkspaceFileWatcher {
                     e.viewers.insert(viewer, expires_at);
                 }
             } else {
-                entry.viewers.insert(viewer, expires_at);
+                // Re-attach the OS watch if the directory was deleted and recreated since the
+                // previous lease (e.g. `rm -rf dist && mkdir dist` or `git checkout`).
+                Self::ensure_os_watch_locked(&mut inner, &self.event_tx, &abs_dir)?;
+                if let Some(e) = inner.entries.get_mut(&key) {
+                    e.viewers.insert(viewer, expires_at);
+                }
             }
             drop(inner);
             self.reaper_wake.notify_one();
@@ -404,40 +450,78 @@ impl WorkspaceFileWatcher {
                 handle.abort();
             }
             inner.debounce_gen.remove(key);
+            inner.debounce_burst_start.remove(key);
             Self::detach_key_from_dir_locked(inner, &removed.abs_dir, key);
         }
     }
 
+    fn dir_identity_changed(inner: &WatcherInner, abs_dir: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            match (
+                inner.dir_identities.get(abs_dir).copied(),
+                read_dir_identity(abs_dir),
+            ) {
+                (Some(prev), Some(curr)) => prev != curr,
+                (Some(_), None) => true,
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (inner, abs_dir);
+            false
+        }
+    }
+
+    fn ensure_os_watch_locked(
+        inner: &mut WatcherInner,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<RawWatchEvent>,
+        abs_dir: &Path,
+    ) -> Result<(), String> {
+        let was_attached = inner.os_attached_dirs.contains(abs_dir);
+        let identity_changed = was_attached && Self::dir_identity_changed(inner, abs_dir);
+        if was_attached && !identity_changed {
+            return Ok(());
+        }
+        if inner.os_watcher.is_none() {
+            let tx = event_tx.clone();
+            let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                let Ok(ev) = res else {
+                    return;
+                };
+                if matches!(ev.kind, EventKind::Access(_)) {
+                    return;
+                }
+                if !ev.paths.is_empty() {
+                    let _ = tx.send((ev.kind, ev.paths));
+                }
+            })
+            .map_err(|e| format!("failed to initialize filesystem watcher: {e}"))?;
+            inner.os_watcher = Some(watcher);
+        }
+        if let Some(w) = inner.os_watcher.as_mut() {
+            if identity_changed {
+                let _ = w.unwatch(abs_dir);
+            }
+            w.watch(abs_dir, RecursiveMode::NonRecursive)
+                .map_err(|e| format!("failed to watch directory {}: {e}", abs_dir.display()))?;
+        }
+        inner.os_attached_dirs.insert(abs_dir.to_path_buf());
+        #[cfg(unix)]
+        if let Some(id) = read_dir_identity(abs_dir) {
+            inner.dir_identities.insert(abs_dir.to_path_buf(), id);
+        }
+        Ok(())
+    }
+
     fn attach_key_to_dir_locked(
         inner: &mut WatcherInner,
-        event_tx: &tokio::sync::mpsc::UnboundedSender<Vec<PathBuf>>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<RawWatchEvent>,
         abs_dir: &Path,
         key: &WatchKey,
     ) -> Result<(), String> {
-        let need_os_watch = !inner.dir_to_keys.contains_key(abs_dir);
-        if need_os_watch {
-            if inner.os_watcher.is_none() {
-                let tx = event_tx.clone();
-                let watcher =
-                    notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                        let Ok(ev) = res else {
-                            return;
-                        };
-                        if matches!(ev.kind, EventKind::Access(_)) {
-                            return;
-                        }
-                        if !ev.paths.is_empty() {
-                            let _ = tx.send(ev.paths);
-                        }
-                    })
-                    .map_err(|e| format!("failed to initialize filesystem watcher: {e}"))?;
-                inner.os_watcher = Some(watcher);
-            }
-            if let Some(w) = inner.os_watcher.as_mut() {
-                w.watch(abs_dir, RecursiveMode::NonRecursive)
-                    .map_err(|e| format!("failed to watch directory {}: {e}", abs_dir.display()))?;
-            }
-        }
+        Self::ensure_os_watch_locked(inner, event_tx, abs_dir)?;
         inner
             .dir_to_keys
             .entry(abs_dir.to_path_buf())
@@ -455,6 +539,9 @@ impl WorkspaceFileWatcher {
         };
         if remove_dir {
             inner.dir_to_keys.remove(abs_dir);
+            inner.os_attached_dirs.remove(abs_dir);
+            #[cfg(unix)]
+            inner.dir_identities.remove(abs_dir);
             if let Some(w) = inner.os_watcher.as_mut() {
                 let _ = w.unwatch(abs_dir);
             }
@@ -465,18 +552,31 @@ impl WorkspaceFileWatcher {
         }
     }
 
-    fn handle_raw_paths(self: &Arc<Self>, paths: Vec<PathBuf>) {
+    fn handle_raw_paths(self: &Arc<Self>, kind: EventKind, paths: Vec<PathBuf>) {
         let affected_keys: HashSet<WatchKey> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut matched = HashSet::new();
+            let mut removed_dirs = Vec::new();
             for p in paths {
                 if let Some(keys) = inner.dir_to_keys.get(&p) {
                     matched.extend(keys.iter().cloned());
+                    if matches!(kind, EventKind::Remove(_)) || !p.is_dir() {
+                        removed_dirs.push(p.clone());
+                    }
                 }
                 if let Some(parent) = p.parent()
                     && let Some(keys) = inner.dir_to_keys.get(parent)
                 {
                     matched.extend(keys.iter().cloned());
+                }
+            }
+            for dir in removed_dirs {
+                if inner.os_attached_dirs.remove(&dir) {
+                    #[cfg(unix)]
+                    inner.dir_identities.remove(&dir);
+                    if let Some(w) = inner.os_watcher.as_mut() {
+                        let _ = w.unwatch(&dir);
+                    }
                 }
             }
             matched
@@ -487,62 +587,89 @@ impl WorkspaceFileWatcher {
         }
     }
 
-    fn schedule_debounced_emit(self: &Arc<Self>, key: WatchKey) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let next_gen = inner
-            .debounce_gen
-            .entry(key.clone())
-            .and_modify(|g| *g = g.wrapping_add(1))
-            .or_insert(1);
-        let my_gen = *next_gen;
-        if let Some(prev) = inner.debounce_tasks.remove(&key) {
-            prev.abort();
+    fn collect_invalidation_locked(
+        inner: &mut WatcherInner,
+        key: &WatchKey,
+        now: Instant,
+    ) -> Option<WatchInvalidation> {
+        Self::purge_expired_locked(inner, now);
+        let entry = inner.entries.get(key)?;
+        let mut has_local = false;
+        let mut remotes = HashSet::new();
+        for vk in entry.viewers.keys() {
+            match &vk.viewer_node_id {
+                None => has_local = true,
+                Some(node_id) if !node_id.is_empty() => {
+                    remotes.insert(node_id.clone());
+                }
+                _ => {}
+            }
         }
-        let weak = Arc::downgrade(self);
-        let debounce = self.debounce;
-        let key_clone = key.clone();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(debounce).await;
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
-            let invalidation = {
-                let mut inner = this.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.debounce_gen.get(&key_clone).copied() != Some(my_gen) {
-                    return;
-                }
-                inner.debounce_tasks.remove(&key_clone);
-                let now = Instant::now();
-                Self::purge_expired_locked(&mut inner, now);
-                let Some(entry) = inner.entries.get(&key_clone) else {
-                    return;
-                };
-                let mut has_local = false;
-                let mut remotes = HashSet::new();
-                for vk in entry.viewers.keys() {
-                    match &vk.viewer_node_id {
-                        None => has_local = true,
-                        Some(node_id) if !node_id.is_empty() => {
-                            remotes.insert(node_id.clone());
+        if !has_local && remotes.is_empty() {
+            return None;
+        }
+        let mut remote_viewer_nodes: Vec<String> = remotes.into_iter().collect();
+        remote_viewer_nodes.sort();
+        Some(WatchInvalidation {
+            workspace_id: key.workspace_id.clone(),
+            rel_dir: key.rel_dir.clone(),
+            has_local_viewer: has_local,
+            remote_viewer_nodes,
+        })
+    }
+
+    fn schedule_debounced_emit(self: &Arc<Self>, key: WatchKey) {
+        let now = Instant::now();
+        let immediate = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let burst_start = *inner.debounce_burst_start.entry(key.clone()).or_insert(now);
+            let max_deadline = burst_start + self.max_wait;
+            let next_gen = inner
+                .debounce_gen
+                .entry(key.clone())
+                .and_modify(|g| *g = g.wrapping_add(1))
+                .or_insert(1);
+            let my_gen = *next_gen;
+            if let Some(prev) = inner.debounce_tasks.remove(&key) {
+                prev.abort();
+            }
+
+            if now >= max_deadline {
+                // Burst hit max_wait: flush immediately so continuous filesystem activity
+                // (e.g. `cargo build`) can never starve invalidation timers.
+                inner.debounce_burst_start.remove(&key);
+                Self::collect_invalidation_locked(&mut inner, &key, now)
+            } else {
+                let fire_at = (now + self.debounce).min(max_deadline);
+                let sleep_dur = fire_at.saturating_duration_since(now);
+                let weak = Arc::downgrade(self);
+                let key_clone = key.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(sleep_dur).await;
+                    let Some(this) = weak.upgrade() else {
+                        return;
+                    };
+                    let invalidation = {
+                        let mut inner = this.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if inner.debounce_gen.get(&key_clone).copied() != Some(my_gen) {
+                            return;
                         }
-                        _ => {}
+                        inner.debounce_tasks.remove(&key_clone);
+                        inner.debounce_burst_start.remove(&key_clone);
+                        Self::collect_invalidation_locked(&mut inner, &key_clone, Instant::now())
+                    };
+                    if let Some(inv) = invalidation {
+                        (this.on_invalidate)(inv);
                     }
-                }
-                if !has_local && remotes.is_empty() {
-                    return;
-                }
-                let mut remote_viewer_nodes: Vec<String> = remotes.into_iter().collect();
-                remote_viewer_nodes.sort();
-                WatchInvalidation {
-                    workspace_id: key_clone.workspace_id.clone(),
-                    rel_dir: key_clone.rel_dir.clone(),
-                    has_local_viewer: has_local,
-                    remote_viewer_nodes,
-                }
-            };
-            (this.on_invalidate)(invalidation);
-        });
-        inner.debounce_tasks.insert(key, handle);
+                });
+                inner.debounce_tasks.insert(key, handle);
+                None
+            }
+        };
+
+        if let Some(inv) = immediate {
+            (self.on_invalidate)(inv);
+        }
     }
 }
 
@@ -692,5 +819,106 @@ mod tests {
             .watch("ws-1", dir.path(), "d3", "v", None, None)
             .expect_err("cap must reject 3rd watch");
         assert!(err.contains("limit reached"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn reattaches_os_watch_after_watched_directory_deleted_and_recreated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dist = dir.path().join("dist");
+        std::fs::create_dir_all(&dist).expect("create dist");
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchInvalidation>();
+        let watcher = WorkspaceFileWatcher::new_with_timing(
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+            MAX_CONCURRENT_WATCHES,
+            Arc::new(move |inv| {
+                let _ = tx.send(inv);
+            }),
+        );
+
+        watcher
+            .watch(
+                "ws-recreate",
+                dir.path(),
+                "dist",
+                "viewer-a",
+                None,
+                Some(60),
+            )
+            .expect("initial watch");
+
+        // Delete and recreate the watched directory (e.g. `rm -rf dist && mkdir dist`).
+        std::fs::remove_dir_all(&dist).expect("remove dist");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Drain any invalidation triggered by the removal itself.
+        while rx.try_recv().is_ok() {}
+
+        std::fs::create_dir_all(&dist).expect("recreate dist");
+        // Renew lease for the same `(workspace_id, rel_dir)` — must re-attach OS watch.
+        watcher
+            .watch(
+                "ws-recreate",
+                dir.path(),
+                "dist",
+                "viewer-a",
+                None,
+                Some(60),
+            )
+            .expect("renew watch after recreate");
+
+        std::fs::write(dist.join("bundle.js"), "console.log(1);").expect("write recreated file");
+
+        let inv = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("invalidation after dir recreate timed out")
+            .expect("channel open");
+        assert_eq!(inv.workspace_id, "ws-recreate");
+        assert_eq!(inv.rel_dir, "dist");
+        assert!(inv.has_local_viewer);
+    }
+
+    #[tokio::test]
+    async fn continuous_activity_emits_at_least_once_per_max_wait_without_starving() {
+        assert!(
+            DEFAULT_MAX_WAIT_MS <= 1000,
+            "default max_wait must be <= 1s to guarantee >= 1 invalidation/sec"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchInvalidation>();
+        // Trailing debounce = 300ms, max_wait = 500ms. Writing every 60ms would starve a
+        // trailing-only debouncer forever, but max_wait must flush >= 2 times within 1.3s.
+        let watcher = WorkspaceFileWatcher::new_with_timing(
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+            MAX_CONCURRENT_WATCHES,
+            Arc::new(move |inv| {
+                let _ = tx.send(inv);
+            }),
+        );
+
+        watcher
+            .watch("ws-burst", dir.path(), "", "viewer-a", None, Some(60))
+            .expect("watch");
+
+        let target = dir.path().join("build.log");
+        let start = Instant::now();
+        let mut i = 0u32;
+        while start.elapsed() < Duration::from_millis(1250) {
+            std::fs::write(&target, format!("tick {i}\n")).expect("write");
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+
+        // Collect all invalidations emitted during the continuous write window (+ short settle).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut count = 0usize;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert!(
+            count >= 2,
+            "expected at least 2 invalidations during 1.25s continuous activity (max_wait=500ms), got {count}"
+        );
     }
 }
