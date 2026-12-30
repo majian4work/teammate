@@ -219,9 +219,11 @@ impl TmateApp {
                                         .gap_2()
                                         .items_center()
                                         .child(
-                                            Icon::new(IconName::PanelRight)
-                                                .size(px(13.0))
-                                                .text_color(muted),
+                                            Icon::new(
+                                                gpui_kit::assets::IconName::SquareSplitHorizontal,
+                                            )
+                                            .size(px(13.0))
+                                            .text_color(muted),
                                         )
                                         .child(t(loc, TextKey::SplitPaneRight)),
                                 )
@@ -257,9 +259,11 @@ impl TmateApp {
                                         .gap_2()
                                         .items_center()
                                         .child(
-                                            Icon::new(IconName::PanelBottom)
-                                                .size(px(13.0))
-                                                .text_color(muted),
+                                            Icon::new(
+                                                gpui_kit::assets::IconName::SquareSplitVertical,
+                                            )
+                                            .size(px(13.0))
+                                            .text_color(muted),
                                         )
                                         .child(t(loc, TextKey::SplitPaneDown)),
                                 )
@@ -863,6 +867,27 @@ impl TmateApp {
             let is_zoomed =
                 self.selected_pane_id.is_some() && self.zoomed_pane_id == self.selected_pane_id;
 
+            let tooltip_with_hint = |label: &str, action: crate::keymap::ActionId| -> String {
+                let hint = self.keymap.hint_for(action);
+                if hint.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label} ({hint})")
+                }
+            };
+            let split_right_tooltip = tooltip_with_hint(
+                t(loc, TextKey::SplitPaneRight),
+                crate::keymap::ActionId::PaneSplitRight,
+            );
+            let split_down_tooltip = tooltip_with_hint(
+                t(loc, TextKey::SplitPaneDown),
+                crate::keymap::ActionId::PaneSplitDown,
+            );
+            let zoom_tooltip = tooltip_with_hint(
+                t(loc, TextKey::PaneZoomToggle),
+                crate::keymap::ActionId::PaneZoom,
+            );
+
             let header_actions = h_flex()
                 .flex_shrink_0()
                 .pr(px(6.0))
@@ -876,8 +901,8 @@ impl TmateApp {
                         Button::new("btn-split-row")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::PanelRight)
-                            .tooltip(t(loc, TextKey::SplitPaneRight))
+                            .icon(gpui_kit::assets::IconName::SquareSplitHorizontal)
+                            .tooltip(split_right_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
                                 window.focus(&this.term_focus_handle, cx);
@@ -887,8 +912,8 @@ impl TmateApp {
                         Button::new("btn-split-col")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::PanelBottom)
-                            .tooltip(t(loc, TextKey::SplitPaneDown))
+                            .icon(gpui_kit::assets::IconName::SquareSplitVertical)
+                            .tooltip(split_down_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
                                 window.focus(&this.term_focus_handle, cx);
@@ -906,7 +931,7 @@ impl TmateApp {
                             } else {
                                 IconName::Maximize
                             })
-                            .tooltip(t(loc, TextKey::PaneZoomToggle))
+                            .tooltip(zoom_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_zoom_selected_pane(cx);
                                 window.focus(&this.term_focus_handle, cx);
