@@ -962,34 +962,53 @@ impl TmatedEngine {
         }
     }
 
-    /// Recover owner-side non-terminal dispatches persisted in SQLite after a daemon restart.
+    /// Recover non-terminal dispatches persisted in SQLite after a daemon restart.
     ///
+    /// Local-owned dispatches:
     /// - Target pane missing or no longer running -> mark `Failed` with
     ///   `error_code = "daemon_restarted_target_gone"`.
     /// - Target pane alive & `Queued` -> re-enqueue with persisted `payload_full` (deduplicated).
-    /// - Target pane alive & `Sent`/`Running`/`Undelivered` -> re-attach watcher loop without
-    ///   re-sending the payload.
+    /// - Target pane alive & `DispatchMode::Context` in `Sent`/`Undelivered` -> re-enqueue
+    ///   `payload_full` into the in-memory `AgentControlPlane` context queue (which is lost on
+    ///   daemon restart) and re-attach the completion watcher.
+    /// - Target pane alive & `DispatchMode::Pty` in `Sent`/`Running`/`Undelivered` (or `Context`
+    ///   already `Running`) -> re-attach watcher loop without re-sending the payload.
+    ///
+    /// Remote-owned dispatches (non-owner mirror):
+    /// - Trigger an async reconciliation pull (`GetDispatch`) from each remote owner so updates
+    ///   missed while offline/restarting converge cleanly.
     pub(crate) fn recover_inflight_dispatches(&self) {
-        let Ok(all) = self.store.list_dispatches(None, None, 200) else {
+        let Ok(all) = self.store.list_non_terminal_dispatches() else {
             return;
         };
-        let mut inflight: Vec<Dispatch> = all
-            .into_iter()
-            .filter(|d| {
-                !d.status.is_terminal()
-                    && (d.resolved_server_id == "local"
-                        || canonicalize_server_id(&d.resolved_server_id, &self.node_id)
-                            == self.node_id)
-            })
-            .collect();
-        if inflight.is_empty() {
+        let mut local_inflight: Vec<Dispatch> = Vec::new();
+        let mut has_remote_inflight = false;
+        for d in all {
+            if d.status.is_terminal() {
+                continue;
+            }
+            let is_local_owner = d.resolved_server_id == "local"
+                || canonicalize_server_id(&d.resolved_server_id, &self.node_id) == self.node_id;
+            if is_local_owner {
+                local_inflight.push(d);
+            } else {
+                has_remote_inflight = true;
+            }
+        }
+        if has_remote_inflight && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
+        {
+            tokio::spawn(async move {
+                engine.reconcile_remote_dispatches(None).await;
+            });
+        }
+        if local_inflight.is_empty() {
             return;
         }
         // Preserve original FIFO order per pane.
-        inflight.sort_by_key(|d| d.started_at_ms);
+        local_inflight.sort_by_key(|d| d.started_at_ms);
 
         let now = Utc::now().timestamp_millis();
-        for d in inflight {
+        for d in local_inflight {
             let pane_opt = self.store.get_pane(&d.resolved_pane_id).ok().flatten();
             let pane_live = pane_opt.as_ref().is_some_and(|p| {
                 matches!(p.status, PaneStatus::Running | PaneStatus::Starting)
@@ -1028,6 +1047,21 @@ impl TmatedEngine {
             } else {
                 Some(d.status)
             };
+            // `AgentControlPlane` pending context queue is in-memory only; if the daemon
+            // restarted after a Context dispatch entered `Sent`/`Undelivered` (before the agent
+            // acknowledged `TurnStarted` -> `Running`), re-enqueue `full_payload` so the next
+            // hook drain delivers it instead of silently losing the payload.
+            let mut context_enqueued = false;
+            if d.mode == DispatchMode::Context
+                && matches!(d.status, DispatchStatus::Sent | DispatchStatus::Undelivered)
+            {
+                self.agent_control.enqueue_context(
+                    &d.resolved_pane_id,
+                    full_payload.clone(),
+                    context_source.clone(),
+                );
+                context_enqueued = true;
+            }
             self.enqueue_dispatch_job(QueuedDispatch {
                 dispatch_id: d.id.clone(),
                 pane_id: d.resolved_pane_id.clone(),
@@ -1038,9 +1072,60 @@ impl TmatedEngine {
                 deadline_s: d.deadline_s,
                 started_at_ms: d.started_at_ms,
                 context_source,
-                context_enqueued: false,
+                context_enqueued,
                 resume_status,
             });
+        }
+    }
+
+    /// Pull authoritative status from each owning peer for any locally mirrored non-terminal
+    /// dispatches whose updates may have been missed while offline or restarting.
+    ///
+    /// Responses are applied through `handle_incoming_dispatch_updated` with the owner peer ID
+    /// so all owner-verification and immutable-field invariants remain enforced.
+    pub(crate) async fn reconcile_remote_dispatches(&self, only_peer_node_id: Option<&str>) {
+        let Ok(all) = self.store.list_non_terminal_dispatches() else {
+            return;
+        };
+        let mut by_owner: std::collections::BTreeMap<String, (String, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        for d in all {
+            if d.status.is_terminal() || d.resolved_server_id == "local" {
+                continue;
+            }
+            let owner = canonicalize_server_id(&d.resolved_server_id, &self.node_id);
+            if owner == self.node_id {
+                continue;
+            }
+            if let Some(filter_peer) = only_peer_node_id
+                && owner != filter_peer
+            {
+                continue;
+            }
+            by_owner
+                .entry(owner)
+                .or_insert_with(|| (d.resolved_server_id.clone(), Vec::new()))
+                .1
+                .push(d.id);
+        }
+        for (owner, (server_ref, dispatch_ids)) in by_owner {
+            let Some(peer_addr) = self.peer_mesh_addr(&server_ref) else {
+                continue;
+            };
+            let resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    ClientRequest::AwaitDispatch {
+                        dispatch_ids,
+                        timeout_s: Some(1),
+                    },
+                )
+                .await;
+            if let ClientResponse::AwaitDispatchResult { dispatches, .. } = resp {
+                for remote_d in dispatches {
+                    self.handle_incoming_dispatch_updated(remote_d, Some(&owner));
+                }
+            }
         }
     }
 
@@ -2695,6 +2780,123 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn m_a_recover_context_dispatch_re_enqueues_payload_in_sent_status() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-ctx-rec", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        let now = Utc::now().timestamp_millis();
+        // Seed a Context-mode dispatch that was already marked Sent before daemon restart
+        // (its in-memory AgentControlPlane context queue was lost on restart).
+        let ctx_dsp = Dispatch {
+            id: "dsp-ctx-sent-rec".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-ctx-rec".into(),
+            resolved_server_id: "local".into(),
+            payload: "short preview".into(),
+            status: DispatchStatus::Sent,
+            started_at_ms: now - 5_000,
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_dispatch(&ctx_dsp, Some("FULL RECOVERED CONTEXT PAYLOAD"))
+            .unwrap();
+
+        engine.recover_inflight_dispatches();
+
+        let drained = engine.drain_agent_contexts("pane-ctx-rec");
+        assert!(
+            drained
+                .iter()
+                .any(|c| c.contains("FULL RECOVERED CONTEXT PAYLOAD")),
+            "recovered Context dispatch in Sent status must re-enqueue full payload, got {drained:?}"
+        );
+
+        // Give the recovered watcher task a moment to subscribe before firing TurnStarted.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Agent acknowledges TurnStarted -> Running -> TurnCompleted -> Done.
+        engine.agent_control.notify_turn_started("pane-ctx-rec");
+        wait_dispatch_status(
+            &engine,
+            "dsp-ctx-sent-rec",
+            DispatchStatus::Running,
+            Duration::from_secs(2),
+        )
+        .await;
+        engine.agent_control.notify_turn_completed("pane-ctx-rec");
+        wait_dispatch_status(
+            &engine,
+            "dsp-ctx-sent-rec",
+            DispatchStatus::Done,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn m_b_list_non_terminal_dispatches_finds_inflight_beyond_200_terminal_rows() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-many-dsp", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        let base_ms = Utc::now().timestamp_millis() - 500_000;
+        // Insert an older in-flight dispatch BEFORE 250 newer Done dispatches so a `LIMIT 200`
+        // query ordered by `started_at_ms DESC` would miss it.
+        let old_inflight = Dispatch {
+            id: "dsp-old-inflight".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Context,
+            resolved_pane_id: "pane-many-dsp".into(),
+            resolved_server_id: "local".into(),
+            payload: "old inflight".into(),
+            status: DispatchStatus::Sent,
+            started_at_ms: base_ms,
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_dispatch(&old_inflight, Some("OLD INFLIGHT PAYLOAD"))
+            .unwrap();
+
+        for i in 1..=250 {
+            let done = Dispatch {
+                id: format!("dsp-done-{i:03}"),
+                origin: DispatchOrigin::Cli,
+                mode: DispatchMode::Pty,
+                resolved_pane_id: "pane-many-dsp".into(),
+                resolved_server_id: "local".into(),
+                payload: "done".into(),
+                status: DispatchStatus::Done,
+                started_at_ms: base_ms + i * 1000,
+                finished_at_ms: Some(base_ms + i * 1000),
+                ..Default::default()
+            };
+            engine.store.upsert_dispatch(&done, None).unwrap();
+        }
+
+        let non_terminal = engine.store.list_non_terminal_dispatches().unwrap();
+        assert_eq!(non_terminal.len(), 1);
+        assert_eq!(non_terminal[0].id, "dsp-old-inflight");
+
+        // Recovery must pick it up even though > 200 newer terminal dispatches exist.
+        engine.recover_inflight_dispatches();
+        let drained = engine.drain_agent_contexts("pane-many-dsp");
+        assert!(
+            drained.iter().any(|c| c.contains("OLD INFLIGHT PAYLOAD")),
+            "expected old inflight dispatch beyond 200 rows to be recovered, got {drained:?}"
+        );
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();

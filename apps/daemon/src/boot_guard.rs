@@ -351,6 +351,7 @@ pub fn execute_startup_rollback(
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
             swapped_binaries: bin_names,
+            prev_binary_sha256: Default::default(),
         };
         write_upgrade_result_file(data_dir, &rec);
         // Clear pending_upgrade to avoid infinite failing rollback loops.
@@ -379,6 +380,7 @@ pub fn execute_startup_rollback(
             .as_ref()
             .map(|p| p.to_string_lossy().to_string()),
         swapped_binaries: bin_names,
+        prev_binary_sha256: Default::default(),
     };
     write_upgrade_result_file(data_dir, &rec);
     // Clear armed upgrade state so the rolled-back binary boots cleanly.

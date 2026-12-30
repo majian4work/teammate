@@ -1079,6 +1079,18 @@ impl TmateApp {
     }
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) so canonicalized
+/// paths match regular drive/UNC paths across daemon and desktop.
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Process-lifetime cached directory containing the running `tmate-desktop` executable.
 /// Cached via `OnceLock` so `render()` never performs filesystem syscalls.
 fn current_desktop_install_dir() -> Option<&'static std::path::Path> {
@@ -1086,14 +1098,18 @@ fn current_desktop_install_dir() -> Option<&'static std::path::Path> {
     DIR.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
         let parent = exe.parent()?;
-        Some(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+        let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        Some(std::path::PathBuf::from(strip_windows_verbatim_prefix(
+            &canon.to_string_lossy(),
+        )))
     })
     .as_deref()
 }
 
 fn normalize_install_dir_for_compare(p: &std::path::Path) -> String {
     let raw = p.to_string_lossy();
-    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let stripped = strip_windows_verbatim_prefix(&raw);
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
     #[cfg(windows)]
     {
         trimmed.to_ascii_lowercase()
@@ -1122,8 +1138,8 @@ pub(crate) fn detect_duplicate_install_dirs(
         None
     } else {
         Some((
-            daemon_dir.display().to_string(),
-            desktop_dir.display().to_string(),
+            strip_windows_verbatim_prefix(&daemon_dir.to_string_lossy()),
+            strip_windows_verbatim_prefix(&desktop_dir.to_string_lossy()),
         ))
     }
 }
@@ -1151,6 +1167,29 @@ mod tests {
         );
         assert_eq!(
             detect_duplicate_install_dirs(None, Some(Path::new("/home/alice/.local/bin"))),
+            None
+        );
+        // M-e: Windows canonicalize() produces `\\?\C:\...` verbatim prefix while raw
+        // `current_exe()` produces `C:\...`; both must normalize to the same directory.
+        assert_eq!(
+            detect_duplicate_install_dirs(
+                Some(r"C:\Users\alice\.local\bin\tmated.exe"),
+                Some(Path::new(r"\\?\C:\Users\alice\.local\bin")),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_duplicate_install_dirs(
+                Some(r"\\?\C:\Users\alice\.local\bin\tmated.exe"),
+                Some(Path::new(r"C:\Users\alice\.local\bin")),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_duplicate_install_dirs(
+                Some(r"\\?\UNC\fileserver\share\bin\tmated.exe"),
+                Some(Path::new(r"\\fileserver\share\bin")),
+            ),
             None
         );
     }

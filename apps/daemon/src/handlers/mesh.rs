@@ -727,6 +727,13 @@ impl TmatedEngine {
         }
         self.trigger_pending_peer_auto_upgrades();
         self.sync_peer_envs(false).await;
+        if report.peers_online > 0
+            && let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade())
+        {
+            tokio::spawn(async move {
+                engine.reconcile_remote_dispatches(None).await;
+            });
+        }
         Ok(report)
     }
 

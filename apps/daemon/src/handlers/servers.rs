@@ -1,5 +1,46 @@
 use crate::*;
 
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+pub(crate) fn canonicalize_exe_path_for_display(p: &Path) -> String {
+    let resolved = match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) => {
+            let canon_parent =
+                std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(name)
+        }
+        _ => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+    };
+    strip_windows_verbatim_prefix(&resolved.to_string_lossy())
+}
+
+fn cached_daemon_executable_info() -> (Option<String>, Option<DateTime<Utc>>) {
+    static INFO: std::sync::OnceLock<(Option<String>, Option<DateTime<Utc>>)> =
+        std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        let exe = initial_current_exe()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_exe().ok());
+        exe.map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Utc>::from);
+            (Some(canonicalize_exe_path_for_display(&p)), mtime)
+        })
+        .unwrap_or((None, None))
+    })
+    .clone()
+}
+
 fn strip_ansi_codes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -234,16 +275,7 @@ impl TmatedEngine {
             .filter(|a| a.status == ApprovalStatus::Pending)
             .count();
 
-        let (executable_path, build_mtime) = std::env::current_exe()
-            .ok()
-            .map(|p| {
-                let mtime = std::fs::metadata(&p)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .map(DateTime::<Utc>::from);
-                (Some(p.to_string_lossy().to_string()), mtime)
-            })
-            .unwrap_or((None, None));
+        let (executable_path, build_mtime) = cached_daemon_executable_info();
 
         let incompat = self.incompatible_report();
         let server_slug = self.local_server_slug();
