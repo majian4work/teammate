@@ -283,30 +283,66 @@ impl TmateApp {
         cx.spawn(async move |weak, cx| {
             let res = rt
                 .spawn(async move {
-                    tokio::time::timeout(
+                    let check_res = tokio::time::timeout(
                         Duration::from_secs(20),
                         client.check_updates(force_refresh),
                     )
+                    .await;
+                    let upgrade_status = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        client.control_upgrade_status(None),
+                    )
                     .await
+                    .ok()
+                    .and_then(|r| r.ok());
+                    (check_res, upgrade_status)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.checking_updates = false;
                 match res {
-                    Ok(Ok(Ok(report))) => {
-                        this.update_check = Some(report);
-                    }
-                    Ok(Ok(Err(e))) => {
-                        this.update_check = Some(tmate_protocol::UpdateCheckReport {
-                            error: Some(e.to_string()),
-                            ..Default::default()
-                        });
-                    }
-                    Ok(Err(_)) => {
-                        this.update_check = Some(tmate_protocol::UpdateCheckReport {
-                            error: Some("Timed out checking GitHub Releases".to_string()),
-                            ..Default::default()
-                        });
+                    Ok((check_res, upgrade_status)) => {
+                        match check_res {
+                            Ok(Ok(report)) => {
+                                this.update_check = Some(report);
+                            }
+                            Ok(Err(e)) => {
+                                this.update_check = Some(tmate_protocol::UpdateCheckReport {
+                                    error: Some(e.to_string()),
+                                    ..Default::default()
+                                });
+                            }
+                            Err(_) => {
+                                this.update_check = Some(tmate_protocol::UpdateCheckReport {
+                                    error: Some("Timed out checking GitHub Releases".to_string()),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        if let Some(tmate_protocol::L0Response::UpgradeStatus {
+                            rolled_back,
+                            previous_version,
+                            target_version,
+                            message,
+                            completed_at,
+                            ..
+                        }) = upgrade_status
+                        {
+                            if rolled_back {
+                                let next = UpgradeRollbackNotice {
+                                    previous_version,
+                                    target_version,
+                                    message,
+                                    completed_at,
+                                };
+                                if this.upgrade_rollback_notice.as_ref() != Some(&next) {
+                                    this.upgrade_rollback_notice = Some(next);
+                                    this.upgrade_rollback_dismissed = false;
+                                }
+                            } else {
+                                this.upgrade_rollback_notice = None;
+                            }
+                        }
                     }
                     Err(e) => {
                         this.update_check = Some(tmate_protocol::UpdateCheckReport {

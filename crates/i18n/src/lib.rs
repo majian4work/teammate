@@ -220,6 +220,9 @@ pub enum TextKey {
     UpdatesReleaseSectionTitle,
     UpdatesLatestReleaseLabel,
     UpdatesCheckNowAction,
+    UpgradeRollbackBannerTitle,
+    UpgradeRollbackBannerDetail,
+    UpgradeRollbackBannerDismissTooltip,
     UpdatesCheckingStatus,
     UpdatesCheckFailedStatus,
     UpdatesRateLimitedStatus,
@@ -1036,6 +1039,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::UpdatesLatestReleaseLabel) => "GitHub 最新正式版",
         (Locale::En, TextKey::UpdatesCheckNowAction) => "Check for Updates",
         (Locale::ZhCn, TextKey::UpdatesCheckNowAction) => "检查更新",
+        (Locale::En, TextKey::UpgradeRollbackBannerTitle) => {
+            "Previous upgrade was automatically rolled back"
+        }
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerTitle) => "上次升级已自动回滚",
+        (Locale::En, TextKey::UpgradeRollbackBannerDetail) => {
+            "The local daemon restored the previous binary and database backup after startup health checks failed."
+        }
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerDetail) => {
+            "由于新版本启动健康检查未通过，本机守护进程已自动恢复旧版本二进制与数据库备份。"
+        }
+        (Locale::En, TextKey::UpgradeRollbackBannerDismissTooltip) => "Dismiss rollback notice",
+        (Locale::ZhCn, TextKey::UpgradeRollbackBannerDismissTooltip) => "关闭回滚提示",
         (Locale::En, TextKey::UpdatesCheckingStatus) => "Checking…",
         (Locale::ZhCn, TextKey::UpdatesCheckingStatus) => "检查中…",
         (Locale::En, TextKey::UpdatesCheckFailedStatus) => "Couldn't check for updates",
