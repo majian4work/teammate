@@ -6,8 +6,10 @@
 //! 3. Storage schema downgrade guard: downgrading to a lower `storage_schema` binary
 //!    is rejected when no matching pre-upgrade DB backup exists, and accepted when one does.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tmate_client::{ClientOptions, TmateClient};
@@ -15,6 +17,62 @@ use tmate_domain::{ServerRecord, ServerSource, ServerStatus};
 use tmate_protocol::L0Response;
 use tmate_storage::Store;
 use tmated::boot_guard::{self, BootAttempt, PendingUpgradeGuard};
+
+static EXEC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn copy_executable_atomic(src: &Path, dst: &Path) {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let seq = EXEC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut reader = std::fs::File::open(src).expect("open source executable");
+        let mut writer = std::fs::File::create(&tmp).expect("create temp executable");
+        io::copy(&mut reader, &mut writer).expect("copy executable bytes");
+        writer.sync_all().expect("fsync temp executable");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod temp executable");
+    }
+    std::fs::rename(&tmp, dst).expect("rename temp executable into place");
+}
+
+#[cfg(unix)]
+fn write_executable_atomic(dst: &Path, contents: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let seq = EXEC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut writer = std::fs::File::create(&tmp).expect("create temp script");
+        writer.write_all(contents).expect("write temp script");
+        writer.sync_all().expect("fsync temp script");
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod temp script");
+    std::fs::rename(&tmp, dst).expect("rename temp script into place");
+}
+
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> io::Result<Child> {
+    const MAX_ATTEMPTS: u32 = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
 
 struct ChildGuard(Option<Child>);
 
@@ -244,8 +302,8 @@ async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
     // Install `tmated` (candidate) and `tmated.prev` (previous good binary) into bin_dir.
     let live_bin = bin_dir.join(tmated_exe_name());
     let prev_bin = bin_dir.join(format!("{}.prev", tmated_exe_name()));
-    std::fs::copy(&real_tmated, &live_bin).expect("copy candidate tmated");
-    std::fs::copy(&real_tmated, &prev_bin).expect("copy prev tmated");
+    copy_executable_atomic(&real_tmated, &live_bin);
+    copy_executable_atomic(&real_tmated, &prev_bin);
 
     // Arm boot guard with 3 prior unhealthy crash attempts in the current window so the
     // very next startup trips `TMATE_BOOT_GUARD_MAX_CRASHES=3` -> automatic rollback!
@@ -283,8 +341,8 @@ async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
     boot_guard::save_state(&data_dir, &state);
 
     let ipc = short_ipc_endpoint("loop");
-    let child = Command::new(&live_bin)
-        .env("TMATE_BOOT_GUARD_MAX_CRASHES", "3")
+    let mut cmd = Command::new(&live_bin);
+    cmd.env("TMATE_BOOT_GUARD_MAX_CRASHES", "3")
         .env("TMATE_BOOT_GUARD_WINDOW_SECS", "120")
         .env("TMATE_BOOT_GUARD_STABLE_SECS", "60")
         .args([
@@ -300,9 +358,8 @@ async fn boot_loop_guard_rolls_back_prev_binary_and_db_backup_and_reexecs() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn candidate tmated");
+        .stderr(Stdio::null());
+    let child = spawn_retry_etxtbsy(&mut cmd).expect("spawn candidate tmated");
     let guard = ChildGuard(Some(child));
 
     // Restored previous binary should be re-exec'd and answer L0 ControlHello!
@@ -417,8 +474,6 @@ async fn wait_for_pid_change_hello(ipc: &str, old_pid: u32, timeout: Duration) -
 #[cfg(unix)]
 #[tokio::test]
 async fn downgrade_with_matching_backup_restores_old_db_and_succeeds() {
-    use std::os::unix::fs::PermissionsExt;
-
     let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
     let tmp = tempfile::tempdir().expect("tempdir");
     let bin_dir = tmp.path().join("bin");
@@ -449,7 +504,7 @@ async fn downgrade_with_matching_backup_restores_old_db_and_succeeds() {
     // 2. Install real tmated into bin_dir and a healthy downgrade wrapper into cand_dir
     //    whose `--build-info` advertises `storage_schema: 0`.
     let live_bin = bin_dir.join("tmated");
-    std::fs::copy(&real_tmated, &live_bin).unwrap();
+    copy_executable_atomic(&real_tmated, &live_bin);
     let cand_bin = cand_dir.join("tmated");
     let wrapper = format!(
         "#!/bin/sh\n\
@@ -464,28 +519,26 @@ async fn downgrade_with_matching_backup_restores_old_db_and_succeeds() {
          exec '{}' \"$@\"\n",
         real_tmated.display()
     );
-    std::fs::write(&cand_bin, wrapper).unwrap();
-    std::fs::set_permissions(&cand_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_atomic(&cand_bin, wrapper.as_bytes());
 
     // 3. Start live tmated and trigger real L0 ControlUpgrade (downgrade to schema 0).
     let ipc = short_ipc_endpoint("dgok");
-    let child = Command::new(&live_bin)
-        .args([
-            "--sandbox",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--config-dir",
-            config_dir.to_str().unwrap(),
-            "--ipc",
-            &ipc,
-            "--mesh-listen",
-            "127.0.0.1:0",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn tmated");
+    let mut cmd = Command::new(&live_bin);
+    cmd.args([
+        "--sandbox",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--config-dir",
+        config_dir.to_str().unwrap(),
+        "--ipc",
+        &ipc,
+        "--mesh-listen",
+        "127.0.0.1:0",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let child = spawn_retry_etxtbsy(&mut cmd).expect("spawn tmated");
     let guard = ChildGuard(Some(child));
 
     let (old_pid, _) = wait_for_control_hello(&ipc, Duration::from_secs(12)).await;
@@ -570,8 +623,6 @@ async fn downgrade_with_matching_backup_restores_old_db_and_succeeds() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_downgrade_rolls_back_to_fresh_backup_without_data_loss() {
-    use std::os::unix::fs::PermissionsExt;
-
     let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
     let tmp = tempfile::tempdir().expect("tempdir");
     let bin_dir = tmp.path().join("bin");
@@ -601,7 +652,7 @@ async fn failed_downgrade_rolls_back_to_fresh_backup_without_data_loss() {
 
     // 2. Crashing downgrade candidate advertising `storage_schema: 0`.
     let live_bin = bin_dir.join("tmated");
-    std::fs::copy(&real_tmated, &live_bin).unwrap();
+    copy_executable_atomic(&real_tmated, &live_bin);
     let cand_bin = cand_dir.join("tmated");
     let crashing_wrapper = "#!/bin/sh\n\
          if [ \"$1\" = \"--build-info\" ]; then\n\
@@ -613,28 +664,26 @@ async fn failed_downgrade_rolls_back_to_fresh_backup_without_data_loss() {
            exit 0\n\
          fi\n\
          exit 42\n";
-    std::fs::write(&cand_bin, crashing_wrapper).unwrap();
-    std::fs::set_permissions(&cand_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable_atomic(&cand_bin, crashing_wrapper.as_bytes());
 
     // 3. Start live tmated and trigger downgrade to crashing candidate.
     let ipc = short_ipc_endpoint("dgfail");
-    let child = Command::new(&live_bin)
-        .args([
-            "--sandbox",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--config-dir",
-            config_dir.to_str().unwrap(),
-            "--ipc",
-            &ipc,
-            "--mesh-listen",
-            "127.0.0.1:0",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn tmated");
+    let mut cmd = Command::new(&live_bin);
+    cmd.args([
+        "--sandbox",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--config-dir",
+        config_dir.to_str().unwrap(),
+        "--ipc",
+        &ipc,
+        "--mesh-listen",
+        "127.0.0.1:0",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let child = spawn_retry_etxtbsy(&mut cmd).expect("spawn tmated");
     let guard = ChildGuard(Some(child));
 
     let (old_pid, _) = wait_for_control_hello(&ipc, Duration::from_secs(12)).await;

@@ -1,11 +1,38 @@
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use tmate_protocol::UpdateCheckReport;
 
 use crate::platform::hidden_command;
+
+static ATOMIC_INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Run `Command::output()` with bounded retries on Linux `ETXTBSY` (`ExecutableFileBusy`).
+///
+/// In a multithreaded process, another thread calling `fork()` while a binary is being copied
+/// or written can briefly inherit the `O_CLOEXEC` write fd until `execve()` completes, causing
+/// an immediate `exec` of that binary to fail with `ETXTBSY`. Retrying briefly lets the forked
+/// child finish `execve()` and release the inode write reference.
+pub(crate) fn output_retry_etxtbsy(cmd: &mut Command) -> io::Result<Output> {
+    const MAX_ATTEMPTS: u32 = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
 
 pub(crate) fn find_local_server_binaries() -> Vec<PathBuf> {
     let names = if cfg!(windows) {
@@ -129,13 +156,12 @@ pub(crate) fn probe_binary_storage_schema(bin: &Path) -> Option<i64> {
             }
         }
     }
-    let output = hidden_command(bin)
-        .arg("--build-info")
+    let mut cmd = hidden_command(bin);
+    cmd.arg("--build-info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    let output = output_retry_etxtbsy(&mut cmd).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -167,8 +193,17 @@ pub(crate) fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<(
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
-    let tmp = parent.join(format!(".{file_name}.new.{}", std::process::id()));
-    std::fs::copy(src, &tmp)?;
+    let seq = ATOMIC_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.new.{}.{seq}", std::process::id()));
+    {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::File::create(&tmp)?;
+        if let Err(e) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -315,11 +350,9 @@ pub(crate) fn parse_binary_version_output(stdout: &str) -> Option<String> {
 }
 
 pub(crate) fn probe_binary_version(bin: &Path) -> Option<String> {
-    let out = hidden_command(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = hidden_command(bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    let out = output_retry_etxtbsy(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }

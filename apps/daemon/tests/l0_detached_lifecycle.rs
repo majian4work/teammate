@@ -2,8 +2,9 @@
 //! health-check auto-rollback, and manual `ControlRollback` helpers with spaces in install and
 //! data directory paths.
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,62 @@ use tmate_protocol::{L0Response, UpdateSource};
 use tmate_storage::Store;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn copy_executable_atomic(src: &Path, dst: &Path) {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut reader = std::fs::File::open(src).expect("open source executable");
+        let mut writer = std::fs::File::create(&tmp).expect("create temp executable");
+        io::copy(&mut reader, &mut writer).expect("copy executable bytes");
+        writer.sync_all().expect("fsync temp executable");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod temp executable");
+    }
+    std::fs::rename(&tmp, dst).expect("rename temp executable into place");
+}
+
+fn write_executable_atomic(dst: &Path, contents: &[u8]) {
+    use std::io::Write;
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut writer = std::fs::File::create(&tmp).expect("create temp executable");
+        writer.write_all(contents).expect("write temp executable");
+        writer.sync_all().expect("fsync temp executable");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod temp executable");
+    }
+    std::fs::rename(&tmp, dst).expect("rename temp executable into place");
+}
+
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> io::Result<Child> {
+    const MAX_ATTEMPTS: u32 = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
 
 fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
@@ -132,12 +189,12 @@ impl TestEnv {
 
         let src_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
         let tmated_path = install_dir.join(exe_name("tmated"));
-        std::fs::copy(&src_tmated, &tmated_path).expect("copy tmated into install_dir");
+        copy_executable_atomic(&src_tmated, &tmated_path);
 
         if with_runner {
             let src_runner = find_or_build_runner_binary();
             let dst_runner = install_dir.join(exe_name("tmate-runner"));
-            std::fs::copy(&src_runner, &dst_runner).expect("copy tmate-runner into install_dir");
+            copy_executable_atomic(&src_runner, &dst_runner);
         }
 
         #[cfg(windows)]
@@ -167,23 +224,22 @@ impl TestEnv {
     }
 
     fn spawn_daemon(&mut self) -> u32 {
-        let child = Command::new(&self.tmated_path)
-            .args([
-                "--sandbox",
-                "--data-dir",
-                &self.data_dir.to_string_lossy(),
-                "--config-dir",
-                &self.config_dir.to_string_lossy(),
-                "--ipc",
-                &self.ipc_endpoint,
-                "--mesh-listen",
-                "127.0.0.1:0",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn tmated");
+        let mut cmd = Command::new(&self.tmated_path);
+        cmd.args([
+            "--sandbox",
+            "--data-dir",
+            &self.data_dir.to_string_lossy(),
+            "--config-dir",
+            &self.config_dir.to_string_lossy(),
+            "--ipc",
+            &self.ipc_endpoint,
+            "--mesh-listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = spawn_retry_etxtbsy(&mut cmd).expect("spawn tmated");
         let pid = child.id();
         self.children.push(child);
         self.tracked_pids.push(pid);
@@ -327,25 +383,13 @@ fn make_version_patched_candidate_dir(
 
     // Also append harmless trailing marker bytes for distinct size.
     bytes.extend_from_slice(b"\nTMATE_V4_CANDIDATE_MARKER_BYTES_0123456789ABCDEF0123456789ABCD\n");
-    std::fs::write(&dst, &bytes).expect("write candidate tmated");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod candidate tmated");
-    }
+    write_executable_atomic(&dst, &bytes);
 
     let runner_cand_size = src_runner.map(|runner| {
         let rdst = cand_dir.join(exe_name("tmate-runner"));
         let mut rbytes = std::fs::read(runner).expect("read original tmate-runner");
         rbytes.extend_from_slice(b"\nTMATE_V8_RUNNER_CANDIDATE_MARKER_0123456789ABCDEF\n");
-        std::fs::write(&rdst, &rbytes).expect("write candidate tmate-runner");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&rdst, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod candidate tmate-runner");
-        }
+        write_executable_atomic(&rdst, &rbytes);
         rbytes.len() as u64
     });
 
@@ -520,17 +564,9 @@ async fn v4_c_failed_candidate_auto_rolls_back_binary_and_db_backup() {
     std::fs::create_dir_all(&bad_dir).expect("create bad_dir");
     let bad_bin = bad_dir.join(exe_name("tmated"));
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&bad_bin, b"#!/bin/sh\nexit 1\n").expect("write failing sh candidate");
-        std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod failing candidate");
-    }
+    write_executable_atomic(&bad_bin, b"#!/bin/sh\nexit 1\n");
     #[cfg(windows)]
-    {
-        std::fs::write(&bad_bin, b"not-a-valid-pe-candidate\n")
-            .expect("write failing windows candidate");
-    }
+    write_executable_atomic(&bad_bin, b"not-a-valid-pe-candidate\n");
 
     let outcome = client
         .upgrade_node(
