@@ -394,3 +394,302 @@ fn schema_downgrade_requires_matching_pre_upgrade_backup() {
         "unexpected downgrade rejection error: {err}"
     );
 }
+
+#[cfg(unix)]
+async fn wait_for_pid_change_hello(ipc: &str, old_pid: u32, timeout: Duration) -> (u32, String) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(info) = make_client(ipc).control_hello().await
+            && info.pid != old_pid
+        {
+            return (info.pid, info.app_version);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for tmated pid to change from {old_pid} at {ipc}"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn downgrade_with_matching_backup_restores_old_db_and_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let cand_dir = tmp.path().join("cand");
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&cand_dir).unwrap();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    // 1. Prepare a matching older-schema (v0) backup with marker "old-v0-backup",
+    //    and a live (v1) DB with newer marker "fresh-v1-live".
+    let db_path = data_dir.join("tmated.db");
+    let v0_backup = backups_dir.join("tmated-pre-upgrade-20250101T000000Z.db");
+    {
+        let store = Store::open(&db_path).expect("open store");
+        store.set_meta("marker", "old-v0-backup").unwrap();
+        store.set_meta("schema_version", "0").unwrap();
+        store.checkpoint_and_backup(&v0_backup).unwrap();
+
+        // Advance live DB to v1 with fresh user data.
+        store.set_meta("schema_version", "1").unwrap();
+        store.set_meta("marker", "fresh-v1-live").unwrap();
+    }
+
+    // 2. Install real tmated into bin_dir and a healthy downgrade wrapper into cand_dir
+    //    whose `--build-info` advertises `storage_schema: 0`.
+    let live_bin = bin_dir.join("tmated");
+    std::fs::copy(&real_tmated, &live_bin).unwrap();
+    let cand_bin = cand_dir.join("tmated");
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--build-info\" ]; then\n\
+           printf '{{\"storage_schema\":0,\"epoch\":1,\"l0_version\":1,\"protocol_version\":1,\"app_version\":\"0.4.0+old\"}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           printf 'tmated 0.4.0+old\\n'\n\
+           exit 0\n\
+         fi\n\
+         exec '{}' \"$@\"\n",
+        real_tmated.display()
+    );
+    std::fs::write(&cand_bin, wrapper).unwrap();
+    std::fs::set_permissions(&cand_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Start live tmated and trigger real L0 ControlUpgrade (downgrade to schema 0).
+    let ipc = short_ipc_endpoint("dgok");
+    let child = Command::new(&live_bin)
+        .args([
+            "--sandbox",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--ipc",
+            &ipc,
+            "--mesh-listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tmated");
+    let guard = ChildGuard(Some(child));
+
+    let (old_pid, _) = wait_for_control_hello(&ipc, Duration::from_secs(12)).await;
+    let resp = make_client(&ipc)
+        .send_l0(tmate_protocol::l0::L0Request::ControlUpgrade {
+            server_id: Some("local".into()),
+            target_version: None,
+            artifact_url: None,
+            sha256: None,
+            source: Some("local_copy".into()),
+            local_bin_dir: Some(cand_dir.to_string_lossy().to_string()),
+            dry_run: false,
+        })
+        .await
+        .expect("send ControlUpgrade");
+    match resp {
+        L0Response::UpgradeResult { upgraded, .. } => {
+            assert!(upgraded, "expected downgrade upgrade_result upgraded=true");
+        }
+        other => panic!("unexpected ControlUpgrade response: {other:?}"),
+    }
+
+    // 4. Wait for detached helper to restore v0 backup, boot downgraded tmated, and mark completed.
+    let (_new_pid, _) = wait_for_pid_change_hello(&ipc, old_pid, Duration::from_secs(20)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = make_client(&ipc)
+            .control_upgrade_status(None)
+            .await
+            .expect("query upgrade status");
+        match status {
+            L0Response::UpgradeStatus {
+                rolled_back, phase, ..
+            } if phase != "scheduled" => {
+                assert!(!rolled_back, "healthy downgrade must not roll back");
+                assert_eq!(phase, "completed");
+                break;
+            }
+            L0Response::UpgradeStatus { .. } => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for upgrade-result.json to leave scheduled phase"
+                );
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            other => panic!("unexpected ControlUpgradeStatus: {other:?}"),
+        }
+    }
+    // Recorded rollback backup in upgrade-result.json must be a FRESH backup, NOT the old v0 backup!
+    let result_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(data_dir.join("upgrade-result.json"))
+            .expect("read upgrade-result.json"),
+    )
+    .expect("parse upgrade-result.json");
+    let recorded = result_json
+        .get("db_backup_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .expect("fresh db_backup_path must be recorded in upgrade-result.json");
+    assert_ne!(
+        Path::new(recorded),
+        v0_backup.as_path(),
+        "rollback backup must be fresh, not the stale v0 downgrade source"
+    );
+    let fresh_store = Store::open(Path::new(recorded)).expect("open fresh backup");
+    assert_eq!(
+        fresh_store.get_meta("marker").unwrap().as_deref(),
+        Some("fresh-v1-live")
+    );
+
+    shutdown_daemon(&ipc, guard).await;
+
+    // 5. Live DB must have been restored from the matching v0 backup!
+    let downgraded_store = Store::open(&db_path).expect("reopen downgraded DB");
+    assert_eq!(
+        downgraded_store.get_meta("marker").unwrap().as_deref(),
+        Some("old-v0-backup"),
+        "downgrade must atomically restore the matching old-schema backup into tmated.db"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_downgrade_rolls_back_to_fresh_backup_without_data_loss() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real_tmated = PathBuf::from(env!("CARGO_BIN_EXE_tmated"));
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let cand_dir = tmp.path().join("cand");
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("cfg");
+    let backups_dir = data_dir.join("backups");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&cand_dir).unwrap();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::create_dir_all(&config_dir).unwrap();
+
+    // 1. Stale older-schema backup vs fresh live DB data.
+    let db_path = data_dir.join("tmated.db");
+    let v0_backup = backups_dir.join("tmated-pre-upgrade-20250101T000000Z.db");
+    {
+        let store = Store::open(&db_path).expect("open store");
+        store.set_meta("marker", "stale-weeks-old").unwrap();
+        store.set_meta("schema_version", "0").unwrap();
+        store.checkpoint_and_backup(&v0_backup).unwrap();
+
+        store.set_meta("schema_version", "1").unwrap();
+        store
+            .set_meta("marker", "fresh-live-data-must-not-be-lost")
+            .unwrap();
+    }
+
+    // 2. Crashing downgrade candidate advertising `storage_schema: 0`.
+    let live_bin = bin_dir.join("tmated");
+    std::fs::copy(&real_tmated, &live_bin).unwrap();
+    let cand_bin = cand_dir.join("tmated");
+    let crashing_wrapper = "#!/bin/sh\n\
+         if [ \"$1\" = \"--build-info\" ]; then\n\
+           printf '{\"storage_schema\":0,\"epoch\":1,\"l0_version\":1,\"protocol_version\":1,\"app_version\":\"0.4.0+bad-dg\"}\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           printf 'tmated 0.4.0+bad-dg\\n'\n\
+           exit 0\n\
+         fi\n\
+         exit 42\n";
+    std::fs::write(&cand_bin, crashing_wrapper).unwrap();
+    std::fs::set_permissions(&cand_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Start live tmated and trigger downgrade to crashing candidate.
+    let ipc = short_ipc_endpoint("dgfail");
+    let child = Command::new(&live_bin)
+        .args([
+            "--sandbox",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--ipc",
+            &ipc,
+            "--mesh-listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tmated");
+    let guard = ChildGuard(Some(child));
+
+    let (old_pid, _) = wait_for_control_hello(&ipc, Duration::from_secs(12)).await;
+    let resp = make_client(&ipc)
+        .send_l0(tmate_protocol::l0::L0Request::ControlUpgrade {
+            server_id: Some("local".into()),
+            target_version: None,
+            artifact_url: None,
+            sha256: None,
+            source: Some("local_copy".into()),
+            local_bin_dir: Some(cand_dir.to_string_lossy().to_string()),
+            dry_run: false,
+        })
+        .await
+        .expect("send ControlUpgrade");
+    match resp {
+        L0Response::UpgradeResult { upgraded, .. } => {
+            assert!(upgraded);
+        }
+        other => panic!("unexpected ControlUpgrade response: {other:?}"),
+    }
+
+    // 4. Wait for detached helper to detect crash, roll back binary + FRESH DB backup,
+    //    and relaunch the original tmated.
+    let (_rb_pid, _) = wait_for_pid_change_hello(&ipc, old_pid, Duration::from_secs(20)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = make_client(&ipc)
+            .control_upgrade_status(None)
+            .await
+            .expect("query upgrade status");
+        match status {
+            L0Response::UpgradeStatus {
+                rolled_back, phase, ..
+            } if phase != "scheduled" => {
+                assert!(rolled_back, "failed downgrade must roll back automatically");
+                assert_eq!(phase, "rolled_back");
+                break;
+            }
+            L0Response::UpgradeStatus { .. } => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for rollback upgrade-result.json"
+                );
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            other => panic!("unexpected ControlUpgradeStatus: {other:?}"),
+        }
+    }
+
+    shutdown_daemon(&ipc, guard).await;
+
+    // 5. CRITICAL H1 ASSERTION: live DB must be restored to the FRESH backup, NOT stale v0!
+    let restored_store = Store::open(&db_path).expect("reopen rolled-back DB");
+    assert_eq!(
+        restored_store.get_meta("marker").unwrap().as_deref(),
+        Some("fresh-live-data-must-not-be-lost"),
+        "failed downgrade rollback MUST restore the fresh pre-downgrade backup with zero data loss"
+    );
+}

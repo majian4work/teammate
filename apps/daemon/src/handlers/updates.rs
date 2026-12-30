@@ -753,12 +753,14 @@ impl TmatedEngine {
     /// candidate PID + process liveness). On early exit or timeout, restores every swapped
     /// `*.prev` binary and the pre-upgrade SQLite backup, relaunches the previous `tmated`,
     /// and records the outcome in `data_dir/upgrade-result.json`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn schedule_detached_upgrade_restart(
         &self,
         new_tmated_bin: PathBuf,
         install_dir: PathBuf,
         swapped_bins: Vec<String>,
         db_backup_path: Option<PathBuf>,
+        downgrade_db_source: Option<PathBuf>,
         prev_ver: Option<String>,
         target_ver: Option<String>,
     ) {
@@ -827,6 +829,10 @@ impl TmatedEngine {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let downgrade_db_s = downgrade_db_source
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let script = format!(
                     r#"
 OLD_PID={old_pid}
@@ -837,37 +843,58 @@ BOOT_GUARD={boot_guard}
 RESULT={result}
 DB={db}
 DB_BAK={db_bak}
+DOWNGRADE_DB={downgrade_db}
 PREV_VER={prev_ver}
 TGT_VER={tgt_ver}
 STARTED={started}
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 rm -f "$READY"
-"$BIN" "$@" >/dev/null 2>&1 </dev/null &
-NEW_PID=$!
 HEALTHY=0
-j=0
-while [ $j -lt 75 ]; do
-  if ! kill -0 "$NEW_PID" 2>/dev/null; then
-    break
+NEW_PID=""
+DOWNGRADE_APPLY_OK=1
+if [ -n "$DOWNGRADE_DB" ]; then
+  DG_TMP="$DB.downgrade.$OLD_PID.tmp"
+  rm -f "$DG_TMP" 2>/dev/null || true
+  if [ -f "$DOWNGRADE_DB" ] && cp -f "$DOWNGRADE_DB" "$DG_TMP" 2>/dev/null; then
+    rm -f "$DB-wal" "$DB-shm"
+    if ! mv -f "$DG_TMP" "$DB" 2>/dev/null; then
+      rm -f "$DG_TMP" 2>/dev/null || true
+      DOWNGRADE_APPLY_OK=0
+    fi
+  else
+    rm -f "$DG_TMP" 2>/dev/null || true
+    DOWNGRADE_APPLY_OK=0
   fi
-  if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
-    if "$BIN" --health-probe --ipc "$IPC" --expect-pid "$NEW_PID" >/dev/null 2>&1; then
-      HEALTHY=1
+fi
+if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
+  "$BIN" "$@" >/dev/null 2>&1 </dev/null &
+  NEW_PID=$!
+  j=0
+  while [ $j -lt 75 ]; do
+    if ! kill -0 "$NEW_PID" 2>/dev/null; then
       break
     fi
-  fi
-  sleep 0.2
-  j=$((j+1))
-done
+    if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
+      if "$BIN" --health-probe --ipc "$IPC" --expect-pid "$NEW_PID" >/dev/null 2>&1; then
+        HEALTHY=1
+        break
+      fi
+    fi
+    sleep 0.2
+    j=$((j+1))
+  done
+fi
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ "$HEALTHY" = "1" ]; then
   printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
   exit 0
 fi
-kill "$NEW_PID" 2>/dev/null || true
-sleep 0.2
-kill -9 "$NEW_PID" 2>/dev/null || true
+if [ -n "$NEW_PID" ]; then
+  kill "$NEW_PID" 2>/dev/null || true
+  sleep 0.2
+  kill -9 "$NEW_PID" 2>/dev/null || true
+fi
 ROLLBACK_ERR=""
 if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
   ROLLBACK_ERR="recorded DB backup missing"
@@ -945,6 +972,7 @@ fi
                     result = sh_escape(&result_path.to_string_lossy()),
                     db = sh_escape(&db_path.to_string_lossy()),
                     db_bak = sh_escape(&db_backup_s),
+                    downgrade_db = sh_escape(&downgrade_db_s),
                     prev_ver = sh_escape(&prev_ver_s),
                     tgt_ver = sh_escape(&target_ver_s),
                     started = sh_escape(&started_at),
@@ -977,6 +1005,10 @@ fi
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let downgrade_db_s = downgrade_db_source
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let script = format!(
                     "$oldPid = {old_pid}\n\
                      $bin = '{bin}'\n\
@@ -987,6 +1019,7 @@ fi
                      $result = '{result}'\n\
                      $db = '{db}'\n\
                      $dbBak = '{db_bak}'\n\
+                     $downgradeDb = '{downgrade_db}'\n\
                      $prevVer = '{prev_ver}'\n\
                      $tgtVer = '{tgt_ver}'\n\
                      $started = '{started}'\n\
@@ -1006,8 +1039,25 @@ fi
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                     $downgradeOk = $true\n\
+                     if ($downgradeDb) {{\n\
+                       $dgTmp = $db + '.downgrade.' + $oldPid + '.tmp'\n\
+                       Remove-Item -LiteralPath $dgTmp -Force -ErrorAction SilentlyContinue\n\
+                       try {{\n\
+                         if (-not (Test-Path -LiteralPath $downgradeDb)) {{ throw 'missing downgrade backup' }}\n\
+                         Copy-Item -LiteralPath $downgradeDb -Destination $dgTmp -Force -ErrorAction Stop\n\
+                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                         Move-Item -LiteralPath $dgTmp -Destination $db -Force -ErrorAction Stop\n\
+                       }} catch {{\n\
+                         Remove-Item -LiteralPath $dgTmp -Force -ErrorAction SilentlyContinue\n\
+                         $downgradeOk = $false\n\
+                       }}\n\
+                     }}\n\
                      $proc = $null\n\
-                     try {{ $proc = Start-TmatedDetached $bin $argLine }} catch {{ $proc = $null }}\n\
+                     if ($downgradeOk) {{\n\
+                       try {{ $proc = Start-TmatedDetached $bin $argLine }} catch {{ $proc = $null }}\n\
+                     }}\n\
                      $healthy = $false\n\
                      if ($proc) {{\n\
                        for ($i = 0; $i -lt 75; $i++) {{\n\
@@ -1096,6 +1146,7 @@ fi
                     result = ps_esc(&result_path.to_string_lossy()),
                     db = ps_esc(&db_path.to_string_lossy()),
                     db_bak = ps_esc(&db_backup_s),
+                    downgrade_db = ps_esc(&downgrade_db_s),
                     prev_ver = ps_esc(&prev_ver_s),
                     tgt_ver = ps_esc(&target_ver_s),
                     started = ps_esc(&started_at),
@@ -1567,7 +1618,23 @@ fi
             }
         }
 
-        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
+        // Always take a fresh checkpointed backup of the current live DB for rollback.
+        // If downgrading storage_schema, `downgrade_backup` is restored atomically by the
+        // detached helper AFTER this process exits and BEFORE the downgraded binary boots.
+        let db_backup = self.backup_db_before_upgrade();
+        if downgrade_backup.is_some() && db_backup.is_none() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(
+                    "refusing storage_schema downgrade: failed to create fresh pre-downgrade DB backup for rollback"
+                        .to_string(),
+                ),
+            };
+        }
 
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1608,6 +1675,7 @@ fi
                 install_dir.clone(),
                 swapped_bins,
                 db_backup,
+                downgrade_backup,
                 Some(DAEMON_VERSION.to_string()),
                 new_version.clone(),
             );
@@ -1895,7 +1963,24 @@ fi
             }
         }
 
-        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
+        // Always take a fresh checkpointed backup of the current live DB for rollback.
+        let db_backup = self.backup_db_before_upgrade();
+        if downgrade_backup.is_some() && db_backup.is_none() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some(
+                    "refusing storage_schema downgrade: failed to create fresh pre-downgrade DB backup for rollback"
+                        .to_string(),
+                ),
+            };
+        }
         if let Err(e) = std::fs::create_dir_all(&install_dir) {
             let _ = std::fs::remove_dir_all(&stage_dir);
             return MeshFrame::ActivateUpgradeAck {
@@ -1950,6 +2035,7 @@ fi
                 install_dir.clone(),
                 swapped_bins,
                 db_backup,
+                downgrade_backup,
                 Some(DAEMON_VERSION.to_string()),
                 new_version.clone(),
             );
@@ -2987,7 +3073,22 @@ fi
             }
         }
 
-        let db_backup = downgrade_backup.or_else(|| self.backup_db_before_upgrade());
+        // Always take a fresh checkpointed backup of the current live DB for rollback.
+        let db_backup = self.backup_db_before_upgrade();
+        if downgrade_backup.is_some() && db_backup.is_none() {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: "refusing storage_schema downgrade: failed to create fresh pre-downgrade DB backup for rollback"
+                    .to_string(),
+            };
+        }
 
         let mut installed_count = 0usize;
         let mut daemon_changed = false;
@@ -3054,6 +3155,7 @@ fi
                 install_dir.to_path_buf(),
                 swapped_bins,
                 db_backup,
+                downgrade_backup,
                 prev_ver.clone(),
                 new_version.clone(),
             );
