@@ -22,6 +22,10 @@ use super::grid::{
 /// exact `(row, col)` viewport cells.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TerminalLayout {
+    pub bounds_x: Pixels,
+    pub bounds_y: Pixels,
+    pub bounds_width: Pixels,
+    pub bounds_height: Pixels,
     pub origin_x: Pixels,
     pub origin_y: Pixels,
     pub cell_width: Pixels,
@@ -287,6 +291,10 @@ fn paint_terminal(
     let visible_rows = ((inner_height / line_height).floor() as isize).max(1) as usize;
 
     snapshot.layout.set(TerminalLayout {
+        bounds_x: bounds.origin.x,
+        bounds_y: bounds.origin.y,
+        bounds_width: bounds.size.width,
+        bounds_height: bounds.size.height,
         origin_x,
         origin_y,
         cell_width,

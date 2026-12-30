@@ -9,6 +9,7 @@ mod glyphs;
 mod grid;
 mod keys;
 mod palette;
+mod scrollbar;
 
 pub use element::{
     TerminalCallbacks, TerminalLayout, TerminalRenderOptions, render_terminal,
@@ -19,3 +20,8 @@ pub use grid::{
     encode_mouse_event,
 };
 pub use keys::encode_keystroke;
+pub use scrollbar::{
+    SCROLLBAR_ACTIVE_WIDTH, SCROLLBAR_HOVER_ZONE_PX, SCROLLBAR_IDLE_WIDTH, SCROLLBAR_MARGIN_RIGHT,
+    SCROLLBAR_MARGIN_Y, ScrollbarMetrics, ScrollbarPhase, ScrollbarState, ScrollbarTick,
+    TrackClickAction, prefers_reduced_motion,
+};

@@ -755,6 +755,7 @@ pub struct PaneTerminalBuffer {
     pub selecting: bool,
     pub selection_anchor: Option<GridPoint>,
     pub hovered_link: Option<HoveredLink>,
+    pub scrollbar: tmate_term::ScrollbarState,
 }
 
 impl PaneTerminalBuffer {
@@ -772,6 +773,7 @@ impl PaneTerminalBuffer {
             selecting: false,
             selection_anchor: None,
             hovered_link: None,
+            scrollbar: tmate_term::ScrollbarState::new(),
         }
     }
 
@@ -789,7 +791,29 @@ impl PaneTerminalBuffer {
             selecting: false,
             selection_anchor: None,
             hovered_link: None,
+            scrollbar: tmate_term::ScrollbarState::new(),
         }
+    }
+
+    /// Total scrollback history lines addressable by the scrollbar.
+    /// In Commit (b) this incorporates runner-authoritative paginated history.
+    pub(crate) fn effective_total_history_lines(&self) -> usize {
+        self.grid.history_size()
+    }
+
+    /// Compute overlay scrollbar thumb geometry for the current layout and scrollback state.
+    pub(crate) fn scrollbar_metrics(&self) -> Option<tmate_term::ScrollbarMetrics> {
+        let layout = self.layout.get();
+        let track_height =
+            (f32::from(layout.bounds_height) - tmate_term::SCROLLBAR_MARGIN_Y * 2.0).max(0.0);
+        let visible_rows = layout.rows.max(self.grid.rows());
+        tmate_term::ScrollbarMetrics::compute(
+            visible_rows,
+            self.effective_total_history_lines(),
+            self.grid.display_offset(),
+            self.grid.is_alt_screen(),
+            track_height,
+        )
     }
 }
 

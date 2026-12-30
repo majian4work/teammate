@@ -524,6 +524,19 @@ impl TermGrid {
         self.term.grid().display_offset()
     }
 
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn set_display_offset(&mut self, offset: usize) {
+        let clamped = offset.min(self.term.grid().history_size());
+        let current = self.term.grid().display_offset();
+        let delta = clamped as i32 - current as i32;
+        if delta != 0 {
+            self.scroll_display(delta);
+        }
+    }
+
     pub fn mouse_mode(&self) -> MouseReportingMode {
         let mode = self.term.mode();
         MouseReportingMode {

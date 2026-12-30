@@ -1417,6 +1417,7 @@ impl TmateApp {
                 if !slice.is_empty() {
                     let prev_cwd = buf.grid.cwd().map(str::to_string);
                     let generated = buf.grid.feed(slice);
+                    buf.scrollbar.sync_alt_screen(buf.grid.is_alt_screen());
                     if !is_initial_replay {
                         for bytes in generated {
                             all_answerbacks.push((chunk.pane_id.clone(), bytes));
@@ -1721,7 +1722,210 @@ impl TmateApp {
     ) {
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
             buf.grid.scroll_display(delta_lines);
+            self.notify_terminal_scrollbar_activity(pane_id, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_terminal_scrollbar_activity(
+        &mut self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
+            let needs_timer = buf.scrollbar.on_scroll_activity(
+                buf.grid.display_offset(),
+                buf.grid.is_alt_screen(),
+                now,
+                reduced,
+            );
+            needs_timer.then_some(buf.scrollbar.anim_generation)
+        });
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn spawn_terminal_scrollbar_driver(
+        &mut self,
+        pane_id: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let reduced = tmate_term::prefers_reduced_motion();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let next_wake = weak
+                    .update(cx, |this, cx| {
+                        let buf = this.terminal_buffers.get_mut(&pane_id)?;
+                        if buf.scrollbar.anim_generation != generation {
+                            return None;
+                        }
+                        let tick = buf.scrollbar.tick(
+                            buf.grid.display_offset(),
+                            buf.grid.is_alt_screen(),
+                            std::time::Instant::now(),
+                            reduced,
+                        );
+                        if tick.changed {
+                            cx.notify();
+                        }
+                        tick.next_wake
+                    })
+                    .ok()
+                    .flatten();
+
+                match next_wake {
+                    Some(delay) => cx.background_executor().timer(delay).await,
+                    None => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_down(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.term_focus_handle, cx);
+        self.terminal_pane_context_menu = None;
+        cx.stop_propagation();
+
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut spawn_gen: Option<u64> = None;
+
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let Some(metrics) = buf.scrollbar_metrics() else {
+                return;
+            };
+            let layout = buf.layout.get();
+            let click_y =
+                f32::from(ev.position.y - layout.bounds_y) - tmate_term::SCROLLBAR_MARGIN_Y;
+            match metrics.track_click_action(click_y) {
+                tmate_term::TrackClickAction::HitThumb { grab_offset } => {
+                    if buf.scrollbar.start_drag(grab_offset, now, reduced) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+                tmate_term::TrackClickAction::PageUp => {
+                    buf.grid.scroll_page_up();
+                    if buf.scrollbar.on_scroll_activity(
+                        buf.grid.display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                        reduced,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+                tmate_term::TrackClickAction::PageDown => {
+                    buf.grid.scroll_page_down();
+                    if buf.scrollbar.on_scroll_activity(
+                        buf.grid.display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                        reduced,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+            }
+            cx.notify();
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_move(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut spawn_gen: Option<u64> = None;
+        let mut changed = false;
+
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            if buf.scrollbar.dragging {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    if buf.scrollbar.end_drag(
+                        buf.grid.display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                    changed = true;
+                } else if let Some(metrics) = buf.scrollbar_metrics() {
+                    let layout = buf.layout.get();
+                    let track_y = f32::from(ev.position.y - layout.bounds_y)
+                        - tmate_term::SCROLLBAR_MARGIN_Y
+                        - buf.scrollbar.drag_grab_offset;
+                    let target_offset = metrics.offset_for_thumb_top(track_y);
+                    if target_offset != buf.grid.display_offset() {
+                        buf.grid.set_display_offset(target_offset);
+                        changed = true;
+                    }
+                }
+            } else {
+                let (hover_changed, needs_timer) = buf.scrollbar.set_hovered(
+                    true,
+                    buf.grid.display_offset(),
+                    buf.grid.is_alt_screen(),
+                    now,
+                    reduced,
+                );
+                if hover_changed {
+                    changed = true;
+                }
+                if needs_timer {
+                    spawn_gen = Some(buf.scrollbar.anim_generation);
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_up(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
+            if buf.scrollbar.dragging {
+                let needs_timer = buf.scrollbar.end_drag(
+                    buf.grid.display_offset(),
+                    buf.grid.is_alt_screen(),
+                    now,
+                );
+                cx.notify();
+                needs_timer.then_some(buf.scrollbar.anim_generation)
+            } else {
+                None
+            }
+        });
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
         }
     }
 
@@ -1935,9 +2139,16 @@ impl TmateApp {
 
         // Paste: Ctrl+Shift+V or Cmd+V.
         if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("v") {
+            let mut jumped_to_bottom = false;
             if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
-                buf.grid.scroll_to_bottom();
+                if buf.grid.display_offset() > 0 {
+                    buf.grid.scroll_to_bottom();
+                    jumped_to_bottom = true;
+                }
+            }
+            if jumped_to_bottom {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
             }
             self.paste_clipboard_to_terminal(pane_id, cx);
             cx.stop_propagation();
@@ -2006,6 +2217,7 @@ impl TmateApp {
                 _ => false,
             };
             if scrolled {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
                 cx.notify();
                 cx.stop_propagation();
                 window.prevent_default();
@@ -2019,11 +2231,16 @@ impl TmateApp {
             .map(|b| b.grid.app_cursor_keys())
             .unwrap_or(false);
         if let Some(bytes) = tmate_term::encode_keystroke(&ev.keystroke, app_cursor) {
+            let mut jumped_to_bottom = false;
             if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
                 if buf.grid.display_offset() > 0 {
                     buf.grid.scroll_to_bottom();
+                    jumped_to_bottom = true;
                 }
+            }
+            if jumped_to_bottom {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
             }
             self.send_terminal_bytes(pane_id, bytes, cx);
             cx.stop_propagation();
@@ -2143,6 +2360,14 @@ impl TmateApp {
         ev: &MouseUpEvent,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .terminal_buffers
+            .get(pane_id)
+            .is_some_and(|b| b.scrollbar.dragging)
+        {
+            self.handle_scrollbar_mouse_up(pane_id, ev, cx);
+            return;
+        }
         let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
@@ -2188,16 +2413,57 @@ impl TmateApp {
         ev: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .terminal_buffers
+            .get(pane_id)
+            .is_some_and(|b| b.scrollbar.dragging)
+        {
+            self.handle_scrollbar_mouse_move(pane_id, ev, cx);
+            return;
+        }
+
+        // Update right-edge hover zone (~12px) for the overlay scrollbar.
+        let mut hover_spawn_gen: Option<u64> = None;
+        let mut hover_changed = false;
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let layout = buf.layout.get();
+            let near_right_edge = layout.bounds_width > px(0.0)
+                && ev.position.x
+                    >= layout.bounds_x + layout.bounds_width
+                        - px(tmate_term::SCROLLBAR_HOVER_ZONE_PX
+                            + tmate_term::SCROLLBAR_MARGIN_RIGHT);
+            let (changed, needs_timer) = buf.scrollbar.set_hovered(
+                near_right_edge,
+                buf.grid.display_offset(),
+                buf.grid.is_alt_screen(),
+                std::time::Instant::now(),
+                tmate_term::prefers_reduced_motion(),
+            );
+            hover_changed = changed;
+            if needs_timer {
+                hover_spawn_gen = Some(buf.scrollbar.anim_generation);
+            }
+        }
+        if let Some(gen_id) = hover_spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+
         let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
         let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            if hover_changed {
+                cx.notify();
+            }
             return;
         };
 
         let mouse_mode = buf.grid.mouse_mode();
         if mouse_mode.is_active() && !ev.modifiers.shift {
+            if hover_changed {
+                cx.notify();
+            }
             let pressed_btn = ev.pressed_button.and_then(|b| match b {
                 MouseButton::Left => Some(MouseButtonCode::Left),
                 MouseButton::Middle => Some(MouseButtonCode::Middle),
@@ -2224,7 +2490,7 @@ impl TmateApp {
             return;
         }
 
-        let mut changed = false;
+        let mut changed = hover_changed;
         if buf.selecting
             && let Some(anchor) = buf.selection_anchor
         {

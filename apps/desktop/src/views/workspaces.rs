@@ -78,6 +78,75 @@ impl TmateApp {
                 callbacks,
             ));
 
+        if let Some(sb_metrics) = buf.scrollbar_metrics() {
+            let sb_down_sid = sid.to_string();
+            let sb_move_sid = sid.to_string();
+            let sb_up_sid = sid.to_string();
+            let sb_opacity = buf.scrollbar.opacity;
+            let sb_visible = buf.scrollbar.is_visible();
+            let sb_active = buf.scrollbar.hovered || buf.scrollbar.dragging;
+            let thumb_alpha = if buf.scrollbar.dragging {
+                0.88 * sb_opacity
+            } else if buf.scrollbar.hovered {
+                0.68 * sb_opacity
+            } else {
+                0.44 * sb_opacity
+            };
+            let hit_width =
+                tmate_term::SCROLLBAR_HOVER_ZONE_PX + tmate_term::SCROLLBAR_MARGIN_RIGHT;
+
+            let mut overlay = div()
+                .id(SharedString::from(format!("term-scrollbar-{sid}")))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(hit_width))
+                .cursor_default()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.handle_scrollbar_mouse_down(&sb_down_sid, ev, window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    this.handle_scrollbar_mouse_move(&sb_move_sid, ev, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                        this.handle_scrollbar_mouse_up(&sb_up_sid, ev, cx);
+                    }),
+                );
+
+            if sb_visible {
+                if sb_active {
+                    overlay = overlay.child(
+                        div()
+                            .absolute()
+                            .top(px(tmate_term::SCROLLBAR_MARGIN_Y))
+                            .bottom(px(tmate_term::SCROLLBAR_MARGIN_Y))
+                            .right(px(tmate_term::SCROLLBAR_MARGIN_RIGHT))
+                            .w(px(tmate_term::SCROLLBAR_ACTIVE_WIDTH))
+                            .rounded_full()
+                            .bg(cx.theme().muted.opacity(0.16 * sb_opacity)),
+                    );
+                }
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .top(px(tmate_term::SCROLLBAR_MARGIN_Y + sb_metrics.thumb_top))
+                        .right(px(tmate_term::SCROLLBAR_MARGIN_RIGHT))
+                        .w(px(buf.scrollbar.thumb_width()))
+                        .h(px(sb_metrics.thumb_height))
+                        .rounded_full()
+                        .bg(cx.theme().muted_foreground.opacity(thumb_alpha)),
+                );
+            }
+
+            container = container.child(overlay);
+        }
+
         if self.term_search_open {
             let total = self.term_search_matches.len();
             let count_label = if total == 0 {
