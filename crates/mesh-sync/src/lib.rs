@@ -1376,6 +1376,13 @@ impl MeshSyncEngine {
             if !authoritative_capabilities && !capabilities_are_empty(&prev.capabilities) {
                 peer.capabilities = prev.capabilities.clone();
             }
+            // Keep `last_seen_at` monotonic: a remote peer's stale gossip payload or historical
+            // causal event must never overwrite a newer locally observed liveness timestamp.
+            peer.last_seen_at = match (prev.last_seen_at, peer.last_seen_at) {
+                (Some(prev_ts), Some(new_ts)) => Some(prev_ts.max(new_ts)),
+                (Some(prev_ts), None) => Some(prev_ts),
+                (None, new_ts) => new_ts,
+            };
         } else if let Some(canonical) = peer
             .server_slug
             .as_deref()
@@ -1837,6 +1844,15 @@ impl MeshSyncEngine {
                                 .find(|s| s.node_id.as_deref() == Some(nid))
                         })
                         .or_else(|| self.store.get_server(&peer.id).ok().flatten());
+                    if is_sender_self {
+                        // Direct mTLS proof of liveness: refresh both status and last_seen_at
+                        // locally rather than trusting the sender's potentially stale local DB timestamp.
+                        peer.status = ServerStatus::Online;
+                        peer.last_seen_at = Some(Utc::now());
+                    } else if let Some(ref existing) = prev {
+                        // Third-party gossip must not overwrite our locally observed liveness.
+                        peer.status = existing.status;
+                    }
                     let resolved = self.upsert_remote_peer(peer, is_sender_self)?;
                     let changed = match prev {
                         None => true,
@@ -1900,6 +1916,15 @@ impl MeshSyncEngine {
                 ) {
                     return Ok(Self::deny_to_mesh_frame(reason));
                 }
+                if let Some(auth_id) = authenticated_peer_node_id
+                    && let Ok(list) = self.store.list_servers()
+                    && let Some(existing) = list
+                        .into_iter()
+                        .find(|s| s.id != "local" && s.node_id.as_deref() == Some(auth_id))
+                    && existing.status == ServerStatus::Online
+                {
+                    let _ = self.update_peer_liveness(&existing, ServerStatus::Online, true);
+                }
                 Ok(MeshFrame::Heartbeat {
                     node_id: self.local_node_id.clone(),
                     timestamp: Utc::now(),
@@ -1960,6 +1985,8 @@ impl MeshSyncEngine {
                     srv.server_slug = Some(local_slug.clone());
                     srv.server_slug_claimed = local_claimed || srv.server_slug_claimed;
                     srv.mesh_addr = self.advertised_mesh_addr();
+                    srv.status = ServerStatus::Online;
+                    srv.last_seen_at = Some(Utc::now());
                     out.push(sanitize_server_for_wire(srv, true));
                 }
                 ServerSource::MeshPeer => out.push(sanitize_server_for_wire(srv, false)),
@@ -2408,6 +2435,23 @@ impl MeshSyncEngine {
                     rp = sanitize_server_for_wire(rp, is_direct_peer);
                     if rp.id == peer.id && rp.mesh_addr.is_none() {
                         rp.mesh_addr = Some(peer_addr.clone());
+                    }
+                    if is_direct_peer {
+                        rp.status = ServerStatus::Online;
+                        rp.last_seen_at = Some(Utc::now());
+                    } else if let Some(existing) = rp
+                        .node_id
+                        .as_deref()
+                        .and_then(|nid| {
+                            self.store
+                                .list_servers()
+                                .ok()?
+                                .into_iter()
+                                .find(|s| s.node_id.as_deref() == Some(nid))
+                        })
+                        .or_else(|| self.store.get_server(&rp.id).ok().flatten())
+                    {
+                        rp.status = existing.status;
                     }
                     let _ = self.upsert_remote_peer(rp, is_direct_peer);
                 }
@@ -5659,6 +5703,150 @@ mod tests {
                 .capabilities
                 .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME),
             "pre-gossip Hello gate must not revert mesh_capabilities merged during the Hello window"
+        );
+    }
+
+    #[test]
+    fn fu81_gossip_refreshes_direct_peer_last_seen_and_prevents_stale_regression() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_dvt = NodeIdentity::generate_ephemeral().unwrap();
+        let id_relay = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let stale_ts = Utc::now() - chrono::Duration::hours(11);
+        for (sid, nid, addr) in [
+            ("dvt02", id_dvt.node_id.as_str(), "10.23.218.107:9876"),
+            ("relay", id_relay.node_id.as_str(), "10.0.0.20:9876"),
+        ] {
+            store
+                .upsert_server(&ServerRecord {
+                    id: sid.into(),
+                    node_id: Some(nid.into()),
+                    server_slug: Some(sid.into()),
+                    server_slug_claimed: true,
+                    display_name: sid.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    mesh_addr: Some(addr.into()),
+                    last_seen_at: Some(stale_ts),
+                    ..Default::default()
+                })
+                .unwrap();
+            engine.mark_peer_compatible(nid);
+        }
+
+        // 1. Direct GossipPeers from dvt02 carrying its own stale 11h-old local last_seen_at
+        //    must refresh local last_seen_at to ~now and keep status Online.
+        let before_direct = Utc::now();
+        engine
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers {
+                    peers: vec![ServerRecord {
+                        id: "dvt02".into(),
+                        node_id: Some(id_dvt.node_id.clone()),
+                        server_slug: Some("dvt02".into()),
+                        server_slug_claimed: true,
+                        display_name: "dvt02".into(),
+                        source: ServerSource::MeshPeer,
+                        status: ServerStatus::Online,
+                        mesh_addr: Some("10.23.218.107:9876".into()),
+                        last_seen_at: Some(stale_ts),
+                        ..Default::default()
+                    }],
+                },
+                Some(id_dvt.node_id.as_str()),
+            )
+            .unwrap();
+
+        let after_direct = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(after_direct.status, ServerStatus::Online);
+        let refreshed_ts = after_direct
+            .last_seen_at
+            .expect("direct peer last_seen_at must be set");
+        assert!(
+            refreshed_ts >= before_direct,
+            "direct peer GossipPeers must refresh stale last_seen_at: got {refreshed_ts}, expected >= {before_direct}"
+        );
+
+        // 2. Third-party relay gossip carrying stale last_seen_at and Offline status for dvt02
+        //    must not regress last_seen_at or overwrite our locally observed Online status.
+        engine
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers {
+                    peers: vec![ServerRecord {
+                        id: "dvt02".into(),
+                        node_id: Some(id_dvt.node_id.clone()),
+                        server_slug: Some("dvt02".into()),
+                        server_slug_claimed: true,
+                        display_name: "dvt02".into(),
+                        source: ServerSource::MeshPeer,
+                        status: ServerStatus::Offline,
+                        mesh_addr: Some("10.23.218.107:9876".into()),
+                        last_seen_at: Some(stale_ts),
+                        ..Default::default()
+                    }],
+                },
+                Some(id_relay.node_id.as_str()),
+            )
+            .unwrap();
+
+        let after_relay = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(
+            after_relay.status,
+            ServerStatus::Online,
+            "third-party gossip must not overwrite locally observed Online status"
+        );
+        assert_eq!(
+            after_relay.last_seen_at,
+            Some(refreshed_ts),
+            "third-party gossip must not regress last_seen_at"
+        );
+    }
+
+    #[test]
+    fn fu81_authenticated_heartbeat_touches_online_peer_last_seen() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let stale_ts = Utc::now() - chrono::Duration::hours(5);
+        store
+            .upsert_server(&ServerRecord {
+                id: "dvt02".into(),
+                node_id: Some(id_peer.node_id.clone()),
+                server_slug: Some("dvt02".into()),
+                server_slug_claimed: true,
+                display_name: "dvt02".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("10.23.218.107:9876".into()),
+                last_seen_at: Some(stale_ts),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.mark_peer_compatible(&id_peer.node_id);
+
+        let before = Utc::now();
+        let reply = engine
+            .handle_incoming_authenticated(
+                MeshFrame::Heartbeat {
+                    node_id: id_peer.node_id.clone(),
+                    timestamp: stale_ts,
+                },
+                Some(id_peer.node_id.as_str()),
+            )
+            .unwrap();
+        assert!(matches!(reply, MeshFrame::Heartbeat { .. }));
+
+        let updated = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(updated.status, ServerStatus::Online);
+        assert!(
+            updated.last_seen_at.is_some_and(|ts| ts >= before),
+            "authenticated Heartbeat from online peer must advance last_seen_at"
         );
     }
 }
