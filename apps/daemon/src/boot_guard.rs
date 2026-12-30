@@ -323,17 +323,9 @@ pub fn execute_startup_rollback(
 
     if restore_err.is_none()
         && let Some(bak) = pending.db_backup_path.as_ref()
+        && let Err(e) = atomic_restore_db_from_backup(data_dir, bak)
     {
-        let db_path = data_dir.join("tmated.db");
-        let _ = std::fs::remove_file(data_dir.join("tmated.db-wal"));
-        let _ = std::fs::remove_file(data_dir.join("tmated.db-shm"));
-        if let Err(e) = std::fs::copy(bak, &db_path) {
-            restore_err = Some(format!(
-                "failed to restore SQLite backup '{}' to '{}': {e}",
-                bak.display(),
-                db_path.display()
-            ));
-        }
+        restore_err = Some(e);
     }
 
     if let Some(err) = restore_err {
@@ -392,6 +384,62 @@ pub fn execute_startup_rollback(
     // Clear armed upgrade state so the rolled-back binary boots cleanly.
     save_state(data_dir, &BootGuardState::default());
     Ok(rec)
+}
+
+/// Atomically restore `data_dir/tmated.db` from `backup_path`:
+/// 1. Copy `backup_path` to a temp file in `data_dir` and `sync_all()` (`fsync`).
+/// 2. Only after the copy is complete and synced, remove `-wal`/`-shm` sidecars and
+///    atomically `rename` the temp file over `tmated.db`.
+/// 3. On any failure before rename, remove the temp file and leave `tmated.db`,
+///    `tmated.db-wal`, and `tmated.db-shm` completely untouched.
+pub fn atomic_restore_db_from_backup(data_dir: &Path, backup_path: &Path) -> Result<(), String> {
+    atomic_restore_db_from_backup_with(data_dir, backup_path, |src_path, tmp_path| {
+        let mut src = std::fs::File::open(src_path)?;
+        let mut dst = std::fs::File::create(tmp_path)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })
+}
+
+fn atomic_restore_db_from_backup_with<F>(
+    data_dir: &Path,
+    backup_path: &Path,
+    copy_and_sync: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    if !backup_path.is_file() {
+        return Err(format!(
+            "SQLite backup '{}' does not exist or is not a regular file",
+            backup_path.display()
+        ));
+    }
+    let db_path = data_dir.join("tmated.db");
+    let tmp_path = data_dir.join(format!(".tmated.db.restore.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    if let Err(e) = copy_and_sync(backup_path, &tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to stage SQLite backup '{}' to '{}': {e}",
+            backup_path.display(),
+            tmp_path.display()
+        ));
+    }
+
+    let _ = std::fs::remove_file(data_dir.join("tmated.db-wal"));
+    let _ = std::fs::remove_file(data_dir.join("tmated.db-shm"));
+    if let Err(e) = std::fs::rename(&tmp_path, &db_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace '{}' from '{}': {e}",
+            db_path.display(),
+            tmp_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn write_upgrade_result_file(data_dir: &Path, rec: &UpgradeResultRecord) {
@@ -564,5 +612,74 @@ mod tests {
         mark_boot_ready(data_dir, 3001);
         clear_pending_if_stable(data_dir, 3001, &cfg);
         assert!(load_state(data_dir).pending_upgrade.is_none());
+    }
+
+    #[test]
+    fn atomic_db_restore_leaves_live_db_and_wal_untouched_on_copy_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let db_path = data_dir.join("tmated.db");
+        let wal_path = data_dir.join("tmated.db-wal");
+        let shm_path = data_dir.join("tmated.db-shm");
+        let bak_path = data_dir.join("backup.db");
+
+        std::fs::write(&db_path, b"live-db-bytes").unwrap();
+        std::fs::write(&wal_path, b"live-wal-bytes").unwrap();
+        std::fs::write(&shm_path, b"live-shm-bytes").unwrap();
+        std::fs::write(&bak_path, b"backup-db-bytes").unwrap();
+
+        // Simulate partial write followed by disk-full error during staging copy.
+        let err = atomic_restore_db_from_backup_with(data_dir, &bak_path, |_src, tmp| {
+            std::fs::write(tmp, b"partial-corrupt")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "simulated ENOSPC",
+            ))
+        })
+        .expect_err("simulated copy failure must return Err");
+        assert!(err.contains("simulated ENOSPC"), "unexpected err: {err}");
+
+        // Live DB, WAL, and SHM must remain completely intact and temp file cleaned up.
+        assert_eq!(std::fs::read(&db_path).unwrap(), b"live-db-bytes");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), b"live-wal-bytes");
+        assert_eq!(std::fs::read(&shm_path).unwrap(), b"live-shm-bytes");
+        let leftover_tmps: Vec<_> = std::fs::read_dir(data_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".restore."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "temp restore file must be removed on failure"
+        );
+
+        // Missing backup inside execute_startup_rollback must also leave DB + WAL + SHM intact
+        // and undo binary swaps.
+        let install_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let bin_name = if cfg!(windows) {
+            "tmated.exe"
+        } else {
+            "tmated"
+        };
+        let live_bin = install_dir.join(bin_name);
+        let prev_bin = crate::release::binary_prev_path(&live_bin);
+        std::fs::write(&live_bin, b"new-bin").unwrap();
+        std::fs::write(&prev_bin, b"prev-bin").unwrap();
+
+        let pending = PendingUpgradeGuard {
+            upgraded_at: Utc::now(),
+            previous_version: Some("0.4.0".into()),
+            target_version: Some("0.4.1".into()),
+            install_dir,
+            swapped_binaries: vec![bin_name.to_string()],
+            db_backup_path: Some(data_dir.join("does-not-exist.db")),
+        };
+        assert!(execute_startup_rollback(data_dir, &pending, "boot loop").is_err());
+        assert_eq!(std::fs::read(&db_path).unwrap(), b"live-db-bytes");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), b"live-wal-bytes");
+        assert_eq!(std::fs::read(&shm_path).unwrap(), b"live-shm-bytes");
+        assert_eq!(std::fs::read(&live_bin).unwrap(), b"new-bin");
+        assert_eq!(std::fs::read(&prev_bin).unwrap(), b"prev-bin");
     }
 }

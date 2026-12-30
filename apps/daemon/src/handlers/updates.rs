@@ -901,9 +901,17 @@ $SWAPPED"
   done
 fi
 if [ -z "$ROLLBACK_ERR" ] && [ -n "$DB_BAK" ]; then
-  rm -f "$DB-wal" "$DB-shm"
-  if ! cp -f "$DB_BAK" "$DB" 2>/dev/null; then
-    ROLLBACK_ERR="failed to restore DB backup"
+  DB_TMP="$DB.restore.$OLD_PID.tmp"
+  rm -f "$DB_TMP" 2>/dev/null || true
+  if cp -f "$DB_BAK" "$DB_TMP" 2>/dev/null; then
+    rm -f "$DB-wal" "$DB-shm"
+    if ! mv -f "$DB_TMP" "$DB" 2>/dev/null; then
+      rm -f "$DB_TMP" 2>/dev/null || true
+      ROLLBACK_ERR="failed to atomically replace DB from backup"
+    fi
+  else
+    rm -f "$DB_TMP" 2>/dev/null || true
+    ROLLBACK_ERR="failed to stage DB backup"
   fi
 fi
 if [ -n "$ROLLBACK_ERR" ]; then
@@ -1048,9 +1056,17 @@ fi
                          }}\n\
                        }}\n\
                        if ($dbBak) {{\n\
-                         Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
-                         Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
-                         Copy-Item -LiteralPath $dbBak -Destination $db -Force -ErrorAction Stop\n\
+                         $dbTmp = $db + '.restore.' + $oldPid + '.tmp'\n\
+                         Remove-Item -LiteralPath $dbTmp -Force -ErrorAction SilentlyContinue\n\
+                         try {{\n\
+                           Copy-Item -LiteralPath $dbBak -Destination $dbTmp -Force -ErrorAction Stop\n\
+                           Remove-Item -LiteralPath ($db + '-wal') -Force -ErrorAction SilentlyContinue\n\
+                           Remove-Item -LiteralPath ($db + '-shm') -Force -ErrorAction SilentlyContinue\n\
+                           Move-Item -LiteralPath $dbTmp -Destination $db -Force -ErrorAction Stop\n\
+                         }} catch {{\n\
+                           Remove-Item -LiteralPath $dbTmp -Force -ErrorAction SilentlyContinue\n\
+                           throw\n\
+                         }}\n\
                        }}\n\
                        foreach ($s in $swapped) {{\n\
                          if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Remove-Item -LiteralPath $s.Aside -Force -ErrorAction SilentlyContinue }}\n\
