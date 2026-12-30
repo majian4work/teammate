@@ -1,0 +1,8 @@
+{
+  "type": "await_dispatch",
+  "dispatch_ids": [
+    "dsp-1",
+    "dsp-2"
+  ],
+  "timeout_s": 120
+}

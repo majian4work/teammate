@@ -1950,44 +1950,140 @@ pub enum TeamMessageAuthor {
     System,
 }
 
+/// Maximum full dispatch payload size accepted on creation (64 KiB).
+pub const MAX_DISPATCH_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Maximum payload preview length carried over wire / mirrors / list responses.
+pub const MAX_DISPATCH_WIRE_PREVIEW_CHARS: usize = 200;
+/// Maximum retained terminal output excerpt size per dispatch (64 KiB tail).
+pub const MAX_DISPATCH_EXCERPT_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchStatus {
     #[default]
     Queued,
+    Sent,
     Running,
+    Undelivered,
     Done,
     Failed,
     Cancelled,
 }
 
+impl DispatchStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DispatchOrigin {
+    TeamMessage {
+        #[serde(default)]
+        team_id: TeamId,
+        #[serde(default)]
+        message_id: String,
+    },
+    Mcp {
+        #[serde(default)]
+        caller_pane_id: PaneId,
+    },
+    #[default]
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    #[default]
+    Pty,
+    Context,
+}
+
+/// Truncate a dispatch payload to at most `MAX_DISPATCH_WIRE_PREVIEW_CHARS` characters
+/// for wire replication, mirror storage, and list responses. Full payloads live only on the owner.
+pub fn truncate_dispatch_payload_preview(payload: &str) -> String {
+    let mut chars = payload.chars();
+    let preview: String = chars
+        .by_ref()
+        .take(MAX_DISPATCH_WIRE_PREVIEW_CHARS)
+        .collect();
+    if chars.next().is_some() {
+        let mut out: String = preview
+            .chars()
+            .take(MAX_DISPATCH_WIRE_PREVIEW_CHARS.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    } else {
+        preview
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TeamDispatch {
+pub struct Dispatch {
     pub id: String,
     pub message_id: String,
+    pub origin: DispatchOrigin,
+    pub mode: DispatchMode,
     pub target: MentionTarget,
     pub resolved_pane_id: PaneId,
     pub resolved_server_id: ServerId,
+    pub resolved_addr: String,
+    /// Wire-safe preview (<= 200 chars); full payload is stored strictly on the owner daemon.
+    pub payload: String,
     pub status: DispatchStatus,
     pub output_excerpt: String,
     pub started_at_ms: i64,
+    pub sent_at_ms: Option<i64>,
+    pub acked_at_ms: Option<i64>,
+    pub last_activity_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,
+    pub deadline_s: Option<u32>,
+    pub parent_dispatch_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub exit_code: Option<i32>,
+    pub no_completion_signal: bool,
 }
 
-impl Default for TeamDispatch {
+impl Default for Dispatch {
     fn default() -> Self {
         Self {
             id: String::new(),
             message_id: String::new(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Pty,
             target: MentionTarget::All,
             resolved_pane_id: String::new(),
             resolved_server_id: String::new(),
+            resolved_addr: String::new(),
+            payload: String::new(),
             status: DispatchStatus::Queued,
             output_excerpt: String::new(),
             started_at_ms: 0,
+            sent_at_ms: None,
+            acked_at_ms: None,
+            last_activity_ms: None,
             finished_at_ms: None,
+            deadline_s: None,
+            parent_dispatch_id: None,
+            error_code: None,
+            error_message: None,
+            exit_code: None,
+            no_completion_signal: false,
         }
+    }
+}
+
+impl Dispatch {
+    /// Return a wire-safe copy whose `payload` is guaranteed to be truncated to `<= 200` chars.
+    pub fn wire_sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.payload = truncate_dispatch_payload_preview(&self.payload);
+        copy
     }
 }
 
@@ -1999,7 +2095,7 @@ pub struct TeamMessage {
     pub author: TeamMessageAuthor,
     pub body: String,
     pub mentions: Vec<MentionTarget>,
-    pub dispatches: Vec<TeamDispatch>,
+    pub dispatches: Vec<Dispatch>,
     /// Optional parent message ID for agent replies.
     pub reply_to_message_id: Option<String>,
     /// Hop counter for agent-to-agent `@mention` loop prevention.

@@ -1,0 +1,12 @@
+{
+  "type": "create_dispatch",
+  "target_pane_id": "pane-target",
+  "payload": "run cargo test",
+  "mode": "pty",
+  "origin": {
+    "kind": "mcp",
+    "caller_pane_id": "pane-caller"
+  },
+  "deadline_s": 300,
+  "parent_dispatch_id": "dsp-parent"
+}

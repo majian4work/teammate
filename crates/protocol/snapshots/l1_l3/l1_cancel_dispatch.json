@@ -1,0 +1,5 @@
+{
+  "type": "cancel_dispatch",
+  "dispatch_id": "dsp-1",
+  "interrupt_and_send": false
+}

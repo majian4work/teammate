@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use serde::{Serialize, de::DeserializeOwned};
+use tmate_domain::{Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget};
 use tmate_protocol::{ClientRequest, MeshFrame};
 
 fn snapshots_dir() -> PathBuf {
@@ -106,4 +107,143 @@ fn l1_and_l3_workspace_file_watch_minimal_defaults_deserialize() {
             rel_dir
         } if workspace_id.is_empty() && rel_dir.is_empty()
     ));
+}
+
+#[test]
+fn l1_and_l3_dispatch_golden_snapshots_match() {
+    assert_golden(
+        "l1_create_dispatch",
+        &ClientRequest::CreateDispatch {
+            target_pane_id: "pane-target".into(),
+            payload: "run cargo test".into(),
+            mode: DispatchMode::Pty,
+            origin: DispatchOrigin::Mcp {
+                caller_pane_id: "pane-caller".into(),
+            },
+            deadline_s: Some(300),
+            parent_dispatch_id: Some("dsp-parent".into()),
+        },
+    );
+
+    assert_golden(
+        "l1_await_dispatch",
+        &ClientRequest::AwaitDispatch {
+            dispatch_ids: vec!["dsp-1".into(), "dsp-2".into()],
+            timeout_s: Some(120),
+        },
+    );
+
+    assert_golden(
+        "l1_list_dispatches",
+        &ClientRequest::ListDispatches {
+            origin_pane_id: Some("pane-caller".into()),
+            status: Some(DispatchStatus::Running),
+        },
+    );
+
+    assert_golden(
+        "l1_cancel_dispatch",
+        &ClientRequest::CancelDispatch {
+            dispatch_id: "dsp-1".into(),
+            interrupt_and_send: false,
+        },
+    );
+
+    assert_golden(
+        "l3_mesh_dispatch_updated",
+        &MeshFrame::DispatchUpdated {
+            dispatch: Box::new(Dispatch {
+                id: "dsp-1".into(),
+                message_id: "tmsg-1".into(),
+                origin: DispatchOrigin::TeamMessage {
+                    team_id: "team-1".into(),
+                    message_id: "tmsg-1".into(),
+                },
+                mode: DispatchMode::Pty,
+                target: MentionTarget::Pane {
+                    server_id: "node-owner".into(),
+                    pane_id: "pane-target".into(),
+                    label: "bmg-dev/w1/t1/p1".into(),
+                },
+                resolved_pane_id: "pane-target".into(),
+                resolved_server_id: "node-owner".into(),
+                resolved_addr: "bmg-dev/w1/t1/p1".into(),
+                payload: "run cargo test".into(),
+                status: DispatchStatus::Running,
+                output_excerpt: String::new(),
+                started_at_ms: 1_700_000_000_000,
+                sent_at_ms: Some(1_700_000_000_100),
+                acked_at_ms: Some(1_700_000_000_500),
+                last_activity_ms: Some(1_700_000_001_000),
+                finished_at_ms: None,
+                deadline_s: Some(300),
+                parent_dispatch_id: None,
+                error_code: None,
+                error_message: None,
+                exit_code: None,
+                no_completion_signal: false,
+            }),
+        },
+    );
+}
+
+#[test]
+fn l1_and_l3_dispatch_minimal_defaults_deserialize() {
+    let req: ClientRequest = serde_json::from_str(
+        r#"{"type":"create_dispatch","target_pane_id":"pane-1","payload":"hi"}"#,
+    )
+    .expect("minimal CreateDispatch should deserialize with defaults");
+    match req {
+        ClientRequest::CreateDispatch {
+            target_pane_id,
+            payload,
+            mode,
+            origin,
+            deadline_s,
+            parent_dispatch_id,
+        } => {
+            assert_eq!(target_pane_id, "pane-1");
+            assert_eq!(payload, "hi");
+            assert_eq!(mode, DispatchMode::Pty);
+            assert_eq!(origin, DispatchOrigin::Cli);
+            assert!(deadline_s.is_none());
+            assert!(parent_dispatch_id.is_none());
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let await_req: ClientRequest = serde_json::from_str(r#"{"type":"await_dispatch"}"#)
+        .expect("minimal AwaitDispatch should deserialize with defaults");
+    assert!(matches!(
+        await_req,
+        ClientRequest::AwaitDispatch {
+            dispatch_ids,
+            timeout_s
+        } if dispatch_ids.is_empty() && timeout_s.is_none()
+    ));
+
+    let list_req: ClientRequest = serde_json::from_str(r#"{"type":"list_dispatches"}"#)
+        .expect("minimal ListDispatches should deserialize with defaults");
+    assert!(matches!(
+        list_req,
+        ClientRequest::ListDispatches {
+            origin_pane_id: None,
+            status: None
+        }
+    ));
+
+    let cancel_req: ClientRequest =
+        serde_json::from_str(r#"{"type":"cancel_dispatch","dispatch_id":"dsp-1"}"#)
+            .expect("minimal CancelDispatch should deserialize with defaults");
+    assert!(matches!(
+        cancel_req,
+        ClientRequest::CancelDispatch {
+            dispatch_id,
+            interrupt_and_send: false
+        } if dispatch_id == "dsp-1"
+    ));
+
+    let frame: MeshFrame = serde_json::from_str(r#"{"type":"dispatch_updated"}"#)
+        .expect("minimal DispatchUpdated should deserialize with defaults");
+    assert!(matches!(frame, MeshFrame::DispatchUpdated { .. }));
 }

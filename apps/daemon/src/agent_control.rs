@@ -72,18 +72,24 @@ pub struct AgentControlRuntime {
     bootstrapped_panes: Mutex<HashSet<String>>,
     /// Per-runner bounded deduplication window for `(runner_id, seq)` hook deliveries.
     seen_hooks: Mutex<HashMap<String, SeenHookWindow>>,
+    /// Panes currently inside an active agent turn (`TurnStarted` without `TurnCompleted`).
+    in_turn_panes: Mutex<HashSet<String>>,
     diagnostics: Mutex<DiagnosticsState>,
+    turn_started_tx: broadcast::Sender<String>,
     turn_completed_tx: broadcast::Sender<String>,
 }
 
 impl Default for AgentControlRuntime {
     fn default() -> Self {
+        let (turn_started_tx, _) = broadcast::channel(256);
         let (turn_completed_tx, _) = broadcast::channel(256);
         Self {
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_panes: Mutex::new(HashSet::new()),
             seen_hooks: Mutex::new(HashMap::new()),
+            in_turn_panes: Mutex::new(HashSet::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
+            turn_started_tx,
             turn_completed_tx,
         }
     }
@@ -158,7 +164,37 @@ impl AgentControlRuntime {
         Some(lines.join("\n"))
     }
 
+    pub fn notify_turn_started(&self, pane_id: &str) {
+        if !pane_id.is_empty() {
+            let mut set = self
+                .in_turn_panes
+                .lock()
+                .expect("agent_control in_turn_panes lock");
+            set.insert(pane_id.to_string());
+        }
+        let _ = self.turn_started_tx.send(pane_id.to_string());
+    }
+
+    pub fn subscribe_turn_started(&self) -> broadcast::Receiver<String> {
+        self.turn_started_tx.subscribe()
+    }
+
+    pub fn is_in_turn(&self, pane_id: &str) -> bool {
+        let set = self
+            .in_turn_panes
+            .lock()
+            .expect("agent_control in_turn_panes lock");
+        set.contains(pane_id)
+    }
+
     pub fn notify_turn_completed(&self, pane_id: &str) {
+        if !pane_id.is_empty() {
+            let mut set = self
+                .in_turn_panes
+                .lock()
+                .expect("agent_control in_turn_panes lock");
+            set.remove(pane_id);
+        }
         let _ = self.turn_completed_tx.send(pane_id.to_string());
     }
 
@@ -769,6 +805,7 @@ impl TmatedEngine {
                     sess.status = PaneStatus::Running;
                     sess.unread_completed = false;
                     changed = true;
+                    self.agent_control.notify_turn_started(&event.pane_id);
                 }
                 Some(AgentHookEventKind::ToolStarted) => {
                     sess.status = PaneStatus::Running;
@@ -815,6 +852,10 @@ impl TmatedEngine {
                 sess.version = sess.version.saturating_add(1);
                 let _ = self.store.upsert_pane(&sess);
             }
+        } else if matches!(event.kind, Some(AgentHookEventKind::TurnStarted))
+            && !event.pane_id.is_empty()
+        {
+            self.agent_control.notify_turn_started(&event.pane_id);
         } else if matches!(
             event.kind,
             Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded)
@@ -1092,7 +1133,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_dispatch_pane",
-            "description": "Deliver context or a prompt to another Teammate pane across the Mesh. Defaults to 'context' mode (invisible additionalContext injection on next hook turn); use mode='pty' to submit directly to the pane PTY.",
+            "description": "Create a tracked Dispatch to deliver context or a prompt to another Teammate pane across the Mesh. Always returns a dispatch_id along with the resolved pane_id and addr. Defaults to 'context' mode (queued additionalContext injection on next hook turn); use mode='pty' to enqueue for the pane PTY.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1102,15 +1143,82 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Prompt or context text to deliver."
+                        "description": "Prompt or context text to deliver (max 64 KiB)."
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["context", "pty"],
-                        "description": "Delivery mode: 'context' (invisible additionalContext queue, default) or 'pty' (write to pane PTY)."
+                        "description": "Delivery mode: 'context' (invisible additionalContext queue, default) or 'pty' (queued PTY submission with delivery acknowledgement)."
+                    },
+                    "deadline_s": {
+                        "type": "integer",
+                        "description": "Optional timeout in seconds. When exceeded, the Dispatch is marked Failed(timeout) without sending Ctrl-C."
+                    },
+                    "parent_dispatch_id": {
+                        "type": "string",
+                        "description": "Optional parent dispatch_id for delegation tracking."
                     }
                 },
                 "required": ["target", "prompt"]
+            }
+        },
+        {
+            "name": "tmate_await_dispatch",
+            "description": "Block on an event-driven wait until any specified Dispatch reaches a terminal status (Done, Failed, Cancelled) or timeout_s expires. Never polls; returns current status, output_excerpt, and duration on completion or timeout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dispatch_id": {
+                        "type": "string",
+                        "description": "Single dispatch_id to wait for."
+                    },
+                    "dispatch_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of dispatch_ids to wait for (returns when any reaches a terminal status)."
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "Maximum wait duration in seconds (default 60, max 600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_list_dispatches",
+            "description": "List Dispatches with their current status, target pane_id/addr, and quiet duration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "origin": {
+                        "type": "string",
+                        "enum": ["me", "all"],
+                        "description": "Filter by origin: 'me' (dispatches created by this pane, default) or 'all'."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["queued", "sent", "running", "undelivered", "done", "failed", "cancelled", "active", "terminal"],
+                        "description": "Optional status filter."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of dispatches to return (default 50, max 200)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_cancel_dispatch",
+            "description": "Cancel a non-terminal Dispatch by dispatch_id (removes it from queue or stops tracking).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dispatch_id": {
+                        "type": "string",
+                        "description": "The dispatch_id to cancel."
+                    }
+                },
+                "required": ["dispatch_id"]
             }
         },
         {
@@ -1342,58 +1450,261 @@ async fn execute_mcp_tool(
             let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                 return ("missing required argument 'prompt'".to_string(), true);
             };
-            let mode = args
+            let mode_str = args
                 .get("mode")
                 .and_then(Value::as_str)
                 .unwrap_or("context");
+            let mode = match mode_str {
+                "context" => tmate_domain::DispatchMode::Context,
+                "pty" => tmate_domain::DispatchMode::Pty,
+                other => {
+                    return (
+                        format!("unsupported mode '{other}' (expected 'context' or 'pty')"),
+                        true,
+                    );
+                }
+            };
+            let deadline_s = args
+                .get("deadline_s")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let parent_dispatch_id = args
+                .get("parent_dispatch_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let Some(sess) = resolve_pane_target(engine, target) else {
                 return (format!("pane '{target}' not found"), true);
             };
+            let origin = match caller_pane {
+                Some(pane_id) if !pane_id.is_empty() => tmate_domain::DispatchOrigin::Mcp {
+                    caller_pane_id: pane_id.to_string(),
+                },
+                _ => tmate_domain::DispatchOrigin::Cli,
+            };
 
-            match mode {
-                "context" => {
-                    let src = caller_pane.map(|s| format!("mcp:{s}"));
-                    engine
-                        .agent_control
-                        .enqueue_context(&sess.id, prompt.to_string(), src);
+            match engine
+                .handle_create_dispatch(
+                    crate::dispatch::CreateDispatchParams {
+                        target_pane_id: sess.id.clone(),
+                        payload: prompt.to_string(),
+                        mode,
+                        origin,
+                        deadline_s,
+                        parent_dispatch_id,
+                    },
+                    None,
+                )
+                .await
+            {
+                ClientResponse::Dispatch(d) => (
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "dispatch_id": d.id,
+                        "status": d.status,
+                        "mode": mode_str,
+                        "pane_id": d.resolved_pane_id,
+                        "addr": if d.resolved_addr.is_empty() { sess.addr().to_string() } else { d.resolved_addr },
+                        "server_id": d.resolved_server_id,
+                    }))
+                    .unwrap_or_else(|_| "ok".to_string()),
+                    false,
+                ),
+                ClientResponse::Error { code, message } => (format!("{code}: {message}"), true),
+                _ => ("unexpected response creating dispatch".to_string(), true),
+            }
+        }
+        "tmate_await_dispatch" => {
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(single) = args
+                .get("dispatch_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(single.to_string());
+            }
+            if let Some(arr) = args.get("dispatch_ids").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && !ids.iter().any(|existing| existing == s)
+                    {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return (
+                    "missing required argument 'dispatch_id' or 'dispatch_ids'".to_string(),
+                    true,
+                );
+            }
+            let timeout_s = args
+                .get("timeout_s")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|v| v.clamp(1, crate::dispatch::MAX_AWAIT_DISPATCH_TIMEOUT_SECS));
+
+            match engine.handle_await_dispatch(ids, timeout_s).await {
+                ClientResponse::AwaitDispatchResult {
+                    dispatches,
+                    timed_out,
+                } => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let items: Vec<Value> = dispatches
+                        .into_iter()
+                        .map(|d| {
+                            let duration_ms = d
+                                .finished_at_ms
+                                .unwrap_or(now_ms)
+                                .saturating_sub(d.started_at_ms)
+                                .max(0);
+                            let quiet_seconds = d
+                                .last_activity_ms
+                                .map(|ts| now_ms.saturating_sub(ts).max(0) / 1000);
+                            json!({
+                                "dispatch_id": d.id,
+                                "status": d.status,
+                                "mode": d.mode,
+                                "pane_id": d.resolved_pane_id,
+                                "addr": d.resolved_addr,
+                                "duration_ms": duration_ms,
+                                "quiet_seconds": quiet_seconds,
+                                "output_excerpt": d.output_excerpt,
+                                "error_code": d.error_code,
+                                "error_message": d.error_message,
+                                "exit_code": d.exit_code,
+                                "no_completion_signal": d.no_completion_signal,
+                            })
+                        })
+                        .collect();
                     (
                         serde_json::to_string_pretty(&json!({
-                            "ok": true,
-                            "mode": "context",
-                            "pane_id": sess.id,
-                            "addr": sess.addr().to_string(),
+                            "timed_out": timed_out,
+                            "dispatches": items,
                         }))
                         .unwrap_or_else(|_| "ok".to_string()),
                         false,
                     )
                 }
-                "pty" => {
-                    let data = format!("{prompt}\r").into_bytes();
-                    match engine
-                        .handle_request(wrap_envelope(ClientRequest::WriteTerminal {
-                            pane_id: sess.id.clone(),
-                            data,
-                        }))
-                        .await
-                    {
-                        ClientResponse::Ok { .. } => (
-                            serde_json::to_string_pretty(&json!({
-                                "ok": true,
-                                "mode": "pty",
-                                "pane_id": sess.id,
-                                "addr": sess.addr().to_string(),
-                            }))
-                            .unwrap_or_else(|_| "ok".to_string()),
-                            false,
-                        ),
-                        ClientResponse::Error { message, .. } => (message, true),
-                        _ => ("unexpected response writing to terminal".to_string(), true),
-                    }
+                ClientResponse::Error { code, message } => (format!("{code}: {message}"), true),
+                _ => ("unexpected response awaiting dispatch".to_string(), true),
+            }
+        }
+        "tmate_list_dispatches" => {
+            let origin_filter = args.get("origin").and_then(Value::as_str).unwrap_or("me");
+            let status_filter = args
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 200))
+                .unwrap_or(50);
+
+            match engine.handle_list_dispatches(None, None) {
+                ClientResponse::Dispatches(list) => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let filtered: Vec<Value> = list
+                        .into_iter()
+                        .filter(|d| match origin_filter {
+                            "all" => true,
+                            _ => match (&d.origin, caller_pane) {
+                                (
+                                    tmate_domain::DispatchOrigin::Mcp { caller_pane_id },
+                                    Some(me),
+                                ) => caller_pane_id == me,
+                                (_, None) => true,
+                                _ => false,
+                            },
+                        })
+                        .filter(|d| match status_filter.as_deref() {
+                            None => true,
+                            Some("active") => !d.status.is_terminal(),
+                            Some("terminal") => d.status.is_terminal(),
+                            Some("queued") => d.status == tmate_domain::DispatchStatus::Queued,
+                            Some("sent") => d.status == tmate_domain::DispatchStatus::Sent,
+                            Some("running") => d.status == tmate_domain::DispatchStatus::Running,
+                            Some("undelivered") => {
+                                d.status == tmate_domain::DispatchStatus::Undelivered
+                            }
+                            Some("done") => d.status == tmate_domain::DispatchStatus::Done,
+                            Some("failed") => d.status == tmate_domain::DispatchStatus::Failed,
+                            Some("cancelled") => {
+                                d.status == tmate_domain::DispatchStatus::Cancelled
+                            }
+                            Some(_) => true,
+                        })
+                        .take(limit)
+                        .map(|d| {
+                            let quiet_seconds = d
+                                .last_activity_ms
+                                .map(|ts| now_ms.saturating_sub(ts).max(0) / 1000);
+                            json!({
+                                "dispatch_id": d.id,
+                                "status": d.status,
+                                "mode": d.mode,
+                                "origin": d.origin,
+                                "pane_id": d.resolved_pane_id,
+                                "addr": d.resolved_addr,
+                                "payload_preview": d.payload,
+                                "quiet_seconds": quiet_seconds,
+                                "started_at_ms": d.started_at_ms,
+                                "sent_at_ms": d.sent_at_ms,
+                                "acked_at_ms": d.acked_at_ms,
+                                "finished_at_ms": d.finished_at_ms,
+                                "error_code": d.error_code,
+                                "error_message": d.error_message,
+                                "no_completion_signal": d.no_completion_signal,
+                            })
+                        })
+                        .collect();
+                    (
+                        serde_json::to_string_pretty(&json!({ "dispatches": filtered }))
+                            .unwrap_or_else(|_| "[]".to_string()),
+                        false,
+                    )
                 }
-                other => (
-                    format!("unsupported mode '{other}' (expected 'context' or 'pty')"),
-                    true,
+                ClientResponse::Error { code, message } => (format!("{code}: {message}"), true),
+                _ => ("unexpected response listing dispatches".to_string(), true),
+            }
+        }
+        "tmate_cancel_dispatch" => {
+            let Some(dispatch_id) = args
+                .get("dispatch_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ("missing required argument 'dispatch_id'".to_string(), true);
+            };
+            match engine
+                .handle_cancel_dispatch(dispatch_id.to_string(), false, None)
+                .await
+            {
+                ClientResponse::Dispatch(d) => (
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "dispatch_id": d.id,
+                        "status": d.status,
+                    }))
+                    .unwrap_or_else(|_| "ok".to_string()),
+                    false,
                 ),
+                ClientResponse::Ok { message } => (
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "dispatch_id": dispatch_id,
+                        "message": message,
+                    }))
+                    .unwrap_or_else(|_| "ok".to_string()),
+                    false,
+                ),
+                ClientResponse::Error { code, message } => (format!("{code}: {message}"), true),
+                _ => ("unexpected response cancelling dispatch".to_string(), true),
             }
         }
         "tmate_open_pane" => {
@@ -1819,6 +2130,9 @@ mod tests {
         assert!(names.contains(&"tmate_handoff_patch"));
         assert!(names.contains(&"tmate_list_servers"));
         assert!(names.contains(&"tmate_dispatch_pane"));
+        assert!(names.contains(&"tmate_await_dispatch"));
+        assert!(names.contains(&"tmate_list_dispatches"));
+        assert!(names.contains(&"tmate_cancel_dispatch"));
     }
 
     #[test]

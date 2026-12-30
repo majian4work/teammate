@@ -9,6 +9,7 @@
 pub mod agent_control;
 mod artifacts;
 pub mod boot_guard;
+pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
 mod handlers;
 mod platform;
@@ -460,7 +461,7 @@ pub struct TmatedEngine {
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
-    pub(crate) team_dispatch_runtime: Arc<Mutex<team::TeamDispatchRuntime>>,
+    pub(crate) dispatch_runtime: Arc<Mutex<dispatch::DispatchRuntime>>,
     /// Layer 1/2 Agent Control runtime (pending `additionalContext` queue & turn completion bus).
     pub(crate) agent_control: agent_control::AgentControlRuntime,
     /// Active L2 Agent Bridge tasks keyed by `runner_id` (MCP HTTP forwarding + hook queue drain).
@@ -596,7 +597,7 @@ impl TmatedEngine {
             l1_subscriber_visible: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pane_output_pumps: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
-            team_dispatch_runtime: Arc::new(Mutex::new(team::TeamDispatchRuntime::default())),
+            dispatch_runtime: Arc::new(Mutex::new(dispatch::DispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
             runner_agent_bridges: Arc::new(Mutex::new(std::collections::HashMap::new())),
             incompatible_runners: Arc::new(Mutex::new(Vec::new())),
@@ -2450,14 +2451,15 @@ impl TmatedEngine {
     }
 
     pub async fn handle_request(&self, env: ClientEnvelope) -> ClientResponse {
-        self.handle_request_inner(env, false).await
+        self.handle_request_inner(env, None).await
     }
 
     fn handle_request_inner<'a>(
         &'a self,
         env: ClientEnvelope,
-        is_forwarded: bool,
+        forwarded_peer_node_id: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClientResponse> + Send + 'a>> {
+        let is_forwarded = forwarded_peer_node_id.is_some();
         Box::pin(async move {
             if !is_compatible_version(env.protocol_version) {
                 return ClientResponse::Error {
@@ -2969,12 +2971,45 @@ impl TmatedEngine {
                     )
                     .await
                 }
-                ClientRequest::CancelTeamDispatch {
+                ClientRequest::CreateDispatch {
+                    target_pane_id,
+                    payload,
+                    mode,
+                    origin,
+                    deadline_s,
+                    parent_dispatch_id,
+                } => {
+                    self.handle_create_dispatch(
+                        crate::dispatch::CreateDispatchParams {
+                            target_pane_id,
+                            payload,
+                            mode,
+                            origin,
+                            deadline_s,
+                            parent_dispatch_id,
+                        },
+                        forwarded_peer_node_id,
+                    )
+                    .await
+                }
+                ClientRequest::AwaitDispatch {
+                    dispatch_ids,
+                    timeout_s,
+                } => self.handle_await_dispatch(dispatch_ids, timeout_s).await,
+                ClientRequest::ListDispatches {
+                    origin_pane_id,
+                    status,
+                } => self.handle_list_dispatches(origin_pane_id, status),
+                ClientRequest::CancelDispatch {
                     dispatch_id,
                     interrupt_and_send,
                 } => {
-                    self.handle_cancel_team_dispatch(dispatch_id, interrupt_and_send)
-                        .await
+                    self.handle_cancel_dispatch(
+                        dispatch_id,
+                        interrupt_and_send,
+                        forwarded_peer_node_id,
+                    )
+                    .await
                 }
                 ClientRequest::SetIncompatiblePolicy {
                     ignore_incompatible,
@@ -4468,6 +4503,7 @@ mod env_sync_tests {
             data: b"hello".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p1".into(),
@@ -4475,6 +4511,7 @@ mod env_sync_tests {
             data: b"world".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4482,6 +4519,7 @@ mod env_sync_tests {
             data: b"foo".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4489,6 +4527,7 @@ mod env_sync_tests {
             data: b"bar".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
 
         // Desktop A should receive 2 full PaneOutput for p1 + 1 coalesced PaneOutputAvailable for p2.
@@ -4541,6 +4580,7 @@ mod env_sync_tests {
             data: b"bye".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4548,6 +4588,7 @@ mod env_sync_tests {
             data: b"baz".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
 
         let a4: ClientResponse = read_frame(&mut sub_a).await.unwrap();
@@ -4621,6 +4662,7 @@ mod env_sync_tests {
             data: b"ping".to_vec(),
             exited: false,
             exit_code: None,
+            last_command_exit_code: None,
         });
         let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
             .await
@@ -5170,6 +5212,7 @@ mod env_sync_tests {
                                 working_dir: Some(next_cwd_for_srv.clone()),
                                 detected_agent: Some("copilot".into()),
                                 detected_agent_checked: true,
+                                last_command_exit_code: None,
                             }
                         } else {
                             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -5181,6 +5224,7 @@ mod env_sync_tests {
                                 working_dir: Some(next_cwd_for_srv.clone()),
                                 detected_agent: None,
                                 detected_agent_checked: true,
+                                last_command_exit_code: None,
                             }
                         }
                     }
@@ -5374,6 +5418,7 @@ mod env_sync_tests {
                             working_dir: None,
                             detected_agent: None,
                             detected_agent_checked: false,
+                            last_command_exit_code: None,
                         };
                         let _ = write_frame(&mut stream, &resp).await;
                     }

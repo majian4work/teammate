@@ -137,3 +137,19 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Navigation-only refresh — the `Files` panel only fetched directory listings on panel open, tab/pane switch, directory entry, or Lead `cd`, so files created or deleted on disk (locally or remotely) never appeared until manual navigation.
 - **Reason**: Users expect live directory updates on both local and remote workspaces without remote polling or idle CPU cost; owner-side push invalidation keeps all filesystem watching strictly on the workspace owner daemon.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-30 — Dispatch Reliability: Unified `Dispatch` State Machine, L2 OSC 133 D, L1/L3 Sync & MCP Tools
+
+- **Decision**: Replace fire-and-forget PTY/context dispatch with a unified owner-authoritative `Dispatch` entity (`crates/domain`, SQLite `dispatches` table on owner daemon) shared by Team Chat (`@mention`) and MCP (`tmate_dispatch_pane`).
+  - **Lifecycle**: `Queued` → `Delivered` → `Running` → `Done | Undelivered | NoSignal | Cancelled` (`Undelivered` with explicit `error_code` for missing/exited/offline panes, never silent; `NoSignal` after 5 s for shell panes lacking OSC 133 D; zero silent execution timeout).
+  - **Delivery & Completion Signals**: Agent `context` mode queues via per-pane hook context and advances strictly on `TurnStarted` / `TurnCompleted` hooks; `pty` mode waits for target PTY write ack (`Delivered`), tracks agent hooks or `tmate-runner` L2 `RunnerResponse::Output.shell_command_done` (OSC `133;D[;<exit_code>]`) for shell panes, and captures `last_activity_at_ms` + bounded `output_excerpt`.
+  - **Wire & Security (including 7 approved wire adjustments)**:
+    - Additive L1 `ClientRequest::{CreateDispatch, ListDispatches, GetDispatch, AwaitDispatch, CancelDispatch}` and `ClientResponse::{Dispatch, Dispatches, DispatchList}`; L1 subscription event `dispatch.updated`.
+    - Additive L2 `RunnerResponse::Output.shell_command_done: Option<ShellCommandDone>` (`#[serde(default)]`).
+    - Additive L3 `MeshFrame::DispatchUpdated { dispatch }` (owner-verified: receivers reject forged frames from non-owner peers) and owner-forwarded `CreateDispatch`/`AwaitDispatch` routed through `tmate_domain::authz::authorize`.
+    - Stable-ID discipline: cross-machine references use `NodeId` / `pane-*` / `team-*` / `msg-*`; `DispatchOrigin::Mcp { caller_pane_id }` is verified against the authenticated Mesh peer on the owner daemon (`unauthorized_caller_pane` on mismatch).
+    - Non-owner mirrors store only a 200-char payload preview (`payload_preview`), while the owner retains full payload and `output_excerpt`.
+  - **MCP & Desktop**: `tmate_dispatch_pane` always returns a tracked `dispatch_id`; new `tmate_await_dispatch` (event-driven, `timeout_s <= 600`), `tmate_list_dispatches`, and `tmate_cancel_dispatch` tools; terminal dispatches automatically inject a one-line `[teammate] dispatch ...` summary into the caller pane's next hook turn. Desktop renders calm §7.1 visual feedback (card status + ≤300 ms delivery fade-in, quiet >10m muted indicator, 2 px breathing accent bar on running target panes, text-free clickable sidebar dots, demand-driven animation with 0 idle CPU, reduced-motion support, and no Interrupt/Ctrl-C buttons on cards).
+- **Previous design**: `tmate_dispatch_pane` and Team Chat `@mention` wrote directly to PTY or hook context without durable delivery confirmation, running/completion tracking, or cross-node status replication, and Team Chat dispatch cards exposed an Interrupt/Ctrl-C button.
+- **Reason**: Makes multi-agent and cross-machine delegation observable and reliable (no silent drops, no polling loops, clear delivery vs. execution states) while keeping ownership strictly on the target pane's daemon.
+- **Approver**: `@majian4work` (user)

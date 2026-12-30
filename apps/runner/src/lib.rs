@@ -229,6 +229,84 @@ impl OscCwdScanner {
     }
 }
 
+/// Incremental OSC 133 D (`\x1b]133;D` / `\x1b]133;D;<exit_code>[;k=v...]`) shell-integration
+/// command-completion scanner for raw PTY byte streams (handles chunk-split sequences).
+#[derive(Default)]
+struct OscCommandScanner {
+    state: u8, // 0=ground, 1=saw ESC, 2=in OSC, 3=in OSC saw ESC
+    buf: Vec<u8>,
+}
+
+impl OscCommandScanner {
+    fn feed(&mut self, bytes: &[u8]) -> Option<i32> {
+        let mut latest: Option<i32> = None;
+        for &b in bytes {
+            match self.state {
+                0 => {
+                    if b == 0x1b {
+                        self.state = 1;
+                    }
+                }
+                1 => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = 2;
+                    } else if b == 0x1b {
+                        self.state = 1;
+                    } else {
+                        self.state = 0;
+                    }
+                }
+                2 => {
+                    if b == 0x07 {
+                        if let Some(code) = Self::parse_osc(&self.buf) {
+                            latest = Some(code);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else if b == 0x1b {
+                        self.state = 3;
+                    } else if self.buf.len() < 1024 {
+                        self.buf.push(b);
+                    } else {
+                        self.buf.clear();
+                        self.state = 0;
+                    }
+                }
+                3 => {
+                    if b == b'\\' {
+                        if let Some(code) = Self::parse_osc(&self.buf) {
+                            latest = Some(code);
+                        }
+                        self.buf.clear();
+                        self.state = 0;
+                    } else {
+                        self.buf.clear();
+                        self.state = if b == 0x1b { 1 } else { 0 };
+                    }
+                }
+                _ => self.state = 0,
+            }
+        }
+        latest
+    }
+
+    fn parse_osc(raw: &[u8]) -> Option<i32> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let rest = s.strip_prefix("133;D")?;
+        if rest.is_empty() {
+            return Some(0);
+        }
+        let after_semi = rest.strip_prefix(';')?;
+        let first_field = after_semi.split(';').next().unwrap_or("").trim();
+        if first_field.is_empty() || first_field.contains('=') {
+            // Optional params without explicit exit code (e.g. `133;D;aid=123`).
+            return Some(0);
+        }
+        first_field.parse::<i32>().ok()
+    }
+}
+
 struct SharedPtyState {
     command_display: String,
     working_dir: String,
@@ -237,6 +315,9 @@ struct SharedPtyState {
     ring: OutputRingBuffer,
     vt: RunnerVtScreen,
     osc_cwd: OscCwdScanner,
+    osc_cmd: OscCommandScanner,
+    /// `(ring_end_offset, exit_code)` recorded when an OSC 133 D sequence finishes.
+    last_command_done: Option<(u64, i32)>,
     last_os_probe: Option<std::time::Instant>,
     trailing_probe_due: Option<std::time::Instant>,
     running: bool,
@@ -278,6 +359,8 @@ impl PtyPaneHost {
             ring: OutputRingBuffer::new(DEFAULT_RING_CAPACITY),
             vt: RunnerVtScreen::new(init_cols, init_rows),
             osc_cwd: OscCwdScanner::default(),
+            osc_cmd: OscCommandScanner::default(),
+            last_command_done: None,
             last_os_probe: None,
             trailing_probe_due: None,
             running: true,
@@ -408,6 +491,10 @@ impl PtyPaneHost {
                                 if let Some(cwd) = st.osc_cwd.feed(&buf[..n]) {
                                     st.working_dir = cwd;
                                 }
+                                if let Some(exit_code) = st.osc_cmd.feed(&buf[..n]) {
+                                    let end_off = st.ring.end_offset();
+                                    st.last_command_done = Some((end_off, exit_code));
+                                }
                                 st.vt.take_pty_writes()
                             };
                             reader_notify.notify_waiters();
@@ -537,6 +624,12 @@ impl PtyPaneHost {
             } else {
                 (None, None, false)
             };
+        let last_command_exit_code = st
+            .last_command_done
+            .filter(|(done_off, _)| {
+                since_offset > 0 && *done_off > since_offset && *done_off <= next_offset
+            })
+            .map(|(_, code)| code);
         RunnerResponse::Output {
             next_offset,
             data,
@@ -545,6 +638,7 @@ impl PtyPaneHost {
             working_dir,
             detected_agent,
             detected_agent_checked,
+            last_command_exit_code,
         }
     }
 
@@ -1479,5 +1573,23 @@ mod tests {
 
         // Unrelated OSC (window title OSC 0) does not emit a CWD.
         assert_eq!(scanner.feed(b"\x1b]0;Window Title\x07"), None);
+    }
+
+    #[test]
+    fn osc_133_d_scanner_parses_exit_codes_and_split_chunks() {
+        let mut scanner = OscCommandScanner::default();
+
+        // Bare OSC 133;D with BEL -> exit code 0.
+        assert_eq!(scanner.feed(b"output\x1b]133;D\x07$ "), Some(0));
+
+        // Explicit non-zero exit code with extra params, split across chunks, ST-terminated.
+        assert_eq!(scanner.feed(b"\x1b]133;D;12"), None);
+        assert_eq!(scanner.feed(b"7;aid=42\x1b\\"), Some(127));
+
+        // Params without explicit exit code default to 0.
+        assert_eq!(scanner.feed(b"\x1b]133;D;aid=9\x07"), Some(0));
+
+        // Other OSC 133 markers (A/B/C) do not trigger completion.
+        assert_eq!(scanner.feed(b"\x1b]133;A\x07\x1b]133;C\x07"), None);
     }
 }
