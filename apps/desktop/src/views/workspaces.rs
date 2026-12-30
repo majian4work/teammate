@@ -96,6 +96,7 @@ impl TmateApp {
             let sb_down_sid = sid.to_string();
             let sb_move_sid = sid.to_string();
             let sb_up_sid = sid.to_string();
+            let sb_up_out_sid = sid.to_string();
             let sb_opacity = buf.scrollbar.opacity;
             let sb_visible = buf.scrollbar.is_visible();
             let sb_active = buf.scrollbar.hovered || buf.scrollbar.dragging;
@@ -109,6 +110,7 @@ impl TmateApp {
             let hit_width =
                 tmate_term::SCROLLBAR_HOVER_ZONE_PX + tmate_term::SCROLLBAR_MARGIN_RIGHT;
 
+            let sb_hover_sid = sid.to_string();
             let mut overlay = div()
                 .id(SharedString::from(format!("term-scrollbar-{sid}")))
                 .absolute()
@@ -117,6 +119,9 @@ impl TmateApp {
                 .right_0()
                 .w(px(hit_width))
                 .cursor_default()
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_terminal_scrollbar_hovered(&sb_hover_sid, *hovered, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -130,6 +135,12 @@ impl TmateApp {
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
                         this.handle_scrollbar_mouse_up(&sb_up_sid, ev, cx);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                        this.handle_scrollbar_mouse_up(&sb_up_out_sid, ev, cx);
                     }),
                 );
 

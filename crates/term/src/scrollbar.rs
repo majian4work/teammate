@@ -1,8 +1,9 @@
 //! Overlay terminal scrollbar geometry and zero-idle-redraw fade state machine.
 //!
 //! Styled after Ghostty / WezTerm: overlaid on the right edge without consuming terminal column
-//! width, hidden when idle at the bottom, fades in on scroll or right-edge hover, stays visible
-//! while scrolled back (`display_offset > 0`), and hides completely in alternate screen mode.
+//! width, hidden when idle (even while scrolled up into history), fades in on scroll or
+//! right-edge hover, holds briefly, then fades back out, and hides completely in alternate screen
+//! mode.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -191,11 +192,10 @@ impl ScrollbarState {
         changed
     }
 
-    /// Record scroll activity (wheel, keyboard scrollback, track click, or thumb drag).
+    /// Record scroll activity (wheel, keyboard scrollback, track click, snap-to-bottom, or thumb drag).
     /// Returns `true` if a background wake timer should be spawned/restarted.
     pub fn on_scroll_activity(
         &mut self,
-        display_offset: usize,
         is_alt_screen: bool,
         now: Instant,
         reduced_motion: bool,
@@ -204,16 +204,15 @@ impl ScrollbarState {
             self.sync_alt_screen(true);
             return false;
         }
-        let pinned = display_offset > 0 || self.hovered || self.dragging;
+        let pinned = self.hovered || self.dragging;
         self.reveal(pinned, now, reduced_motion)
     }
 
     /// Update right-edge hover state.
-    /// Returns `true` if a background wake timer should be spawned/restarted.
+    /// Returns `(visual_changed, needs_timer)`.
     pub fn set_hovered(
         &mut self,
         hovered: bool,
-        display_offset: usize,
         is_alt_screen: bool,
         now: Instant,
         reduced_motion: bool,
@@ -228,7 +227,7 @@ impl ScrollbarState {
         self.hovered = hovered;
         let needs_timer = if hovered {
             self.reveal(true, now, reduced_motion)
-        } else if display_offset > 0 || self.dragging {
+        } else if self.dragging {
             false
         } else {
             self.start_hold(now)
@@ -245,7 +244,7 @@ impl ScrollbarState {
     }
 
     /// End dragging the scrollbar thumb.
-    pub fn end_drag(&mut self, display_offset: usize, is_alt_screen: bool, now: Instant) -> bool {
+    pub fn end_drag(&mut self, is_alt_screen: bool, now: Instant) -> bool {
         if !self.dragging {
             return false;
         }
@@ -255,7 +254,7 @@ impl ScrollbarState {
             self.sync_alt_screen(true);
             return false;
         }
-        if display_offset == 0 && !self.hovered {
+        if !self.hovered {
             self.start_hold(now)
         } else {
             false
@@ -265,7 +264,6 @@ impl ScrollbarState {
     /// Advance the fade/hold state machine at `now`.
     pub fn tick(
         &mut self,
-        display_offset: usize,
         is_alt_screen: bool,
         now: Instant,
         reduced_motion: bool,
@@ -278,7 +276,7 @@ impl ScrollbarState {
             };
         }
 
-        let pinned = display_offset > 0 || self.hovered || self.dragging;
+        let pinned = self.hovered || self.dragging;
 
         match self.phase {
             ScrollbarPhase::Hidden => ScrollbarTick {
@@ -555,31 +553,30 @@ mod tests {
     }
 
     #[test]
-    fn fade_state_machine_stays_visible_when_scrolled_and_idles_when_hidden() {
+    fn scrolled_up_without_hover_holds_then_fades_out_to_hidden() {
         let t0 = Instant::now();
         let mut st = ScrollbarState::new();
         assert!(!st.is_visible());
-        assert_eq!(st.tick(0, false, t0, false).next_wake, None);
+        assert_eq!(st.tick(false, t0, false).next_wake, None);
 
-        // Scroll up -> fades in and stops in Visible (zero idle timer).
-        assert!(st.on_scroll_activity(50, false, t0, false));
+        // Scroll up into history (display_offset > 0) without hover -> fades in, then holds,
+        // then fades out to Hidden with zero idle timers.
+        assert!(st.on_scroll_activity(false, t0, false));
+        assert_eq!(st.thumb_width(), SCROLLBAR_IDLE_WIDTH);
         let t1 = t0 + SCROLLBAR_FADE_IN_DURATION;
-        let tick = st.tick(50, false, t1, false);
+        let tick = st.tick(false, t1, false);
         assert!(tick.changed);
-        assert_eq!(tick.next_wake, None);
-        assert_eq!(st.phase, ScrollbarPhase::Visible);
+        assert_eq!(tick.next_wake, Some(SCROLLBAR_HOLD_DURATION));
+        assert!(matches!(st.phase, ScrollbarPhase::Holding { .. }));
         assert!((st.opacity - 1.0).abs() < 0.001);
 
-        // Return to bottom -> holds for 1s, then fades out, then stops at Hidden (zero idle timer).
-        assert!(st.on_scroll_activity(0, false, t1, false));
-        assert!(matches!(st.phase, ScrollbarPhase::Holding { .. }));
         let t2 = t1 + SCROLLBAR_HOLD_DURATION;
-        let tick2 = st.tick(0, false, t2, false);
+        let tick2 = st.tick(false, t2, false);
         assert_eq!(tick2.next_wake, Some(SCROLLBAR_ANIM_FRAME));
         assert!(matches!(st.phase, ScrollbarPhase::FadingOut { .. }));
 
         let t3 = t2 + SCROLLBAR_FADE_OUT_DURATION;
-        let tick3 = st.tick(0, false, t3, false);
+        let tick3 = st.tick(false, t3, false);
         assert!(tick3.changed);
         assert_eq!(tick3.next_wake, None);
         assert_eq!(st.phase, ScrollbarPhase::Hidden);
@@ -587,18 +584,70 @@ mod tests {
     }
 
     #[test]
+    fn hover_cleared_while_scrolled_up_arms_hold_and_fades_out() {
+        let t0 = Instant::now();
+        let mut st = ScrollbarState::new();
+
+        // Hover while scrolled up -> widens to 10px and pins Visible with zero idle timers.
+        let (changed, needs_timer) = st.set_hovered(true, false, t0, false);
+        assert!(changed);
+        assert!(needs_timer);
+        assert_eq!(st.thumb_width(), SCROLLBAR_ACTIVE_WIDTH);
+        let t1 = t0 + SCROLLBAR_FADE_IN_DURATION;
+        let tick = st.tick(false, t1, false);
+        assert_eq!(st.phase, ScrollbarPhase::Visible);
+        assert_eq!(tick.next_wake, None);
+
+        // Pointer leaves hit zone -> immediately shrinks to 6px and arms hold timer.
+        let (changed2, needs_timer2) = st.set_hovered(false, false, t1, false);
+        assert!(changed2);
+        assert!(needs_timer2);
+        assert_eq!(st.thumb_width(), SCROLLBAR_IDLE_WIDTH);
+        assert!(matches!(st.phase, ScrollbarPhase::Holding { .. }));
+
+        let t2 = t1 + SCROLLBAR_HOLD_DURATION;
+        let tick2 = st.tick(false, t2, false);
+        assert!(matches!(st.phase, ScrollbarPhase::FadingOut { .. }));
+        assert_eq!(tick2.next_wake, Some(SCROLLBAR_ANIM_FRAME));
+
+        let t3 = t2 + SCROLLBAR_FADE_OUT_DURATION;
+        let tick3 = st.tick(false, t3, false);
+        assert_eq!(st.phase, ScrollbarPhase::Hidden);
+        assert_eq!(tick3.next_wake, None);
+    }
+
+    #[test]
+    fn visible_pinned_by_hover_arms_hold_timer_when_hover_cleared() {
+        let t0 = Instant::now();
+        let mut st = ScrollbarState::new();
+        let (changed, needs_timer) = st.set_hovered(true, false, t0, true);
+        assert!(changed);
+        assert!(!needs_timer);
+        assert_eq!(st.phase, ScrollbarPhase::Visible);
+        assert_eq!(st.opacity, 1.0);
+        assert_eq!(st.tick(false, t0, true).next_wake, None);
+
+        let (changed2, needs_timer2) = st.set_hovered(false, false, t0, true);
+        assert!(changed2);
+        assert!(needs_timer2);
+        assert!(matches!(st.phase, ScrollbarPhase::Holding { .. }));
+        let tick = st.tick(false, t0 + SCROLLBAR_HOLD_DURATION, true);
+        assert!(tick.changed);
+        assert_eq!(st.phase, ScrollbarPhase::Hidden);
+        assert_eq!(tick.next_wake, None);
+    }
+
+    #[test]
     fn reduced_motion_skips_fade_frames() {
         let t0 = Instant::now();
         let mut st = ScrollbarState::new();
 
-        // Scroll up with reduced_motion -> immediately Visible with no animation timer.
-        assert!(!st.on_scroll_activity(20, false, t0, true));
-        assert_eq!(st.phase, ScrollbarPhase::Visible);
+        // Scroll activity with reduced_motion -> immediately opacity 1.0 in Holding, then Hidden.
+        assert!(st.on_scroll_activity(false, t0, true));
+        assert!(matches!(st.phase, ScrollbarPhase::Holding { .. }));
         assert_eq!(st.opacity, 1.0);
 
-        // Return to bottom -> holds 1s, then immediately Hidden on wake.
-        assert!(st.on_scroll_activity(0, false, t0, true));
-        let tick = st.tick(0, false, t0 + SCROLLBAR_HOLD_DURATION, true);
+        let tick = st.tick(false, t0 + SCROLLBAR_HOLD_DURATION, true);
         assert!(tick.changed);
         assert_eq!(tick.next_wake, None);
         assert_eq!(st.phase, ScrollbarPhase::Hidden);

@@ -368,10 +368,7 @@ impl TmateApp {
                                 .hover(move |h| h.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.terminal_pane_context_menu = None;
-                                    if let Some(buf) = this.terminal_buffers.get_mut(&paste_pid) {
-                                        buf.selection = None;
-                                        buf.grid.scroll_to_bottom();
-                                    }
+                                    this.scroll_terminal_to_bottom(&paste_pid, true, cx);
                                     this.paste_clipboard_to_terminal(&paste_pid, cx);
                                     window.focus(&this.term_focus_handle, cx);
                                     cx.notify();
