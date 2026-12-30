@@ -33,12 +33,10 @@ jobs:
           - runner: ubuntu-latest
             os_label: linux
             arch: x86_64
-            deb_arch: amd64
             ext: tar.gz
           - runner: ubuntu-24.04-arm
             os_label: linux
             arch: aarch64
-            deb_arch: arm64
             ext: tar.gz
           - runner: macos-15
             os_label: macos
@@ -104,16 +102,16 @@ jobs:
             target/release/tmate-runner \
             target/release/tmate \
             "${DESK_STAGE}/"
-          install -m 644 assets/icons/teammate.svg "${DESK_STAGE}/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
-          install -m 644 assets/icons/teammate.png "${DESK_STAGE}/share/icons/hicolor/512x512/apps/dev.tmate.desktop.png"
-          install -m 644 assets/icons/teammate-128.png "${DESK_STAGE}/share/icons/hicolor/128x128/apps/dev.tmate.desktop.png"
-          cat > "${DESK_STAGE}/share/applications/dev.tmate.desktop.desktop" <<'DESKTOP'
+          install -m 644 assets/icons/teammate.svg "${DESK_STAGE}/share/icons/hicolor/scalable/apps/teammate.svg"
+          install -m 644 assets/icons/teammate.png "${DESK_STAGE}/share/icons/hicolor/512x512/apps/teammate.png"
+          install -m 644 assets/icons/teammate-128.png "${DESK_STAGE}/share/icons/hicolor/128x128/apps/teammate.png"
+          cat > "${DESK_STAGE}/share/applications/teammate.desktop" <<'DESKTOP'
           [Desktop Entry]
           Name=Teammate
           Comment=Lightweight native multi-machine coding-agent workbench
           Exec=tmate-desktop
-          Icon=dev.tmate.desktop
-          StartupWMClass=dev.tmate.desktop
+          Icon=teammate
+          StartupWMClass=teammate
           Type=Application
           Categories=Development;IDE;
           Terminal=false
@@ -124,53 +122,6 @@ jobs:
           tar -czf "dist/${DESK_VER}" -C "${DESK_STAGE}" \
             tmate-desktop tmated tmate-runner tmate share
           cp "dist/${DESK_VER}" "dist/${DESK_LAT}"
-
-          # Debian/Ubuntu .deb package (full desktop bundle)
-          DEB_VER="${TAG#v}"
-          DEB_VER="${DEB_VER%%-*}"
-          if ! [[ "$DEB_VER" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-            DEB_VER="0.1.0"
-          fi
-          DEB_ROOT="deb-pkg"
-          mkdir -p "${DEB_ROOT}/DEBIAN" \
-            "${DEB_ROOT}/usr/bin" \
-            "${DEB_ROOT}/usr/share/applications" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps"
-          install -m 755 \
-            target/release/tmate-desktop \
-            target/release/tmated \
-            target/release/tmate-runner \
-            target/release/tmate \
-            "${DEB_ROOT}/usr/bin/"
-          install -m 644 assets/icons/teammate.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/dev.tmate.desktop.svg"
-          install -m 644 assets/icons/teammate.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/dev.tmate.desktop.png"
-          install -m 644 assets/icons/teammate-128.png "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps/dev.tmate.desktop.png"
-          cat > "${DEB_ROOT}/usr/share/applications/dev.tmate.desktop.desktop" <<'DESKTOP'
-          [Desktop Entry]
-          Name=Teammate
-          Comment=Lightweight native multi-machine coding-agent workbench
-          Exec=/usr/bin/tmate-desktop
-          Icon=dev.tmate.desktop
-          StartupWMClass=dev.tmate.desktop
-          Type=Application
-          Categories=Development;IDE;
-          Terminal=false
-          DESKTOP
-          cat > "${DEB_ROOT}/DEBIAN/control" <<CONTROL
-          Package: tmate-desktop
-          Version: ${DEB_VER}
-          Section: devel
-          Priority: optional
-          Architecture: ${{ matrix.deb_arch }}
-          Maintainer: Teammate Contributors <noreply@github.com>
-          Description: Lightweight native Rust multi-machine coding-agent workbench
-          CONTROL
-          DEB_OUT="tmate-desktop-${TAG}-linux-${{ matrix.arch }}.deb"
-          DEB_LAT="tmate-desktop-latest-linux-${{ matrix.arch }}.deb"
-          dpkg-deb --build "${DEB_ROOT}" "dist/${DEB_OUT}"
-          cp "dist/${DEB_OUT}" "dist/${DEB_LAT}"
 
       - name: Package macOS Server & Desktop bundles
         if: matrix.os_label == 'macos'
