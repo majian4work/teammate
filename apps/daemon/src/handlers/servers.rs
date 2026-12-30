@@ -247,10 +247,8 @@ impl TmatedEngine {
             .into_iter()
             .filter(|s| !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref()))
             .collect();
-        let online_servers = servers
-            .iter()
-            .filter(|s| s.status == ServerStatus::Online)
-            .count();
+        let (online_servers, total_servers, ssh_candidates) =
+            compute_server_status_counts(&servers);
         let sessions: Vec<PaneRecord> = self
             .store
             .list_panes()
@@ -291,7 +289,8 @@ impl TmatedEngine {
             mesh_listen_addr: self.mesh.mesh_addr(),
             mesh_tls: self.mesh.mesh_addr().is_some(),
             online_servers,
-            total_servers: servers.len(),
+            total_servers,
+            ssh_candidates,
             active_panes,
             pending_approvals,
             started_at: self.started_at,
@@ -2610,5 +2609,86 @@ impl TmatedEngine {
             manual_desktop_scp_commands: plan.manual_desktop_scp_commands,
             manual_direct_commands: plan.manual_direct_commands,
         })
+    }
+}
+
+/// Compute `(online_servers, total_servers, ssh_candidates)` for `DaemonStatus`.
+///
+/// Only initialized `Local` + `MeshPeer` + `Custom` (`servers.toml`) entries are included in
+/// `total_servers` and `online_servers`. Uninitialized `~/.ssh/config` candidates are counted
+/// separately in `ssh_candidates`.
+pub(crate) fn compute_server_status_counts(servers: &[ServerRecord]) -> (usize, usize, usize) {
+    let is_managed_initialized = |s: &ServerRecord| {
+        matches!(
+            s.source,
+            ServerSource::Local | ServerSource::MeshPeer | ServerSource::Custom
+        ) && s.status != ServerStatus::NotInitialized
+    };
+    let total_servers = servers.iter().filter(|s| is_managed_initialized(s)).count();
+    let online_servers = servers
+        .iter()
+        .filter(|s| is_managed_initialized(s) && s.status == ServerStatus::Online)
+        .count();
+    let ssh_candidates = servers
+        .iter()
+        .filter(|s| s.source == ServerSource::SshConfig && s.status == ServerStatus::NotInitialized)
+        .count();
+    (online_servers, total_servers, ssh_candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_server(id: &str, source: ServerSource, status: ServerStatus) -> ServerRecord {
+        ServerRecord {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            source,
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fu81_status_counts_exclude_uninitialized_ssh_candidates_and_uninitialized_custom() {
+        let servers = vec![
+            mk_server("local", ServerSource::Local, ServerStatus::Online),
+            mk_server("peer-online", ServerSource::MeshPeer, ServerStatus::Online),
+            mk_server(
+                "peer-offline",
+                ServerSource::MeshPeer,
+                ServerStatus::Offline,
+            ),
+            mk_server("custom-online", ServerSource::Custom, ServerStatus::Online),
+            mk_server(
+                "custom-offline",
+                ServerSource::Custom,
+                ServerStatus::Offline,
+            ),
+            mk_server(
+                "custom-uninit",
+                ServerSource::Custom,
+                ServerStatus::NotInitialized,
+            ),
+            mk_server(
+                "ssh-cand-1",
+                ServerSource::SshConfig,
+                ServerStatus::NotInitialized,
+            ),
+            mk_server(
+                "ssh-cand-2",
+                ServerSource::SshConfig,
+                ServerStatus::NotInitialized,
+            ),
+        ];
+
+        let (online, total, candidates) = compute_server_status_counts(&servers);
+        assert_eq!(online, 3, "local + peer-online + custom-online");
+        assert_eq!(
+            total, 5,
+            "initialized local/mesh_peer/custom only; exclude ssh candidates and uninit custom"
+        );
+        assert_eq!(candidates, 2, "only uninitialized ssh_config candidates");
     }
 }

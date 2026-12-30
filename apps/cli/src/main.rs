@@ -710,6 +710,9 @@ async fn main() -> anyhow::Result<()> {
                     "  servers:           {}/{} online",
                     st.online_servers, st.total_servers
                 );
+                if st.ssh_candidates > 0 {
+                    println!("  ssh_candidates:    {}", st.ssh_candidates);
+                }
                 println!("  active_panes:      {}", st.active_panes);
                 println!("  pending_approvals: {}", st.pending_approvals);
                 if st.incompatible_count > 0 {

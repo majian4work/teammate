@@ -858,6 +858,9 @@ pub struct DaemonStatus {
     pub mesh_tls: bool,
     pub online_servers: usize,
     pub total_servers: usize,
+    /// Number of uninitialized `~/.ssh/config` candidate hosts excluded from `total_servers`.
+    #[serde(default)]
+    pub ssh_candidates: usize,
     pub active_panes: usize,
     pub pending_approvals: usize,
     pub started_at: DateTime<Utc>,
