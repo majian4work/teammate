@@ -45,7 +45,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - Teammate MUST NEVER write user-global agent configuration or shell rc files (`~/.copilot`, `~/.claude`, `CODEX_HOME`, `~/.gemini`, `~/.bashrc`, `~/.zshrc`, PowerShell `$PROFILE`). All agent hooks and MCP configs are materialized strictly per-pane under `<data_dir>/agent-hooks/<pane_id>/` and passed per-launch (Copilot `--plugin-dir` + `--additional-mcp-config`, Claude `--settings` + `--mcp-config`, Codex `-c` overrides, Gemini `GEMINI_CLI_SYSTEM_DEFAULTS_PATH`), both for direct agent launches and via Teammate's pane-scoped Login Shell wrappers (`ensure_shell_env_hooks`).
 - **Environment & Dynamic Credentials**:
   - Dynamic/External credentials (`Local SSH Agent`, `GitHub CLI (gh)`) expose **On/Off toggle ONLY** (disabled & dimmed when not detected locally) — never read, display, edit, or persist key/token material.
-  - User environment variables live in the `Environment` `.env` configuration (global + per-server overrides) with live Login Shell refresh.
+  - User environment variables live in the `Environment` configuration (persisted in `tmated.db` `meta` + `<data_dir>/env-sync/gen` generation marker, global + per-server overrides; no plaintext `.env` file on disk) with live Login Shell refresh.
 - **Agent-Driven Cross-Machine Mesh & Memory**:
   - Cross-machine delegation, handoff, and remote verification are performed on-demand by coding agents through Teammate's MCP Mesh tools rather than background auto-sync links. Shared local SQLite FTS5 + optional Hindsight agent memory is managed in the Labs **Memory** view.
 
@@ -59,7 +59,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
     - Owns independent `L0_VERSION` / `L0_MIN_COMPAT_VERSION` with `epoch = 1`; both sides advertise `[min, max]` ranges and `BuildInfo` and negotiate the highest common version.
     - **Long compatibility window**: every release MUST continue speaking all L0 versions shipped within the last **≥ 12 months / ≥ 2 minor app releases** (whichever is longer).
     - **Rules**: additive-only optional fields (`#[serde(default)]`); never rename/remove/retype; unknown fields ignored and unknown variants answered with `Unsupported`; negotiate new features via `control_capabilities: Vec<String>` before bumping `L0_VERSION`; carry **NO L1/L2/L3 business structs** (`ServerCapabilities`, `ServerRecord`, `DaemonStatus`, `VersionVector`, etc.).
-    - **Outer transport & SSH contract are part of L0**: 4-byte BE length-prefixed UTF-8 JSON framing (`plane: "l0"`, `epoch: 1`), IPC endpoint naming, auth token/ACL, Mesh mTLS + pairing cert format, artifact transfer primitives (`ListArtifacts`/`FetchArtifact`/`PushArtifact` + signed `Manifest`), and frozen SSH install/version/daemon CLI conventions.
+    - **Outer transport & SSH contract are part of L0**: 4-byte BE length-prefixed UTF-8 JSON framing (`plane: "l0"`, `epoch: 1`), IPC endpoint naming, Unix socket `0600` / Windows Named Pipe ACL, Mesh mTLS + pairing cert format, artifact transfer primitives (`ListArtifacts`/`FetchArtifact`/`PushArtifact` + signed `Manifest`), and frozen SSH install/version/daemon CLI conventions.
     - If even L0 ranges have no overlap, UI reports "unrecognized / incompatible version" and offers SSH reinstall as the permanent fallback.
     - **Mandatory change guard**: any modification to L0 MUST update the golden JSON snapshots in `crates/protocol` and pass cross-version compatibility tests; static tests enforce that `L0` never references `L1`/`L2`/`L3` types.
   - **L1 Local Control (`ClientRequest` / `ClientResponse` + Subscription Stream)**: Desktop/CLI ↔ local `tmated` short-lived business RPCs and long-lived subscription stream (`Subscribe { since_revision }` + `Resync`). Enforces `N` / `N-1` rolling compatibility.
@@ -72,7 +72,7 @@ This repository contains **Teammate**, a lightweight, low-memory, native Rust mu
   - SQLite schema starts at **baseline `v1`** and moves forward only via Expand-Contract migrations; downgrading to a lower `storage_schema` MUST restore a matching pre-upgrade DB backup (otherwise rejected).
 - **Scope Matrix (What Needs Compatibility vs. Delete Immediately)**:
   - **No compatibility needed (delete directly)**: pure UI state, in-memory structs, internal helpers, and unpublished/in-progress concepts not yet shipped in an Epoch 1 tagged release.
-  - **Compatibility required (from Epoch 1 `v0.4.0` onward)**: wire protocols in `crates/protocol` (`L0`/`L1`/`L2`/`L3`), local persisted state in `crates/storage` (SQLite) / `servers.toml` / `.env`, and frozen SSH/CLI contracts from already-released Epoch 1 versions.
+  - **Compatibility required (from Epoch 1 `v0.4.0` onward)**: wire protocols in `crates/protocol` (`L0`/`L1`/`L2`/`L3`), local persisted state in `crates/storage` (SQLite, including `env-sync` metadata) / `servers.toml`, and frozen SSH/CLI contracts from already-released Epoch 1 versions.
 - **Mandatory Sunset Tag (`COMPAT(sunset: ...)`) & Expand-Contract Cleanup (Post-`v0.4.0`)**:
   - After `v0.4.0` ships, every field, branch, or migration shim kept solely for Epoch 1 compatibility MUST carry a grep-able sunset tag:
     `// COMPAT(sunset: v0.x.0, scope: l0|l1|l2|l3|storage, reason: ...)`

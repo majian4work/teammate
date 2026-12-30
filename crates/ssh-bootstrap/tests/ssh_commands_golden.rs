@@ -158,10 +158,65 @@ fn ssh_bootstrap_remote_commands_golden() {
             command: build_ssh_restart_remote_cmd(),
         },
     );
+    let teardown_posix = build_ssh_teardown_remote_cmd();
     assert_golden_json(
         "remote_cmd_teardown_posix",
         &RemoteCommandSnapshot {
-            command: build_ssh_teardown_remote_cmd(),
+            command: teardown_posix.clone(),
         },
     );
+
+    // Explicit security & Epoch 1 cleanliness invariants across remote commands.
+    let probe_posix = build_ssh_probe_remote_cmd();
+    let boot_posix = build_ssh_bootstrap_remote_cmd(&linux_plan);
+    let boot_win = build_ssh_bootstrap_windows_cmd(&win_plan);
+    let join_posix = build_ssh_existing_join_remote_cmd(&linux_plan);
+    let join_win = build_ssh_existing_join_windows_cmd(&win_plan);
+    let scp_prep = build_ssh_scp_prep_remote_cmd();
+    let scp_install =
+        build_ssh_scp_install_remote_cmd_with_extra("10.0.0.1:9876", "tok-golden-1", None);
+
+    for (label, cmd) in [
+        ("probe_posix", &probe_posix),
+        ("boot_posix", &boot_posix),
+        ("boot_win", &boot_win),
+        ("join_posix", &join_posix),
+        ("join_win", &join_win),
+        ("scp_prep", &scp_prep),
+        ("scp_install", &scp_install),
+        ("teardown_posix", &teardown_posix),
+    ] {
+        for forbidden in [
+            "tmate-ctl",
+            "teammated",
+            "teammate-runner",
+            "share/teammate",
+            "tmate.db",
+            "join --peer",
+        ] {
+            assert!(
+                !cmd.contains(forbidden),
+                "{label} must not contain legacy/invalid token `{forbidden}`"
+            );
+        }
+    }
+
+    for (label, cmd) in [
+        ("boot_posix", &boot_posix),
+        ("join_posix", &join_posix),
+        ("scp_prep", &scp_prep),
+        ("scp_install", &scp_install),
+        ("teardown_posix", &teardown_posix),
+    ] {
+        assert!(
+            cmd.contains("${XDG_DATA_HOME:-$HOME/.local/share}/tmate"),
+            "{label} must respect XDG_DATA_HOME"
+        );
+    }
+
+    assert!(boot_win.contains("$ErrorActionPreference='Stop'"));
+    assert!(boot_win.contains("SHA256SUMS.txt"));
+    assert!(boot_win.contains("Get-FileHash -Algorithm SHA256"));
+    assert!(boot_win.contains("exit 1"));
+    assert!(boot_win.contains("BOOTSTRAP_INSTALLED_OK"));
 }

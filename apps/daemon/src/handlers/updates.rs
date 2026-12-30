@@ -17,10 +17,15 @@ impl TmatedEngine {
         if self.config.sandbox_mode {
             return self.config.data_dir.join("bin");
         }
-        dirs::home_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".local")
-            .join("bin")
+        let home_dir = dirs::home_dir();
+        let data_local_dir = dirs::data_local_dir();
+        let temp_dir = std::env::temp_dir();
+        fallback_install_bin_dir(
+            tmate_protocol::ssh_contract::ContractOs::current(),
+            home_dir.as_deref(),
+            data_local_dir.as_deref(),
+            &temp_dir,
+        )
     }
 
     pub(crate) fn discover_upgrade_source_binaries(
@@ -3189,5 +3194,52 @@ fi
                 )
             },
         }
+    }
+}
+
+fn fallback_install_bin_dir(
+    os: tmate_protocol::ssh_contract::ContractOs,
+    home_dir: Option<&Path>,
+    data_local_dir: Option<&Path>,
+    temp_dir: &Path,
+) -> PathBuf {
+    match os {
+        tmate_protocol::ssh_contract::ContractOs::Windows => {
+            data_local_dir.unwrap_or(temp_dir).join("tmate").join("bin")
+        }
+        tmate_protocol::ssh_contract::ContractOs::Linux => {
+            home_dir.unwrap_or(temp_dir).join(".local").join("bin")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tmate_protocol::ssh_contract::ContractOs;
+
+    #[test]
+    fn fallback_install_bin_dir_matches_os_ssh_contract() {
+        let home = Path::new("/home/alice");
+        let local_app_data = Path::new("/mnt/c/Users/alice/AppData/Local");
+        let tmp = Path::new("/tmp");
+
+        assert_eq!(
+            fallback_install_bin_dir(ContractOs::Linux, Some(home), Some(local_app_data), tmp),
+            home.join(".local").join("bin")
+        );
+        assert_eq!(
+            fallback_install_bin_dir(ContractOs::Windows, Some(home), Some(local_app_data), tmp),
+            local_app_data.join("tmate").join("bin")
+        );
+        // Falls back to temp_dir when OS-specific root is unavailable.
+        assert_eq!(
+            fallback_install_bin_dir(ContractOs::Linux, None, Some(local_app_data), tmp),
+            tmp.join(".local").join("bin")
+        );
+        assert_eq!(
+            fallback_install_bin_dir(ContractOs::Windows, Some(home), None, tmp),
+            tmp.join("tmate").join("bin")
+        );
     }
 }
