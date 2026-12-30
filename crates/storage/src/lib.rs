@@ -450,7 +450,7 @@ impl Store {
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             candidates.push((mtime, p));
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, path) in candidates {
             if let Ok(Some(ver)) = Self::read_schema_version(&path)
                 && ver <= target_schema
