@@ -4970,6 +4970,24 @@ mod env_sync_tests {
         assert_eq!(stored.working_dir, next_dir_str);
         assert_eq!(stored.detected_agent.as_deref(), Some("copilot"));
 
+        // Lead pane CWD change also updates WorkspaceRecord.root_path / auto-name and emits
+        // workspace.updated over L1 immediately.
+        let ev1_ws: ClientResponse =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("timeout waiting for workspace.updated")
+                .unwrap();
+        match ev1_ws {
+            ClientResponse::Event(ev) => {
+                assert_eq!(ev.event_type, "workspace.updated");
+                assert_eq!(ev.entity_id, ws.id);
+            }
+            other => panic!("expected workspace.updated, got {other:?}"),
+        }
+        let stored_ws = engine.store.get_workspace(&ws.id).unwrap().unwrap();
+        assert_eq!(stored_ws.name, "sub");
+        assert_eq!(stored_ws.root_path, next_dir_str);
+
         // 2. Runner reports detected_agent cleared (checked=true, agent=None).
         engine.apply_runner_output_metadata("pane-r3", None, None, true, false, None);
         let ev2: ClientResponse =
