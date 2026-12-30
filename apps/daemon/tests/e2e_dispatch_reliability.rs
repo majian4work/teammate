@@ -23,7 +23,7 @@ use tmate_protocol::{
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
 async fn spawn_mock_agent_runner(
-    dir: &std::path::Path,
+    #[cfg_attr(windows, allow(unused_variables))] dir: &std::path::Path,
     pane_id: &str,
 ) -> (
     String,
