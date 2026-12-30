@@ -40,15 +40,23 @@ async fn spawn_mock_agent_runner(
         }
         #[cfg(windows)]
         {
+            static MOCK_PIPE_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
             format!(
-                r"\\.\pipe\tmate-mesh-dispatch-{}-{}",
+                r"\\.\pipe\tmate-mesh-dispatch-{}-{}-{}",
                 std::process::id(),
+                MOCK_PIPE_SEQ.fetch_add(1, Ordering::Relaxed),
                 pane_id
             )
         }
     };
     #[cfg(unix)]
     let listener = tokio::net::UnixListener::bind(&ep).expect("bind mock unix sock");
+    #[cfg(windows)]
+    let mut win_server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&ep)
+        .expect("create mock named pipe");
 
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -59,100 +67,145 @@ async fn spawn_mock_agent_runner(
     let handle = tokio::spawn(async move {
         #[cfg(unix)]
         let _ = &ep_srv;
-        let mut offset = 0u64;
-        let mut sent_output = false;
         while !stop_srv.load(Ordering::Relaxed) {
             #[cfg(windows)]
-            let mut stream = {
+            let stream = {
                 use tokio::net::windows::named_pipe::ServerOptions;
-                let srv = match ServerOptions::new().create(&ep_srv) {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                match tokio::time::timeout(Duration::from_millis(400), srv.connect()).await {
-                    Ok(Ok(())) => srv,
-                    _ => continue,
+                match tokio::time::timeout(Duration::from_millis(400), win_server.connect()).await {
+                    Ok(Ok(())) => {
+                        let connected = win_server;
+                        win_server = match ServerOptions::new().create(&ep_srv) {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        };
+                        connected
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => continue,
                 }
             };
             #[cfg(unix)]
-            let mut stream =
+            let stream =
                 match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
                     Ok(Ok((s, _))) => s,
                     _ => continue,
                 };
-            let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
-                continue;
-            };
-            let resp = match req {
-                RunnerRequest::GetInfo => RunnerResponse::Info(RunnerInfo {
-                    runner_id: format!("run-{pid_str}"),
-                    pane_id: pid_str.clone(),
-                    pid: std::process::id(),
-                    command: "copilot".into(),
-                    working_dir: std::env::temp_dir().to_string_lossy().to_string(),
-                    running: true,
-                    exit_code: None,
-                    total_bytes_written: offset,
-                    ring_start_offset: 0,
-                    detected_agent: Some("copilot".into()),
-                    runner_version: Some(env!("CARGO_PKG_VERSION").into()),
-                    executable_path: None,
-                    build_mtime: None,
-                    vt_snapshot_supported: false,
-                    started_at: Some(Utc::now()),
-                    agent_http_addr: None,
-                    agent_token: None,
-                    scrollback_limit: 0,
-                    total_history_lines: 0,
-                    history_oldest_seq: 0,
-                    history_generation: 0,
-                }),
-                RunnerRequest::WriteInput { data } => {
-                    writes_srv.lock().unwrap().push(data);
-                    RunnerResponse::Ok
-                }
-                RunnerRequest::ReadOutput { wait_ms, .. } => {
-                    if !sent_output && !writes_srv.lock().unwrap().is_empty() {
-                        sent_output = true;
-                        let out = b"remote worker finished cleanly\r\n".to_vec();
-                        offset += out.len() as u64;
-                        RunnerResponse::Output {
-                            next_offset: offset,
-                            data: out,
-                            exited: false,
-                            exit_code: None,
-                            working_dir: None,
-                            detected_agent: Some("copilot".into()),
-                            detected_agent_checked: true,
-                            last_command_exit_code: None,
-                            total_history_lines: None,
-                            history_oldest_seq: None,
-                            history_generation: None,
-                        }
-                    } else {
-                        let w = wait_ms.unwrap_or(40).min(80);
-                        tokio::time::sleep(Duration::from_millis(w)).await;
-                        RunnerResponse::Output {
-                            next_offset: offset,
-                            data: Vec::new(),
-                            exited: false,
-                            exit_code: None,
-                            working_dir: None,
-                            detected_agent: Some("copilot".into()),
-                            detected_agent_checked: true,
-                            last_command_exit_code: None,
-                            total_history_lines: None,
-                            history_oldest_seq: None,
-                            history_generation: None,
-                        }
-                    }
-                }
-                _ => RunnerResponse::Ok,
-            };
-            let _ = write_frame(&mut stream, &resp).await;
+            let conn_writes = Arc::clone(&writes_srv);
+            let conn_pid = pid_str.clone();
+            tokio::spawn(async move {
+                serve_mock_agent_stream(stream, conn_writes, conn_pid).await;
+            });
         }
     });
     (ep, stop, writes, handle)
+}
+
+async fn serve_mock_agent_stream<S>(
+    mut stream: S,
+    writes_srv: Arc<Mutex<Vec<Vec<u8>>>>,
+    pid_str: String,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    const MOCK_OUTPUT: &[u8] = b"remote worker finished cleanly\r\n";
+
+    let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+        return;
+    };
+    let has_written = !writes_srv.lock().unwrap().is_empty();
+    let total_len = if has_written {
+        MOCK_OUTPUT.len() as u64
+    } else {
+        0
+    };
+    let resp = match req {
+        RunnerRequest::GetInfo => RunnerResponse::Info(RunnerInfo {
+            runner_id: format!("run-{pid_str}"),
+            pane_id: pid_str,
+            pid: std::process::id(),
+            command: "copilot".into(),
+            working_dir: std::env::temp_dir().to_string_lossy().to_string(),
+            running: true,
+            exit_code: None,
+            total_bytes_written: total_len,
+            ring_start_offset: 0,
+            detected_agent: Some("copilot".into()),
+            runner_version: Some(env!("CARGO_PKG_VERSION").into()),
+            executable_path: None,
+            build_mtime: None,
+            vt_snapshot_supported: false,
+            started_at: Some(Utc::now()),
+            agent_http_addr: None,
+            agent_token: None,
+            scrollback_limit: 0,
+            total_history_lines: 0,
+            history_oldest_seq: 0,
+            history_generation: 0,
+        }),
+        RunnerRequest::WriteInput { data } => {
+            writes_srv.lock().unwrap().push(data);
+            RunnerResponse::Ok
+        }
+        RunnerRequest::ReadOutput {
+            since_offset: req_offset,
+            wait_ms,
+            ..
+        } => {
+            // Mirror real tmate-runner ring-buffer semantics: slice by the caller's
+            // requested `offset` so a `ReadOutput` future cancelled mid-flight by
+            // `tokio::select!` (e.g. on `TurnStarted`) can be retried without losing bytes.
+            if has_written && (req_offset as usize) < MOCK_OUTPUT.len() {
+                let slice = MOCK_OUTPUT[req_offset as usize..].to_vec();
+                RunnerResponse::Output {
+                    next_offset: MOCK_OUTPUT.len() as u64,
+                    data: slice,
+                    exited: false,
+                    exit_code: None,
+                    working_dir: None,
+                    detected_agent: Some("copilot".into()),
+                    detected_agent_checked: true,
+                    last_command_exit_code: None,
+                    total_history_lines: None,
+                    history_oldest_seq: None,
+                    history_generation: None,
+                }
+            } else {
+                let w = wait_ms.unwrap_or(40).min(80);
+                tokio::time::sleep(Duration::from_millis(w)).await;
+                let now_written = !writes_srv.lock().unwrap().is_empty();
+                let (next, data) = if now_written && (req_offset as usize) < MOCK_OUTPUT.len() {
+                    (
+                        MOCK_OUTPUT.len() as u64,
+                        MOCK_OUTPUT[req_offset as usize..].to_vec(),
+                    )
+                } else {
+                    (
+                        if now_written {
+                            MOCK_OUTPUT.len() as u64
+                        } else {
+                            0
+                        },
+                        Vec::new(),
+                    )
+                };
+                RunnerResponse::Output {
+                    next_offset: next,
+                    data,
+                    exited: false,
+                    exit_code: None,
+                    working_dir: None,
+                    detected_agent: Some("copilot".into()),
+                    detected_agent_checked: true,
+                    last_command_exit_code: None,
+                    total_history_lines: None,
+                    history_oldest_seq: None,
+                    history_generation: None,
+                }
+            }
+        }
+        _ => RunnerResponse::Ok,
+    };
+    let _ = write_frame(&mut stream, &resp).await;
 }
 
 #[tokio::test]

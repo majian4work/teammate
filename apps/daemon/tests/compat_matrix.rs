@@ -274,12 +274,33 @@ impl IsolatedNode {
         }
     }
 
+    fn read_log_tail(&self, max_bytes: usize) -> String {
+        let raw = std::fs::read_to_string(self.data_dir.join("tmated.log"))
+            .unwrap_or_else(|_| "<no tmated.log>".into());
+        if raw.len() <= max_bytes {
+            raw
+        } else {
+            let start = raw.floor_char_boundary(raw.len() - max_bytes);
+            format!("...<truncated>\n{}", &raw[start..])
+        }
+    }
+
     fn stop_daemon_only(&mut self) {
         for c in &mut self.children {
             let _ = c.kill();
             let _ = c.wait();
         }
         self.children.clear();
+        // Also reap any restarted daemon PID recorded in `daemon-ready.json` that wasn't
+        // observed yet (e.g., if a test panicked mid-restart).
+        if let Ok(raw) = std::fs::read_to_string(self.data_dir.join("daemon-ready.json"))
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(pid) = v.get("pid").and_then(|x| x.as_u64())
+            && pid > 0
+            && !self.tracked_pids.contains(&(pid as u32))
+        {
+            self.tracked_pids.push(pid as u32);
+        }
         for pid in self.tracked_pids.drain(..) {
             kill_pid(pid);
         }
@@ -302,32 +323,109 @@ impl Drop for IsolatedNode {
     }
 }
 
-fn run_cli_json(cli_bin: &Path, node: &IsolatedNode, args: &[&str]) -> serde_json::Value {
-    let out = Command::new(cli_bin)
+struct ChildDropGuard(Option<Child>);
+
+impl Drop for ChildDropGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let pid = child.id();
+            let _ = child.kill();
+            let _ = child.wait();
+            kill_pid(pid);
+        }
+    }
+}
+
+/// Run a `tmate` CLI binary against `node` with a hard timeout and file-backed stdio.
+///
+/// Using file-backed stdout/stderr instead of `Command::output()` anonymous pipes ensures that
+/// older baseline `tmate.exe` binaries (pre-FU102, which did not clear `HANDLE_FLAG_INHERIT`
+/// before spawning a detached `tmated.exe` on Windows) cannot hang waiting for pipe EOF after
+/// `tmate.exe` exits. Always kills the child on timeout or unwind via `ChildDropGuard` and
+/// prints stdout/stderr plus the `tmated.log` tail on failure.
+fn run_cli_with_timeout(
+    cli_bin: &Path,
+    node: &IsolatedNode,
+    args: &[&str],
+    timeout: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    let seq = NEXT_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_path = node.root.join(format!("cli-out-{seq}.txt"));
+    let err_path = node.root.join(format!("cli-err-{seq}.txt"));
+    let out_file = std::fs::File::create(&out_path).expect("create cli stdout file");
+    let err_file = std::fs::File::create(&err_path).expect("create cli stderr file");
+
+    let child = Command::new(cli_bin)
         .arg("--data-dir")
         .arg(&node.data_dir)
         .arg("--ipc")
         .arg(&node.ipc_endpoint)
         .arg("--sandbox")
-        .arg("--json")
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
+        .spawn()
         .unwrap_or_else(|e| panic!("exec {}: {e}", cli_bin.display()));
+    let mut guard = ChildDropGuard(Some(child));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match guard.0.as_mut().unwrap().try_wait() {
+            Ok(Some(st)) => {
+                let _ = guard.0.take();
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+                    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+                    panic!(
+                        "CLI `{}` {:?} timed out after {:?}\nstdout={}\nstderr={}\n--- tmated.log tail ---\n{}",
+                        cli_bin.display(),
+                        args,
+                        timeout,
+                        stdout,
+                        stderr,
+                        node.read_log_tail(4096)
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("wait for CLI `{}` {:?}: {e}", cli_bin.display(), args),
+        }
+    };
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    (status, stdout, stderr)
+}
+
+fn run_cli_json(cli_bin: &Path, node: &IsolatedNode, args: &[&str]) -> serde_json::Value {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push("--json");
+    full_args.extend_from_slice(args);
+    let (status, stdout, stderr) =
+        run_cli_with_timeout(cli_bin, node, &full_args, Duration::from_secs(30));
     assert!(
-        out.status.success(),
-        "CLI `{}` {:?} failed (status={:?})\nstdout={}\nstderr={}",
+        status.success(),
+        "CLI `{}` {:?} failed (status={:?})\nstdout={}\nstderr={}\n--- tmated.log tail ---\n{}",
         cli_bin.display(),
         args,
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        status.code(),
+        stdout,
+        stderr,
+        node.read_log_tail(4096)
     );
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
         panic!(
-            "CLI `{}` {:?} produced invalid JSON ({e}): {}",
+            "CLI `{}` {:?} produced invalid JSON ({e}): {}\nstderr={}\n--- tmated.log tail ---\n{}",
             cli_bin.display(),
             args,
-            String::from_utf8_lossy(&out.stdout)
+            stdout,
+            stderr,
+            node.read_log_tail(4096)
         )
     })
 }
@@ -401,7 +499,29 @@ async fn l0_hello_opstatus_restart_bidirectional() {
         // Reverse direction: OLD `tmate` CLI -> NEW `tmated` over L0 (ControlHello + ControlRestart).
         if label == "new" {
             let old_cli = old_dir.join(exe_name("tmate"));
-            let restart_out = Command::new(&old_cli)
+            let (restart_status, restart_stdout, restart_stderr) = run_cli_with_timeout(
+                &old_cli,
+                &node,
+                &["daemon", "restart"],
+                Duration::from_secs(30),
+            );
+            assert!(
+                restart_status.success(),
+                "OLD CLI `daemon restart` against NEW tmated failed (status={:?})\nstdout={}\nstderr={}\n--- tmated.log tail ---\n{}",
+                restart_status.code(),
+                restart_stdout,
+                restart_stderr,
+                node.read_log_tail(4096)
+            );
+            let h3 = node.wait_new_pid(h2.pid, Duration::from_secs(20)).await;
+            assert_ne!(h3.pid, h2.pid);
+            assert_eq!(h3.epoch, tmate_protocol::l0::EPOCH);
+            assert_eq!(h3.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+
+            // Also verify NEW `tmate` CLI with piped `Command::output()` does NOT hang after
+            // spawning/restarting `tmated` (regression guard for Windows handle inheritance).
+            let new_cli = new_dir.join(exe_name("tmate"));
+            let new_restart = Command::new(&new_cli)
                 .arg("--data-dir")
                 .arg(&node.data_dir)
                 .arg("--ipc")
@@ -409,18 +529,17 @@ async fn l0_hello_opstatus_restart_bidirectional() {
                 .arg("--sandbox")
                 .args(["daemon", "restart"])
                 .output()
-                .unwrap_or_else(|e| panic!("exec {}: {e}", old_cli.display()));
+                .unwrap_or_else(|e| panic!("exec {}: {e}", new_cli.display()));
             assert!(
-                restart_out.status.success(),
-                "OLD CLI `daemon restart` against NEW tmated failed (status={:?})\nstdout={}\nstderr={}",
-                restart_out.status.code(),
-                String::from_utf8_lossy(&restart_out.stdout),
-                String::from_utf8_lossy(&restart_out.stderr)
+                new_restart.status.success(),
+                "NEW CLI `daemon restart` (piped output) failed (status={:?})\nstdout={}\nstderr={}\n--- tmated.log tail ---\n{}",
+                new_restart.status.code(),
+                String::from_utf8_lossy(&new_restart.stdout),
+                String::from_utf8_lossy(&new_restart.stderr),
+                node.read_log_tail(4096)
             );
-            let h3 = node.wait_new_pid(h2.pid, Duration::from_secs(20)).await;
-            assert_ne!(h3.pid, h2.pid);
-            assert_eq!(h3.epoch, tmate_protocol::l0::EPOCH);
-            assert_eq!(h3.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+            let h4 = node.wait_new_pid(h3.pid, Duration::from_secs(20)).await;
+            assert_ne!(h4.pid, h3.pid);
 
             let status_json = run_cli_json(&old_cli, &node, &["status"]);
             assert!(
