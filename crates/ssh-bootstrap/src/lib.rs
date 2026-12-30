@@ -858,7 +858,7 @@ pub(crate) fn wrap_posix_sh(script: &str) -> String {
     format!("sh -c '{escaped}'")
 }
 
-pub(crate) fn build_ssh_probe_remote_cmd() -> String {
+pub fn build_ssh_probe_remote_cmd() -> String {
     wrap_posix_sh(
         r#"printf 'TM_OS=%s\nTM_ARCH=%s\nTM_HOST=%s\nTM_DAEMON=%s\nTM_CLI=%s\n' \
   "$(uname -s 2>/dev/null || echo unknown)" \
@@ -915,7 +915,7 @@ pub fn probe_remote_ssh_host(
     }
 }
 
-pub(crate) fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
+pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
             "; \"$HOME/.local/bin/tmate\" join '{}' --token '{}'",
@@ -959,6 +959,16 @@ pub(crate) fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> Str
     wrap_posix_sh(&script)
 }
 
+/// Build the Windows PowerShell remote command used by `execute_remote_github_bootstrap`.
+pub fn build_ssh_bootstrap_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
+    plan.manual_direct_commands
+        .iter()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Attempt automatic GitHub Releases download, SHA-256 verification, install, and `tmate join` over SSH.
 /// On any failure (firewalled/air-gapped host or missing release asset), returns `fallback_required = true`
 /// alongside copyable Option A (Desktop + SCP) and Option B (Direct) manual commands.
@@ -969,12 +979,7 @@ pub fn execute_remote_github_bootstrap(
 ) -> RemoteBootstrapExecution {
     let (_, mut args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
     let remote_cmd = if plan.target_os == "windows" {
-        plan.manual_direct_commands
-            .iter()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ")
+        build_ssh_bootstrap_windows_cmd(&plan)
     } else {
         build_ssh_bootstrap_remote_cmd(&plan)
     };
@@ -1004,7 +1009,7 @@ pub fn execute_remote_github_bootstrap(
 }
 
 /// Build the POSIX `sh -c` command to start/join an existing remote installation.
-pub(crate) fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
+pub fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
     let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
         format!(
             "; \"$ctl\" --ipc \"$HOME/.local/share/tmate/tmated.sock\" join --peer '{}' --token '{}'",
@@ -1039,6 +1044,33 @@ pub(crate) fn build_ssh_existing_join_remote_cmd(plan: &ReleaseBootstrapPlan) ->
     wrap_posix_sh(&script)
 }
 
+/// Build the Windows PowerShell command to start/join an existing remote installation.
+pub fn build_ssh_existing_join_windows_cmd(plan: &ReleaseBootstrapPlan) -> String {
+    let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
+        format!(
+            "; & $ctl join --peer '{}' --token '{}'",
+            plan.join_peer_addr, plan.join_token
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
+         $bin = Join-Path $env:LOCALAPPDATA 'tmate\\bin'; \
+         $tmated = (Get-Command tmated -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+         if (-not $tmated) {{ $tmated = Join-Path $bin 'tmated.exe' }}; \
+         $ctl = (Get-Command tmate -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
+         if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate.exe' }}; \
+         if (-not (Test-Path $ctl)) {{ $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source) }}; \
+         if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate-ctl.exe' }}; \
+         if (-not (Test-Path $tmated) -or -not (Test-Path $ctl)) {{ throw 'existing binaries not found' }}; \
+         $running = Get-Process -Name tmated -ErrorAction SilentlyContinue; \
+         if (-not $running) {{ Start-Process -WindowStyle Hidden -FilePath $tmated; Start-Sleep -Seconds 2 }}{}; \
+         Write-Output 'EXISTING_JOIN_OK'\"",
+        join_step
+    )
+}
+
 /// Attempt to connect/join a remote host that already has `tmated` and `tmate` (or legacy `tmate-ctl`) installed,
 /// without downloading or replacing any binaries. Ensures `tmated` is running and runs `tmate join`.
 pub fn execute_remote_existing_join(
@@ -1048,29 +1080,7 @@ pub fn execute_remote_existing_join(
 ) -> RemoteBootstrapExecution {
     let (_target, mut args) = build_ssh_base_args(&plan.server_id, ssh, timeout_secs);
     let remote_cmd = if plan.target_os == "windows" {
-        let join_step = if !plan.join_peer_addr.is_empty() && !plan.join_token.is_empty() {
-            format!(
-                "; & $ctl join --peer '{}' --token '{}'",
-                plan.join_peer_addr, plan.join_token
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "powershell -NoProfile -Command \"$ErrorActionPreference='Stop'; \
-             $bin = Join-Path $env:LOCALAPPDATA 'tmate\\bin'; \
-             $tmated = (Get-Command tmated -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
-             if (-not $tmated) {{ $tmated = Join-Path $bin 'tmated.exe' }}; \
-             $ctl = (Get-Command tmate -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source); \
-             if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate.exe' }}; \
-             if (-not (Test-Path $ctl)) {{ $ctl = (Get-Command tmate-ctl -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source) }}; \
-             if (-not $ctl) {{ $ctl = Join-Path $bin 'tmate-ctl.exe' }}; \
-             if (-not (Test-Path $tmated) -or -not (Test-Path $ctl)) {{ throw 'existing binaries not found' }}; \
-             $running = Get-Process -Name tmated -ErrorAction SilentlyContinue; \
-             if (-not $running) {{ Start-Process -WindowStyle Hidden -FilePath $tmated; Start-Sleep -Seconds 2 }}{}; \
-             Write-Output 'EXISTING_JOIN_OK'\"",
-            join_step
-        )
+        build_ssh_existing_join_windows_cmd(&plan)
     } else {
         build_ssh_existing_join_remote_cmd(&plan)
     };
@@ -1316,7 +1326,7 @@ pub fn execute_remote_local_binary_bootstrap_with_options(
     }
 }
 
-pub(crate) fn build_ssh_scp_prep_remote_cmd() -> String {
+pub fn build_ssh_scp_prep_remote_cmd() -> String {
     wrap_posix_sh(
         r#"set -eu
 rm -rf "$HOME/.local/bin/.tmate-scp-stage"
@@ -1329,7 +1339,7 @@ pub(crate) fn build_ssh_scp_install_remote_cmd(peer_mesh_addr: &str, join_token:
     build_ssh_scp_install_remote_cmd_with_extra(peer_mesh_addr, join_token, None)
 }
 
-pub(crate) fn build_ssh_scp_install_remote_cmd_with_extra(
+pub fn build_ssh_scp_install_remote_cmd_with_extra(
     peer_mesh_addr: &str,
     join_token: &str,
     extra_join: Option<(&str, &str)>,
@@ -1373,7 +1383,7 @@ pub(crate) fn build_ssh_scp_install_remote_cmd_with_extra(
 /// Records `OLD_PID` before attempting any restart, invokes only the `tmate` CLI
 /// binary sitting next to `tmated` (never an unrelated `tmate.io` binary on `PATH`),
 /// and requires exit 0 + a **different** live `tmated` PID before reporting `TM_RESTART_OK`.
-pub(crate) fn build_ssh_restart_remote_cmd() -> String {
+pub fn build_ssh_restart_remote_cmd() -> String {
     wrap_posix_sh(
         r#"set -e
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -1463,7 +1473,7 @@ pub fn restart_remote_daemon_via_ssh(
     }
 }
 
-pub(crate) fn build_ssh_teardown_remote_cmd() -> String {
+pub fn build_ssh_teardown_remote_cmd() -> String {
     wrap_posix_sh(
         r#"systemctl --user stop tmated.service 2>/dev/null || true
 systemctl --user stop teammated.service 2>/dev/null || true

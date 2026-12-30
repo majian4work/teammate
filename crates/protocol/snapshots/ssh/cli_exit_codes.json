@@ -1,0 +1,14 @@
+[
+  {
+    "variant": "success",
+    "code": 0
+  },
+  {
+    "variant": "general_error",
+    "code": 1
+  },
+  {
+    "variant": "protocol_mismatch",
+    "code": 2
+  }
+]

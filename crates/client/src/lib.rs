@@ -128,25 +128,11 @@ impl Default for ClientOptions {
 }
 
 pub fn default_client_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
-    #[cfg(unix)]
-    {
-        let _ = sandbox_mode;
-        data_dir.join("tmated.sock").to_string_lossy().to_string()
-    }
-    #[cfg(windows)]
-    {
-        if sandbox_mode {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in data_dir.to_string_lossy().as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            format!(r"\\.\pipe\tmated-sandbox-{h:016x}")
-        } else {
-            let _ = data_dir;
-            r"\\.\pipe\tmated".to_string()
-        }
-    }
+    tmate_protocol::ssh_contract::ipc_endpoint_name(
+        tmate_protocol::ssh_contract::ContractOs::current(),
+        &data_dir.to_string_lossy(),
+        sandbox_mode,
+    )
 }
 
 pub fn find_daemon_binary() -> Option<PathBuf> {

@@ -143,13 +143,13 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.build_info {
-        let payload = serde_json::json!({
-            "app_version": tmate_domain::FULL_VERSION,
-            "epoch": tmate_protocol::EPOCH,
-            "l0_version": tmate_protocol::L0_VERSION,
-            "protocol_version": tmate_protocol::PROTOCOL_VERSION,
-            "storage_schema": tmate_storage::SCHEMA_VERSION,
-        });
+        let payload = tmate_protocol::ssh_contract::DaemonBuildInfoJson {
+            app_version: tmate_domain::FULL_VERSION.to_string(),
+            epoch: tmate_protocol::EPOCH,
+            l0_version: tmate_protocol::L0_VERSION,
+            protocol_version: tmate_protocol::PROTOCOL_VERSION,
+            storage_schema: tmate_storage::SCHEMA_VERSION,
+        };
         println!("{}", serde_json::to_string(&payload)?);
         return Ok(());
     }

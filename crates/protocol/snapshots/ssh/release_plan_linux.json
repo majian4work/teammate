@@ -1,0 +1,28 @@
+{
+  "server_id": "gpu-node",
+  "ssh_target": "gpu-node",
+  "target_os": "linux",
+  "target_arch": "x86_64",
+  "release_tag": "v0.4.0",
+  "archive_filename": "tmate-server-v0.4.0-linux-x86_64.tar.gz",
+  "archive_url": "https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-linux-x86_64.tar.gz",
+  "checksums_url": "https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt",
+  "join_peer_addr": "10.0.0.1:9876",
+  "join_token": "tok-golden-1",
+  "auto_ssh_command": "ssh gpu-node 'sh -c '\\''set -eu; mkdir -p \"$HOME/.local/bin\"; tmp=$(mktemp -d); trap '\\''\\'\\'''\\''rm -rf \"$tmp\"'\\''\\'\\'''\\'' EXIT; curl -fsSL '\\''\\'\\'''\\''https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-linux-x86_64.tar.gz'\\''\\'\\'''\\'' -o \"$tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz\"; curl -fsSL '\\''\\'\\'''\\''https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt'\\''\\'\\'''\\'' -o \"$tmp/SHA256SUMS.txt\"; (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); tar -xzf \"$tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz\" -C \"$HOME/.local/bin\"; \"$HOME/.local/bin/tmate\" join '\\''\\'\\'''\\''10.0.0.1:9876'\\''\\'\\'''\\'' --token '\\''\\'\\'''\\''tok-golden-1'\\''\\'\\'''\\'''\\'''",
+  "manual_desktop_scp_commands": [
+    "# Option A (if gpu-node cannot reach GitHub Releases): download locally & scp",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-linux-x86_64.tar.gz\" -o \"tmate-server-v0.4.0-linux-x86_64.tar.gz\"",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt",
+    "scp \"tmate-server-v0.4.0-linux-x86_64.tar.gz\" gpu-node:/tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz",
+    "ssh gpu-node \"mkdir -p ~/.local/bin && tar -xzf /tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz -C ~/.local/bin && ~/.local/bin/tmate join '10.0.0.1:9876' --token 'tok-golden-1'\""
+  ],
+  "manual_direct_commands": [
+    "# Option B (run directly on gpu-node)",
+    "mkdir -p ~/.local/bin",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-linux-x86_64.tar.gz\" -o /tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt\" -o /tmp/SHA256SUMS.txt && (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS.txt)",
+    "tar -xzf /tmp/tmate-server-v0.4.0-linux-x86_64.tar.gz -C ~/.local/bin",
+    "~/.local/bin/tmate join '10.0.0.1:9876' --token 'tok-golden-1'"
+  ]
+}

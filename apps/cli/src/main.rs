@@ -682,7 +682,9 @@ async fn main() -> anyhow::Result<()> {
                             "Protocol mismatch: tmated v{daemon_version}{pid_part} (protocol v{protocol_version}, min v{min_compat_version}) is newer than tmate v{cli_ver} (protocol v{cli_proto}) — upgrade tmate CLI"
                         );
                     }
-                    std::process::exit(2);
+                    std::process::exit(
+                        tmate_protocol::ssh_contract::CliExitCode::ProtocolMismatch.code(),
+                    );
                 }
                 Err(err) => return Err(err.into()),
             };

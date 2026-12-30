@@ -71,13 +71,101 @@ L0 guarantees that **any two Epoch 1 nodes, regardless of L1/L3 skew, can identi
 - **Boot-Loop Guard**: if `tmated` crashes `K` consecutive times within `N` minutes of an upgrade, the next boot automatically reverts to `*.prev` and restores the pre-upgrade SQLite WAL backup.
 - **Downgrade Guard**: activating a build whose `storage_schema` is lower than the current database schema requires a matching DB backup; otherwise activation is rejected.
 
-### 3.5 Frozen SSH Contract (Part of L0)
-When a target node's `tmated` is stopped or unreachable over L0, SSH provides the permanent out-of-band start, reinstall, and artifact delivery path (never business logic). The following conventions are frozen as part of Epoch 1:
-- Binary install paths (per OS).
-- `tmated --version --json` output schema.
-- `tmate daemon start|stop|status` semantics and exit codes.
-- Data directory layout (`servers.toml`, `.env`, SQLite DB, `runners/`, artifact cache, persistent `node_id`).
-- IPC endpoint naming and Mesh port defaults.
+### 3.5 Frozen SSH / CLI Contract (Epoch 1)
+
+When a target node's `tmated` is stopped or unreachable over L0, SSH provides the permanent out-of-band start, reinstall, and artifact delivery path (never business logic). All values below are frozen as part of **Epoch 1 (`v0.4.0`)**, factored through `crates/protocol/src/ssh_contract.rs` and `crates/ssh-bootstrap/src/lib.rs`, and locked by golden snapshots under `crates/protocol/snapshots/ssh/*.json` (tested by `crates/protocol/tests/ssh_contract_golden.rs` and `crates/ssh-bootstrap/tests/ssh_commands_golden.rs`; intentional updates require `UPDATE_SSH_SNAPSHOTS=1`).
+
+- **Change Rule (L0 Compat Window)**: **Additive only** — no rename, removal, or retype within the **≥ 12 months or ≥ 2 minor releases** (whichever is longer) L0 compatibility window.
+- **Sunset Tag Convention**: Any future compatibility shim or fallback branch retained for older Epoch 1 nodes MUST carry a grep-able tag:
+  `// COMPAT(sunset: v0.x.0, scope: l0, reason: <why>)`
+  and be deleted in a dedicated cleanup commit once the minimum supported version advances past the sunset target.
+
+#### 3.5.1 Install Paths, Rollback Binaries & Staging Directories
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| Default binary install dir | `~/.local/bin` (`$HOME/.local/bin`) | Linux / macOS | `v0.4.0` | Frozen; additive fallback only |
+| Default binary install dir (`ssh-bootstrap`) | `%LOCALAPPDATA%\tmate\bin` | Windows | `v0.4.0` | Frozen; note `tmated::resolve_install_bin_dir` fallback currently uses `dirs::home_dir()/.local/bin` (tracked as open question) |
+| Server & CLI binary names | `tmated`, `tmate-runner`, `tmate`, `tmate-desktop` | Linux / macOS | `v0.4.0` | Additive only; never rename |
+| Server & CLI binary names | `tmated.exe`, `tmate-runner.exe`, `tmate.exe`, `tmate-desktop.exe` | Windows | `v0.4.0` | Additive only; never rename |
+| Pre-upgrade rollback binary naming | `<binary>.prev` in install dir | Linux, Windows | `v0.4.0` | Frozen; relied on by `boot-guard` & detached rollback |
+| SCP remote upload staging dir | `$HOME/.local/bin/.tmate-scp-stage/` | Linux | `v0.4.0` | Frozen; avoids `ETXTBSY` on live binaries |
+| L0 OTA staging dir | `<data_dir>/ota-stage/<transfer_id>/` (`<bin>.part`, `staged-manifest.json`) | Linux, Windows | `v0.4.0` | Additive only |
+| Verified artifact cache dir | `<data_dir>/artifacts/<version>/<os>-<arch>/` (`SHA256SUMS`, `manifest.json`) | Linux, Windows | `v0.4.0` | Additive only |
+
+#### 3.5.2 `tmated --version` & `tmated --build-info`
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| `tmated --version` stdout | `tmated <semver>+<sha> (<profile>, <YYYY-MM-DD HH:MMZ>)` (clap default) | Linux, Windows | `v0.4.0` | Prefix `tmated <semver>` frozen; suffix additive |
+| `tmated --build-info` stdout (JSON) | `{"app_version": string, "epoch": u32, "l0_version": u32, "protocol_version": u32, "storage_schema": i64}` (single-line JSON) | Linux, Windows | `v0.4.0` | All 5 fields required; future fields additive with `#[serde(default)]` |
+| `tmated --version --json` | *Not implemented in `v0.4.0`* (machine-readable output uses `tmated --build-info`) | Linux, Windows | `v0.4.0` | Open question; adding `--version --json` would be additive |
+| `tmated --health-probe [--expect-pid <pid>]` | Connects to `--ipc`, performs L0 `ControlHello`, exits `0` on matching `epoch` (& `pid`) | Linux, Windows | `v0.4.0` | Frozen; used by detached upgrade/rollback helpers |
+
+#### 3.5.3 `tmate` Daemon CLI & Exit Codes
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| `tmate status [--json]` | Auto-spawns local `tmated` if stopped; prints human summary or `DaemonStatus` JSON | Linux, Windows | `v0.4.0` | Additive fields only in `--json` |
+| `tmate daemon stop` | Stops local `tmated` via L0 `ControlShutdown` (runners stay alive); prints status message | Linux, Windows | `v0.4.0` | Frozen |
+| `tmate daemon restart [server] [--json]` | Restarts local or remote `tmated` via L0 `ControlRestart` (runners stay alive); prints summary or JSON | Linux, Windows | `v0.4.0` | Additive fields only in `--json` |
+| `tmate daemon start` / `tmate daemon status` | *Not implemented in `v0.4.0`* (status/auto-start is top-level `tmate status`) | Linux, Windows | `v0.4.0` | Open question; adding subcommands would be additive |
+| `tmate join <peer_addr> --token <token>` | Joins local `tmated` to Mesh peer | Linux, Windows | `v0.4.0` | Frozen positional `<peer_addr>` + `--token` |
+| Exit code `0` (`CliExitCode::Success`) | Command succeeded | Linux, Windows | `v0.4.0` | Frozen |
+| Exit code `1` (`CliExitCode::GeneralError`) | Transport, I/O, or remote RPC error | Linux, Windows | `v0.4.0` | Frozen |
+| Exit code `2` (`CliExitCode::ProtocolMismatch`) | Local `tmated` protocol mismatch, L0 incompatibility, or foreign epoch (`tmate status`) | Linux, Windows | `v0.4.0` | Frozen |
+
+#### 3.5.4 Data & Configuration Directory Layout
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| Production `data_dir` | `$XDG_DATA_HOME/tmate` (default `~/.local/share/tmate`) | Linux | `v0.4.0` | Frozen (note: SSH scripts currently hardcode `$HOME/.local/share/tmate`) |
+| Production `data_dir` | `%LOCALAPPDATA%\tmate` | Windows | `v0.4.0` | Frozen |
+| Sandbox `data_dir` | `<data_local_dir>/tmate-sandbox` | Linux, Windows | `v0.4.0` | Frozen |
+| Production / Sandbox `config_dir` | `$XDG_CONFIG_HOME/tmate` (`tmate-sandbox`) / `%APPDATA%\tmate` (`tmate-sandbox`) | Linux, Windows | `v0.4.0` | Frozen |
+| Custom servers file | `<config_dir>/servers.toml` (`~/.ssh/config` is strictly read-only) | Linux, Windows | `v0.4.0` | Additive fields only |
+| Primary SQLite store | `<data_dir>/tmated.db` (+ `-wal`, `-shm`) | Linux, Windows | `v0.4.0` | Frozen; Expand-Contract migrations only |
+| Agent memory SQLite store | `<data_dir>/memory.db` | Linux, Windows | `v0.4.0` | Frozen |
+| Single-instance lock & daemon log | `<data_dir>/tmated.lock`, `<data_dir>/tmated.log` | Linux, Windows | `v0.4.0` | Frozen |
+| Detached runner descriptors & sockets | `<data_dir>/runners/` (`*.json`, Linux `*.sock`) | Linux, Windows | `v0.4.0` | Additive fields only |
+| Per-pane agent hooks & MCP configs | `<data_dir>/agent-hooks/<pane_id>/` | Linux, Windows | `v0.4.0` | Frozen; never write user-global agent configs |
+| `.env` storage & shell refresh marker | Values stored in `tmated.db` `meta` table (holder nodes); generation marker at `<data_dir>/env-sync/gen` | Linux, Windows | `v0.4.0` | Frozen; no plaintext `.env` file on disk |
+| Pre-upgrade DB backups | `<data_dir>/backups/tmated-pre-upgrade-<timestamp>.db` | Linux, Windows | `v0.4.0` | Frozen naming prefix |
+| Upgrade & boot-guard state files | `<data_dir>/boot-guard.json`, `<data_dir>/upgrade-result.json`, `<data_dir>/daemon-ready.json` | Linux, Windows | `v0.4.0` | Additive JSON fields only |
+
+#### 3.5.5 Local IPC Endpoint Naming & Authentication
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| `tmated` IPC (prod & sandbox) | `<data_dir>/tmated.sock` (mode `0600`) | Linux / macOS | `v0.4.0` | Frozen |
+| `tmated` IPC (prod) | `\\.\pipe\tmated` | Windows | `v0.4.0` | Frozen |
+| `tmated` IPC (sandbox) | `\\.\pipe\tmated-sandbox-<fnv1a64(data_dir):016x>` | Windows | `v0.4.0` | Frozen FNV-1a 64-bit hash |
+| `tmate-runner` IPC | `<data_dir>/runners/<runner_id>.sock` | Linux / macOS | `v0.4.0` | Frozen |
+| `tmate-runner` IPC | `\\.\pipe\tmate-runner-<runner_id>` | Windows | `v0.4.0` | Frozen |
+| Local IPC auth token file | *None in `v0.4.0`* (relies on Unix socket `0600` permissions / Windows local Named Pipe) | Linux, Windows | `v0.4.0` | Additive only if introduced later |
+
+#### 3.5.6 Mesh Ports & mTLS Identity Files
+
+| Item | Value | OS | Since | Change Rule |
+|---|---|---|---|---|
+| Default Mesh listen address (prod) | `0.0.0.0:9876` (TCP port `9876`) | Linux, Windows | `v0.4.0` | Frozen default port |
+| Default Mesh listen address (sandbox) | `127.0.0.1:0` (ephemeral loopback) | Linux, Windows | `v0.4.0` | Frozen |
+| mTLS SNI & cert CN | SNI `tmate.mesh.local`, CN `tmated-node` | Linux, Windows | `v0.4.0` | Frozen |
+| Persistent node identity cert & key | `<data_dir>/identity/node.crt.pem`, `<data_dir>/identity/node.key.pem` (Unix `0600`) | Linux, Windows | `v0.4.0` | Frozen; `node_id` derived from DER SHA-256 |
+
+#### 3.5.7 Remote Commands Executed by `tmate-ssh-bootstrap`
+
+Every remote command string below is locked verbatim by golden snapshots in `crates/protocol/snapshots/ssh/remote_cmd_*.json` and `release_plan_*.json`:
+
+| Operation | Builder Function (`crates/ssh-bootstrap`) | OS | Since | Change Rule |
+|---|---|---|---|---|
+| Read-only host & binary probe | `build_ssh_probe_remote_cmd()` (`TM_OS`, `TM_ARCH`, `TM_HOST`, `TM_DAEMON`, `TM_CLI`) | Linux | `v0.4.0` | Additive `TM_*` keys only |
+| GitHub Releases download + SHA-256 + install + start + join | `build_ssh_bootstrap_remote_cmd()` / `build_ssh_bootstrap_windows_cmd()` | Linux, Windows | `v0.4.0` | Must preserve `BOOTSTRAP_INSTALLED_OK` & install paths |
+| Start & join existing installation | `build_ssh_existing_join_remote_cmd()` / `build_ssh_existing_join_windows_cmd()` | Linux, Windows | `v0.4.0` | Must preserve `EXISTING_JOIN_OK` (note `--peer` mismatch in open questions) |
+| SCP staging prep (`mkdir`) | `build_ssh_scp_prep_remote_cmd()` + `scp` target `~/.local/bin/.tmate-scp-stage/` | Linux | `v0.4.0` | Frozen staging path |
+| SCP install + restart `tmated` + join (+ optional extra join) | `build_ssh_scp_install_remote_cmd_with_extra()` | Linux | `v0.4.0` | Frozen; passes `--data-dir` & `--ipc` |
+| Remote daemon restart (CLI → systemd → pkill/nohup) | `build_ssh_restart_remote_cmd()` (`TM_RESTART_OK pid=<new> via=<method>`) | Linux | `v0.4.0` | Must preserve `TM_RESTART_OK pid=` output & new-PID check |
+| Remote server teardown | `build_ssh_teardown_remote_cmd()` (`TM_TEARDOWN_OK`) | Linux | `v0.4.0` | Must preserve `TM_TEARDOWN_OK` & never touch `~/.ssh/config` |
 
 ---
 

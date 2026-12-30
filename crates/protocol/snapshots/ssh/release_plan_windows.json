@@ -1,0 +1,26 @@
+{
+  "server_id": "win-box",
+  "ssh_target": "win-box",
+  "target_os": "windows",
+  "target_arch": "x86_64",
+  "release_tag": "v0.4.0",
+  "archive_filename": "tmate-server-v0.4.0-windows-x86_64.zip",
+  "archive_url": "https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-windows-x86_64.zip",
+  "checksums_url": "https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt",
+  "join_peer_addr": "10.0.0.1:9876",
+  "join_token": "tok-golden-1",
+  "auto_ssh_command": "ssh win-box powershell -NoProfile -Command \"New-Item -ItemType Directory -Force $env:LOCALAPPDATA\\tmate\\bin | Out-Null; Invoke-WebRequest 'https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-windows-x86_64.zip' -OutFile $env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip; Expand-Archive -Force $env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate.exe join 10.0.0.1:9876 --token tok-golden-1\"",
+  "manual_desktop_scp_commands": [
+    "# Option A (air-gapped / blocked GitHub on server): download on your desktop and scp",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-windows-x86_64.zip\" -o \"tmate-server-v0.4.0-windows-x86_64.zip\"",
+    "curl -fL \"https://github.com/majian4work/teammate/releases/download/v0.4.0/SHA256SUMS.txt\" -o SHA256SUMS.txt && sha256sum -c --ignore-missing SHA256SUMS.txt",
+    "scp \"tmate-server-v0.4.0-windows-x86_64.zip\" win-box:~/tmate-server-v0.4.0-windows-x86_64.zip",
+    "ssh win-box \"powershell -NoProfile -Command \\\"Expand-Archive -Force ~/tmate-server-v0.4.0-windows-x86_64.zip $env:LOCALAPPDATA\\tmate\\bin; & $env:LOCALAPPDATA\\tmate\\bin\\tmate.exe join 10.0.0.1:9876 --token tok-golden-1\\\"\""
+  ],
+  "manual_direct_commands": [
+    "# Option B (run directly on win-box PowerShell)",
+    "Invoke-WebRequest \"https://github.com/majian4work/teammate/releases/download/v0.4.0/tmate-server-v0.4.0-windows-x86_64.zip\" -OutFile \"$env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip\"",
+    "Expand-Archive -Force \"$env:TEMP\\tmate-server-v0.4.0-windows-x86_64.zip\" \"$env:LOCALAPPDATA\\tmate\\bin\"",
+    "& \"$env:LOCALAPPDATA\\tmate\\bin\\tmate.exe\" join 10.0.0.1:9876 --token tok-golden-1"
+  ]
+}
