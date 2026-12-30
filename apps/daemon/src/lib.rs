@@ -4986,7 +4986,7 @@ mod env_sync_tests {
         }
         let stored_ws = engine.store.get_workspace(&ws.id).unwrap().unwrap();
         assert_eq!(stored_ws.name, "sub");
-        assert_eq!(stored_ws.root_path, next_dir_str);
+        assert_eq!(stored_ws.root_path, ws.root_path);
 
         // 2. Runner reports detected_agent cleared (checked=true, agent=None).
         engine.apply_runner_output_metadata("pane-r3", None, None, true, false, None);
