@@ -15,6 +15,10 @@ pub const STORAGE_EPOCH: i64 = 1;
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
+/// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
+/// Existing dev databases may still contain these tables; ignore them silently without dropping.
+const IGNORED_RETIRED_V1_TABLES: &[&str] = &["prs"];
+
 const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
     ("meta", &["key", "value"]),
     ("servers", &["id", "payload_json", "updated_at"]),
@@ -311,6 +315,9 @@ impl Store {
 
         let mut unexpected_tables = Vec::new();
         for table in &existing_tables {
+            if IGNORED_RETIRED_V1_TABLES.contains(&table.as_str()) {
+                continue;
+            }
             if !BASELINE_V1_TABLES
                 .iter()
                 .any(|(expected, _)| *expected == table.as_str())
@@ -326,6 +333,9 @@ impl Store {
         }
 
         for table in &existing_tables {
+            if IGNORED_RETIRED_V1_TABLES.contains(&table.as_str()) {
+                continue;
+            }
             let expected_cols = BASELINE_V1_TABLES
                 .iter()
                 .find(|(name, _)| *name == table.as_str())
@@ -2798,6 +2808,35 @@ mod tests {
         let matched = Store::validate_downgrade_backup(&db_path, 1, &backups_dir, None)
             .expect("matching v1 backup must allow downgrade");
         assert_eq!(matched.as_deref(), Some(v1_backup.as_path()));
+    }
+
+    #[test]
+    fn existing_retired_prs_table_is_silently_ignored_without_dropping() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_with_prs.db");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.set_meta("node_id", "node-legacy-prs").unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE prs (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 INSERT INTO prs (id, payload_json, updated_at) VALUES ('old#1', '{}', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let reopened = Store::open(&db_path).expect("retired prs table should be silently ignored");
+        assert_eq!(
+            reopened.get_meta("node_id").unwrap().as_deref(),
+            Some("node-legacy-prs")
+        );
+        // Verify the table was not dropped.
+        let conn = Connection::open(&db_path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM prs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

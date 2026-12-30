@@ -2330,7 +2330,7 @@ impl TmateApp {
             app.start_l1_subscription(cx);
             app.refresh_dispatches_async(cx);
 
-            // Stage 2 (async background): hydrate secondary panels (credentials, PRs, bots, memory,
+            // Stage 2 (async background): hydrate secondary panels (credentials, bots,
             // audit log) right after first paint without slowing down window open.
             let init_client = Arc::clone(&app.client);
             let init_rt = Arc::clone(&app.runtime);
