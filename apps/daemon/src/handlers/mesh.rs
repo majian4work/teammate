@@ -1010,7 +1010,7 @@ impl TmatedEngine {
             session.status = PaneStatus::Completed;
             session.runner_socket = None;
             session.updated_at = Utc::now();
-            let _ = self.store.upsert_pane(&session);
+            let _ = self.persist_local_pane(&session);
             self.prune_closed_pane_from_teams(&session.id);
         }
 

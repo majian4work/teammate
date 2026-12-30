@@ -1,6 +1,64 @@
 use crate::*;
 
+/// Strip transient/machine-local runner diagnostic fields so they are neither replicated over
+/// Mesh causal logs nor treated as semantic changes that trigger redundant `pane` events.
+fn strip_pane_transient_fields(p: &PaneRecord) -> PaneRecord {
+    let mut clean = p.clone();
+    clean.runner_socket = None;
+    clean.runner_version = None;
+    clean.runner_pid = None;
+    clean.runner_vt_snapshot = None;
+    clean.runner_started_at = None;
+    clean.runner_build_mtime = None;
+    clean
+}
+
+fn pane_replicated_fields_differ(prev: &PaneRecord, next: &PaneRecord) -> bool {
+    let mut a = strip_pane_transient_fields(prev);
+    let mut b = strip_pane_transient_fields(next);
+    a.updated_at = DateTime::<Utc>::UNIX_EPOCH;
+    b.updated_at = DateTime::<Utc>::UNIX_EPOCH;
+    a.version = 0;
+    b.version = 0;
+    a != b
+}
+
 impl TmatedEngine {
+    /// Persist an owner-local pane update and emit a causal `"pane"` event whenever any
+    /// replicated (non-transient) field changed (or on initial creation).
+    ///
+    /// All owner-side pane writes in `apps/daemon/src` MUST route through this helper so Mesh
+    /// peers never drift out of sync. Remote mirror writes must use `persist_remote_pane_mirror`.
+    pub(crate) fn persist_local_pane(
+        &self,
+        sess: &PaneRecord,
+    ) -> Result<(), tmate_storage::StorageError> {
+        let prev = self.store.get_pane(&sess.id).ok().flatten();
+        self.store.upsert_pane(sess)?;
+        let is_owner = self.is_local_server_id(&sess.server_id);
+        if is_owner
+            && prev
+                .as_ref()
+                .is_none_or(|old| pane_replicated_fields_differ(old, sess))
+        {
+            let wire_pane = strip_pane_transient_fields(sess);
+            if let Ok(payload) = serde_json::to_string(&wire_pane) {
+                let _ =
+                    self.store
+                        .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist a mirrored pane belonging to a remote peer without emitting a local causal event.
+    pub(crate) fn persist_remote_pane_mirror(
+        &self,
+        sess: &PaneRecord,
+    ) -> Result<(), tmate_storage::StorageError> {
+        self.store.upsert_pane(sess)
+    }
+
     pub(crate) async fn handle_list_panes(&self) -> ClientResponse {
         match self.store.list_panes() {
             Ok(mut sessions) => {
@@ -84,7 +142,7 @@ impl TmatedEngine {
                         sess.runner_started_at = info.started_at;
                         sess.runner_build_mtime = info.build_mtime;
                         if dirty {
-                            let _ = self.store.upsert_pane(sess);
+                            let _ = self.persist_local_pane(sess);
                             if !sess.workspace_id.is_empty() {
                                 self.sync_workspace_auto_name_on_owner(
                                     &sess.workspace_id,
@@ -144,7 +202,7 @@ impl TmatedEngine {
                 sess.unread_completed = false;
                 sess.updated_at = Utc::now();
                 sess.version = sess.version.saturating_add(1);
-                let _ = self.store.upsert_pane(&sess);
+                let _ = self.persist_local_pane(&sess);
             }
         }
         ClientResponse::Ok {
@@ -284,7 +342,7 @@ impl TmatedEngine {
                     }
                 }
 
-                let _ = self.store.upsert_pane(&sess);
+                let _ = self.persist_remote_pane_mirror(&sess);
                 let display_server = self.display_server_slug(&sess.server_id);
                 let display_addr = format!(
                     "{}/w{}/t{}/p{}",
@@ -460,7 +518,7 @@ impl TmatedEngine {
             unread_completed: false,
         };
 
-        if let Err(e) = self.store.upsert_pane(&session) {
+        if let Err(e) = self.persist_local_pane(&session) {
             return err_resp("storage", e);
         }
         if let Some(placement) = split_placement {
@@ -772,7 +830,7 @@ impl TmatedEngine {
             if let ClientResponse::Pane(mut updated) = remote_resp {
                 updated.server_id = sess.server_id;
                 updated.runner_socket = None;
-                let _ = self.store.upsert_pane(&updated);
+                let _ = self.persist_remote_pane_mirror(&updated);
                 self.prune_closed_pane_from_teams(&updated.id);
                 return ClientResponse::Pane(updated);
             }
@@ -784,7 +842,7 @@ impl TmatedEngine {
         sess.status = PaneStatus::Completed;
         sess.updated_at = Utc::now();
         sess.version += 1;
-        let _ = self.store.upsert_pane(&sess);
+        let _ = self.persist_local_pane(&sess);
         self.prune_closed_pane_from_teams(&sess.id);
         self.sync_workspace_auto_name_on_owner(&sess.workspace_id, "pane_stopped");
         if let Some(endpoint) = old_endpoint.as_deref() {
@@ -1008,5 +1066,163 @@ impl TmatedEngine {
             },
             Err(e) => err_resp("runner_unreachable", e),
         }
+    }
+}
+
+#[cfg(test)]
+mod fu68_pane_causal_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_pane(id: &str, server_id: &str, status: PaneStatus) -> PaneRecord {
+        let now = Utc::now();
+        PaneRecord {
+            id: id.into(),
+            title: "shell".into(),
+            server_id: server_id.into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "ws-1".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            agent_label: "Shell".into(),
+            status,
+            working_dir: "/tmp".into(),
+            runner_id: Some("runner-1".into()),
+            runner_socket: Some("/tmp/runner-1.sock".into()),
+            runner_version: Some("0.4.0".into()),
+            runner_pid: Some(1234),
+            runner_vt_snapshot: Some(true),
+            runner_started_at: Some(now),
+            runner_build_mtime: Some(now),
+            created_at: now,
+            updated_at: now,
+            version: 1,
+            ..PaneRecord::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_local_pane_emits_causal_events_and_skips_transient_only_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = dir.path().join("data");
+        cfg.config_dir = dir.path().join("config");
+        cfg.ipc_endpoint = dir.path().join("tm.sock").display().to_string();
+        cfg.mesh_listen_addr = "127.0.0.1:0".into();
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let mut pane = sample_pane("pane-local-1", &engine.node_id, PaneStatus::Running);
+        engine.persist_local_pane(&pane).unwrap();
+
+        let empty_vv = tmate_domain::VersionVector::default();
+        let events = engine.store.events_missing_for(&empty_vv).unwrap();
+        let pane_events: Vec<_> = events.iter().filter(|e| e.entity_type == "pane").collect();
+        assert_eq!(
+            pane_events.len(),
+            1,
+            "initial create should emit one pane causal event"
+        );
+        assert_eq!(pane_events[0].entity_id, "pane-local-1");
+        let decoded: PaneRecord = serde_json::from_str(&pane_events[0].payload_json).unwrap();
+        assert!(
+            decoded.runner_socket.is_none(),
+            "transient runner_socket must be stripped"
+        );
+        assert!(
+            decoded.runner_pid.is_none(),
+            "transient runner_pid must be stripped"
+        );
+
+        // Transient-only diagnostic changes must NOT emit a causal event.
+        pane.runner_pid = Some(9999);
+        pane.runner_socket = Some("/tmp/runner-new.sock".into());
+        pane.runner_version = Some("0.4.1".into());
+        pane.updated_at = Utc::now();
+        pane.version += 1;
+        engine.persist_local_pane(&pane).unwrap();
+        let events_after_transient = engine.store.events_missing_for(&empty_vv).unwrap();
+        assert_eq!(
+            events_after_transient
+                .iter()
+                .filter(|e| e.entity_type == "pane")
+                .count(),
+            1,
+            "transient-only update must not append a causal event"
+        );
+
+        // Semantic status change (stop) MUST emit a new causal event.
+        pane.status = PaneStatus::Completed;
+        pane.runner_socket = None;
+        pane.updated_at = Utc::now();
+        pane.version += 1;
+        engine.persist_local_pane(&pane).unwrap();
+        let events_after_stop = engine.store.events_missing_for(&empty_vv).unwrap();
+        let pane_events_after_stop: Vec<_> = events_after_stop
+            .iter()
+            .filter(|e| e.entity_type == "pane")
+            .collect();
+        assert_eq!(pane_events_after_stop.len(), 2);
+        let stopped: PaneRecord =
+            serde_json::from_str(&pane_events_after_stop[1].payload_json).unwrap();
+        assert_eq!(stopped.status, PaneStatus::Completed);
+
+        // Remote mirror writes must NEVER emit a local causal event.
+        let remote = sample_pane("pane-remote-1", "node-other", PaneStatus::Running);
+        engine.persist_remote_pane_mirror(&remote).unwrap();
+        let events_after_mirror = engine.store.events_missing_for(&empty_vv).unwrap();
+        assert_eq!(
+            events_after_mirror
+                .iter()
+                .filter(|e| e.entity_type == "pane")
+                .count(),
+            2,
+            "remote mirror write must not emit local causal event"
+        );
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_never_calls_raw_upsert_pane_outside_helpers() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        let mut hits = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let rel = file
+                .strip_prefix(&src_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Only scan production code before the first `#[cfg(test)]` block.
+            let prod_code = text.split("#[cfg(test)]").next().unwrap_or(&text);
+            for (idx, line) in prod_code.lines().enumerate() {
+                if line.contains(".upsert_pane(") {
+                    hits.push(format!("{rel}:{}", idx + 1));
+                }
+            }
+        }
+        assert_eq!(
+            hits.len(),
+            2,
+            "All production daemon pane writes must go through persist_local_pane or \
+             persist_remote_pane_mirror; found raw .upsert_pane( at: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| h.starts_with("handlers/panes.rs:")),
+            "Raw .upsert_pane( calls must live only inside handlers/panes.rs helpers, found: {hits:?}"
+        );
     }
 }

@@ -202,7 +202,7 @@ impl TmatedEngine {
             if let ClientResponse::Pane(mut created) = remote_resp {
                 created.server_id = target.server_id.clone();
                 created.runner_socket = None;
-                let _ = self.store.upsert_pane(&created);
+                let _ = self.persist_remote_pane_mirror(&created);
                 return ClientResponse::Pane(created);
             }
             return remote_resp;

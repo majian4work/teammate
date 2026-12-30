@@ -1070,13 +1070,7 @@ impl TmatedEngine {
         if dirty {
             sess.updated_at = Utc::now();
             sess.version = sess.version.saturating_add(1);
-            let _ = self.store.upsert_pane(&sess);
-            let _ = self.store.append_local_causal_event(
-                &self.node_id,
-                "pane",
-                &sess.id,
-                &serde_json::to_string(&sess).unwrap_or_default(),
-            );
+            let _ = self.persist_local_pane(&sess);
             self.emit_event(
                 if exited_now {
                     "pane.exited"
@@ -1616,7 +1610,7 @@ impl TmatedEngine {
                             session.runner_id = Some(desc.runner_id.clone());
                             session.runner_socket = Some(desc.endpoint.clone());
                             session.updated_at = Utc::now();
-                            let _ = self.store.upsert_pane(&session);
+                            let _ = self.persist_local_pane(&session);
                             if !info.running {
                                 self.prune_closed_pane_from_teams(&session.id);
                             }
@@ -1697,12 +1691,7 @@ impl TmatedEngine {
         sess.runner_socket = None;
         sess.updated_at = Utc::now();
         sess.version += 1;
-        let _ = self.store.upsert_pane(sess);
-        if let Ok(payload) = serde_json::to_string(&*sess) {
-            let _ = self
-                .store
-                .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
-        }
+        let _ = self.persist_local_pane(sess);
         self.prune_closed_pane_from_teams(&sess.id);
         self.emit_event(
             "pane.exited",
@@ -1948,12 +1937,7 @@ impl TmatedEngine {
         sess.active_tool = None;
         sess.updated_at = Utc::now();
         sess.version += 1;
-        let _ = self.store.upsert_pane(&sess);
-        if let Ok(payload) = serde_json::to_string(&sess) {
-            let _ = self
-                .store
-                .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
-        }
+        let _ = self.persist_local_pane(&sess);
 
         tracing::info!(
             pane_id = %sess.id,

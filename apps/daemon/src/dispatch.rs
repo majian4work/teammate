@@ -1287,7 +1287,7 @@ impl TmatedEngine {
                     let mut dead_sess = pane;
                     dead_sess.status = PaneStatus::Completed;
                     dead_sess.updated_at = Utc::now();
-                    let _ = self.store.upsert_pane(&dead_sess);
+                    let _ = self.persist_local_pane(&dead_sess);
                     self.prune_closed_pane_from_teams(&pane_id);
                 }
                 self.mark_dispatch_terminal(
@@ -1330,7 +1330,7 @@ impl TmatedEngine {
                         {
                             dead_sess.status = PaneStatus::Completed;
                             dead_sess.updated_at = Utc::now();
-                            let _ = self.store.upsert_pane(&dead_sess);
+                            let _ = self.persist_local_pane(&dead_sess);
                             self.prune_closed_pane_from_teams(&pane_id);
                         }
                         self.mark_dispatch_terminal(

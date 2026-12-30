@@ -850,7 +850,7 @@ impl TmatedEngine {
             if changed {
                 sess.updated_at = Utc::now();
                 sess.version = sess.version.saturating_add(1);
-                let _ = self.store.upsert_pane(&sess);
+                let _ = self.persist_local_pane(&sess);
             }
         } else if matches!(event.kind, Some(AgentHookEventKind::TurnStarted))
             && !event.pane_id.is_empty()
