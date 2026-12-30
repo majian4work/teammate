@@ -3454,6 +3454,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
                         "Completed background local capability probe",
                         serde_json::json!({}),
                     );
+                    let _ = probe_engine.sync_mesh_background().await;
                 }
             }
         });

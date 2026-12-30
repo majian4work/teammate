@@ -73,6 +73,14 @@ const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OFFLINE_BACKOFF_BASE_SECS: u64 = 15;
 const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
 
+fn capabilities_are_empty(caps: &ServerCapabilities) -> bool {
+    caps.os.trim().is_empty()
+        && caps.arch.trim().is_empty()
+        && caps.hostname.trim().is_empty()
+        && caps.probed_at.is_none()
+        && caps.mesh_capabilities.is_empty()
+}
+
 /// Produce a wire-safe `ServerRecord` copy for L3 Mesh replication (`GossipPeers`, `Welcome`,
 /// and `"server"` causal events).
 ///
@@ -1117,8 +1125,36 @@ impl MeshSyncEngine {
     /// Handle an incoming peer `MeshFrame` (without TLS peer identity binding; test helper).
     /// Upsert a remote Mesh peer while preserving canonical lowercase `server_id` and any
     /// already-linked SSH alias (`id`, `display_name`, `ssh`, `path_aliases`, `local_venvs`).
-    fn upsert_remote_peer(&self, peer: ServerRecord) -> Result<ServerRecord, MeshSyncError> {
-        self.upsert_remote_peer_with_reclaim(peer, false)
+    ///
+    /// When `authoritative_capabilities` is `false` (i.e. a relayed third-party record),
+    /// existing non-empty capabilities are preserved so an N-1 relay cannot strip newer fields
+    /// such as `mesh_capabilities`. If no capabilities are stored yet, the relayed record seeds them.
+    fn upsert_remote_peer(
+        &self,
+        peer: ServerRecord,
+        authoritative_capabilities: bool,
+    ) -> Result<ServerRecord, MeshSyncError> {
+        self.upsert_remote_peer_with_reclaim(peer, false, authoritative_capabilities)
+    }
+
+    /// Re-read a peer row from storage and update ONLY its liveness fields (`status` and
+    /// optionally `last_seen_at`), never writing back a stale `ServerRecord` snapshot.
+    fn update_peer_liveness(
+        &self,
+        peer: &ServerRecord,
+        status: ServerStatus,
+        touch_last_seen: bool,
+    ) -> Option<ServerRecord> {
+        if self.is_peer_forgotten(peer) {
+            return None;
+        }
+        let mut latest = self.store.get_server(&peer.id).ok().flatten()?;
+        latest.status = status;
+        if touch_last_seen {
+            latest.last_seen_at = Some(Utc::now());
+        }
+        let _ = self.store.upsert_server(&latest);
+        Some(latest)
     }
 
     /// Same as [`upsert_remote_peer`], and when `reclaim_by_id` is `true` (verified one-time
@@ -1129,6 +1165,7 @@ impl MeshSyncEngine {
         &self,
         mut peer: ServerRecord,
         reclaim_by_id: bool,
+        authoritative_capabilities: bool,
     ) -> Result<ServerRecord, MeshSyncError> {
         peer.id = tmate_domain::normalize_server_id(&peer.id);
         if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
@@ -1311,6 +1348,9 @@ impl MeshSyncEngine {
             }
             if peer.local_venvs.is_empty() {
                 peer.local_venvs = prev.local_venvs.clone();
+            }
+            if !authoritative_capabilities && !capabilities_are_empty(&prev.capabilities) {
+                peer.capabilities = prev.capabilities.clone();
             }
         } else if let Some(canonical) = peer
             .server_slug
@@ -1626,7 +1666,8 @@ impl MeshSyncEngine {
                     last_seen_at: Some(Utc::now()),
                     is_local_alias: false,
                 };
-                let peer = self.upsert_remote_peer_with_reclaim(peer, reclaim_bound_record)?;
+                let peer =
+                    self.upsert_remote_peer_with_reclaim(peer, reclaim_bound_record, false)?;
                 self.forget_incompatible_peer_matching(
                     Some(&peer.id),
                     Some(&node_id),
@@ -1746,7 +1787,7 @@ impl MeshSyncEngine {
                                 .find(|s| s.node_id.as_deref() == Some(nid))
                         })
                         .or_else(|| self.store.get_server(&peer.id).ok().flatten());
-                    let resolved = self.upsert_remote_peer(peer)?;
+                    let resolved = self.upsert_remote_peer(peer, is_sender_self)?;
                     let changed = match prev {
                         None => true,
                         Some(ref old) => {
@@ -1755,6 +1796,7 @@ impl MeshSyncEngine {
                                 || old.mesh_addr != resolved.mesh_addr
                                 || old.status != resolved.status
                                 || old.daemon_version != resolved.daemon_version
+                                || old.capabilities != resolved.capabilities
                         }
                     };
                     if changed {
@@ -2006,7 +2048,7 @@ impl MeshSyncEngine {
                             p.mesh_addr.as_deref(),
                         );
                     }
-                    let upserted = self.upsert_remote_peer(p)?;
+                    let upserted = self.upsert_remote_peer(p, is_direct_peer)?;
                     if is_direct_peer {
                         direct_peer_id = Some(upserted.id);
                     }
@@ -2299,17 +2341,16 @@ impl MeshSyncEngine {
                     if rp.id == peer.id && rp.mesh_addr.is_none() {
                         rp.mesh_addr = Some(peer_addr.clone());
                     }
-                    let _ = self.upsert_remote_peer(rp);
+                    let _ = self.upsert_remote_peer(rp, is_direct_peer);
                 }
-                if peer.status != ServerStatus::Online {
-                    summary.status_changed = true;
-                }
-                peer.status = ServerStatus::Online;
-                peer.last_seen_at = Some(Utc::now());
-                if !self.is_peer_forgotten(&peer)
-                    && self.store.get_server(&peer.id).ok().flatten().is_some()
+                let latest = self.update_peer_liveness(&peer, ServerStatus::Online, true);
+                if peer.status != ServerStatus::Online
+                    || latest.as_ref().is_some_and(|cur| {
+                        cur.capabilities != peer.capabilities
+                            || cur.daemon_version != peer.daemon_version
+                    })
                 {
-                    let _ = self.store.upsert_server(&peer);
+                    summary.status_changed = true;
                 }
                 summary.peers_online = 1;
 
@@ -2375,13 +2416,7 @@ impl MeshSyncEngine {
                 if peer.status != ServerStatus::Online {
                     summary.status_changed = true;
                 }
-                peer.status = ServerStatus::Online;
-                peer.last_seen_at = Some(Utc::now());
-                if !self.is_peer_forgotten(&peer)
-                    && self.store.get_server(&peer.id).ok().flatten().is_some()
-                {
-                    let _ = self.store.upsert_server(&peer);
-                }
+                let _ = self.update_peer_liveness(&peer, ServerStatus::Online, true);
                 summary.peers_online = 1;
             }
             Ok(Err(_)) | Err(_) => {
@@ -2397,11 +2432,10 @@ impl MeshSyncEngine {
                     && self.is_peer_foreign(&peer.id, peer_pin.as_deref(), Some(peer_addr.as_str()))
                 {
                     if peer.status != ServerStatus::Foreign
-                        && !self.is_peer_forgotten(&peer)
-                        && self.store.get_server(&peer.id).ok().flatten().is_some()
+                        && self
+                            .update_peer_liveness(&peer, ServerStatus::Foreign, false)
+                            .is_some()
                     {
-                        peer.status = ServerStatus::Foreign;
-                        let _ = self.store.upsert_server(&peer);
                         summary.status_changed = true;
                     }
                     summary.peers_foreign = 1;
@@ -2409,11 +2443,10 @@ impl MeshSyncEngine {
                 }
                 self.record_peer_failure(&peer_addr);
                 if peer.status != ServerStatus::Offline
-                    && !self.is_peer_forgotten(&peer)
-                    && self.store.get_server(&peer.id).ok().flatten().is_some()
+                    && self
+                        .update_peer_liveness(&peer, ServerStatus::Offline, false)
+                        .is_some()
                 {
-                    peer.status = ServerStatus::Offline;
-                    let _ = self.store.upsert_server(&peer);
                     summary.status_changed = true;
                 }
                 summary.peers_offline = 1;
@@ -2510,7 +2543,7 @@ impl MeshSyncEngine {
                                 if !self.is_self_server_record(&srv)
                                     && !self.is_peer_forgotten(&srv)
                                 {
-                                    let _ = self.upsert_remote_peer(srv);
+                                    let _ = self.upsert_remote_peer(srv, false);
                                 }
                             }
                         }
@@ -4966,6 +4999,208 @@ mod tests {
         assert!(
             !engine.is_peer_foreign("dvt02", Some(&new_node_id), Some("10.0.0.22:47200")),
             "recovered peer must no longer be skipped as Foreign"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_only_peer_learns_upgraded_owner_capabilities_and_ignores_stripped_relay() {
+        let laptop_store = Store::open_in_memory().unwrap();
+        let owner_store = Store::open_in_memory().unwrap();
+        let id_laptop = NodeIdentity::generate_ephemeral().unwrap();
+        let id_owner = NodeIdentity::generate_ephemeral().unwrap();
+        let id_relay = NodeIdentity::generate_ephemeral().unwrap();
+        let owner_nid = id_owner.node_id.clone();
+
+        // Upgraded owner advertises `workspace_rename` and newer daemon_version in its local row.
+        let (owner_listener, owner_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_owner)
+                .await
+                .unwrap();
+        owner_store
+            .upsert_server(&ServerRecord {
+                id: "local".into(),
+                node_id: Some(owner_nid.clone()),
+                display_name: "owner-box".into(),
+                server_slug: Some("owner-box".into()),
+                server_slug_claimed: true,
+                source: ServerSource::Local,
+                status: ServerStatus::Online,
+                mesh_addr: Some(owner_addr.to_string()),
+                daemon_version: Some("0.4.1".into()),
+                capabilities: ServerCapabilities {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    hostname: "owner-box".into(),
+                    mesh_capabilities: vec![tmate_domain::MESH_CAP_WORKSPACE_RENAME.into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let owner_engine = MeshSyncEngine::new(
+            id_owner,
+            "owner-box".into(),
+            "0.4.1".into(),
+            owner_store.clone(),
+        )
+        .unwrap();
+        owner_store
+            .upsert_server(&ServerRecord {
+                id: "laptop".into(),
+                node_id: Some(id_laptop.node_id.clone()),
+                display_name: "laptop".into(),
+                server_slug: Some("laptop".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        owner_engine.mark_peer_compatible(&id_laptop.node_id);
+
+        let owner_srv = owner_engine.clone();
+        let owner_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, peer_nid)) = owner_listener.accept().await else {
+                    continue;
+                };
+                let eng = owner_srv.clone();
+                tokio::spawn(async move {
+                    while let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                        let Ok(reply) =
+                            eng.handle_incoming_authenticated(frame, Some(peer_nid.as_str()))
+                        else {
+                            break;
+                        };
+                        if write_frame(&mut sock, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Pull-only laptop initially holds a stale N-1 record for owner (no mesh_capabilities).
+        laptop_store
+            .upsert_server(&ServerRecord {
+                id: "owner-box".into(),
+                node_id: Some(owner_nid.clone()),
+                display_name: "owner-box".into(),
+                server_slug: Some("owner-box".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(owner_addr.to_string()),
+                daemon_version: Some("0.4.0".into()),
+                capabilities: ServerCapabilities {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    hostname: "owner-box".into(),
+                    mesh_capabilities: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let laptop_engine = MeshSyncEngine::new(
+            id_laptop,
+            "laptop".into(),
+            "0.4.1".into(),
+            laptop_store.clone(),
+        )
+        .unwrap();
+        laptop_engine.mark_peer_compatible(&owner_nid);
+
+        // 1. Pull-only sync (`sync_one_peer`) must learn owner's upgraded capabilities and
+        //    daemon_version and must NOT overwrite them with the stale pre-round snapshot.
+        let summary = laptop_engine.sync_all_peers_force().await.unwrap();
+        owner_task.abort();
+        assert_eq!(summary.peers_online, 1);
+        assert!(
+            summary.status_changed,
+            "upgraded peer capabilities/version must trigger status_changed"
+        );
+        let after_pull = laptop_store.get_server("owner-box").unwrap().unwrap();
+        assert_eq!(after_pull.daemon_version.as_deref(), Some("0.4.1"));
+        assert!(
+            after_pull
+                .capabilities
+                .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME),
+            "sync_one_peer must preserve owner's refreshed mesh_capabilities"
+        );
+
+        // 2. An authenticated paired N-1 relay gossips owner-box with `mesh_capabilities` stripped,
+        //    plus a brand-new third-party peer whose capabilities are not stored yet.
+        laptop_store
+            .upsert_server(&ServerRecord {
+                id: "relay-n1".into(),
+                node_id: Some(id_relay.node_id.clone()),
+                display_name: "relay-n1".into(),
+                server_slug: Some("relay-n1".into()),
+                server_slug_claimed: true,
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        laptop_engine.mark_peer_compatible(&id_relay.node_id);
+        let stripped_owner = ServerRecord {
+            id: "owner-box".into(),
+            node_id: Some(owner_nid.clone()),
+            display_name: "owner-box".into(),
+            server_slug: Some("owner-box".into()),
+            server_slug_claimed: true,
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some(owner_addr.to_string()),
+            daemon_version: Some("0.4.1".into()),
+            capabilities: ServerCapabilities {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                hostname: "owner-box".into(),
+                mesh_capabilities: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fresh_third_party = ServerRecord {
+            id: "fresh-node".into(),
+            node_id: Some("node-fresh-third-party".into()),
+            display_name: "fresh-node".into(),
+            server_slug: Some("fresh-node".into()),
+            server_slug_claimed: true,
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some("10.0.0.99:47200".into()),
+            daemon_version: Some("0.4.1".into()),
+            capabilities: ServerCapabilities {
+                os: "windows".into(),
+                arch: "x86_64".into(),
+                hostname: "fresh-node".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        laptop_engine
+            .handle_incoming_authenticated(
+                MeshFrame::GossipPeers {
+                    peers: vec![stripped_owner, fresh_third_party],
+                },
+                Some(id_relay.node_id.as_str()),
+            )
+            .unwrap();
+
+        let after_relay = laptop_store.get_server("owner-box").unwrap().unwrap();
+        assert!(
+            after_relay
+                .capabilities
+                .has_mesh_capability(tmate_domain::MESH_CAP_WORKSPACE_RENAME),
+            "relayed N-1 copy without mesh_capabilities must not erase stored owner capabilities"
+        );
+        let seeded = laptop_store.get_server("fresh-node").unwrap().unwrap();
+        assert_eq!(
+            seeded.capabilities.os, "windows",
+            "relayed record should still seed capabilities when none are stored yet"
         );
     }
 }
